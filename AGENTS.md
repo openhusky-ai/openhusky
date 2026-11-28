@@ -5,37 +5,51 @@ Authoritative working rules for all coding agents operating in this repository.
 ## 1. Architecture & Dependency Boundaries (Enforced by ArchUnit)
 
 ```text
-husky-ai  ◄──  husky-session  ◄──  husky-core  ◄──  husky-examples
+                                ┌──  husky-mcp
+husky-ai  ◄──  husky-session  ◄──  husky-core  ◄──  husky-agui
+                    ▲                  ▲
+         husky-session-sqlite    husky-examples
 ```
 
-Hard invariants (checked automatically by `ArchitectureGuardrailTest`):
-1. `husky-ai`, `husky-session`, and `husky-core` MUST remain **zero-framework Java 21** — NEVER add Spring, Project Reactor, LangGraph4j, or `TransmittableThreadLocal` dependencies.
-2. `husky-ai` MUST NOT depend on `husky-session` or `husky-core`.
-3. `husky-session` MUST NOT depend on `husky-core`.
-4. Read the relevant module `AGENTS.md` (if present) and `docs/rfc/*.md` before modifying public contracts.
+Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, and `AgUiArchitectureGuardrailTest`):
+1. **Zero-framework across all modules**: `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, and `husky-agui` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
+2. **Zero JDBC in core layers**: `husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, and `husky-agui` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `husky-session-sqlite`.
+3. **Zero Servlet API in `husky-agui`**: `husky-agui` MUST remain container-agnostic (`AgUiRunner`) with only JDK 21's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
+4. **Strict layer direction**:
+   - `husky-ai` MUST NOT depend on `husky-session`, `husky-core`, `husky-mcp`, or `husky-agui`.
+   - `husky-session` and `husky-session-sqlite` MUST NOT depend on `husky-core`, `husky-mcp`, or `husky-agui`.
+   - `husky-core` MUST NOT depend on `husky-mcp`, `husky-agui`, or `husky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
+   - `husky-mcp` and `husky-agui` MUST NOT depend on each other.
+5. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
+   - [husky-ai/AGENTS.md](husky-ai/AGENTS.md)
+   - [husky-session/AGENTS.md](husky-session/AGENTS.md)
+   - [husky-core/AGENTS.md](husky-core/AGENTS.md)
+   - [husky-mcp/AGENTS.md](husky-mcp/AGENTS.md)
+   - [husky-agui/AGENTS.md](husky-agui/AGENTS.md)
 
 ## 2. JDK 21 Minimalist & High-Performance Style
 
 - Prefer **flat `final` classes**, `record`s, and `sealed interface`s with exhaustive `switch` pattern matching.
-- **No Enterprise Java over-abstraction**: Do NOT create `FooService` + `DefaultFooServiceImpl` + `AbstractFooManager` pairs for pure algorithms or registries. Only introduce interfaces for genuine polymorphic seams (e.g., `LlmProvider`, `LlmInterceptor`, `SessionStore`, `AgentTool`, `StepInterceptor`, `ToolInterceptor`).
-- **Virtual-thread safe**: NEVER hold `synchronized` locks across blocking network or file I/O.
-- **Low-allocation hot paths**: Reuse shared `ObjectMapper` (`ProviderConfig.sharedObjectMapper()`), shared `HttpClient` (`ProviderConfig.effectiveHttpClient()`), and pre-compiled `static final Pattern`s; avoid reflection on hot paths.
+- **No Enterprise Java over-abstraction**: Do NOT create `FooService` + `DefaultFooServiceImpl` + `AbstractFooManager` pairs for pure algorithms or registries. Only introduce interfaces for genuine polymorphic seams (`LlmProvider`, `LlmInterceptor`, `SessionStore`, `AgentTool`, `StepInterceptor`, `ToolInterceptor`, `McpTransport`).
+- **Virtual-thread safe**: NEVER hold `synchronized` locks across blocking network, subprocess, database, or file I/O — always use `ReentrantLock`.
+- **Low-allocation hot paths**: Reuse shared `ObjectMapper` (`ProviderConfig.sharedObjectMapper()`, or a dedicated `.copy()` when custom serialization inclusion is needed without mutating the shared instance), shared `HttpClient` (`ProviderConfig.effectiveHttpClient()`), and pre-compiled `static final Pattern`s.
+- **Null-preserving state patches**: `StatePatchEntry.patch` and `ToolResult.stateDelta` treat `null` map values as key deletion (`Collections.unmodifiableMap(new LinkedHashMap<>(...))`, never `Map.copyOf`).
 
 ## 3. Build & Test Commands
 
 Requires **JDK 21 LTS**. On machines whose default `java` is older, point `JAVA_HOME` to JDK 21:
 
 ```bash
-# Default offline test suite (MUST stay 100% offline & deterministic; excludes @Tag("live"))
+# Default offline test suite across all 8 reactor modules (MUST stay 100% offline & deterministic; excludes @Tag("live"))
 ./mvnw -B -ntp test
 
-# Live integration tests (requires env vars such as LITELLM_BASE_URL / LITELLM_API_KEY)
-./mvnw -B -ntp test -Plive-tests -Dtest="LiteLLMGatewayLiveTest,LiteLLMCoreLiveTest"
+# Live integration tests (requires env vars: GOOGLE_AI_STUDIO_API_KEY, LITELLM_BASE_URL, LITELLM_API_KEY)
+./mvnw -B -ntp -Plive-tests -Dtest="LiteLLMGatewayLiveTest,LiteLLMCoreLiveTest,GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest" test
 ```
 
 ## 4. Security & Testing Discipline
 
-- **NEVER** hardcode, print, log, or commit API keys, tokens, or credentials.
-- All unit/wire tests MUST run offline without external network access (use JDK built-in `com.sun.net.httpserver.HttpServer` for HTTP/SSE tests).
+- **NEVER** hardcode, print, log, commit, or pass API keys, tokens, or credentials into subagent prompts.
+- All default unit/wire tests MUST run offline without external network access or external CLI binaries (use JDK built-in `com.sun.net.httpserver.HttpServer` for HTTP/SSE tests and pure-Java child processes for stdio tests).
 - Any test hitting a real external endpoint MUST be annotated with `@Tag("live")` and guarded with `Assumptions.assumeTrue(...)`.
 - Do not add third-party dependencies to `pom.xml` without an explicit RFC decision.
