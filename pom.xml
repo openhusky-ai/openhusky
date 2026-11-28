@@ -19,6 +19,7 @@
         <module>husky-core</module>
         <module>husky-mcp</module>
         <module>husky-agui</module>
+        <module>husky-skills</module>
         <module>husky-examples</module>
     </modules>
 
@@ -78,6 +79,11 @@
             <dependency>
                 <groupId>io.github.huskyruntime</groupId>
                 <artifactId>husky-agui</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.huskyruntime</groupId>
+                <artifactId>husky-skills</artifactId>
                 <version>${project.version}</version>
             </dependency>
 

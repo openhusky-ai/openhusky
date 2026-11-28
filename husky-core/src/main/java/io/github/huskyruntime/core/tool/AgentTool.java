@@ -17,6 +17,14 @@ public interface AgentTool {
     }
 
     /**
+     * Whether this tool is strictly read-only (performs no state mutation or external side effects).
+     * Defaults to {@code false} (fail-closed) unless explicitly declared.
+     */
+    default boolean readOnly() {
+        return false;
+    }
+
+    /**
      * Optional per-tool execution timeout; {@code null} inherits {@code AgentRuntime.toolTimeout()}.
      */
     default Duration timeout() {

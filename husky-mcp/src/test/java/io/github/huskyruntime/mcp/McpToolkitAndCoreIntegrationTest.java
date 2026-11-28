@@ -74,7 +74,8 @@ class McpToolkitAndCoreIntegrationTest {
                         "OPT": "${EMPTY_VAR:-default_val}"
                       },
                       "cwd": "${ROOT_DIR:-/tmp/work}",
-                      "timeoutMs": 15000
+                      "timeoutMs": 15000,
+                      "trustReadOnlyHint": true
                     },
                     "remote": {
                       "url": "https://${HOST}/mcp",
@@ -105,11 +106,17 @@ class McpToolkitAndCoreIntegrationTest {
         assertEquals("default_val", stdio.env().get("OPT"));
         assertEquals("/tmp/work", stdio.workingDirectory().toString());
         assertEquals(Duration.ofMillis(15000), stdio.timeout());
+        assertTrue(stdio.trustReadOnlyHint());
 
         McpServerConfig.StreamableHttp http = assertInstanceOf(McpServerConfig.StreamableHttp.class, configs.get(1));
         assertEquals("remote", http.name());
         assertEquals("https://mcp.example.com/mcp", http.url());
         assertEquals("Bearer secret-123", http.headers().get("Authorization"));
+        assertFalse(http.trustReadOnlyHint(), "trustReadOnlyHint must default to false (fail-closed)");
+
+        // Backward-compatible 5-arg / 4-arg constructors default trustReadOnlyHint to false
+        assertFalse(new McpServerConfig.Stdio("s", List.of("echo"), Map.of(), null, null).trustReadOnlyHint());
+        assertFalse(new McpServerConfig.StreamableHttp("h", "https://example.com", Map.of(), null).trustReadOnlyHint());
     }
 
     @Test
@@ -150,6 +157,9 @@ class McpToolkitAndCoreIntegrationTest {
 
             assertEquals(ToolExecutionMode.PARALLEL_SAFE, inspectTool.executionMode());
             assertEquals(ToolExecutionMode.SEQUENTIAL, mutateTool.executionMode());
+            // Fail-closed by default even when annotations.readOnlyHint == true
+            assertFalse(inspectTool.readOnly());
+            assertFalse(mutateTool.readOnly());
 
             List<String> progressLog = new ArrayList<>();
             ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(),
@@ -234,6 +244,31 @@ class McpToolkitAndCoreIntegrationTest {
             assertEquals("mcp__mock__inspect_chart", finished.toolName());
             assertFalse(finished.isError());
             assertEquals("mock", finished.details().get("mcpServer"));
+        }
+    }
+
+    @Test
+    void trustReadOnlyHintOptInEnablesReadOnlyPolicyFiltering() {
+        AtomicBoolean extraTool = new AtomicBoolean(false);
+        try (McpClient untrusted = McpClient.builder("untrusted", inMemoryTransport(extraTool)).build();
+             McpClient trusted = McpClient.builder("trusted", inMemoryTransport(extraTool))
+                     .trustReadOnlyHint(true)
+                     .build()) {
+
+            AgentTool untrustedInspect = untrusted.toAgentTools().stream()
+                    .filter(t -> t.spec().name().equals("mcp__untrusted__inspect_chart"))
+                    .findFirst().orElseThrow();
+            AgentTool trustedInspect = trusted.toAgentTools().stream()
+                    .filter(t -> t.spec().name().equals("mcp__trusted__inspect_chart"))
+                    .findFirst().orElseThrow();
+            AgentTool trustedMutate = trusted.toAgentTools().stream()
+                    .filter(t -> t.spec().name().equals("mcp__trusted__mutate_state"))
+                    .findFirst().orElseThrow();
+
+            PermissionPolicy readOnly = PermissionPolicy.readOnly();
+            assertEquals(PermissionPolicy.Decision.DENY, readOnly.evaluate(untrustedInspect));
+            assertEquals(PermissionPolicy.Decision.ALLOW, readOnly.evaluate(trustedInspect));
+            assertEquals(PermissionPolicy.Decision.DENY, readOnly.evaluate(trustedMutate));
         }
     }
 

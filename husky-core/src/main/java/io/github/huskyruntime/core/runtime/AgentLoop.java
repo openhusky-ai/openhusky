@@ -77,10 +77,15 @@ final class AgentLoop {
         this.principal = principal;
     }
 
+    void clearSessionApprovedTools() {
+        sessionApprovedTools.clear();
+    }
+
     RunResult run(Message.UserMessage initialUserMessage,
                   Supplier<ModelSpec> modelSupplier,
                   Supplier<LlmClient> clientSupplier,
                   Supplier<ReasoningEffort> effortSupplier,
+                  Supplier<PermissionPolicy> permissionPolicySupplier,
                   Queue<String> steeringQueue,
                   Queue<String> followUpQueue,
                   AbortSignal signal,
@@ -123,7 +128,8 @@ final class AgentLoop {
                     emit(emitter, new AgentEvent.StepStarted(sessionId, runId, totalSteps, Instant.now()));
 
                     ChatResponse response = executeModelStep(
-                            runId, totalSteps, modelSupplier.get(), clientSupplier.get(), effortSupplier.get(), signal, emitter);
+                            runId, totalSteps, modelSupplier.get(), clientSupplier.get(), effortSupplier.get(),
+                            permissionPolicySupplier, signal, emitter);
                     lastAssistant = response.message();
                     turnUsage = turnUsage.plus(response.usage());
                     totalUsage = totalUsage.plus(response.usage());
@@ -142,7 +148,7 @@ final class AgentLoop {
                     }
 
                     ToolBatchOutcome batchOutcome = executeToolBatch(
-                            runId, toolCalls, steeringQueue, signal, inheritedAttributes, emitter);
+                            runId, toolCalls, permissionPolicySupplier, steeringQueue, signal, inheritedAttributes, emitter);
                     appendMessage(Message.ToolMessage.of(batchOutcome.results()));
 
                     if (batchOutcome.steeringText() != null) {
@@ -189,6 +195,7 @@ final class AgentLoop {
                                           ModelSpec model,
                                           LlmClient llmClient,
                                           ReasoningEffort effort,
+                                          Supplier<PermissionPolicy> permissionPolicySupplier,
                                           AbortSignal signal,
                                           Consumer<AgentEvent> emitter) {
         SessionStore store = runtime.sessionStore();
@@ -198,7 +205,7 @@ final class AgentLoop {
         ContextPipeline.PreparedContext prepared = runtime.contextPipeline().prepareBranch(branch, model, false);
         recordCompactionIfApplied(runId, prepared, emitter);
 
-        ChatRequest request = buildChatRequest(model, effort, projection.state(), prepared.messages());
+        ChatRequest request = buildChatRequest(model, effort, permissionPolicySupplier, projection.state(), prepared.messages());
         try {
             return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter);
         } catch (ContextOverflowException overflow) {
@@ -207,17 +214,19 @@ final class AgentLoop {
                 throw overflow;
             }
             recordCompactionIfApplied(runId, emergency, emitter);
-            ChatRequest retriedRequest = buildChatRequest(model, effort, projection.state(), emergency.messages());
+            ChatRequest retriedRequest = buildChatRequest(model, effort, permissionPolicySupplier, projection.state(), emergency.messages());
             return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter);
         }
     }
 
     private ChatRequest buildChatRequest(ModelSpec model,
                                          ReasoningEffort effort,
+                                         Supplier<PermissionPolicy> permissionPolicySupplier,
                                          Map<String, Map<String, Object>> state,
                                          List<Message> messages) {
+        PermissionPolicy policy = effectivePolicy(permissionPolicySupplier);
         List<ToolSpec> visibleTools = runtime.tools().values().stream()
-                .filter(tool -> runtime.permissionPolicy().evaluate(tool.spec().name()) != PermissionPolicy.Decision.DENY)
+                .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
                 .map(AgentTool::spec)
                 .toList();
 
@@ -276,17 +285,19 @@ final class AgentLoop {
 
     private ToolBatchOutcome executeToolBatch(String runId,
                                               List<ContentBlock.ToolCallBlock> calls,
+                                              Supplier<PermissionPolicy> permissionPolicySupplier,
                                               Queue<String> steeringQueue,
                                               AbortSignal signal,
                                               Map<String, Object> inheritedAttributes,
                                               Consumer<AgentEvent> emitter) {
         List<ContentBlock.ToolResultBlock> results = new ArrayList<>(calls.size());
 
+        PermissionPolicy batchPolicy = effectivePolicy(permissionPolicySupplier);
         List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
         List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
         for (ContentBlock.ToolCallBlock call : calls) {
             AgentTool tool = runtime.tools().get(call.name());
-            PermissionPolicy.Decision perm = runtime.permissionPolicy().evaluate(call.name());
+            PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
             if (tool != null
                     && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
                     && perm == PermissionPolicy.Decision.ALLOW) {
@@ -300,7 +311,7 @@ final class AgentLoop {
             try (ExecutorService vthreads = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<CompletableFuture<ContentBlock.ToolResultBlock>> futures = parallelSafe.stream()
                         .map(call -> CompletableFuture.supplyAsync(
-                                () -> executeSingleTool(runId, call, signal, inheritedAttributes, emitter), vthreads))
+                                () -> executeSingleTool(runId, call, permissionPolicySupplier, signal, inheritedAttributes, emitter), vthreads))
                         .toList();
                 for (CompletableFuture<ContentBlock.ToolResultBlock> future : futures) {
                     try {
@@ -340,7 +351,7 @@ final class AgentLoop {
                     return new ToolBatchOutcome(results, midSteering, skipped);
                 }
             }
-            results.add(executeSingleTool(runId, sequential.get(i), signal, inheritedAttributes, emitter));
+            results.add(executeSingleTool(runId, sequential.get(i), permissionPolicySupplier, signal, inheritedAttributes, emitter));
         }
 
         if (steering == null) {
@@ -351,6 +362,7 @@ final class AgentLoop {
 
     private ContentBlock.ToolResultBlock executeSingleTool(String runId,
                                                            ContentBlock.ToolCallBlock call,
+                                                           Supplier<PermissionPolicy> permissionPolicySupplier,
                                                            AbortSignal signal,
                                                            Map<String, Object> inheritedAttributes,
                                                            Consumer<AgentEvent> emitter) {
@@ -363,7 +375,7 @@ final class AgentLoop {
             return finishTool(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter);
         }
 
-        PermissionPolicy.Decision decision = runtime.permissionPolicy().evaluate(toolName);
+        PermissionPolicy.Decision decision = effectivePolicy(permissionPolicySupplier).evaluate(tool);
         if (decision == PermissionPolicy.Decision.DENY) {
             return finishTool(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter);
         }
@@ -589,6 +601,11 @@ final class AgentLoop {
         if (emitter != null) {
             emitter.accept(event);
         }
+    }
+
+    private PermissionPolicy effectivePolicy(Supplier<PermissionPolicy> permissionPolicySupplier) {
+        PermissionPolicy policy = permissionPolicySupplier != null ? permissionPolicySupplier.get() : null;
+        return policy != null ? policy : runtime.permissionPolicy();
     }
 
     private record ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results, String steeringText, int skippedCount) {}

@@ -7,6 +7,7 @@ import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.LlmClient;
 import io.github.huskyruntime.core.context.ContextPipeline;
 import io.github.huskyruntime.core.event.AgentEvent;
+import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.tool.Principal;
 import io.github.huskyruntime.session.SessionEntry;
 import io.github.huskyruntime.session.SessionProjector;
@@ -44,6 +45,7 @@ public final class AgentSession {
     private volatile ModelSpec activeModel;
     private volatile LlmClient activeLlmClient;
     private volatile ReasoningEffort activeReasoningEffort;
+    private volatile PermissionPolicy activePermissionPolicy;
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -52,6 +54,7 @@ public final class AgentSession {
         this.activeModel = runtime.modelSpec();
         this.activeLlmClient = runtime.llmClient();
         this.activeReasoningEffort = runtime.reasoningEffort();
+        this.activePermissionPolicy = runtime.permissionPolicy();
         this.loop = new AgentLoop(runtime, sessionId, this.principal);
     }
 
@@ -91,6 +94,26 @@ public final class AgentSession {
     public void setReasoningEffort(ReasoningEffort effort) {
         this.activeReasoningEffort = effort != null ? effort : ReasoningEffort.NONE;
         persistAndEmitModelChange(this.activeModel, this.activeReasoningEffort);
+    }
+
+    public PermissionPolicy activePermissionPolicy() {
+        return activePermissionPolicy;
+    }
+
+    public void setPermissionPolicy(PermissionPolicy policy) {
+        setPermissionPolicy(policy, "custom");
+    }
+
+    public void setPermissionPolicy(PermissionPolicy policy, String modeName) {
+        Objects.requireNonNull(policy, "policy");
+        String effectiveModeName = (modeName == null || modeName.isBlank()) ? "custom" : modeName.trim();
+        this.activePermissionPolicy = policy;
+        this.loop.clearSessionApprovedTools();
+        AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
+                sessionId, null, effectiveModeName, Instant.now());
+        for (Consumer<AgentEvent> subscriber : subscribers) {
+            subscriber.accept(event);
+        }
     }
 
     public AutoCloseable subscribe(Consumer<AgentEvent> listener) {
@@ -145,6 +168,7 @@ public final class AgentSession {
                         this::activeModel,
                         this::activeLlmClient,
                         this::activeReasoningEffort,
+                        this::activePermissionPolicy,
                         steeringQueue,
                         followUpQueue,
                         controller.signal(),

@@ -179,6 +179,10 @@ class AgUiEventMapperTest {
                 "husky:compaction_applied");
         assertCustom(mapper.map(new AgentEvent.ModelChanged("t1", "r1", "openai", "gpt-5", "HIGH", T0)),
                 "husky:model_changed");
+        List<AgUiEvent> policyChanged = mapper.map(
+                new AgentEvent.PermissionPolicyChanged("t1", "r1", "read_only", T0));
+        assertCustom(policyChanged, "husky:permission_policy_changed");
+        assertEquals(Map.of("modeName", "read_only"), ((AgUiEvent.Custom) policyChanged.getFirst()).value());
         assertCustom(mapper.map(new AgentEvent.DoomLoopDetected("t1", "r1", "search", 3, "BREAK", T0)),
                 "husky:doom_loop_detected");
     }

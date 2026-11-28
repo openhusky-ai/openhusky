@@ -127,7 +127,8 @@ public final class McpToolkit implements AutoCloseable {
                         .environment(stdio.env())
                         .workingDirectory(stdio.workingDirectory())
                         .build();
-                McpClient.Builder cb = McpClient.builder(stdio.name(), transport);
+                McpClient.Builder cb = McpClient.builder(stdio.name(), transport)
+                        .trustReadOnlyHint(stdio.trustReadOnlyHint());
                 if (stdio.timeout() != null) {
                     cb.defaultTimeout(stdio.timeout());
                 }
@@ -139,7 +140,8 @@ public final class McpToolkit implements AutoCloseable {
                 if (http.timeout() != null) {
                     tb.requestTimeout(http.timeout());
                 }
-                McpClient.Builder cb = McpClient.builder(http.name(), tb.build());
+                McpClient.Builder cb = McpClient.builder(http.name(), tb.build())
+                        .trustReadOnlyHint(http.trustReadOnlyHint());
                 if (http.timeout() != null) {
                     cb.defaultTimeout(http.timeout());
                 }

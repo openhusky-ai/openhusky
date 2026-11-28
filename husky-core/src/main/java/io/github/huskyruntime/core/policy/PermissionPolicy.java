@@ -1,12 +1,16 @@
 package io.github.huskyruntime.core.policy;
 
+import io.github.huskyruntime.core.tool.AgentTool;
+
 import java.util.LinkedHashSet;
+import java.util.Objects;
 import java.util.Set;
 
 /**
  * Fail-closed tool permission policy.
- * By default nothing is allowed unless explicitly permitted via {@link Builder#allow(String...)}
- * or {@link Builder#requireApproval(String...)}. Supports exact names and prefix wildcards (e.g. "mcp:inventory/*").
+ * By default nothing is allowed unless explicitly permitted via {@link Builder#allow(String...)},
+ * {@link Builder#requireApproval(String...)}, or read-only/write default rules.
+ * Supports exact names and prefix wildcards (e.g. "mcp:inventory/*").
  */
 public final class PermissionPolicy {
 
@@ -19,11 +23,19 @@ public final class PermissionPolicy {
     private final Set<String> allowPatterns;
     private final Set<String> approvalPatterns;
     private final Set<String> denyPatterns;
+    private final Decision readOnlyDefault;
+    private final Decision writeDefault;
 
-    private PermissionPolicy(Set<String> allowPatterns, Set<String> approvalPatterns, Set<String> denyPatterns) {
+    private PermissionPolicy(Set<String> allowPatterns,
+                             Set<String> approvalPatterns,
+                             Set<String> denyPatterns,
+                             Decision readOnlyDefault,
+                             Decision writeDefault) {
         this.allowPatterns = Set.copyOf(allowPatterns);
         this.approvalPatterns = Set.copyOf(approvalPatterns);
         this.denyPatterns = Set.copyOf(denyPatterns);
+        this.readOnlyDefault = readOnlyDefault != null ? readOnlyDefault : Decision.DENY;
+        this.writeDefault = writeDefault != null ? writeDefault : Decision.DENY;
     }
 
     public static Builder failClosed() {
@@ -34,7 +46,32 @@ public final class PermissionPolicy {
         return failClosed().allow("*").build();
     }
 
+    /**
+     * Preset allowing tools with {@link AgentTool#readOnly()} {@code == true} and denying all other tools.
+     */
+    public static PermissionPolicy readOnly() {
+        return failClosed().allowReadOnlyTools().build();
+    }
+
+    /**
+     * Preset allowing tools with {@link AgentTool#readOnly()} {@code == true} and requiring approval for writes.
+     */
+    public static PermissionPolicy requireApprovalForWrites() {
+        return failClosed().allowReadOnlyTools().requireApprovalForWrites().build();
+    }
+
+    public Decision evaluate(AgentTool tool) {
+        if (tool == null) {
+            return Decision.DENY;
+        }
+        return evaluate(tool.spec().name(), tool.readOnly());
+    }
+
     public Decision evaluate(String toolName) {
+        return evaluate(toolName, false);
+    }
+
+    private Decision evaluate(String toolName, boolean isReadOnly) {
         if (toolName == null || toolName.isBlank()) {
             return Decision.DENY;
         }
@@ -47,7 +84,7 @@ public final class PermissionPolicy {
         if (matchesAny(allowPatterns, toolName)) {
             return Decision.ALLOW;
         }
-        return Decision.DENY;
+        return isReadOnly ? readOnlyDefault : writeDefault;
     }
 
     private static boolean matchesAny(Set<String> patterns, String toolName) {
@@ -66,6 +103,8 @@ public final class PermissionPolicy {
         private final Set<String> allowPatterns = new LinkedHashSet<>();
         private final Set<String> approvalPatterns = new LinkedHashSet<>();
         private final Set<String> denyPatterns = new LinkedHashSet<>();
+        private Decision readOnlyDefault = Decision.DENY;
+        private Decision writeDefault = Decision.DENY;
 
         public Builder allow(String... patterns) {
             if (patterns != null) {
@@ -100,8 +139,28 @@ public final class PermissionPolicy {
             return this;
         }
 
+        public Builder allowReadOnlyTools() {
+            this.readOnlyDefault = Decision.ALLOW;
+            return this;
+        }
+
+        public Builder requireApprovalForWrites() {
+            this.writeDefault = Decision.REQUIRE_APPROVAL;
+            return this;
+        }
+
+        public Builder defaultReadOnlyDecision(Decision decision) {
+            this.readOnlyDefault = Objects.requireNonNull(decision, "decision");
+            return this;
+        }
+
+        public Builder defaultWriteDecision(Decision decision) {
+            this.writeDefault = Objects.requireNonNull(decision, "decision");
+            return this;
+        }
+
         public PermissionPolicy build() {
-            return new PermissionPolicy(allowPatterns, approvalPatterns, denyPatterns);
+            return new PermissionPolicy(allowPatterns, approvalPatterns, denyPatterns, readOnlyDefault, writeDefault);
         }
     }
 }

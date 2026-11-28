@@ -26,12 +26,15 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
 
     Duration timeout();
 
+    boolean trustReadOnlyHint();
+
     record Stdio(
             String name,
             List<String> command,
             Map<String, String> env,
             Path workingDirectory,
-            Duration timeout
+            Duration timeout,
+            boolean trustReadOnlyHint
     ) implements McpServerConfig {
         public Stdio {
             name = Objects.requireNonNull(name, "name");
@@ -42,18 +45,38 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
             command = List.copyOf(command);
             env = env == null ? Map.of() : Map.copyOf(env);
         }
+
+        public Stdio(
+                String name,
+                List<String> command,
+                Map<String, String> env,
+                Path workingDirectory,
+                Duration timeout
+        ) {
+            this(name, command, env, workingDirectory, timeout, false);
+        }
     }
 
     record StreamableHttp(
             String name,
             String url,
             Map<String, String> headers,
-            Duration timeout
+            Duration timeout,
+            boolean trustReadOnlyHint
     ) implements McpServerConfig {
         public StreamableHttp {
             name = Objects.requireNonNull(name, "name");
             url = Objects.requireNonNull(url, "url");
             headers = headers == null ? Map.of() : Map.copyOf(headers);
+        }
+
+        public StreamableHttp(
+                String name,
+                String url,
+                Map<String, String> headers,
+                Duration timeout
+        ) {
+            this(name, url, headers, timeout, false);
         }
     }
 
@@ -121,7 +144,8 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
         Path workingDir = cwdRaw != null && !cwdRaw.isBlank()
                 ? Path.of(expandPlaceholders(cwdRaw, resolver))
                 : null;
-        return new Stdio(serverName, command, env, workingDir, timeout);
+        boolean trustReadOnlyHint = cfg.path("trustReadOnlyHint").asBoolean(false);
+        return new Stdio(serverName, command, env, workingDir, timeout, trustReadOnlyHint);
     }
 
     private static StreamableHttp parseHttp(String serverName,
@@ -130,7 +154,8 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
                                             Function<String, String> resolver) {
         String url = expandPlaceholders(cfg.get("url").asText(), resolver);
         Map<String, String> headers = readExpandedMap(cfg.get("headers"), resolver);
-        return new StreamableHttp(serverName, url, headers, timeout);
+        boolean trustReadOnlyHint = cfg.path("trustReadOnlyHint").asBoolean(false);
+        return new StreamableHttp(serverName, url, headers, timeout, trustReadOnlyHint);
     }
 
     private static Duration parseTimeout(JsonNode cfg) {

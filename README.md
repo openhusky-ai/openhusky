@@ -11,36 +11,36 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 ## Architecture & Module Map
 
 ```text
-                        ┌──────────────────────────────────────────────┐
-                        │       Your Application / Agent Harness       │
-                        │  (CLI / Coding Agent / Web Service / IDE)    │
-                        └───────────┬──────────────────────────┬───────┘
-                                    │ (Optional Adapters)      │
-                    ┌───────────────▼─────────┐      ┌─────────▼────────────────┐
-                    │       husky-mcp         │      │        husky-agui        │
-                    │  Pure JDK 21 MCP Client │      │  Pure JDK 21 AG-UI v1.0  │
-                    │  stdio + StreamableHTTP │      │  SSE + JSON Patch + HITL │
-                    └───────────────┬─────────┘      └─────────▲────────────────┘
-                                    │ AgentTool                │ AgentEvent
-                        ┌───────────▼──────────────────────────┴───────┐
-                        │                  husky-core                  │
-                        │  Virtual-Thread Loop · @Tool Scanner ·       │
-                        │  Steer/FollowUp/Abort · Cut-Point Compactor ·│
-                        │  Offload & DoomLoop Guards · SubagentTool    │
-                        └───────────┬──────────────────────┬───────────┘
-                                    │ LlmClient            │ SessionStore
-              ┌─────────────────────▼───────┐     ┌────────▼────────────────────┐
-              │          husky-ai           │     │        husky-session        │
-              │  OpenAI · Responses ·       │     │  Append-only Tree Log ·     │
-              │  Anthropic · Google Gemini ·│     │  InMemory + JSONL · Fork ·  │
-              │  LiteLLM · Retry/Fallback · │     │  Rewind · Single-Pass Proj  │
-              │  Cost Tracking · AbortSignal│     └──────────────▲──────────────┘
-              └─────────────────────────────┘                    │
-                                                  ┌──────────────┴──────────────┐
-                                                  │    husky-session-sqlite     │
-                                                  │  Optional SQLite WAL + FTS5 │
-                                                  │  + External DataSource      │
-                                                  └─────────────────────────────┘
+                        ┌──────────────────────────────────────────────────────────┐
+                        │            Your Application / Agent Harness              │
+                        │  (Business / Customer Support / Coding / IDE / Service)  │
+                        └──────┬──────────────────────┬────────────────────┬───────┘
+                               │ (Optional Modules)   │                    │
+                ┌──────────────▼───────┐  ┌───────────▼───────────┐  ┌─────▼────────────────┐
+                │      husky-mcp       │  │     husky-skills      │  │      husky-agui      │
+                │ Pure JDK 21 MCP      │  │ agentskills.io +      │  │ Pure JDK 21 AG-UI    │
+                │ stdio+StreamableHTTP │  │ AGENTS.md + Export    │  │ SSE+JSON Patch+HITL  │
+                └──────────────┬───────┘  └───────────┬───────────┘  └─────▲────────────────┘
+                               │ AgentTool            │ AgentTool+Prompt   │ AgentEvent
+                        ┌──────▼──────────────────────▼────────────────────┴───────┐
+                        │                        husky-core                        │
+                        │  Virtual-Thread Loop · @Tool(readOnly) · PermissionModes │
+                        │  Steer/FollowUp/Abort · Cut-Point Compactor · Guards ·   │
+                        │  SubagentTool                                            │
+                        └────────────────┬───────────────────────────┬─────────────┘
+                                         │ LlmClient                 │ SessionStore
+                  ┌──────────────────────▼───────┐     ┌─────────────▼───────────────┐
+                  │          husky-ai            │     │        husky-session        │
+                  │  OpenAI · Responses ·        │     │  Append-only Tree Log ·     │
+                  │  Anthropic · Google Gemini · │     │  InMemory + JSONL · Fork ·  │
+                  │  LiteLLM · Retry/Fallback ·  │     │  Rewind · Single-Pass Proj  │
+                  │  Cost Tracking · AbortSignal │     └──────────────▲──────────────┘
+                  └──────────────────────────────┘                    │
+                                                       ┌──────────────┴──────────────┐
+                                                       │    husky-session-sqlite     │
+                                                       │  Optional SQLite WAL + FTS5 │
+                                                       │  + External DataSource      │
+                                                       └─────────────────────────────┘
 ```
 
 ### Modules Overview
@@ -50,9 +50,10 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 | **`husky-ai`** | Pure JDK 21 wire drivers (`OpenAiChatCompletionsProvider`, `OpenAiResponsesProvider`, `AnthropicMessagesProvider`, `GoogleGeminiProvider`, `OpenAiCompat` for DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider `MessageTransformer`, `ModelCatalog`, `RetryInterceptor`, `FallbackProvider`, `CostTrackerInterceptor`, `AbortSignal.createLinked`, `SseReader`, `PartialJsonParser`, `UnicodeSanitizer`. | [README](husky-ai/README.md) · [AGENTS](husky-ai/AGENTS.md) |
 | **`husky-session`** | Zero-JDBC append-only tree session store (`SessionHeader`, 6 orthogonal `SessionEntry` variants, lossless Jackson MixIn `SessionJsonCodec`, single-pass `SessionProjector`, `InMemorySessionStore`, atomic single-file `JsonlSessionStore`). Supports `fork`, `setLeaf` (rewind), non-destructive `CompactionEntry`, and `StatePatchEntry` (`null` deletes key). | [README](husky-session/README.md) · [AGENTS](husky-session/AGENTS.md) |
 | **`husky-session-sqlite`** | Optional SQLite `SessionStore` with WAL journal mode, `unicode61` FTS5 Chinese/English full-text search, `PRAGMA user_version` fail-closed validation, and external `DataSource` integration. | [README](husky-session-sqlite/README.md) |
-| **`husky-core`** | Pure Java 21 Virtual-Thread `AgentRuntime`, `AgentSession`, and `AgentLoop`: dual-queue `steer`/`followUp`, live `setModel`/`setReasoningEffort`, multimodal `UserMessage`, per-tool timeouts + linked `AbortSignal`, Fail-Closed `PermissionPolicy` + HITL `ApprovalDecision`, `@Tool`/`@ToolParam` pure-Java scanner, cut-point-safe `StructuredCompactor`, `OutputOffloadToolInterceptor`, `DoomLoopGuardInterceptor`, and `SubagentTool` delegation. | [README](husky-core/README.md) · [AGENTS](husky-core/AGENTS.md) |
-| **`husky-mcp`** | Pure JDK 21 MCP Client (`2025-11-25`, zero Reactor/Spring/Netty): `StdioMcpTransport` + `StreamableHttpMcpTransport` (JSON + SSE + `Mcp-Session-Id` + HTTP 404 auto-reinit + `DELETE`), cursor pagination, `progressToken` → `AgentEvent.ToolCallProgress`, `AbortSignal` → `notifications/cancelled`, `mcp__<server>__<tool>` 64-char provider-safe naming, `mcp.json` loader (`${VAR:-default}`), and `McpToolkit`. | [README](husky-mcp/README.md) · [AGENTS](husky-mcp/AGENTS.md) |
+| **`husky-core`** | Pure Java 21 Virtual-Thread `AgentRuntime`, `AgentSession`, and `AgentLoop`: dual-queue `steer`/`followUp`, live `setModel`/`setReasoningEffort`/`setPermissionPolicy`, multimodal `UserMessage`, per-tool timeouts + linked `AbortSignal`, tool-aware Fail-Closed `PermissionPolicy` (`readOnly()`, `requireApprovalForWrites()`, `allowAll()`) + HITL `ApprovalDecision`, `@Tool(readOnly)`/`@ToolParam` pure-Java scanner, cut-point-safe `StructuredCompactor`, `OutputOffloadToolInterceptor`, `DoomLoopGuardInterceptor`, and `SubagentTool` delegation. | [README](husky-core/README.md) · [AGENTS](husky-core/AGENTS.md) |
+| **`husky-mcp`** | Pure JDK 21 MCP Client (`2025-11-25`, zero Reactor/Spring/Netty): `StdioMcpTransport` + `StreamableHttpMcpTransport` (JSON + SSE + `Mcp-Session-Id` + HTTP 404 auto-reinit + `DELETE`), cursor pagination, `progressToken` → `AgentEvent.ToolCallProgress`, `AbortSignal` → `notifications/cancelled`, `mcp__<server>__<tool>` 64-char provider-safe naming, `mcp.json` loader (`${VAR:-default}`, fail-closed `trustReadOnlyHint`), and `McpToolkit`. | [README](husky-mcp/README.md) · [AGENTS](husky-mcp/AGENTS.md) |
 | **`husky-agui`** | Pure JDK 21 AG-UI v1.0 protocol adapter (zero Spring/Servlet/Netty/Reactor): 21 sealed `AgUiEvent` records, stateful `AgUiEventMapper` (valid open/close bracketing for reasoning, text, tool calls, steps, RFC 6902 `STATE_DELTA`), `AgUiSseCodec`, `AgUiApprovalBroker`, container-agnostic `AgUiRunner`, and standalone `AgUiJdkHttpHandler`. | [README](husky-agui/README.md) · [AGENTS](husky-agui/AGENTS.md) |
+| **`husky-skills`** | Pure JDK 21 `agentskills.io` Progressive Disclosure & `AGENTS.md` instruction module (zero SnakeYAML/Spring/shell): `FrontmatterParser`, `DirectorySkillSource`/`InMemorySkillSource`/`ClasspathSkillSource` (Last-Wins precedence + `toRealPath()` symlink-escape defense), `SkillRegistry` (`reload()`, `exportFiles()` sandbox mount seam), `SkillToolkit` (`load_skill` + `read_skill_resource`, `readOnly=true`), `InstructionLoader`, and prompt-cache-friendly `SkillContextComposer`. | [README](husky-skills/README.md) · [AGENTS](husky-skills/AGENTS.md) |
 | **`husky-examples`** | Runnable reference agents (e.g., E-Commerce Shopping Guide Agent demonstrating parallel tools, `StateDelta`, Fail-Closed HITL approval, and mid-run `steer`). | [README](husky-examples/README.md) |
 
 ---
@@ -60,9 +61,9 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 ## Core Design Principles
 
 1. **Zero-Framework Everywhere (Enforced by ArchUnit)**
-   - Zero Spring, zero Project Reactor, zero Netty, zero Servlet API, zero LangGraph4j, zero `TransmittableThreadLocal` across the entire stack (`husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`), and zero JDBC in `husky-session` / `husky-core`.
+   - Zero Spring, zero Project Reactor, zero Netty, zero Servlet API, zero SnakeYAML, zero LangGraph4j, zero `TransmittableThreadLocal` across the entire stack (`husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`, `husky-skills`), and zero JDBC in `husky-session` / `husky-core` / `husky-skills`.
 2. **Three-Track Runtime Separation**
-   - **Control Track (`AgentSession`)**: Imperative commands (`prompt`, `steer`, `followUp`, `abort`, `fork`, `rewindTo`, `setModel`, `setReasoningEffort`, `compactNow`).
+   - **Control Track (`AgentSession`)**: Imperative commands (`prompt`, `steer`, `followUp`, `abort`, `fork`, `rewindTo`, `setModel`, `setReasoningEffort`, `setPermissionPolicy`, `compactNow`).
    - **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Strongly-typed synchronous waterfall chains on Virtual Threads.
    - **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: Immutable `sealed interface` event stream aligned with AG-UI v1.0 + append-only tree session log.
 3. **Cross-Provider Portability Tested Live**
@@ -106,11 +107,11 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 ## Build & Test (Requires JDK 21 LTS)
 
 ```bash
-# Default offline test suite across all 8 reactor modules (125 tests, 100% deterministic)
+# Default offline test suite across all 9 reactor modules (144 tests, 100% deterministic)
 ./mvnw -B -ntp test
 
 # Optional live integration suites (requires LITELLM_BASE_URL / LITELLM_API_KEY / GOOGLE_AI_STUDIO_API_KEY)
-./mvnw -B -ntp -Plive-tests -Dtest="GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest" test
+./mvnw -B -ntp -Plive-tests -Dtest="GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest,SkillsLiveIntegrationTest" test
 ```
 
 ---
@@ -125,3 +126,4 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - [RFC-006: `husky-core` v1.0 Production Runtime](docs/rfc/006-husky-core-spec.md)
 - [RFC-007: `husky-mcp` Pure JDK 21 MCP Client & Tool Bridge](docs/rfc/007-husky-mcp-spec.md)
 - [RFC-008: `husky-agui` Pure JDK 21 AG-UI v1.0 Protocol Adapter](docs/rfc/008-husky-agui-spec.md)
+- [RFC-009: Universal Permission Modes & `husky-skills` (`agentskills.io` + `AGENTS.md`)](docs/rfc/009-husky-skills-spec.md)

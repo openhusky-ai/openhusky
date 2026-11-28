@@ -207,6 +207,11 @@ public final class AgUiEventMapper {
                     v.put("reasoningEffort", mc.reasoningEffort());
                     out.add(new AgUiEvent.Custom("husky:model_changed", v, ts, Map.of()));
                 }
+                case AgentEvent.PermissionPolicyChanged ppc -> {
+                    Map<String, Object> v = new LinkedHashMap<>();
+                    v.put("modeName", ppc.modeName());
+                    out.add(new AgUiEvent.Custom("husky:permission_policy_changed", v, ts, Map.of()));
+                }
                 case AgentEvent.DoomLoopDetected dld -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("toolName", dld.toolName());

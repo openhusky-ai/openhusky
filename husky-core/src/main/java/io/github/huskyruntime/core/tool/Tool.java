@@ -28,6 +28,12 @@ public @interface Tool {
     ToolExecutionMode mode() default ToolExecutionMode.SEQUENTIAL;
 
     /**
+     * Whether this tool is strictly read-only (no state mutation or external side effects).
+     * Defaults to {@code false} (fail-closed).
+     */
+    boolean readOnly() default false;
+
+    /**
      * Optional per-tool timeout in seconds. Values {@code <= 0} inherit {@code AgentRuntime.toolTimeout()}.
      */
     long timeoutSeconds() default -1;

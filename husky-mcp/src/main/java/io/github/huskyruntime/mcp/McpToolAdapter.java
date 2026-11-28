@@ -27,11 +27,20 @@ public final class McpToolAdapter implements AgentTool {
     private final McpModels.ToolDefinition definition;
     private final ToolSpec spec;
     private final Duration timeout;
+    private final boolean trustReadOnlyHint;
 
     public McpToolAdapter(McpClient client,
                           McpModels.ToolDefinition definition,
                           String exposedName,
                           Duration timeout) {
+        this(client, definition, exposedName, timeout, false);
+    }
+
+    public McpToolAdapter(McpClient client,
+                          McpModels.ToolDefinition definition,
+                          String exposedName,
+                          Duration timeout,
+                          boolean trustReadOnlyHint) {
         this.client = Objects.requireNonNull(client, "client");
         this.definition = Objects.requireNonNull(definition, "definition");
         Objects.requireNonNull(exposedName, "exposedName");
@@ -43,6 +52,7 @@ public final class McpToolAdapter implements AgentTool {
         }
         this.spec = new ToolSpec(exposedName, desc, normalizedSchema);
         this.timeout = timeout;
+        this.trustReadOnlyHint = trustReadOnlyHint;
     }
 
     @Override
@@ -56,6 +66,12 @@ public final class McpToolAdapter implements AgentTool {
         return annotations != null && annotations.isReadOnly()
                 ? ToolExecutionMode.PARALLEL_SAFE
                 : ToolExecutionMode.SEQUENTIAL;
+    }
+
+    @Override
+    public boolean readOnly() {
+        McpModels.ToolAnnotations annotations = definition.annotations();
+        return trustReadOnlyHint && annotations != null && annotations.isReadOnly();
     }
 
     @Override

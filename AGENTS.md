@@ -7,25 +7,27 @@ Authoritative working rules for all coding agents operating in this repository.
 ```text
                                 ┌──  husky-mcp
 husky-ai  ◄──  husky-session  ◄──  husky-core  ◄──  husky-agui
-                    ▲                  ▲
+                    ▲                  ▲       ◄──  husky-skills
          husky-session-sqlite    husky-examples
 ```
 
-Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, and `AgUiArchitectureGuardrailTest`):
-1. **Zero-framework across all modules**: `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, and `husky-agui` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
-2. **Zero JDBC in core layers**: `husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, and `husky-agui` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `husky-session-sqlite`.
+Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, and `SkillsArchitectureGuardrailTest`):
+1. **Zero-framework across all modules**: `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, `husky-agui`, and `husky-skills` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
+2. **Zero JDBC in core layers**: `husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`, and `husky-skills` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `husky-session-sqlite`.
 3. **Zero Servlet API in `husky-agui`**: `husky-agui` MUST remain container-agnostic (`AgUiRunner`) with only JDK 21's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
-4. **Strict layer direction**:
-   - `husky-ai` MUST NOT depend on `husky-session`, `husky-core`, `husky-mcp`, or `husky-agui`.
-   - `husky-session` and `husky-session-sqlite` MUST NOT depend on `husky-core`, `husky-mcp`, or `husky-agui`.
-   - `husky-core` MUST NOT depend on `husky-mcp`, `husky-agui`, or `husky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
-   - `husky-mcp` and `husky-agui` MUST NOT depend on each other.
-5. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
+4. **Zero SnakeYAML or process execution in `husky-skills`**: `husky-skills` MUST NEVER depend on `org.yaml.snakeyaml.*`, `ProcessBuilder`, or `Runtime.exec`. Execution belongs strictly to the Execution Plane (`husky-sandbox`).
+5. **Strict layer direction**:
+   - `husky-ai` MUST NOT depend on `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`, or `husky-skills`.
+   - `husky-session` and `husky-session-sqlite` MUST NOT depend on `husky-core`, `husky-mcp`, `husky-agui`, or `husky-skills`.
+   - `husky-core` MUST NOT depend on `husky-mcp`, `husky-agui`, `husky-skills`, or `husky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
+   - `husky-mcp`, `husky-agui`, and `husky-skills` MUST NOT depend on each other.
+6. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
    - [husky-ai/AGENTS.md](husky-ai/AGENTS.md)
    - [husky-session/AGENTS.md](husky-session/AGENTS.md)
    - [husky-core/AGENTS.md](husky-core/AGENTS.md)
    - [husky-mcp/AGENTS.md](husky-mcp/AGENTS.md)
    - [husky-agui/AGENTS.md](husky-agui/AGENTS.md)
+   - [husky-skills/AGENTS.md](husky-skills/AGENTS.md)
 
 ## 2. JDK 21 Minimalist & High-Performance Style
 
@@ -40,11 +42,11 @@ Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchi
 Requires **JDK 21 LTS**. On machines whose default `java` is older, point `JAVA_HOME` to JDK 21:
 
 ```bash
-# Default offline test suite across all 8 reactor modules (MUST stay 100% offline & deterministic; excludes @Tag("live"))
+# Default offline test suite across all 9 reactor modules (MUST stay 100% offline & deterministic; excludes @Tag("live"))
 ./mvnw -B -ntp test
 
 # Live integration tests (requires env vars: GOOGLE_AI_STUDIO_API_KEY, LITELLM_BASE_URL, LITELLM_API_KEY)
-./mvnw -B -ntp -Plive-tests -Dtest="LiteLLMGatewayLiveTest,LiteLLMCoreLiveTest,GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest" test
+./mvnw -B -ntp -Plive-tests -Dtest="LiteLLMGatewayLiveTest,LiteLLMCoreLiveTest,GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest,SkillsLiveIntegrationTest" test
 ```
 
 ## 4. Security & Testing Discipline

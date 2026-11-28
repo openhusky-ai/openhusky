@@ -29,6 +29,7 @@ public sealed interface AgentEvent permits
         AgentEvent.SteeringApplied,
         AgentEvent.CompactionApplied,
         AgentEvent.ModelChanged,
+        AgentEvent.PermissionPolicyChanged,
         AgentEvent.DoomLoopDetected,
         AgentEvent.TurnFinished,
         AgentEvent.RunFinished,
@@ -96,6 +97,8 @@ public sealed interface AgentEvent permits
     record CompactionApplied(String sessionId, String runId, int messagesBefore, int messagesAfter, Instant timestamp) implements AgentEvent {}
 
     record ModelChanged(String sessionId, String runId, String providerId, String modelId, String reasoningEffort, Instant timestamp) implements AgentEvent {}
+
+    record PermissionPolicyChanged(String sessionId, String runId, String modeName, Instant timestamp) implements AgentEvent {}
 
     record DoomLoopDetected(String sessionId, String runId, String toolName, int consecutiveCount, String action, Instant timestamp) implements AgentEvent {}
 

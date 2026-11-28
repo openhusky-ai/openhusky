@@ -45,7 +45,7 @@ class AnnotatedToolScannerTest {
 
     static class SampleTools {
 
-        @Tool(description = "Lookup an order with complex types", mode = ToolExecutionMode.PARALLEL_SAFE, timeoutSeconds = 15)
+        @Tool(description = "Lookup an order with complex types", mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, timeoutSeconds = 15)
         public ToolResult lookupOrder(
                 @ToolParam(description = "Customer identifier") String customerId,
                 @ToolParam(description = "Item price") BigDecimal maxPrice,
@@ -101,6 +101,7 @@ class AnnotatedToolScannerTest {
 
         AgentTool lookup = tools.stream().filter(t -> "lookup_order".equals(t.spec().name())).findFirst().orElseThrow();
         assertEquals(ToolExecutionMode.PARALLEL_SAFE, lookup.executionMode());
+        assertTrue(lookup.readOnly());
         assertEquals(Duration.ofSeconds(15), lookup.timeout());
 
         JsonNode schema = lookup.spec().inputSchema();
@@ -152,6 +153,7 @@ class AnnotatedToolScannerTest {
         List<AgentTool> tools = AnnotatedToolScanner.scan(new SampleTools());
         AgentTool explode = tools.stream().filter(t -> "explode_tool".equals(t.spec().name())).findFirst().orElseThrow();
         AgentTool inspect = tools.stream().filter(t -> "inspect_graph".equals(t.spec().name())).findFirst().orElseThrow();
+        assertFalse(explode.readOnly(), "Default @Tool.readOnly() must be false");
 
         // Cyclic POJO schema must terminate cleanly
         JsonNode nodeProp = inspect.spec().inputSchema().path("properties").path("node");

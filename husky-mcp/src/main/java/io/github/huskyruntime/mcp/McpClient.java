@@ -31,6 +31,7 @@ public final class McpClient implements AutoCloseable {
     private final String clientVersion;
     private final Duration defaultTimeout;
     private final Runnable onToolsChanged;
+    private final boolean trustReadOnlyHint;
 
     private final AtomicLong nextRequestId = new AtomicLong(1);
     private final ReentrantLock initLock = new ReentrantLock();
@@ -45,6 +46,7 @@ public final class McpClient implements AutoCloseable {
         this.clientVersion = builder.clientVersion;
         this.defaultTimeout = builder.defaultTimeout;
         this.onToolsChanged = builder.onToolsChanged;
+        this.trustReadOnlyHint = builder.trustReadOnlyHint;
         this.transport.setNotificationHandler(this::handleGlobalNotification);
     }
 
@@ -302,7 +304,7 @@ public final class McpClient implements AutoCloseable {
         List<AgentTool> tools = new ArrayList<>(defs.size());
         for (McpModels.ToolDefinition def : defs) {
             String exposedName = strategy.format(serverName, def.name());
-            tools.add(new McpToolAdapter(this, def, exposedName, null));
+            tools.add(new McpToolAdapter(this, def, exposedName, null, trustReadOnlyHint));
         }
         return List.copyOf(tools);
     }
@@ -528,6 +530,7 @@ public final class McpClient implements AutoCloseable {
         private String clientVersion = "0.1.0";
         private Duration defaultTimeout = Duration.ofSeconds(60);
         private Runnable onToolsChanged;
+        private boolean trustReadOnlyHint = false;
 
         private Builder(String serverName, McpTransport transport) {
             this.serverName = Objects.requireNonNull(serverName, "serverName");
@@ -547,6 +550,11 @@ public final class McpClient implements AutoCloseable {
 
         public Builder onToolsChanged(Runnable onToolsChanged) {
             this.onToolsChanged = onToolsChanged;
+            return this;
+        }
+
+        public Builder trustReadOnlyHint(boolean trustReadOnlyHint) {
+            this.trustReadOnlyHint = trustReadOnlyHint;
             return this;
         }
 
