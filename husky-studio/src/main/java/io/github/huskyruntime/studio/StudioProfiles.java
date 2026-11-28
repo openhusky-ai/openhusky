@@ -1,6 +1,8 @@
 package io.github.huskyruntime.studio;
 
 import io.github.huskyruntime.agui.AgUiApprovalBroker;
+import io.github.huskyruntime.core.context.ContextPipeline;
+import io.github.huskyruntime.core.context.StructuredCompactor;
 import io.github.huskyruntime.core.interceptor.DoomLoopGuardInterceptor;
 import io.github.huskyruntime.core.interceptor.OutputOffloadToolInterceptor;
 import io.github.huskyruntime.core.policy.PermissionPolicy;
@@ -227,10 +229,16 @@ public final class StudioProfiles implements AutoCloseable {
                 .workingDir(config.workspaceDir())
                 .build();
 
+        ContextPipeline sharedContextPipeline = ContextPipeline.builder()
+                .compactor(new StructuredCompactor(defaultModel.client(), defaultModel.spec()))
+                .protectedTailMessages(2)
+                .build();
+
         AgentRuntime codingRuntime = AgentRuntime.builder()
                 .llmClient(defaultModel.client())
                 .model(defaultModel.spec())
                 .sessionStore(sessionStore)
+                .contextPipeline(sharedContextPipeline)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPrompt("""
                                 You are Husky Studio (Coding & Ops Workbench), a disciplined software engineering agent.
@@ -261,6 +269,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .llmClient(defaultModel.client())
                 .model(defaultModel.spec())
                 .sessionStore(sessionStore)
+                .contextPipeline(sharedContextPipeline)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPrompt("""
                                 You are Husky Studio (E-Commerce Support Agent).

@@ -25,8 +25,15 @@ import { EmptyHero } from './EmptyHero';
 import { MarkdownView } from './MarkdownView';
 import { ToolCallCard } from './ToolCallCard';
 
+export interface MessageActionTarget {
+  entryId: string;
+  kind: 'user' | 'assistant';
+  previewText: string;
+}
+
 interface TrajectoryStreamProps {
   sessionKey: string;
+  leafEntryId?: string | null;
   items: TrajectoryItem[];
   profileId: string;
   profileName: string;
@@ -37,8 +44,8 @@ interface TrajectoryStreamProps {
   readOnlyToolNames: ReadonlySet<string>;
   t: TranslateFn;
   onSelectStarterPrompt: (prompt: string) => void;
-  onForkFrom: (entryId: string) => void;
-  onRewindTo: (entryId: string) => void;
+  onForkFrom: (target: MessageActionTarget) => void;
+  onRewindTo: (target: MessageActionTarget) => void;
   onResolveApproval: (
     approvalId: string,
     decision: 'APPROVE_ONCE' | 'APPROVE_SESSION' | 'REJECT',
@@ -49,6 +56,7 @@ const NEAR_BOTTOM_THRESHOLD_PX = 80;
 
 export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   sessionKey,
+  leafEntryId,
   items,
   profileId,
   profileName,
@@ -205,6 +213,8 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                     <MessageActions
                       copyText={item.userText}
                       entryId={!isRunning ? item.entryId : undefined}
+                      itemKind="user"
+                      canRewind={Boolean(!isRunning && item.entryId)}
                       onForkFrom={onForkFrom}
                       onRewindTo={onRewindTo}
                       t={t}
@@ -215,11 +225,13 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
             }
 
             if (item.kind === 'assistant' && item.assistantTurn) {
+              const isLatestLeaf = Boolean(item.entryId && leafEntryId && item.entryId === leafEntryId);
               return (
                 <AssistantTurnView
                   key={item.id}
                   turn={item.assistantTurn}
                   entryId={item.entryId}
+                  canRewind={Boolean(!isRunning && item.entryId && !isLatestLeaf)}
                   isRunning={isRunning}
                   transcriptView={transcriptView}
                   readOnlyToolNames={readOnlyToolNames}
@@ -253,12 +265,13 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 const AssistantTurnView: React.FC<{
   turn: LiveAssistantTurn;
   entryId?: string;
+  canRewind: boolean;
   isRunning: boolean;
   transcriptView: TranscriptView;
   readOnlyToolNames: ReadonlySet<string>;
   t: TranslateFn;
-  onForkFrom: (entryId: string) => void;
-  onRewindTo: (entryId: string) => void;
+  onForkFrom: (target: MessageActionTarget) => void;
+  onRewindTo: (target: MessageActionTarget) => void;
   onResolveApproval: (
     approvalId: string,
     decision: 'APPROVE_ONCE' | 'APPROVE_SESSION' | 'REJECT',
@@ -266,6 +279,7 @@ const AssistantTurnView: React.FC<{
 }> = ({
   turn,
   entryId,
+  canRewind,
   isRunning,
   transcriptView,
   readOnlyToolNames,
@@ -379,6 +393,8 @@ const AssistantTurnView: React.FC<{
           <MessageActions
             copyText={turn.text || undefined}
             entryId={!isRunning ? entryId : undefined}
+            itemKind="assistant"
+            canRewind={canRewind}
             onForkFrom={onForkFrom}
             onRewindTo={onRewindTo}
             t={t}
@@ -491,13 +507,17 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
 const MessageActions: React.FC<{
   copyText?: string;
   entryId?: string;
-  onForkFrom: (entryId: string) => void;
-  onRewindTo: (entryId: string) => void;
+  itemKind: 'user' | 'assistant';
+  canRewind: boolean;
+  onForkFrom: (target: MessageActionTarget) => void;
+  onRewindTo: (target: MessageActionTarget) => void;
   t: TranslateFn;
-}> = ({ copyText, entryId, onForkFrom, onRewindTo, t }) => {
+}> = ({ copyText, entryId, itemKind, canRewind, onForkFrom, onRewindTo, t }) => {
   const [copied, setCopied] = useState(false);
 
   if (!copyText && !entryId) return null;
+
+  const previewText = (copyText ?? '').trim().replace(/\s+/g, ' ').slice(0, 80);
 
   const handleCopy = () => {
     if (!copyText) return;
@@ -528,22 +548,28 @@ const MessageActions: React.FC<{
         <>
           <button
             type="button"
-            onClick={() => onForkFrom(entryId)}
+            onClick={() => onForkFrom({ entryId, kind: itemKind, previewText })}
             title={t('trajectory.action.forkTitle')}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-[var(--label-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer"
           >
             <GitBranch className="w-3 h-3" />
             <span>{t('trajectory.action.fork')}</span>
           </button>
-          <button
-            type="button"
-            onClick={() => onRewindTo(entryId)}
-            title={t('trajectory.action.rewindTitle')}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-[var(--label-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer"
-          >
-            <History className="w-3 h-3" />
-            <span>{t('trajectory.action.rewind')}</span>
-          </button>
+          {canRewind && (
+            <button
+              type="button"
+              onClick={() => onRewindTo({ entryId, kind: itemKind, previewText })}
+              title={
+                itemKind === 'user'
+                  ? t('trajectory.action.rewindUserTitle')
+                  : t('trajectory.action.rewindTitle')
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-[var(--label-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer"
+            >
+              <History className="w-3 h-3" />
+              <span>{t('trajectory.action.rewind')}</span>
+            </button>
+          )}
         </>
       )}
     </div>

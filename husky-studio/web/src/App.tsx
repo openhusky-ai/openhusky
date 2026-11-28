@@ -52,7 +52,8 @@ import { InputBar } from './components/InputBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
-import { TrajectoryStream } from './components/TrajectoryStream';
+import { TrajectoryStream, type MessageActionTarget } from './components/TrajectoryStream';
+import { GitBranch, History, X } from 'lucide-react';
 
 const EMPTY_USAGE: TokenUsage = {
   inputTokens: 0,
@@ -98,6 +99,39 @@ export const App: React.FC = () => {
   );
   const [compacting, setCompacting] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [composerDraft, setComposerDraft] = useState<string | null>(null);
+  const [pendingDialog, setPendingDialog] = useState<
+    | {
+        mode: 'fork';
+        entryId: string;
+        previewText: string;
+        branchTitle: string;
+      }
+    | {
+        mode: 'rewind';
+        entryId: string;
+        targetRewindEntryId: string;
+        itemKind: 'user' | 'assistant';
+        previewText: string;
+        affectedCount: number;
+        restorePromptText?: string;
+      }
+    | null
+  >(null);
+  const [dialogSubmitting, setDialogSubmitting] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2800);
+  }, []);
 
   // Workspace & Skills Inspector state
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
@@ -310,6 +344,7 @@ export const App: React.FC = () => {
       const res = await compactSession(activeSessionId);
       setSessionDetail(res.session);
       await refreshSessions();
+      showToast(res.compacted ? t('toast.compacted') : t('toast.compactNotNeeded'));
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Compaction failed');
     } finally {
@@ -317,29 +352,101 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleForkFrom = async (entryId: string) => {
+  const requestForkFrom = (target: MessageActionTarget) => {
     if (!activeSessionId || isRunning) return;
-    try {
-      const forked = await forkSession(activeSessionId, {
-        fromEntryId: entryId,
-        title: `Fork of ${sessionDetail?.title || 'Session'}`,
-      });
-      await refreshSessions();
-      await loadSession(forked.id);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to fork session');
-    }
+    const baseTitle = sessionDetail?.title || t('sidebar.newSession');
+    setPendingDialog({
+      mode: 'fork',
+      entryId: target.entryId,
+      previewText: target.previewText,
+      branchTitle: t('dialog.fork.defaultPrefix', { title: baseTitle }),
+    });
   };
 
-  const handleRewindTo = async (entryId: string) => {
-    if (!activeSessionId || isRunning) return;
+  const requestRewindTo = (target: MessageActionTarget) => {
+    if (!activeSessionId || isRunning || !sessionDetail) return;
+    const entries = sessionDetail.entries;
+    const idx = entries.findIndex((e) => e.id === target.entryId);
+    if (idx < 0) return;
+
+    const entry = entries[idx];
+    const laterMessages = entries
+      .slice(idx + 1)
+      .filter((e) => e.entryType === 'message' && (e.role === 'user' || e.role === 'assistant')).length;
+
+    if (target.kind === 'user' && entry.parentId) {
+      const userFullText = (entry.blocks ?? [])
+        .filter((b) => b.type === 'text' && b.text)
+        .map((b) => b.text ?? '')
+        .join('\n');
+      setPendingDialog({
+        mode: 'rewind',
+        entryId: target.entryId,
+        targetRewindEntryId: entry.parentId,
+        itemKind: 'user',
+        previewText: target.previewText,
+        affectedCount: laterMessages + 1,
+        restorePromptText: userFullText,
+      });
+      return;
+    }
+
+    if (laterMessages === 0) {
+      return;
+    }
+
+    setPendingDialog({
+      mode: 'rewind',
+      entryId: target.entryId,
+      targetRewindEntryId: target.entryId,
+      itemKind: target.kind,
+      previewText: target.previewText,
+      affectedCount: laterMessages,
+    });
+  };
+
+  const handleConfirmDialog = async () => {
+    if (!pendingDialog || !activeSessionId || isRunning) return;
+    setDialogSubmitting(true);
     try {
-      const detail = await rewindSession(activeSessionId, entryId);
-      setSessionDetail(detail);
-      setLiveState(null);
-      await refreshSessions();
+      if (pendingDialog.mode === 'fork') {
+        const title =
+          pendingDialog.branchTitle.trim() ||
+          t('dialog.fork.defaultPrefix', { title: sessionDetail?.title || t('sidebar.newSession') });
+        const forked = await forkSession(activeSessionId, {
+          fromEntryId: pendingDialog.entryId,
+          title,
+        });
+        setPendingDialog(null);
+        await refreshSessions();
+        await loadSession(forked.id);
+        showToast(t('toast.forked'));
+      } else {
+        const detail = await rewindSession(activeSessionId, pendingDialog.targetRewindEntryId);
+        const restoredPrompt = pendingDialog.restorePromptText;
+        setPendingDialog(null);
+        setSessionDetail(detail);
+        setLiveState(null);
+        setLiveUsage(null);
+        await refreshSessions();
+        if (restoredPrompt != null) {
+          setComposerDraft(restoredPrompt);
+          showToast(t('toast.rewoundToEdit'));
+        } else {
+          showToast(t('toast.rewound'));
+        }
+      }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to rewind session');
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : pendingDialog.mode === 'fork'
+            ? 'Failed to fork session'
+            : 'Failed to rewind session',
+      );
+      setPendingDialog(null);
+    } finally {
+      setDialogSubmitting(false);
     }
   };
 
@@ -837,6 +944,7 @@ export const App: React.FC = () => {
 
         <TrajectoryStream
           sessionKey={activeSessionId ?? 'none'}
+          leafEntryId={sessionDetail?.leafEntryId}
           items={trajectoryItems}
           profileId={selectedProfileId}
           profileName={activeProfileMeta?.name ?? t('brand.title')}
@@ -847,8 +955,8 @@ export const App: React.FC = () => {
           readOnlyToolNames={readOnlyToolNames}
           t={t}
           onSelectStarterPrompt={(prompt) => void handleSend(prompt)}
-          onForkFrom={(entryId) => void handleForkFrom(entryId)}
-          onRewindTo={(entryId) => void handleRewindTo(entryId)}
+          onForkFrom={requestForkFrom}
+          onRewindTo={requestRewindTo}
           onResolveApproval={handleResolveApproval}
         />
 
@@ -869,6 +977,8 @@ export const App: React.FC = () => {
           sendShortcut={prefs.sendShortcut}
           readingWidth={prefs.readingWidth}
           t={t}
+          draftText={composerDraft}
+          onDraftApplied={() => setComposerDraft(null)}
           onChangeModel={(m) => void handleChangeModel(m)}
           onChangeEffort={(e) => void handleChangeEffort(e)}
           onChangePermission={(p) => void handleChangePermission(p)}
@@ -921,6 +1031,125 @@ export const App: React.FC = () => {
         onReloadSkills={handleReloadSkills}
         t={t}
       />
+
+      {pendingDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!dialogSubmitting) setPendingDialog(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl border border-[var(--border-l2)] bg-[var(--bg-elevated)] shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div
+                  className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                    pendingDialog.mode === 'fork'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                      : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {pendingDialog.mode === 'fork' ? (
+                    <GitBranch className="w-4 h-4" />
+                  ) : (
+                    <History className="w-4 h-4" />
+                  )}
+                </div>
+                <h3 className="text-sm font-semibold text-[var(--label-primary)]">
+                  {pendingDialog.mode === 'fork'
+                    ? t('dialog.fork.title')
+                    : t('dialog.rewind.title')}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={dialogSubmitting}
+                onClick={() => setPendingDialog(null)}
+                className="p-1 rounded-lg text-[var(--label-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[var(--label-secondary)]">
+              {pendingDialog.mode === 'fork'
+                ? t('dialog.fork.desc')
+                : pendingDialog.restorePromptText != null
+                  ? t('dialog.rewind.descUserEdit', { count: pendingDialog.affectedCount })
+                  : t('dialog.rewind.descAssistant', { count: pendingDialog.affectedCount })}
+            </p>
+
+            {pendingDialog.previewText && (
+              <div className="px-3 py-2 rounded-xl bg-[var(--bg-base)] border border-[var(--border-l1)] text-xs text-[var(--label-secondary)] line-clamp-2 break-words">
+                “{pendingDialog.previewText}”
+              </div>
+            )}
+
+            {pendingDialog.mode === 'fork' && (
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--label-secondary)]">
+                  {t('dialog.fork.nameLabel')}
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={pendingDialog.branchTitle}
+                  onChange={(e) =>
+                    setPendingDialog((prev) =>
+                      prev && prev.mode === 'fork' ? { ...prev, branchTitle: e.target.value } : prev,
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !dialogSubmitting) {
+                      e.preventDefault();
+                      void handleConfirmDialog();
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl text-base sm:text-xs bg-[var(--bg-base)] border border-[var(--border-l2)] text-[var(--label-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={dialogSubmitting}
+                onClick={() => setPendingDialog(null)}
+                className="px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-l2)] bg-[var(--bg-base)] text-[var(--label-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {t('dialog.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={dialogSubmitting}
+                onClick={() => void handleConfirmDialog()}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50 ${
+                  pendingDialog.mode === 'fork'
+                    ? 'bg-[var(--accent-primary)] hover:opacity-90'
+                    : 'bg-amber-600 hover:bg-amber-500'
+                }`}
+              >
+                {pendingDialog.mode === 'fork'
+                  ? t('dialog.fork.confirm')
+                  : pendingDialog.restorePromptText != null
+                    ? t('dialog.rewind.confirmEdit')
+                    : t('dialog.rewind.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toastMessage && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full bg-slate-900/90 dark:bg-slate-100/95 text-white dark:text-slate-900 text-xs font-medium shadow-lg pointer-events-none">
+          {toastMessage}
+        </div>
+      )}
     </div>
   );
 };

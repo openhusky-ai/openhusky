@@ -27,6 +27,8 @@ interface InputBarProps {
   sendShortcut: SendShortcut;
   readingWidth: ReadingWidth;
   t: TranslateFn;
+  draftText?: string | null;
+  onDraftApplied?: () => void;
   onChangeModel: (modelId: string) => void;
   onChangeEffort: (effort: ReasoningEffort) => void;
   onChangePermission: (mode: string) => void;
@@ -49,6 +51,8 @@ export const InputBar: React.FC<InputBarProps> = ({
   sendShortcut,
   readingWidth,
   t,
+  draftText,
+  onDraftApplied,
   onChangeModel,
   onChangeEffort,
   onChangePermission,
@@ -78,6 +82,20 @@ export const InputBar: React.FC<InputBarProps> = ({
     mq.addEventListener('change', update);
     return () => mq.removeEventListener('change', update);
   }, []);
+
+  useEffect(() => {
+    if (draftText != null) {
+      setInput(draftText);
+      onDraftApplied?.();
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    }
+  }, [draftText, onDraftApplied]);
 
   // Auto-resize textarea smoothly without overflow
   useLayoutEffect(() => {
