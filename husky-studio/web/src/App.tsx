@@ -354,7 +354,7 @@ export const App: React.FC = () => {
 
   const requestForkFrom = (target: MessageActionTarget) => {
     if (!activeSessionId || isRunning) return;
-    const baseTitle = sessionDetail?.title || t('sidebar.newSession');
+    const baseTitle = sessionDetail?.title || t('common.newSession');
     setPendingDialog({
       mode: 'fork',
       entryId: target.entryId,
@@ -412,7 +412,7 @@ export const App: React.FC = () => {
       if (pendingDialog.mode === 'fork') {
         const title =
           pendingDialog.branchTitle.trim() ||
-          t('dialog.fork.defaultPrefix', { title: sessionDetail?.title || t('sidebar.newSession') });
+          t('dialog.fork.defaultPrefix', { title: sessionDetail?.title || t('common.newSession') });
         const forked = await forkSession(activeSessionId, {
           fromEntryId: pendingDialog.entryId,
           title,
