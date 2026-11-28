@@ -227,8 +227,10 @@ public final class GoogleGeminiProvider implements LlmProvider {
                     if (isThought) {
                         state.appendThinking(text, thoughtSig, sink);
                     } else {
-                        state.appendText(text, sink);
+                        state.appendText(text, thoughtSig, sink);
                     }
+                } else if (thoughtSig != null && !(part.has("functionCall") && part.get("functionCall").isObject())) {
+                    state.recordThoughtSignature(thoughtSig);
                 }
 
                 if (part.has("functionCall") && part.get("functionCall").isObject()) {
@@ -298,7 +300,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
             ObjectNode thinkingConfig = genConfig.putObject("thinkingConfig");
             thinkingConfig.put("includeThoughts", true);
             if (usesGoogleThinkingLevel(model.id())) {
-                thinkingConfig.put("thinkingLevel", request.reasoningEffort().name());
+                thinkingConfig.put("thinkingLevel", thinkingLevelFor(model.id(), request.reasoningEffort()));
             } else {
                 thinkingConfig.put("thinkingBudget", thinkingBudgetFor(model.id(), request.reasoningEffort()));
             }
@@ -346,7 +348,9 @@ public final class GoogleGeminiProvider implements LlmProvider {
                                 continue;
                             }
                             ObjectNode part = parts.addObject();
-                            part.put("thought", true);
+                            if (!sanitized.isBlank()) {
+                                part.put("thought", true);
+                            }
                             part.put("text", sanitized);
                             if (hasSig) {
                                 part.put("thoughtSignature", th.signature());
@@ -534,6 +538,20 @@ public final class GoogleGeminiProvider implements LlmProvider {
         }
     }
 
+    static String thinkingLevelFor(String modelId, ReasoningEffort effort) {
+        String lower = modelId == null ? "" : modelId.toLowerCase(Locale.ROOT);
+        Integer major = getGeminiMajorVersion(lower);
+        boolean supportsMinimal = (major == null || major < 4)
+                && !lower.contains("pro")
+                && !lower.contains("3.8");
+        return switch (effort) {
+            case NONE, LOW -> "LOW";
+            case MINIMAL -> supportsMinimal ? "MINIMAL" : "LOW";
+            case MEDIUM -> "MEDIUM";
+            case HIGH, XHIGH -> "HIGH";
+        };
+    }
+
     static int thinkingBudgetFor(String modelId, ReasoningEffort effort) {
         String lower = modelId == null ? "" : modelId.toLowerCase(Locale.ROOT);
         ReasoningEffort effective = effort == ReasoningEffort.XHIGH ? ReasoningEffort.HIGH : effort;
@@ -634,15 +652,37 @@ public final class GoogleGeminiProvider implements LlmProvider {
             }
         }
 
-        void appendText(String delta, Consumer<StreamEvent> sink) {
-            if (!"text".equals(activeKind)) {
-                flushCurrentTextOrThinking();
-                activeKind = "text";
-            }
-            activeBuf.append(delta);
+        void appendText(String delta, String thoughtSignature, Consumer<StreamEvent> sink) {
             if (!delta.isEmpty()) {
+                if (!"text".equals(activeKind)) {
+                    flushCurrentTextOrThinking();
+                    activeKind = "text";
+                }
+                activeBuf.append(delta);
                 sink.accept(new StreamEvent.TextDelta(delta));
             }
+            if (thoughtSignature != null && !thoughtSignature.isEmpty()) {
+                recordThoughtSignature(thoughtSignature);
+            }
+        }
+
+        void recordThoughtSignature(String signature) {
+            if (signature == null || signature.isEmpty()) {
+                return;
+            }
+            if ("thinking".equals(activeKind) && (activeSignature == null || activeSignature.isBlank())) {
+                activeSignature = signature;
+                return;
+            }
+            for (int i = completedBlocks.size() - 1; i >= 0; i--) {
+                if (completedBlocks.get(i) instanceof ContentBlock.ThinkingBlock tb
+                        && (tb.signature() == null || tb.signature().isBlank())) {
+                    completedBlocks.set(i, ContentBlock.ThinkingBlock.signed(tb.thinking(), signature));
+                    return;
+                }
+            }
+            flushCurrentTextOrThinking();
+            completedBlocks.add(ContentBlock.ThinkingBlock.signed("", signature));
         }
 
         void flushCurrentTextOrThinking() {

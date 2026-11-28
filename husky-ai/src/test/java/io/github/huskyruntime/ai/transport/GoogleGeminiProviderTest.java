@@ -347,4 +347,63 @@ class GoogleGeminiProviderTest {
         assertInstanceOf(ContentBlock.TextBlock.class, stripped.content().get(0));
         assertNull(((ContentBlock.ToolCallBlock) stripped.content().get(1)).thoughtSignature());
     }
+
+    @Test
+    void capturesTrailingThoughtSignatureOnTextPartsAndClampsThinkingLevels() throws Exception {
+        assertEquals("HIGH", GoogleGeminiProvider.thinkingLevelFor("gemini-4-hydrogen", ReasoningEffort.XHIGH));
+        assertEquals("LOW", GoogleGeminiProvider.thinkingLevelFor("gemini-4-hydrogen", ReasoningEffort.MINIMAL));
+        assertEquals("LOW", GoogleGeminiProvider.thinkingLevelFor("gemini-3.8-flash", ReasoningEffort.MINIMAL));
+        assertEquals("MINIMAL", GoogleGeminiProvider.thinkingLevelFor("gemini-3.5-flash", ReasoningEffort.MINIMAL));
+
+        List<JsonNode> captured = new ArrayList<>();
+        AtomicInteger call = new AtomicInteger();
+        server.createContext("/v1beta/models/", exchange -> {
+            captured.add(MAPPER.readTree(exchange.getRequestBody().readAllBytes()));
+            int n = call.incrementAndGet();
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                String sse = n == 1
+                        ? "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"910\"}]}}]}\n\n"
+                          + "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"sig_sse_trailing\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                        : "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"900\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                out.write(sse.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        });
+
+        ModelSpec hydrogen = new ModelSpec("gemini-4-hydrogen", "google", ModelSpec.Protocol.GOOGLE_GEMINI,
+                1_048_576, 65_536, ModelSpec.Capabilities.full(), ModelSpec.Pricing.ZERO);
+        GoogleGeminiProvider provider = Providers.gemini("k", baseUrl);
+
+        ChatResponse r1 = provider.stream(
+                ChatRequest.builder(hydrogen)
+                        .messages(List.of(Message.UserMessage.of("29*31+11")))
+                        .reasoningEffort(ReasoningEffort.XHIGH)
+                        .build(),
+                AbortSignal.none(), e -> {});
+
+        assertEquals("HIGH", captured.get(0).path("generationConfig").path("thinkingConfig").path("thinkingLevel").asText());
+        assertEquals("910", r1.message().plainText());
+        List<ContentBlock.ThinkingBlock> tbs = r1.message().content().stream()
+                .filter(ContentBlock.ThinkingBlock.class::isInstance)
+                .map(ContentBlock.ThinkingBlock.class::cast)
+                .toList();
+        assertEquals(1, tbs.size());
+        assertEquals("sig_sse_trailing", tbs.getFirst().signature());
+
+        // Replay back to same model: opaque signature part must be preserved without "thought":true
+        provider.stream(
+                ChatRequest.builder(hydrogen)
+                        .messages(List.of(Message.UserMessage.of("29*31+11"), r1.message(), Message.UserMessage.of("-10")))
+                        .reasoningEffort(ReasoningEffort.MINIMAL)
+                        .build(),
+                AbortSignal.none(), e -> {});
+
+        assertEquals("LOW", captured.get(1).path("generationConfig").path("thinkingConfig").path("thinkingLevel").asText());
+        JsonNode replayParts = captured.get(1).path("contents").get(1).path("parts");
+        assertEquals("910", replayParts.get(0).path("text").asText());
+        assertEquals("sig_sse_trailing", replayParts.get(1).path("thoughtSignature").asText());
+        assertTrue(replayParts.get(1).path("thought").isMissingNode());
+    }
 }
