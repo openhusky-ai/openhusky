@@ -1,30 +1,32 @@
 import React, { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import type { TranslateFn } from '../lib/i18n';
 
 interface MarkdownViewProps {
   content: string;
+  t?: TranslateFn;
 }
 
-export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
+export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, t }) => {
   if (!content) {
     return null;
   }
 
   const blocks = parseBlocks(content);
   return (
-    <div className="space-y-2.5 text-[13.5px] leading-relaxed text-slate-800 dark:text-slate-200 min-w-0 max-w-full break-words">
+    <div className="space-y-2.5 text-[14px] leading-[1.68] text-[var(--label-primary)] min-w-0 max-w-full break-words">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
-          return <CodeBlock key={idx} language={block.language} code={block.code} />;
+          return <CodeBlock key={idx} language={block.language} code={block.code} t={t} />;
         }
         if (block.type === 'heading') {
           const Tag = block.level === 1 ? 'h1' : block.level === 2 ? 'h2' : 'h3';
           const cls =
             block.level === 1
-              ? 'text-base font-semibold text-slate-900 dark:text-white mt-2'
+              ? 'text-base font-semibold text-[var(--label-primary)] mt-2.5'
               : block.level === 2
-                ? 'text-[14.5px] font-semibold text-slate-900 dark:text-white mt-1.5'
-                : 'text-[13.5px] font-semibold text-slate-800 dark:text-slate-100 mt-1';
+                ? 'text-[15px] font-semibold text-[var(--label-primary)] mt-2'
+                : 'text-[14px] font-semibold text-[var(--label-primary)] mt-1.5';
           return (
             <Tag key={idx} className={cls}>
               {renderInline(block.text)}
@@ -43,7 +45,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
               }
             >
               {block.items.map((item, i) => (
-                <li key={i} className="break-words">{renderInline(item)}</li>
+                <li key={i} className="break-words">
+                  {renderInline(item)}
+                </li>
               ))}
             </ListTag>
           );
@@ -52,7 +56,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
           return (
             <blockquote
               key={idx}
-              className="border-l-2 border-emerald-500/60 pl-3 text-slate-600 dark:text-slate-400 italic break-words"
+              className="border-l-2 border-[var(--accent-primary)]/60 pl-3 text-[var(--label-secondary)] italic break-words"
             >
               {renderInline(block.text)}
             </blockquote>
@@ -60,22 +64,28 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
         }
         if (block.type === 'table') {
           return (
-            <div key={idx} className="overflow-x-auto max-w-full rounded-lg border border-slate-200 dark:border-[#1f2433]">
+            <div
+              key={idx}
+              className="overflow-x-auto max-w-full rounded-xl border border-[var(--border-l2)]"
+            >
               <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-100 dark:bg-[#161a26] text-slate-700 dark:text-slate-300">
+                <thead className="bg-[var(--bg-elevated)] text-[var(--label-secondary)]">
                   <tr>
                     {block.headers.map((h, i) => (
-                      <th key={i} className="px-2.5 sm:px-3 py-1.5 font-medium border-b border-slate-200 dark:border-[#1f2433] whitespace-nowrap">
+                      <th
+                        key={i}
+                        className="px-2.5 sm:px-3 py-2 font-medium border-b border-[var(--border-l2)] whitespace-nowrap"
+                      >
                         {renderInline(h)}
                       </th>
                     ))}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-[#1f2433]">
+                <tbody className="divide-y divide-[var(--border-l1)]">
                   {block.rows.map((row, r) => (
-                    <tr key={r} className="hover:bg-slate-50 dark:hover:bg-[#151924]">
+                    <tr key={r} className="hover:bg-[var(--bg-hover)]">
                       {row.map((cell, c) => (
-                        <td key={c} className="px-2.5 sm:px-3 py-1.5">
+                        <td key={c} className="px-2.5 sm:px-3 py-2">
                           {renderInline(cell)}
                         </td>
                       ))}
@@ -96,30 +106,34 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
   );
 };
 
-const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, code }) => {
+const CodeBlock: React.FC<{ language: string; code: string; t?: TranslateFn }> = ({
+  language,
+  code,
+  t,
+}) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    void navigator.clipboard.writeText(code).then(() => {
+    void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
   };
 
   return (
-    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-900 dark:bg-[#090b10] overflow-hidden min-w-0 max-w-full">
-      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/80 dark:bg-[#12151e] border-b border-slate-700/60 dark:border-[#1f2433] text-[11px] text-slate-400">
+    <div className="rounded-xl border border-[var(--border-l2)] bg-[var(--bg-code)] overflow-hidden min-w-0 max-w-full">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--bg-elevated)] border-b border-[var(--border-l1)] text-[11px] text-[var(--label-tertiary)]">
         <span className="font-mono uppercase tracking-wider truncate">{language || 'text'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1 hover:text-[var(--label-primary)] transition-colors cursor-pointer shrink-0"
         >
-          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+          <span>{copied ? (t ? t('common.copied') : 'Copied') : (t ? t('common.copy') : 'Copy')}</span>
         </button>
       </div>
-      <pre className="p-2.5 sm:p-3 overflow-x-auto max-w-full text-xs leading-5 text-slate-100 font-mono">
+      <pre className="p-2.5 sm:p-3 overflow-x-auto max-w-full text-xs leading-5 text-[var(--label-primary)] font-mono">
         <code>{code}</code>
       </pre>
     </div>
@@ -247,7 +261,7 @@ function renderInline(text: string): React.ReactNode[] {
       return (
         <code
           key={idx}
-          className="px-1.5 py-0.5 mx-0.5 rounded bg-slate-200/80 dark:bg-[#1b2030] text-emerald-700 dark:text-emerald-300 font-mono text-[12px] break-words [overflow-wrap:anywhere]"
+          className="px-1.5 py-0.5 mx-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-l1)] text-[var(--accent-primary)] font-mono text-[12.5px] break-words [overflow-wrap:anywhere]"
         >
           {tok.slice(1, -1)}
         </code>
@@ -255,7 +269,7 @@ function renderInline(text: string): React.ReactNode[] {
     }
     if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
       return (
-        <strong key={idx} className="font-semibold text-slate-900 dark:text-white">
+        <strong key={idx} className="font-semibold text-[var(--label-primary)]">
           {tok.slice(2, -2)}
         </strong>
       );
@@ -275,7 +289,7 @@ function renderInline(text: string): React.ReactNode[] {
           href={linkMatch[2]}
           target="_blank"
           rel="noreferrer"
-          className="text-emerald-600 dark:text-emerald-400 underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
+          className="text-[var(--accent-primary)] underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
         >
           {linkMatch[1]}
         </a>

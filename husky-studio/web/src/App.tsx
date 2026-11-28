@@ -23,7 +23,15 @@ import {
   streamAgUiRun,
   type AgUiEvent,
 } from './lib/agui';
+import { createTranslator } from './lib/i18n';
+import {
+  loadPreferences,
+  resolveEffectiveDark,
+  savePreferences,
+  type StudioPreferences,
+} from './lib/preferences';
 import type {
+  LiveApproval,
   LiveAssistantTurn,
   LiveToolCall,
   ReasoningEffort,
@@ -38,10 +46,12 @@ import type {
   WorkspaceFileContent,
   WorkspaceFileEntry,
 } from './lib/types';
-import { ComposerBar } from './components/ComposerBar';
+import { ApprovalPanel } from './components/ApprovalPanel';
+import { ConversationHeader } from './components/ConversationHeader';
+import { InputBar } from './components/InputBar';
 import { InspectorPanel } from './components/InspectorPanel';
+import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
-import { TopBar } from './components/TopBar';
 import { TrajectoryStream } from './components/TrajectoryStream';
 
 const EMPTY_USAGE: TokenUsage = {
@@ -68,9 +78,21 @@ export const App: React.FC = () => {
   const [liveUsage, setLiveUsage] = useState<TokenUsage | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
 
-  // UI state
-  const [darkMode, setDarkMode] = useState(true);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Persisted DSH-aligned UI Preferences
+  const [prefs, setPrefs] = useState<StudioPreferences>(() => loadPreferences());
+  const updatePreferences = useCallback((patch: Partial<StudioPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
+
+  const t = useMemo(() => createTranslator(prefs.locale), [prefs.locale]);
+
+  // Transient UI state
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
   );
@@ -85,22 +107,33 @@ export const App: React.FC = () => {
   const [skillsByProfile, setSkillsByProfile] = useState<Record<string, SkillMeta[]>>({});
   const [selectedSkill, setSelectedSkill] = useState<SkillDetail | null>(null);
 
-  // Sync dark mode class on <html>
+  // Sync light/dark/system theme on <html> and follow OS prefers-color-scheme live
   useEffect(() => {
-    const root = document.documentElement;
-    if (darkMode) {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
+    const applyTheme = () => {
+      const isDark = resolveEffectiveDark(prefs.theme);
+      document.documentElement.classList.toggle('dark', isDark);
+    };
+    applyTheme();
+
+    if (prefs.theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) {
+      return;
     }
-  }, [darkMode]);
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    mq.addEventListener('change', applyTheme);
+    return () => mq.removeEventListener('change', applyTheme);
+  }, [prefs.theme]);
+
+  // Sync document language attribute
+  useEffect(() => {
+    document.documentElement.lang = prefs.locale === 'zh' ? 'zh-CN' : 'en';
+  }, [prefs.locale]);
 
   // Close open mobile/tablet drawers on Escape
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (sidebarOpen) {
-        setSidebarOpen(false);
+      if (e.key !== 'Escape' || settingsOpen) return;
+      if (mobileSidebarOpen) {
+        setMobileSidebarOpen(false);
       }
       if (inspectorOpen && window.innerWidth < 1280) {
         setInspectorOpen(false);
@@ -108,7 +141,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [sidebarOpen, inspectorOpen]);
+  }, [mobileSidebarOpen, inspectorOpen, settingsOpen]);
 
   const refreshWorkspace = useCallback(async () => {
     try {
@@ -119,11 +152,14 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshSessions = useCallback(async (q = searchQuery) => {
-    const list = await fetchSessions(q, 50);
-    setSessions(list);
-    return list;
-  }, [searchQuery]);
+  const refreshSessions = useCallback(
+    async (q = searchQuery) => {
+      const list = await fetchSessions(q, 50);
+      setSessions(list);
+      return list;
+    },
+    [searchQuery],
+  );
 
   const loadSession = useCallback(async (id: string) => {
     const detail = await fetchSessionDetail(id);
@@ -182,7 +218,6 @@ export const App: React.FC = () => {
   const handleSelectProfile = async (profileId: string) => {
     setSelectedProfileId(profileId);
     setSelectedSkill(null);
-    // If current session is empty, switch by creating/opening a session in that profile
     if (sessionDetail && sessionDetail.messageCount === 0 && !isRunning) {
       const created = await createSession({
         profileId,
@@ -344,215 +379,221 @@ export const App: React.FC = () => {
     }
   };
 
-  const applyAgUiEvent = useCallback((event: AgUiEvent, activeThreadId: string) => {
-    if (event.type === 'STATE_SNAPSHOT' && event.snapshot) {
-      const next: Record<string, Record<string, unknown>> = {};
-      for (const [k, v] of Object.entries(event.snapshot)) {
-        if (v && typeof v === 'object') {
-          next[k] = v as Record<string, unknown>;
+  const applyAgUiEvent = useCallback(
+    (event: AgUiEvent, activeThreadId: string) => {
+      if (event.type === 'STATE_SNAPSHOT' && event.snapshot) {
+        const next: Record<string, Record<string, unknown>> = {};
+        for (const [k, v] of Object.entries(event.snapshot)) {
+          if (v && typeof v === 'object') {
+            next[k] = v as Record<string, unknown>;
+          }
         }
+        setLiveState(next);
+        return;
       }
-      setLiveState(next);
-      return;
-    }
 
-    if (event.type === 'STATE_DELTA' && Array.isArray(event.deltaOps)) {
-      const ops = event.deltaOps;
-      setLiveState((prev) => applyJsonPatch(prev ?? sessionDetail?.projectedState ?? {}, ops));
-      return;
-    }
+      if (event.type === 'STATE_DELTA' && Array.isArray(event.deltaOps)) {
+        const ops = event.deltaOps;
+        setLiveState((prev) => applyJsonPatch(prev ?? sessionDetail?.projectedState ?? {}, ops));
+        return;
+      }
 
-    setLiveTurn((prev) => {
-      const turn: LiveAssistantTurn = prev
-        ? {
-            ...prev,
-            toolCalls: prev.toolCalls.map((tc) => ({ ...tc, progressMessages: [...tc.progressMessages] })),
-            approvals: prev.approvals.map((a) => ({ ...a })),
-            notices: [...prev.notices],
-          }
-        : {
-            runId: event.runId ?? 'live-run',
-            thinking: '',
-            thinkingStreaming: false,
-            text: '',
-            textStreaming: false,
-            toolCalls: [],
-            approvals: [],
-            notices: [],
-          };
-
-      switch (event.type) {
-        case 'RUN_STARTED':
-          if (event.runId) turn.runId = event.runId;
-          break;
-        case 'REASONING_START':
-        case 'REASONING_MESSAGE_START':
-          turn.thinkingStreaming = true;
-          break;
-        case 'REASONING_MESSAGE_CONTENT':
-          turn.thinkingStreaming = true;
-          turn.thinking += event.delta ?? '';
-          break;
-        case 'REASONING_MESSAGE_END':
-        case 'REASONING_END':
-          turn.thinkingStreaming = false;
-          break;
-        case 'TEXT_MESSAGE_START':
-          turn.thinkingStreaming = false;
-          turn.textStreaming = true;
-          break;
-        case 'TEXT_MESSAGE_CONTENT':
-          turn.thinkingStreaming = false;
-          turn.textStreaming = true;
-          turn.text += event.delta ?? '';
-          break;
-        case 'TEXT_MESSAGE_END':
-          turn.textStreaming = false;
-          break;
-        case 'TOOL_CALL_START': {
-          turn.thinkingStreaming = false;
-          const callId = event.toolCallId ?? `tc-${turn.toolCalls.length}`;
-          const existing = turn.toolCalls.find((tc) => tc.id === callId);
-          if (!existing) {
-            turn.toolCalls.push({
-              id: callId,
-              name: event.toolCallName ?? 'tool',
-              argumentsJson: '',
-              status: 'streaming',
-              progressMessages: [],
-            });
-          }
-          break;
-        }
-        case 'TOOL_CALL_ARGS': {
-          const tc = turn.toolCalls.find((t) => t.id === event.toolCallId);
-          if (tc) {
-            tc.argumentsJson += event.delta ?? '';
-          }
-          break;
-        }
-        case 'TOOL_CALL_END': {
-          const tc = turn.toolCalls.find((t) => t.id === event.toolCallId);
-          if (tc && tc.status === 'streaming') {
-            tc.status = 'running';
-          }
-          break;
-        }
-        case 'TOOL_CALL_RESULT': {
-          const tc = turn.toolCalls.find((t) => t.id === event.toolCallId);
-          const metaObj = (event.metadata ?? {}) as Record<string, unknown>;
-          const isError = Boolean(metaObj.isError);
-          const durationMs = typeof metaObj.durationMs === 'number' ? metaObj.durationMs : undefined;
-          const details =
-            metaObj.details && typeof metaObj.details === 'object'
-              ? (metaObj.details as Record<string, unknown>)
-              : undefined;
-          if (tc) {
-            tc.resultContent = event.content ?? '';
-            tc.isError = isError;
-            tc.durationMs = durationMs;
-            tc.details = details;
-            tc.status = isError ? 'error' : 'completed';
-            if (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'shell_exec') {
-              void refreshWorkspace();
+      setLiveTurn((prev) => {
+        const turn: LiveAssistantTurn = prev
+          ? {
+              ...prev,
+              toolCalls: prev.toolCalls.map((tc) => ({
+                ...tc,
+                progressMessages: [...tc.progressMessages],
+              })),
+              approvals: prev.approvals.map((a) => ({ ...a })),
+              notices: [...prev.notices],
             }
-          }
-          break;
-        }
-        case 'CUSTOM': {
-          const name = event.name;
-          const val = (event.value ?? {}) as Record<string, unknown>;
-          if (name === 'husky:approval_requested') {
-            const approvalId = String(val.approvalId ?? '');
-            const toolCallId = String(val.toolCallId ?? '');
-            turn.approvals.push({
-              approvalId,
-              toolCallId,
-              toolName: String(val.toolName ?? 'tool'),
-              argumentsJson: String(val.argumentsJson ?? '{}'),
-              reason: String(val.reason ?? 'Requires confirmation'),
-              status: 'pending',
-            });
-            const tc = turn.toolCalls.find((t) => t.id === toolCallId);
-            if (tc) tc.status = 'waiting_approval';
-            setSessions((list) =>
-              list.map((s) => (s.id === activeThreadId ? { ...s, status: 'WAITING_APPROVAL' } : s)),
-            );
-          } else if (name === 'husky:approval_resolved') {
-            const approvalId = String(val.approvalId ?? '');
-            const approved = Boolean(val.approved);
-            const app = turn.approvals.find((a) => a.approvalId === approvalId);
-            if (app) {
-              app.status = approved ? 'approved' : 'rejected';
-              app.resolutionReason = typeof val.reason === 'string' ? val.reason : undefined;
-              const tc = turn.toolCalls.find((t) => t.id === app.toolCallId);
-              if (tc && tc.status === 'waiting_approval') tc.status = 'running';
-            }
-            setSessions((list) =>
-              list.map((s) => (s.id === activeThreadId ? { ...s, status: 'RUNNING' } : s)),
-            );
-          } else if (name === 'husky:tool_progress') {
-            const tc = turn.toolCalls.find((t) => t.id === String(val.toolCallId ?? ''));
-            if (tc && typeof val.message === 'string') {
-              tc.progressMessages.push(val.message);
-            }
-          } else if (name === 'husky:steering_applied') {
-            turn.notices.push({
-              id: `steer-${event.timestamp}`,
-              kind: 'steering',
-              message: `Steering applied: "${String(val.steeringText ?? '')}" (skipped ${String(val.skippedToolsCount ?? 0)} tool(s))`,
-              timestamp: event.timestamp,
-            });
-          } else if (name === 'husky:doom_loop_detected') {
-            turn.notices.push({
-              id: `doom-${event.timestamp}`,
-              kind: 'doom_loop',
-              message: `Doom loop guard (${String(val.action ?? '')}): ${String(val.toolName ?? '')} x${String(val.consecutiveCount ?? '')}`,
-              timestamp: event.timestamp,
-            });
-          }
-          break;
-        }
-        case 'RUN_ERROR':
-          turn.thinkingStreaming = false;
-          turn.textStreaming = false;
-          setErrorBanner(event.message ?? 'Run failed');
-          turn.notices.push({
-            id: `err-${event.timestamp}`,
-            kind: 'error',
-            message: event.message ?? 'Run failed',
-            timestamp: event.timestamp,
-          });
-          break;
-        case 'RUN_FINISHED':
-          turn.thinkingStreaming = false;
-          turn.textStreaming = false;
-          turn.outcome = event.outcome;
-          if (event.usage) {
-            const u: TokenUsage = {
-              inputTokens: Number(event.usage.inputTokens ?? 0),
-              outputTokens: Number(event.usage.outputTokens ?? 0),
-              cacheReadTokens: Number(event.usage.cacheReadTokens ?? 0),
-              cacheWriteTokens: Number(event.usage.cacheWriteTokens ?? 0),
-              totalTokens: Number(event.usage.totalTokens ?? 0),
+          : {
+              runId: event.runId ?? 'live-run',
+              thinking: '',
+              thinkingStreaming: false,
+              text: '',
+              textStreaming: false,
+              toolCalls: [],
+              approvals: [],
+              notices: [],
             };
-            turn.usage = u;
-            setLiveUsage((prevUsage) => {
-              const base = prevUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
-              return {
-                inputTokens: base.inputTokens + u.inputTokens,
-                outputTokens: base.outputTokens + u.outputTokens,
-                cacheReadTokens: base.cacheReadTokens + u.cacheReadTokens,
-                cacheWriteTokens: base.cacheWriteTokens + u.cacheWriteTokens,
-                totalTokens: base.totalTokens + u.totalTokens,
-              };
-            });
+
+        switch (event.type) {
+          case 'RUN_STARTED':
+            if (event.runId) turn.runId = event.runId;
+            break;
+          case 'REASONING_START':
+          case 'REASONING_MESSAGE_START':
+            turn.thinkingStreaming = true;
+            break;
+          case 'REASONING_MESSAGE_CONTENT':
+            turn.thinkingStreaming = true;
+            turn.thinking += event.delta ?? '';
+            break;
+          case 'REASONING_MESSAGE_END':
+          case 'REASONING_END':
+            turn.thinkingStreaming = false;
+            break;
+          case 'TEXT_MESSAGE_START':
+            turn.thinkingStreaming = false;
+            turn.textStreaming = true;
+            break;
+          case 'TEXT_MESSAGE_CONTENT':
+            turn.thinkingStreaming = false;
+            turn.textStreaming = true;
+            turn.text += event.delta ?? '';
+            break;
+          case 'TEXT_MESSAGE_END':
+            turn.textStreaming = false;
+            break;
+          case 'TOOL_CALL_START': {
+            turn.thinkingStreaming = false;
+            const callId = event.toolCallId ?? `tc-${turn.toolCalls.length}`;
+            const existing = turn.toolCalls.find((tc) => tc.id === callId);
+            if (!existing) {
+              turn.toolCalls.push({
+                id: callId,
+                name: event.toolCallName ?? 'tool',
+                argumentsJson: '',
+                status: 'streaming',
+                progressMessages: [],
+              });
+            }
+            break;
           }
-          break;
-      }
-      return turn;
-    });
-  }, [refreshWorkspace, sessionDetail?.projectedState, sessionDetail?.usage]);
+          case 'TOOL_CALL_ARGS': {
+            const tc = turn.toolCalls.find((tItem) => tItem.id === event.toolCallId);
+            if (tc) {
+              tc.argumentsJson += event.delta ?? '';
+            }
+            break;
+          }
+          case 'TOOL_CALL_END': {
+            const tc = turn.toolCalls.find((tItem) => tItem.id === event.toolCallId);
+            if (tc && tc.status === 'streaming') {
+              tc.status = 'running';
+            }
+            break;
+          }
+          case 'TOOL_CALL_RESULT': {
+            const tc = turn.toolCalls.find((tItem) => tItem.id === event.toolCallId);
+            const metaObj = (event.metadata ?? {}) as Record<string, unknown>;
+            const isError = Boolean(metaObj.isError);
+            const durationMs = typeof metaObj.durationMs === 'number' ? metaObj.durationMs : undefined;
+            const details =
+              metaObj.details && typeof metaObj.details === 'object'
+                ? (metaObj.details as Record<string, unknown>)
+                : undefined;
+            if (tc) {
+              tc.resultContent = event.content ?? '';
+              tc.isError = isError;
+              tc.durationMs = durationMs;
+              tc.details = details;
+              tc.status = isError ? 'error' : 'completed';
+              if (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'shell_exec') {
+                void refreshWorkspace();
+              }
+            }
+            break;
+          }
+          case 'CUSTOM': {
+            const name = event.name;
+            const val = (event.value ?? {}) as Record<string, unknown>;
+            if (name === 'husky:approval_requested') {
+              const approvalId = String(val.approvalId ?? '');
+              const toolCallId = String(val.toolCallId ?? '');
+              turn.approvals.push({
+                approvalId,
+                toolCallId,
+                toolName: String(val.toolName ?? 'tool'),
+                argumentsJson: String(val.argumentsJson ?? '{}'),
+                reason: String(val.reason ?? 'Requires confirmation'),
+                status: 'pending',
+              });
+              const tc = turn.toolCalls.find((tItem) => tItem.id === toolCallId);
+              if (tc) tc.status = 'waiting_approval';
+              setSessions((list) =>
+                list.map((s) => (s.id === activeThreadId ? { ...s, status: 'WAITING_APPROVAL' } : s)),
+              );
+            } else if (name === 'husky:approval_resolved') {
+              const approvalId = String(val.approvalId ?? '');
+              const approved = Boolean(val.approved);
+              const app = turn.approvals.find((a) => a.approvalId === approvalId);
+              if (app) {
+                app.status = approved ? 'approved' : 'rejected';
+                app.resolutionReason = typeof val.reason === 'string' ? val.reason : undefined;
+                const tc = turn.toolCalls.find((tItem) => tItem.id === app.toolCallId);
+                if (tc && tc.status === 'waiting_approval') tc.status = 'running';
+              }
+              setSessions((list) =>
+                list.map((s) => (s.id === activeThreadId ? { ...s, status: 'RUNNING' } : s)),
+              );
+            } else if (name === 'husky:tool_progress') {
+              const tc = turn.toolCalls.find((tItem) => tItem.id === String(val.toolCallId ?? ''));
+              if (tc && typeof val.message === 'string') {
+                tc.progressMessages.push(val.message);
+              }
+            } else if (name === 'husky:steering_applied') {
+              turn.notices.push({
+                id: `steer-${event.timestamp}`,
+                kind: 'steering',
+                message: `Steering applied: "${String(val.steeringText ?? '')}" (skipped ${String(val.skippedToolsCount ?? 0)} tool(s))`,
+                timestamp: event.timestamp,
+              });
+            } else if (name === 'husky:doom_loop_detected') {
+              turn.notices.push({
+                id: `doom-${event.timestamp}`,
+                kind: 'doom_loop',
+                message: `Doom loop guard (${String(val.action ?? '')}): ${String(val.toolName ?? '')} x${String(val.consecutiveCount ?? '')}`,
+                timestamp: event.timestamp,
+              });
+            }
+            break;
+          }
+          case 'RUN_ERROR':
+            turn.thinkingStreaming = false;
+            turn.textStreaming = false;
+            setErrorBanner(event.message ?? 'Run failed');
+            turn.notices.push({
+              id: `err-${event.timestamp}`,
+              kind: 'error',
+              message: event.message ?? 'Run failed',
+              timestamp: event.timestamp,
+            });
+            break;
+          case 'RUN_FINISHED':
+            turn.thinkingStreaming = false;
+            turn.textStreaming = false;
+            turn.outcome = event.outcome;
+            if (event.usage) {
+              const u: TokenUsage = {
+                inputTokens: Number(event.usage.inputTokens ?? 0),
+                outputTokens: Number(event.usage.outputTokens ?? 0),
+                cacheReadTokens: Number(event.usage.cacheReadTokens ?? 0),
+                cacheWriteTokens: Number(event.usage.cacheWriteTokens ?? 0),
+                totalTokens: Number(event.usage.totalTokens ?? 0),
+              };
+              turn.usage = u;
+              setLiveUsage((prevUsage) => {
+                const base = prevUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
+                return {
+                  inputTokens: base.inputTokens + u.inputTokens,
+                  outputTokens: base.outputTokens + u.outputTokens,
+                  cacheReadTokens: base.cacheReadTokens + u.cacheReadTokens,
+                  cacheWriteTokens: base.cacheWriteTokens + u.cacheWriteTokens,
+                  totalTokens: base.totalTokens + u.totalTokens,
+                };
+              });
+            }
+            break;
+        }
+        return turn;
+      });
+    },
+    [refreshWorkspace, sessionDetail?.projectedState, sessionDetail?.usage],
+  );
 
   const handleSend = async (promptText: string) => {
     if (isRunning) return;
@@ -664,16 +705,65 @@ export const App: React.FC = () => {
     [meta, selectedProfileId],
   );
 
+  // Known read-only tool names from backend metadata for accurate compact ProcessGroup folding
+  const readOnlyToolNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const p of meta?.profiles ?? []) {
+      for (const tool of p.tools) {
+        if (tool.readOnly) names.add(tool.name);
+      }
+    }
+    for (const tool of meta?.mcpTools ?? []) {
+      if (tool.readOnly) names.add(tool.name);
+    }
+    return names;
+  }, [meta]);
+
+  // Collect pending approvals from active liveTurn (or rehydrated sessionDetail.pendingApprovals)
+  const pendingApprovals = useMemo<LiveApproval[]>(() => {
+    const fromLive = (liveTurn?.approvals ?? []).filter((a) => a.status === 'pending');
+    if (fromLive.length > 0) return fromLive;
+    if (!liveTurn && sessionDetail?.pendingApprovals && sessionDetail.pendingApprovals.length > 0) {
+      return sessionDetail.pendingApprovals.map((a) => ({
+        approvalId: a.approvalId,
+        toolCallId: a.toolCallId,
+        toolName: a.toolName,
+        argumentsJson: a.argumentsJson,
+        reason: a.reason,
+        status: 'pending' as const,
+      }));
+    }
+    return [];
+  }, [liveTurn, sessionDetail?.pendingApprovals]);
+
   const effectiveProjectedState = liveState ?? sessionDetail?.projectedState ?? {};
   const effectiveUsage = liveUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
+  const activeModelId = sessionDetail?.modelId ?? meta?.defaultModelId ?? 'demo-mock';
+  const activeEffort = ((sessionDetail?.reasoningEffort as ReasoningEffort) ?? 'NONE') as ReasoningEffort;
+  const activePermissionMode = sessionDetail?.permissionMode ?? 'approval-required';
+  const activeModelMeta = useMemo(
+    () => meta?.models.find((m) => m.id === activeModelId),
+    [meta?.models, activeModelId],
+  );
+
+  const handleToggleSidebar = () => {
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      updatePreferences({ sidebarCollapsed: !prefs.sidebarCollapsed });
+    } else {
+      if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+        setInspectorOpen(false);
+      }
+      setMobileSidebarOpen((open) => !open);
+    }
+  };
 
   return (
-    <div className="h-dvh w-full overflow-hidden flex bg-[#f8fafc] dark:bg-[#0b0d12] text-slate-900 dark:text-slate-100">
+    <div className="h-dvh w-full overflow-hidden flex bg-[var(--bg-base)] text-[var(--label-primary)]">
       <Sidebar
         profiles={meta?.profiles ?? []}
         activeProfileId={selectedProfileId}
         onSelectProfile={(id) => {
-          setSidebarOpen(false);
+          setMobileSidebarOpen(false);
           void handleSelectProfile(id);
         }}
         sessions={sessions}
@@ -681,46 +771,51 @@ export const App: React.FC = () => {
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         onCreateSession={(profileId) => {
-          setSidebarOpen(false);
+          setMobileSidebarOpen(false);
           void handleCreateSession(profileId);
         }}
         onSelectSession={(id) => {
-          setSidebarOpen(false);
+          setMobileSidebarOpen(false);
           if (!isRunning) void loadSession(id);
         }}
         onDeleteSession={(id) => void handleDeleteSession(id)}
-        mobileOpen={sidebarOpen}
-        onCloseMobile={() => setSidebarOpen(false)}
+        desktopCollapsed={prefs.sidebarCollapsed}
+        onCollapseDesktop={() => updatePreferences({ sidebarCollapsed: true })}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onOpenSettings={() => {
+          setMobileSidebarOpen(false);
+          setSettingsOpen(true);
+        }}
+        isRunning={isRunning}
+        t={t}
       />
 
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
-        <TopBar
+        <ConversationHeader
           session={sessionDetail}
-          models={meta?.models ?? []}
-          permissionModes={meta?.permissionModes ?? []}
-          activeModelId={sessionDetail?.modelId ?? meta?.defaultModelId ?? 'demo-mock'}
-          activeEffort={(sessionDetail?.reasoningEffort as ReasoningEffort) ?? 'NONE'}
-          activePermissionMode={sessionDetail?.permissionMode ?? 'approval-required'}
+          activeModel={activeModelMeta}
+          usage={effectiveUsage}
           isRunning={isRunning}
           compacting={compacting}
-          darkMode={darkMode}
+          sidebarCollapsed={prefs.sidebarCollapsed}
+          readingWidth={prefs.readingWidth}
           inspectorOpen={inspectorOpen}
-          onOpenSidebar={() => {
-            if (typeof window !== 'undefined' && window.innerWidth < 1280) {
-              setInspectorOpen(false);
-            }
-            setSidebarOpen(true);
-          }}
-          onChangeModel={(m) => void handleChangeModel(m)}
-          onChangeEffort={(e) => void handleChangeEffort(e)}
-          onChangePermission={(p) => void handleChangePermission(p)}
+          t={t}
+          onToggleSidebar={handleToggleSidebar}
+          onCreateSession={() => void handleCreateSession(selectedProfileId)}
           onCompact={() => void handleCompact()}
-          onToggleTheme={() => setDarkMode((d) => !d)}
+          onToggleReadingWidth={() =>
+            updatePreferences({
+              readingWidth: prefs.readingWidth === 'standard' ? 'wide' : 'standard',
+            })
+          }
+          onOpenSettings={() => setSettingsOpen(true)}
           onToggleInspector={() => {
             setInspectorOpen((o) => {
               const next = !o;
               if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
-                setSidebarOpen(false);
+                setMobileSidebarOpen(false);
               }
               return next;
             });
@@ -733,9 +828,9 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              className="underline cursor-pointer shrink-0"
+              className="underline cursor-pointer shrink-0 font-medium"
             >
-              Dismiss
+              {t('common.dismiss')}
             </button>
           </div>
         )}
@@ -743,19 +838,40 @@ export const App: React.FC = () => {
         <TrajectoryStream
           sessionKey={activeSessionId ?? 'none'}
           items={trajectoryItems}
-          profileName={activeProfileMeta?.name ?? 'Husky Studio'}
+          profileId={selectedProfileId}
+          profileName={activeProfileMeta?.name ?? t('brand.title')}
+          starterPrompts={activeProfileMeta?.starterPrompts ?? []}
           isRunning={isRunning}
+          readingWidth={prefs.readingWidth}
+          transcriptView={prefs.transcriptView}
+          readOnlyToolNames={readOnlyToolNames}
+          t={t}
+          onSelectStarterPrompt={(prompt) => void handleSend(prompt)}
           onForkFrom={(entryId) => void handleForkFrom(entryId)}
           onRewindTo={(entryId) => void handleRewindTo(entryId)}
           onResolveApproval={handleResolveApproval}
         />
 
-        <ComposerBar
+        <ApprovalPanel
+          approvals={pendingApprovals}
+          readingWidth={prefs.readingWidth}
+          t={t}
+          onResolve={handleResolveApproval}
+        />
+
+        <InputBar
+          models={meta?.models ?? []}
+          permissionModes={meta?.permissionModes ?? []}
+          activeModelId={activeModelId}
+          activeEffort={activeEffort}
+          activePermissionMode={activePermissionMode}
           isRunning={isRunning}
-          hasMessages={trajectoryItems.some(
-            (item) => item.kind === 'user' || item.kind === 'assistant' || item.kind === 'compaction',
-          )}
-          starterPrompts={activeProfileMeta?.starterPrompts ?? []}
+          sendShortcut={prefs.sendShortcut}
+          readingWidth={prefs.readingWidth}
+          t={t}
+          onChangeModel={(m) => void handleChangeModel(m)}
+          onChangeEffort={(e) => void handleChangeEffort(e)}
+          onChangePermission={(p) => void handleChangePermission(p)}
           onSend={(text) => void handleSend(text)}
           onSteer={handleSteer}
           onAbort={handleAbort}
@@ -781,6 +897,29 @@ export const App: React.FC = () => {
         mcpTools={meta?.mcpTools ?? []}
         projectedState={effectiveProjectedState}
         usage={effectiveUsage}
+        t={t}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        preferences={prefs}
+        onUpdatePreferences={updatePreferences}
+        models={meta?.models ?? []}
+        permissionModes={meta?.permissionModes ?? []}
+        activeModelId={activeModelId}
+        activeEffort={activeEffort}
+        activePermissionMode={activePermissionMode}
+        onChangeModel={(m) => void handleChangeModel(m)}
+        onChangeEffort={(e) => void handleChangeEffort(e)}
+        onChangePermission={(p) => void handleChangePermission(p)}
+        osSandboxEnabled={meta?.osSandboxEnabled ?? false}
+        osSandboxCapability={meta?.osSandboxCapability ?? 'UNAVAILABLE'}
+        activeProfileName={activeProfileMeta?.name ?? selectedProfileId}
+        skills={skillsByProfile[selectedProfileId] ?? []}
+        mcpTools={meta?.mcpTools ?? []}
+        onReloadSkills={handleReloadSkills}
+        t={t}
       />
     </div>
   );
@@ -896,7 +1035,7 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
     if (entry.role === 'tool' && currentAssistantTurn) {
       for (const block of entry.blocks ?? []) {
         if (block.type === 'tool_result' && block.toolCallId) {
-          const tc = currentAssistantTurn.toolCalls.find((t) => t.id === block.toolCallId);
+          const tc = currentAssistantTurn.toolCalls.find((tItem) => tItem.id === block.toolCallId);
           if (tc) {
             tc.resultContent = block.content ?? '';
             tc.isError = Boolean(block.isError);

@@ -19,9 +19,9 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, filePath }) => {
   const lines = parseDiffLines(diff);
 
   return (
-    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] overflow-hidden bg-slate-50 dark:bg-[#090b10] min-w-0 max-w-full">
+    <div className="rounded-xl border border-[var(--border-l2)] overflow-hidden bg-[var(--bg-code)] min-w-0 max-w-full">
       {filePath && (
-        <div className="px-3 py-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-[#12151e] border-b border-slate-200 dark:border-[#1f2433] truncate">
+        <div className="px-3 py-1.5 text-[11px] font-mono text-[var(--label-tertiary)] bg-[var(--bg-elevated)] border-b border-[var(--border-l1)] truncate">
           {filePath}
         </div>
       )}
@@ -34,14 +34,14 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, filePath }) => {
                 ? 'bg-rose-500/12 text-rose-800 dark:text-rose-200'
                 : line.kind === 'header'
                   ? 'bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                  : 'text-slate-600 dark:text-slate-400';
+                  : 'text-[var(--label-tertiary)]';
 
           const gutterClass =
             line.kind === 'added'
               ? 'text-emerald-600 dark:text-emerald-400 border-r border-emerald-500/20'
               : line.kind === 'removed'
                 ? 'text-rose-600 dark:text-rose-400 border-r border-rose-500/20'
-                : 'text-slate-400 dark:text-slate-600 border-r border-slate-200 dark:border-[#1f2433]';
+                : 'text-[var(--label-caption)] border-r border-[var(--border-l1)]';
 
           const marker =
             line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' ';
@@ -49,7 +49,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, filePath }) => {
           return (
             <div key={idx} className={`flex items-stretch min-w-max ${rowClass}`}>
               <span
-                className={`select-none w-9 sm:w-11 shrink-0 px-1.5 sm:px-2 text-right text-[11px] py-0.5 ${gutterClass}`}
+                className={`select-none w-9 sm:w-11 shrink-0 px-1.5 sm:px-2 text-right text-[11px] py-0.5 tabular-nums ${gutterClass}`}
               >
                 {line.lineNumber}
               </span>

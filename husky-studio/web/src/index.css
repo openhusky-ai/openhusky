@@ -3,19 +3,128 @@
 
 @layer base {
   :root {
-    --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+
+    /* DSH-inspired calm neutral-bluish light palette */
+    --bg-base: #ffffff;
+    --bg-sidebar: #f9fafb;
+    --bg-surface: #ffffff;
+    --bg-composer: #ffffff;
+    --bg-elevated: #f5f6f7;
+    --bg-subtle: #f1f3f5;
+    --bg-hover: rgba(38, 49, 72, 0.06);
+    --bg-active: #ebeef2;
+    --bg-code: #f5f7fa;
+    --bg-user-bubble: #edf3fe;
+    --bg-menu: rgba(252, 253, 254, 0.96);
+
+    --border-l1: rgba(0, 0, 0, 0.05);
+    --border-l2: rgba(0, 0, 0, 0.09);
+    --border-l3: rgba(0, 0, 0, 0.12);
+    --border-l4: rgba(0, 0, 0, 0.16);
+
+    --label-primary: #0f1115;
+    --label-secondary: #4a5058;
+    --label-tertiary: #61666b;
+    --label-caption: #81858c;
+
+    --accent-primary: #4176e6;
+    --accent-primary-hover: #3566d4;
+    --accent-soft: #edf3fe;
+    --accent-brand: #10b981;
+
+    --shadow-composer: 0 2px 10px rgba(15, 17, 21, 0.05), 0 0 0 1px rgba(0, 0, 0, 0.09);
+    --shadow-composer-focus: 0 4px 16px rgba(15, 17, 21, 0.08), 0 0 0 1px rgba(65, 118, 230, 0.45);
+    --shadow-popover: 0 10px 30px rgba(15, 17, 21, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
+    --shadow-modal: 0 20px 56px rgba(15, 17, 21, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+
+    --scrollbar-thumb: rgba(129, 133, 140, 0.28);
+    --scrollbar-thumb-hover: rgba(129, 133, 140, 0.48);
+
+    color-scheme: light;
+  }
+
+  :root.dark {
+    /* DSH-inspired calm neutral-bluish dark palette */
+    --bg-base: #151517;
+    --bg-sidebar: #1b1b1c;
+    --bg-surface: #202022;
+    --bg-composer: #2c2c2e;
+    --bg-elevated: #232325;
+    --bg-subtle: #28282b;
+    --bg-hover: rgba(255, 255, 255, 0.07);
+    --bg-active: #353638;
+    --bg-code: #1b1b1c;
+    --bg-user-bubble: #2c2c2e;
+    --bg-menu: rgba(42, 43, 47, 0.96);
+
+    --border-l1: rgba(255, 255, 255, 0.06);
+    --border-l2: rgba(255, 255, 255, 0.10);
+    --border-l3: rgba(255, 255, 255, 0.14);
+    --border-l4: rgba(255, 255, 255, 0.20);
+
+    --label-primary: #f5f7fa;
+    --label-secondary: #cfd3d6;
+    --label-tertiary: #979da6;
+    --label-caption: #81858c;
+
+    --accent-primary: #679efe;
+    --accent-primary-hover: #7aaaff;
+    --accent-soft: rgba(103, 158, 254, 0.14);
+    --accent-brand: #10b981;
+
+    --shadow-composer: 0 4px 16px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.11);
+    --shadow-composer-focus: 0 6px 20px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(103, 158, 254, 0.45);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.10);
+    --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.10);
+
+    --scrollbar-thumb: rgba(151, 157, 166, 0.24);
+    --scrollbar-thumb-hover: rgba(151, 157, 166, 0.44);
+
+    color-scheme: dark;
   }
 
   html, body, #root {
     height: 100%;
     font-family: var(--font-sans);
+    background-color: var(--bg-base);
+    color: var(--label-primary);
     overscroll-behavior: none;
+  }
+
+  body ::selection {
+    background-color: rgba(65, 118, 230, 0.24);
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
   }
+}
+
+.composer-card {
+  background: var(--bg-composer);
+  box-shadow: var(--shadow-composer);
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.composer-card:focus-within {
+  box-shadow: var(--shadow-composer-focus);
+}
+
+.popover-surface {
+  background: var(--bg-menu);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
+}
+
+.modal-surface {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Hide scrollbars cleanly for horizontal control strips */
@@ -28,7 +137,7 @@
   display: none;
 }
 
-/* Subtle custom scrollbars aligned with dark/light workbench */
+/* Subtle DSH-aligned scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -39,10 +148,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: var(--scrollbar-thumb-hover);
 }
