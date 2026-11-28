@@ -1,0 +1,67 @@
+package io.github.huskyruntime.core.event;
+
+import io.github.huskyruntime.ai.model.Message;
+import io.github.huskyruntime.ai.model.StopReason;
+import io.github.huskyruntime.ai.model.TokenUsage;
+
+import java.time.Instant;
+import java.util.Map;
+
+/**
+ * Unified immutable event stream emitted by {@link io.github.huskyruntime.core.runtime.AgentSession}.
+ * Semantically aligned with the AG-UI protocol so web/mobile/TUI adapters are thin 1:1 mappers.
+ */
+public sealed interface AgentEvent permits
+        AgentEvent.RunStarted,
+        AgentEvent.TurnStarted,
+        AgentEvent.StepStarted,
+        AgentEvent.TextDelta,
+        AgentEvent.ThinkingDelta,
+        AgentEvent.ToolCallStarted,
+        AgentEvent.ToolCallProgress,
+        AgentEvent.ToolCallFinished,
+        AgentEvent.ApprovalRequested,
+        AgentEvent.ApprovalResolved,
+        AgentEvent.StateDelta,
+        AgentEvent.SteeringApplied,
+        AgentEvent.CompactionApplied,
+        AgentEvent.TurnFinished,
+        AgentEvent.RunFinished,
+        AgentEvent.RunError {
+
+    String sessionId();
+
+    Instant timestamp();
+
+    record RunStarted(String sessionId, String runId, Instant timestamp) implements AgentEvent {}
+
+    record TurnStarted(String sessionId, String runId, int turnIndex, String userPrompt, Instant timestamp) implements AgentEvent {}
+
+    record StepStarted(String sessionId, String runId, int stepIndex, Instant timestamp) implements AgentEvent {}
+
+    record TextDelta(String sessionId, String runId, String delta, Instant timestamp) implements AgentEvent {}
+
+    record ThinkingDelta(String sessionId, String runId, String delta, Instant timestamp) implements AgentEvent {}
+
+    record ToolCallStarted(String sessionId, String runId, String toolCallId, String toolName, String argumentsJson, Instant timestamp) implements AgentEvent {}
+
+    record ToolCallProgress(String sessionId, String runId, String toolCallId, String toolName, String message, Instant timestamp) implements AgentEvent {}
+
+    record ToolCallFinished(String sessionId, String runId, String toolCallId, String toolName, String outputPreview, boolean isError, long durationMs, Instant timestamp) implements AgentEvent {}
+
+    record ApprovalRequested(String sessionId, String runId, String approvalId, String toolCallId, String toolName, String argumentsJson, String reason, Instant timestamp) implements AgentEvent {}
+
+    record ApprovalResolved(String sessionId, String runId, String approvalId, String toolName, boolean approved, String reason, Instant timestamp) implements AgentEvent {}
+
+    record StateDelta(String sessionId, String runId, String namespace, Map<String, Object> patch, Instant timestamp) implements AgentEvent {}
+
+    record SteeringApplied(String sessionId, String runId, String steeringText, int skippedToolsCount, Instant timestamp) implements AgentEvent {}
+
+    record CompactionApplied(String sessionId, String runId, int messagesBefore, int messagesAfter, Instant timestamp) implements AgentEvent {}
+
+    record TurnFinished(String sessionId, String runId, int turnIndex, Message.AssistantMessage finalMessage, TokenUsage usage, Instant timestamp) implements AgentEvent {}
+
+    record RunFinished(String sessionId, String runId, StopReason stopReason, TokenUsage totalUsage, Instant timestamp) implements AgentEvent {}
+
+    record RunError(String sessionId, String runId, String message, Throwable cause, Instant timestamp) implements AgentEvent {}
+}
