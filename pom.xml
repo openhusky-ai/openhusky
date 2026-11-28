@@ -15,6 +15,7 @@
     <modules>
         <module>husky-ai</module>
         <module>husky-session</module>
+        <module>husky-session-sqlite</module>
         <module>husky-core</module>
         <module>husky-examples</module>
     </modules>
@@ -25,6 +26,7 @@
         <maven.compiler.release>21</maven.compiler.release>
 
         <jackson.version>2.18.3</jackson.version>
+        <sqlite-jdbc.version>3.49.1.0</sqlite-jdbc.version>
         <slf4j.version>2.0.17</slf4j.version>
         <logback.version>1.5.17</logback.version>
         <junit.version>5.12.1</junit.version>
@@ -58,8 +60,20 @@
             </dependency>
             <dependency>
                 <groupId>io.github.huskyruntime</groupId>
+                <artifactId>husky-session-sqlite</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.huskyruntime</groupId>
                 <artifactId>husky-core</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+
+            <!-- SQLite -->
+            <dependency>
+                <groupId>org.xerial</groupId>
+                <artifactId>sqlite-jdbc</artifactId>
+                <version>${sqlite-jdbc.version}</version>
             </dependency>
 
             <!-- External BOMs -->

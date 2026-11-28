@@ -1,26 +1,33 @@
 # `husky-session`
 
-Append-only tree-structured session log and deterministic message projection for **HuskyRuntimeAgent** (depends only on `husky-ai`).
+Append-only tree-structured session log, non-destructive compaction, shared state folding, and deterministic projection for **HuskyRuntimeAgent** (pure Java 21 + Jackson; zero JDBC, zero Spring, zero `husky-core`).
 
 ## Core Concepts
 
-- **Single Source of Truth (`SessionEntry`)**: Every model-visible fact is stored as an immutable tree node with `(id, parentId, timestamp)`:
-  - `MessageEntry` — user, assistant, system, or tool messages
-  - `CompactionEntry` — non-destructive summary anchor (historical entries remain intact for audit, replay, and pre-compaction forking)
-  - `StatePatchEntry` — durable domain/UI state delta (aligned with AG-UI `STATE_DELTA`)
-  - `CustomEntry` — extensible metadata entries
-- **Pluggable Storage (`SessionStore`)**: Ships with thread-safe `InMemorySessionStore` supporting `append`, `getBranch`, `getActiveBranch`, and `fork`. (Planned next: `JsonlSessionStore` and `SqliteSessionStore`.)
-- **Deterministic Projection (`SessionProjector.deriveMessages`)**: Walks from the latest `CompactionEntry` forward to reconstruct exact model-visible `List<Message>`.
+- **Storage-level Header (`SessionHeader`)**: Tracks format `version` (`CURRENT_FORMAT_VERSION = 1`), `tenantId`, `principalId`, `agentId`, `sessionKey`, `parentSessionId`/`parentEntryId`, and arbitrary `metadata`.
+- **Single Source of Truth (`SessionEntry`)**: Immutable append-only tree nodes with `(id, parentId, timestamp)`:
+  - `MessageEntry` — lossless `husky-ai` `Message` (`ThinkingBlock`, `ImageBlock`, `ToolCallBlock`, `ToolResultBlock`, `TokenUsage`, `StopReason`)
+  - `CompactionEntry` — non-destructive summary anchor with `firstKeptEntryId`
+  - `StatePatchEntry` — durable shared domain/UI state delta (AG-UI `STATE_DELTA` semantics; `null` value deletes a key)
+  - `ModelChangeEntry` — provider/model/reasoning-effort switch record
+  - `SessionInfoEntry` — append-only title & metadata updates
+  - `CustomEntry` — plugin/extension state or branch summary (`modelVisible = true` projects as `UserMessage`)
+- **Pluggable Storage (`SessionStore`)**:
+  - `InMemorySessionStore` — per-session `ReentrantLock` in-memory tree store
+  - `JsonlSessionStore` — pure `java.nio.file` single-file `<baseDir>/<sessionId>.jsonl` store with atomic `create`/`fork`, format version gate, and optional `lenientTrailingLine` crash recovery
+  - Optional sibling module `husky-session-sqlite` provides `SqliteSessionStore` (SQLite WAL + FTS5 `unicode61`)
+- **Deterministic Projection (`SessionProjector`)**: `SessionProjector.project(branch)` computes `SessionProjection(messages, state, title, activeModel)` in a single pass; `SessionProjector.deriveMessages(branch)` delegates to it.
 
 ## Quickstart
 
 ```java
-SessionStore store = new InMemorySessionStore();
+SessionStore store = JsonlSessionStore.open(Path.of("data/sessions"));
+store.create(SessionHeader.builder("s1").tenantId("acme").principalId("user-42").build());
 store.append("s1", new SessionEntry.MessageEntry("e1", null, Instant.now(), Message.UserMessage.of("Hello")));
 store.append("s1", new SessionEntry.MessageEntry("e2", "e1", Instant.now(), Message.AssistantMessage.text("Hi!")));
 
-List<Message> modelHistory = SessionProjector.deriveMessages(store.getActiveBranch("s1"));
-String forkedSessionId = store.fork("s1", "e1", "s1-branch");
+SessionProjection projection = SessionProjector.project(store.getActiveBranch("s1"));
+String forkedId = store.fork("s1", "e1", "s1-branch");
 ```
 
 ## Testing

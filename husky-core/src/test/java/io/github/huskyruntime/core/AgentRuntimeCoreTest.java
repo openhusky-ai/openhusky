@@ -26,6 +26,7 @@ import io.github.huskyruntime.core.tool.Principal;
 import io.github.huskyruntime.core.tool.ToolContext;
 import io.github.huskyruntime.core.tool.ToolExecutionMode;
 import io.github.huskyruntime.core.tool.ToolResult;
+import io.github.huskyruntime.session.SessionEntry;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -190,6 +191,46 @@ class AgentRuntimeCoreTest {
 
         assertEquals("Recovered after compaction", result.finalText());
         assertTrue(events.stream().anyMatch(e -> e instanceof AgentEvent.CompactionApplied));
+    }
+
+    @Test
+    void agentSessionRewindToAndProjectedStateWorkEndToEnd() {
+        AtomicInteger call = new AtomicInteger();
+        LlmProvider scripted = (req, sig, onEvent) -> {
+            int n = call.incrementAndGet();
+            if (n == 1) {
+                var assistant = new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c1", "add_cart", "{}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
+                return new ChatResponse(assistant, StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("Added item " + n),
+                    StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+        };
+
+        AgentTool addCart = simpleTool("add_cart", ToolExecutionMode.SEQUENTIAL,
+                (ctx, args) -> ToolResult.okWithState("ok", "cart", Map.of("items", 1)));
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(scripted)
+                .model(TEST_MODEL)
+                .tool(addCart)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        AgentSession session = runtime.openSession("s-rewind-core", Principal.of("buyer"));
+        session.prompt("Add shoe");
+        assertEquals(Map.of("items", 1), session.projectedState().get("cart"));
+
+        List<SessionEntry> initialHistory = session.history();
+        String checkpointEntryId = initialHistory.get(initialHistory.size() - 1).id();
+
+        session.prompt("Follow-up turn");
+        assertTrue(session.history().size() > initialHistory.size());
+
+        session.rewindTo(checkpointEntryId);
+        assertEquals(initialHistory.size(), session.history().size());
+        assertEquals(Map.of("items", 1), session.projectedState().get("cart"));
     }
 
     private static AgentTool simpleTool(String name, ToolExecutionMode mode,

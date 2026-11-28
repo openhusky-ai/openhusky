@@ -9,9 +9,22 @@ import java.util.Optional;
  */
 public interface SessionStore {
 
+    SessionHeader create(SessionHeader header);
+
+    Optional<SessionHeader> getHeader(String sessionId);
+
+    /**
+     * Appends an entry and advances the active leaf; if the session has not been created explicitly,
+     * initializes it with {@link SessionHeader#defaults(String)}.
+     */
     SessionEntry append(String sessionId, SessionEntry entry);
 
     Optional<String> currentLeafId(String sessionId);
+
+    /**
+     * Moves the active leaf pointer to any existing entry in the session without deleting entries.
+     */
+    void setLeaf(String sessionId, String leafEntryId);
 
     /**
      * Returns ordered entries from root to {@code leafEntryId} (or current leaf when null).
@@ -23,7 +36,21 @@ public interface SessionStore {
     }
 
     /**
+     * Returns all entries in the session tree in append order for UI branch rendering, export, and audit.
+     */
+    List<SessionEntry> getAllEntries(String sessionId);
+
+    /**
      * Forks a new session containing the ancestry up to {@code fromEntryId}.
      */
     String fork(String sourceSessionId, String fromEntryId, String targetSessionId);
+
+    /**
+     * Forks a new session containing the ancestry up to {@code fromEntryId} using a custom {@link SessionHeader}.
+     */
+    String fork(String sourceSessionId, String fromEntryId, SessionHeader targetHeader);
+
+    List<SessionSummary> list(SessionQuery query);
+
+    boolean delete(String sessionId);
 }

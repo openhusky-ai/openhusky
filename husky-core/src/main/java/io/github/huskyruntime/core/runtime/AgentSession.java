@@ -4,8 +4,10 @@ import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.tool.Principal;
 import io.github.huskyruntime.session.SessionEntry;
+import io.github.huskyruntime.session.SessionProjector;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -103,6 +105,14 @@ public final class AgentSession {
 
     public List<SessionEntry> history() {
         return runtime.sessionStore().getActiveBranch(sessionId);
+    }
+
+    public void rewindTo(String entryId) {
+        runtime.sessionStore().setLeaf(sessionId, entryId);
+    }
+
+    public Map<String, Map<String, Object>> projectedState() {
+        return SessionProjector.project(history()).state();
     }
 
     public AgentSession fork(String fromEntryId, String newSessionId) {

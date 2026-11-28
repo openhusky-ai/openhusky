@@ -42,10 +42,32 @@ class ArchitectureGuardrailTest {
     }
 
     @Test
-    void sessionLayerMustNotDependOnCore() {
+    void sessionLayerMustNotDependOnCoreJdbcOrSqlite() {
         noClasses()
                 .that().resideInAPackage("io.github.huskyruntime.session..")
-                .should().dependOnClassesThat().resideInAPackage("io.github.huskyruntime.core..")
+                .and().resideOutsideOfPackage("io.github.huskyruntime.session.sqlite..")
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        "java.sql..",
+                        "javax.sql..",
+                        "org.sqlite..",
+                        "org.springframework..",
+                        "reactor..",
+                        "org.bsc.langgraph4j..",
+                        "com.alibaba.ttl..",
+                        "io.github.huskyruntime.core..")
+                .check(classes);
+    }
+
+    @Test
+    void sqliteSessionLayerMustNotDependOnSpringReactorOrCore() {
+        noClasses()
+                .that().resideInAPackage("io.github.huskyruntime.session.sqlite..")
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        "org.springframework..",
+                        "reactor..",
+                        "org.bsc.langgraph4j..",
+                        "com.alibaba.ttl..",
+                        "io.github.huskyruntime.core..")
                 .check(classes);
     }
 }

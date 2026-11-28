@@ -23,6 +23,11 @@
             <artifactId>husky-session</artifactId>
         </dependency>
         <dependency>
+            <groupId>io.github.huskyruntime</groupId>
+            <artifactId>husky-session-sqlite</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
         </dependency>

@@ -1,0 +1,120 @@
+package io.github.huskyruntime.session;
+
+import io.github.huskyruntime.ai.model.ContentBlock;
+import io.github.huskyruntime.ai.model.Message;
+import io.github.huskyruntime.ai.model.StopReason;
+import io.github.huskyruntime.ai.model.TokenUsage;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class SessionJsonCodecTest {
+
+    @Test
+    void roundTripsSessionHeaderAndAllSixSessionEntryVariantsLosslessly() {
+        Instant t0 = Instant.parse("2026-11-28T07:00:00.123456Z");
+        SessionHeader header = SessionHeader.builder("sess-codec-1")
+                .createdAt(t0)
+                .tenantId("acme")
+                .principalId("user-42")
+                .agentId("shopping-guide")
+                .sessionKey("feishu:oc_12345")
+                .parentSessionId("sess-parent")
+                .parentEntryId("e-0")
+                .metadata(Map.of("cwd", "/workspace/app", "delegationDepth", 2))
+                .build();
+
+        SessionHeader decodedHeader = SessionJsonCodec.decodeHeader(SessionJsonCodec.encodeHeader(header));
+        assertEquals(header, decodedHeader);
+
+        // 1. MessageEntry with all ContentBlock variants & AssistantMessage accounting
+        Message.AssistantMessage richAssistant = new Message.AssistantMessage(
+                List.of(
+                        ContentBlock.ThinkingBlock.signed("reasoning step 1", "sig-crypt-1"),
+                        new ContentBlock.ThinkingBlock("", "sig-redacted-2", true),
+                        new ContentBlock.TextBlock("Let me look that up."),
+                        ContentBlock.ImageBlock.fromUrl("https://example.com/shoe.png"),
+                        ContentBlock.ToolCallBlock.signed("call-1", "search_catalog", "{\"q\":\"nike\"}", "thought-sig-xyz")
+                ),
+                StopReason.TOOL_USE,
+                new TokenUsage(120, 45, 300, 50),
+                Map.of("provider", "gemini", "step", 1)
+        );
+        SessionEntry.MessageEntry e1 = new SessionEntry.MessageEntry("e1", null, t0.plusSeconds(1), richAssistant);
+
+        // ToolMessage with multimodal ToolResultBlock (TextBlock + base64 ImageBlock, isError=true/false)
+        Message.ToolMessage toolMsg = new Message.ToolMessage(
+                List.of(
+                        new ContentBlock.ToolResultBlock(
+                                "call-1",
+                                "search_catalog",
+                                List.of(
+                                        new ContentBlock.TextBlock("Found 2 shoes"),
+                                        ContentBlock.ImageBlock.fromBase64("image/png", "iVBORw0KGgo=")
+                                ),
+                                false
+                        ),
+                        ContentBlock.ToolResultBlock.text("call-2", "inventory_check", "Timeout", true)
+                ),
+                Map.of("batch", 1)
+        );
+        SessionEntry.MessageEntry e2 = new SessionEntry.MessageEntry("e2", "e1", t0.plusSeconds(2), toolMsg);
+
+        // 2. CompactionEntry
+        SessionEntry.CompactionEntry e3 = new SessionEntry.CompactionEntry(
+                "e3", "e2", t0.plusSeconds(3),
+                "Summary of earlier turns", "e2", 4500, Map.of("strategy", "sliding"));
+
+        // 3. StatePatchEntry with null value representing key deletion
+        Map<String, Object> patch = new LinkedHashMap<>();
+        patch.put("cartCount", 2);
+        patch.put("coupon", null);
+        SessionEntry.StatePatchEntry e4 = new SessionEntry.StatePatchEntry(
+                "e4", "e3", t0.plusSeconds(4), "checkout", patch);
+
+        // 4. ModelChangeEntry
+        SessionEntry.ModelChangeEntry e5 = new SessionEntry.ModelChangeEntry(
+                "e5", "e4", t0.plusSeconds(5), "anthropic", "claude-sonnet-4-5", "high");
+
+        // 5. SessionInfoEntry
+        SessionEntry.SessionInfoEntry e6 = new SessionEntry.SessionInfoEntry(
+                "e6", "e5", t0.plusSeconds(6), "Running Shoe Hunt", Map.of("pinned", true));
+
+        // 6. CustomEntry (both modelVisible=true and modelVisible=false)
+        SessionEntry.CustomEntry e7 = new SessionEntry.CustomEntry(
+                "e7", "e6", t0.plusSeconds(7), "branch_summary", Map.of("summary", "Branch A findings"), true);
+        SessionEntry.CustomEntry e8 = new SessionEntry.CustomEntry(
+                "e8", "e7", t0.plusSeconds(8), "plugin_state", Map.of("cursor", 99));
+
+        List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8);
+        for (SessionEntry entry : entries) {
+            String json = SessionJsonCodec.encodeEntry(entry);
+            SessionEntry decoded = SessionJsonCodec.decodeEntry(json);
+            assertEquals(entry, decoded, "Lossless round-trip failed for " + entry.getClass().getSimpleName());
+        }
+
+        // Verify SystemMessage & UserMessage round-trip
+        Message sys = Message.SystemMessage.of("You are helpful.");
+        Message usr = Message.UserMessage.of("Hi", Map.of("steering", true));
+        assertEquals(sys, SessionJsonCodec.decodeMessage(SessionJsonCodec.encodeMessage(sys)));
+        assertEquals(usr, SessionJsonCodec.decodeMessage(SessionJsonCodec.encodeMessage(usr)));
+
+        // Verify StatePatchEntry null value was preserved in JSON and decoded map
+        SessionEntry.StatePatchEntry decodedPatch = (SessionEntry.StatePatchEntry)
+                SessionJsonCodec.decodeEntry(SessionJsonCodec.encodeEntry(e4));
+        assertTrue(decodedPatch.patch().containsKey("coupon"));
+        assertNull(decodedPatch.patch().get("coupon"));
+    }
+
+    @Test
+    void rejectsCorruptedJsonWithSessionCorruptionException() {
+        assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeEntry("{not-valid-json"));
+        assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeHeader("{\"id\":\"s1\"}"));
+        assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeEntry("   "));
+    }
+}
