@@ -12,8 +12,8 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 
 ```text
                         ┌─────────────────────────────────────────────────────────────────────────┐
-                        │                    Your Application / Agent Harness                     │
-                        │       (Business / Customer Support / Coding / IDE / Microservice)       │
+                        │                    husky-studio (Reference Web Workbench)               │
+                        │   Pure JDK 21 Daemon + React 19/Vite/TS/Tailwind · AG-UI SSE + HITL    │
                         └──────┬───────────────────┬─────────────────────┬────────────────┬───────┘
                                │ (Control & I/O)   │                     │ (Execution)    │
                 ┌──────────────▼───────┐  ┌────────▼──────────┐  ┌───────▼───────────┐ ┌──▼───────────────┐
@@ -54,6 +54,7 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 | **`husky-agui`** | Pure JDK 21 AG-UI v1.0 protocol adapter (zero Spring/Servlet/Netty/Reactor): 21 sealed `AgUiEvent` records, stateful `AgUiEventMapper` (valid open/close bracketing for reasoning, text, tool calls, steps, RFC 6902 `STATE_DELTA`), `AgUiSseCodec`, `AgUiApprovalBroker`, container-agnostic `AgUiRunner`, and standalone `AgUiJdkHttpHandler`. | [README](husky-agui/README.md) · [AGENTS](husky-agui/AGENTS.md) |
 | **`husky-skills`** | Pure JDK 21 `agentskills.io` Progressive Disclosure & `AGENTS.md` instruction module (zero SnakeYAML/Spring/shell): `FrontmatterParser`, `DirectorySkillSource`/`InMemorySkillSource`/`ClasspathSkillSource` (Last-Wins precedence + `toRealPath()` symlink-escape defense), `SkillRegistry` (`reload()`, `exportFiles()` sandbox mount seam), `SkillToolkit` (`load_skill` + `read_skill_resource`, `readOnly=true`), `InstructionLoader`, and prompt-cache-friendly `SkillContextComposer`. | [README](husky-skills/README.md) · [AGENTS](husky-skills/AGENTS.md) |
 | **`husky-sandbox`** | Pure JDK 21 unified Execution Plane (zero `docker-java`/Netty/Spring): `AgentSandbox` SPI (`mountBundles` seam for `husky-skills`), L0 `InMemorySandbox`, L1 `LocalHostSandbox` (`toRealPath()` jail + `AbortSignal` process-tree kill), L2 `LocalOsSandbox` (Linux `bwrap` / macOS Seatbelt SBPL, Fail-Closed default), L3 `DockerSandbox` (pure `docker` CLI), and `SandboxToolkit` (6 core primitives: `read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`). | [README](husky-sandbox/README.md) · [AGENTS](husky-sandbox/AGENTS.md) |
+| **`husky-studio`** | DeepSeek-Harness-aligned reference Web Workbench: pure JDK 21 HTTP daemon (`StudioServer` + `StudioMain`, zero Spring/Servlet/Netty) + React 19 / Vite / TypeScript / Tailwind UI (`husky-studio/web/`) showcasing dual Agent Profiles (`coding-ops` & `business-support`), live AG-UI SSE streaming, Thinking traces, colored Diff Viewer, interactive HITL approvals, mid-run Steer/Abort, SQLite FTS5 session tree with Fork/Rewind/Compact, live model/permission switching, Workspace browser, Skills/MCP inspector, and RFC 6902 `StateDelta` inspector. | [README](husky-studio/README.md) · [AGENTS](husky-studio/AGENTS.md) |
 | **`husky-examples`** | Runnable reference agents (e.g., E-Commerce Shopping Guide Agent demonstrating parallel tools, `StateDelta`, Fail-Closed HITL approval, and mid-run `steer`). | [README](husky-examples/README.md) |
 
 ---
@@ -61,7 +62,7 @@ Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, *
 ## Core Design Principles
 
 1. **Zero-Framework Everywhere (Enforced by ArchUnit)**
-   - Zero Spring, zero Project Reactor, zero Netty, zero Servlet API, zero SnakeYAML, zero `docker-java`, zero LangGraph4j, zero `TransmittableThreadLocal` across the entire stack (`husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`, `husky-skills`, `husky-sandbox`), and zero JDBC in core/adapter/sandbox modules.
+   - Zero Spring, zero Project Reactor, zero Netty, zero Servlet API, zero SnakeYAML, zero `docker-java`, zero LangGraph4j, zero `TransmittableThreadLocal` across the entire stack (`husky-ai`, `husky-session`, `husky-core`, `husky-mcp`, `husky-agui`, `husky-skills`, `husky-sandbox`, `husky-studio`), and zero JDBC in core/adapter/sandbox modules.
 2. **Three-Track Runtime Separation**
    - **Control Track (`AgentSession`)**: Imperative commands (`prompt`, `steer`, `followUp`, `abort`, `fork`, `rewindTo`, `setModel`, `setReasoningEffort`, `setPermissionPolicy`, `compactNow`).
    - **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Strongly-typed synchronous waterfall chains on Virtual Threads.
@@ -107,8 +108,12 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 ## Build & Test (Requires JDK 21 LTS)
 
 ```bash
-# Default offline test suite across all 10 reactor projects (176 tests, 100% deterministic)
+# Default offline test suite across all 11 reactor projects (181 tests, 100% deterministic, zero Node required)
 ./mvnw -B -ntp test
+
+# Launch Husky Studio Web Workbench (auto-discovers GOOGLE_AI_STUDIO_API_KEY / LITELLM_* / OPENAI_API_KEY / ANTHROPIC_API_KEY, or runs offline demo-mock)
+./mvnw -B -ntp -pl husky-studio -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/studio.cp
+java -cp "husky-studio/target/classes:$(cat /tmp/studio.cp)" io.github.huskyruntime.studio.StudioMain --port 3080 --workspace ./workspace
 
 # Optional live integration suites (requires LITELLM_BASE_URL / LITELLM_API_KEY / GOOGLE_AI_STUDIO_API_KEY)
 ./mvnw -B -ntp -Plive-tests -Dtest="GoogleGeminiAndCrossProtocolLiveTest,MultiProviderSessionLiveTest,McpLiveIntegrationTest,AgUiLiveIntegrationTest,SkillsLiveIntegrationTest,SandboxLiveIntegrationTest" test
@@ -129,3 +134,4 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - [RFC-009: Universal Permission Modes & `husky-skills` (`agentskills.io` + `AGENTS.md`)](docs/rfc/009-husky-skills-spec.md)
 - [RFC-010: `husky-sandbox` Pure JDK 21 Unified Execution Plane](docs/rfc/010-husky-sandbox-spec.md)
 - [RFC-010.1: 1:1 `pi-coding-agent` Tool Parity Hardening & `SubagentTool` Upgrade](docs/rfc/010.1-pi-tools-parity-hardening.md)
+- [RFC-011: `husky-studio` Pure JDK 21 + React/Vite Web Workbench](docs/rfc/011-husky-studio-spec.md)

@@ -9,6 +9,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
@@ -245,11 +246,18 @@ public final class LocalHostSandbox implements AgentSandbox {
                     .limit(maxEntries)
                     .toList();
             for (Path p : paths) {
-                Path realP = p.toRealPath();
-                boolean isDir = Files.isDirectory(realP);
-                long size = isDir ? 0L : Files.size(realP);
-                Instant mtime = Files.getLastModifiedTime(realP).toInstant();
-                entries.add(new FileEntry(toRelSlash(realRoot, p), size, isDir, mtime));
+                try {
+                    Path realP = p.toRealPath();
+                    if (!realP.startsWith(realRoot)) {
+                        continue;
+                    }
+                    boolean isDir = Files.isDirectory(realP);
+                    long size = isDir ? 0L : Files.size(realP);
+                    Instant mtime = Files.getLastModifiedTime(realP).toInstant();
+                    entries.add(new FileEntry(toRelSlash(realRoot, p), size, isDir, mtime));
+                } catch (NoSuchFileException ignored) {
+                    // Skip transient files (e.g. SQLite journals or atomic-write temp files) deleted mid-walk
+                }
             }
         } catch (IOException e) {
             throw new SandboxException("Failed to list directory '" + norm + "': " + e.getMessage(), e);

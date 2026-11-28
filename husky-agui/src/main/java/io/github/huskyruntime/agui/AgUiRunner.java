@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -25,6 +26,7 @@ public final class AgUiRunner {
     private final AgentRuntime runtime;
     private final boolean emitInitialStateSnapshot;
     private final Function<AgUiRunInput, Principal> principalResolver;
+    private final BiFunction<AgUiRunInput, Principal, AgentSession> sessionResolver;
     private final AgUiApprovalBroker approvalBroker;
     private final ConcurrentHashMap<String, AgentSession> activeSessions = new ConcurrentHashMap<>();
 
@@ -34,6 +36,9 @@ public final class AgUiRunner {
         this.principalResolver = builder.principalResolver != null
                 ? builder.principalResolver
                 : AgUiRunner::defaultPrincipalResolver;
+        this.sessionResolver = builder.sessionResolver != null
+                ? builder.sessionResolver
+                : (input, principal) -> this.runtime.openSession(input.effectiveThreadId(), principal);
         this.approvalBroker = builder.approvalBroker;
     }
 
@@ -68,7 +73,9 @@ public final class AgUiRunner {
             principal = Principal.anonymous();
         }
 
-        AgentSession session = runtime.openSession(threadId, principal);
+        AgentSession session = Objects.requireNonNull(
+                sessionResolver.apply(input, principal),
+                "sessionResolver returned null session");
         if (activeSessions.putIfAbsent(threadId, session) != null) {
             throw new IllegalStateException("Thread '" + threadId + "' already has an active run");
         }
@@ -100,6 +107,13 @@ public final class AgUiRunner {
         } finally {
             activeSessions.remove(threadId, session);
         }
+    }
+
+    /**
+     * Returns {@code true} when {@code threadId} currently has an active run in progress.
+     */
+    public boolean isRunning(String threadId) {
+        return threadId != null && !threadId.isBlank() && activeSessions.containsKey(threadId);
     }
 
     /**
@@ -159,6 +173,7 @@ public final class AgUiRunner {
         private final AgentRuntime runtime;
         private boolean emitInitialStateSnapshot = true;
         private Function<AgUiRunInput, Principal> principalResolver;
+        private BiFunction<AgUiRunInput, Principal, AgentSession> sessionResolver;
         private AgUiApprovalBroker approvalBroker;
 
         private Builder(AgentRuntime runtime) {
@@ -172,6 +187,11 @@ public final class AgUiRunner {
 
         public Builder principalResolver(Function<AgUiRunInput, Principal> principalResolver) {
             this.principalResolver = principalResolver;
+            return this;
+        }
+
+        public Builder sessionResolver(BiFunction<AgUiRunInput, Principal, AgentSession> sessionResolver) {
+            this.sessionResolver = sessionResolver;
             return this;
         }
 

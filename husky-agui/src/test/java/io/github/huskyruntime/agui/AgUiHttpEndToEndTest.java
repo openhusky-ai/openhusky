@@ -393,6 +393,53 @@ class AgUiHttpEndToEndTest {
         assertEquals(405, methodNotAllowed.statusCode());
     }
 
+    @Test
+    void customSessionResolverAndIsRunningTrackActiveThread() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LlmProvider provider = (ChatRequest req, AbortSignal signal, Consumer<StreamEvent> onEvent) -> {
+            entered.countDown();
+            try {
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            onEvent.accept(new StreamEvent.TextDelta("Resolved!"));
+            return new ChatResponse(Message.AssistantMessage.text("Resolved!"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AgentRuntime defaultRuntime = AgentRuntime.builder().provider(provider).model(MODEL).build();
+        AgentRuntime customRuntime = AgentRuntime.builder().provider(provider).model(MODEL).build();
+        var customSession = customRuntime.openSession("custom-thread-1", io.github.huskyruntime.core.tool.Principal.anonymous());
+
+        AgUiRunner runner = AgUiRunner.builder(defaultRuntime)
+                .sessionResolver((input, principal) -> customSession)
+                .build();
+
+        assertFalse(runner.isRunning("custom-thread-1"));
+        assertFalse(runner.isRunning(null));
+        assertFalse(runner.isRunning(" "));
+
+        URI baseUri = startServer(runner);
+        List<JsonNode> events = new CopyOnWriteArrayList<>();
+        Thread client = Thread.ofVirtual().start(() -> {
+            try {
+                events.addAll(postSse(baseUri.resolve("/ag-ui/run"),
+                        "{\"threadId\":\"custom-thread-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
+            } catch (Exception e) {
+                fail(e);
+            }
+        });
+
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        assertTrue(runner.isRunning("custom-thread-1"));
+        release.countDown();
+        client.join(5000);
+        assertFalse(runner.isRunning("custom-thread-1"));
+        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertFalse(customSession.history().isEmpty());
+    }
+
     private List<JsonNode> postSse(URI uri, String body) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
