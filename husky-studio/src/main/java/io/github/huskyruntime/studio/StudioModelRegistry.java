@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.huskyruntime.ai.catalog.ModelCatalog;
 import io.github.huskyruntime.ai.error.InvalidRequestException;
+import io.github.huskyruntime.ai.gateway.RetryInterceptor;
 import io.github.huskyruntime.ai.model.ChatRequest;
 import io.github.huskyruntime.ai.model.ChatResponse;
 import io.github.huskyruntime.ai.model.ContentBlock;
@@ -115,7 +116,7 @@ public final class StudioModelRegistry {
             LlmProvider provider = geminiBaseUrl != null
                     ? Providers.gemini(googleKey, geminiBaseUrl)
                     : Providers.gemini(googleKey);
-            LlmClient client = LlmClient.of(provider);
+            LlmClient client = LlmClient.of(provider).withInterceptor(studioRetryInterceptor());
             for (String modelId : List.of("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-argon")) {
                 ModelSpec spec = catalog.find(modelId).orElseGet(() -> new ModelSpec(
                         modelId, "google", ModelSpec.Protocol.GOOGLE_GEMINI,
@@ -134,6 +135,7 @@ public final class StudioModelRegistry {
         String litellmKey = nonBlank(safeEnv.get("LITELLM_API_KEY"));
         if (litellmBaseUrl != null && litellmKey != null) {
             LlmClient client = LlmClient.of(Providers.litellm(litellmBaseUrl, litellmKey))
+                    .withInterceptor(studioRetryInterceptor())
                     .withInterceptor(reasoningEffortFallbackInterceptor());
             String rawList = nonBlank(safeEnv.get("LITELLM_MODELS"));
             List<String> modelIds = parseCsv(rawList, List.of("deepseek-v4-1-flash-1017", "zai-glm-5-3-flash"));
@@ -157,7 +159,7 @@ public final class StudioModelRegistry {
             LlmProvider provider = openaiBaseUrl != null
                     ? Providers.openai(openaiKey, openaiBaseUrl)
                     : Providers.openai(openaiKey);
-            LlmClient client = LlmClient.of(provider);
+            LlmClient client = LlmClient.of(provider).withInterceptor(studioRetryInterceptor());
             for (String modelId : List.of("gpt-4o-mini", "gpt-4o")) {
                 ModelSpec spec = catalog.find(modelId).orElseGet(() -> new ModelSpec(
                         modelId, "openai", ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
@@ -178,7 +180,7 @@ public final class StudioModelRegistry {
             LlmProvider provider = anthropicBaseUrl != null
                     ? Providers.anthropic(anthropicKey, anthropicBaseUrl)
                     : Providers.anthropic(anthropicKey);
-            LlmClient client = LlmClient.of(provider);
+            LlmClient client = LlmClient.of(provider).withInterceptor(studioRetryInterceptor());
             String modelId = "claude-sonnet-4-5";
             ModelSpec spec = new ModelSpec(
                     modelId, "anthropic", ModelSpec.Protocol.ANTHROPIC_MESSAGES,
@@ -235,7 +237,7 @@ public final class StudioModelRegistry {
                 applyEndpointPathIfNeeded(cfgBuilder, protocol, trimmedBase);
 
                 LlmProvider provider = Providers.forConfig(protocol, cfgBuilder.build());
-                LlmClient baseClient = LlmClient.of(provider);
+                LlmClient baseClient = LlmClient.of(provider).withInterceptor(studioRetryInterceptor());
                 if (protocol == ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS
                         || protocol == ModelSpec.Protocol.LITELLM_PROXY
                         || protocol == ModelSpec.Protocol.OPENAI_RESPONSES) {
@@ -608,6 +610,19 @@ public final class StudioModelRegistry {
             end--;
         }
         return s.substring(0, end);
+    }
+
+    /**
+     * Retries transient upstream stream interruptions (e.g., mid-stream 500/503), rate limits,
+     * and empty responses before failing a multi-step agent turn.
+     */
+    static RetryInterceptor studioRetryInterceptor() {
+        return RetryInterceptor.builder()
+                .maxRetries(2)
+                .initialBackoff(Duration.ofMillis(800))
+                .maxBackoff(Duration.ofSeconds(8))
+                .retryOnEmptyResponse(true)
+                .build();
     }
 
     /**

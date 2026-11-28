@@ -36,6 +36,7 @@ public final class StudioSessionManager {
 
     private static final String META_PROFILE_ID = "profileId";
     private static final String CUSTOM_PERMISSION_TYPE = "studio:permission_mode";
+    private static final String CUSTOM_RUN_ERROR_TYPE = "studio:run_error";
 
     public record PendingApprovalDto(
             String approvalId,
@@ -570,10 +571,32 @@ public final class StudioSessionManager {
                     managed.pendingApprovals.clear();
                     autoTitleIfBlank(managed);
                 }
-                case AgentEvent.RunError ignored -> managed.pendingApprovals.clear();
+                case AgentEvent.RunError re -> {
+                    managed.pendingApprovals.clear();
+                    recordRunError(managed.id, re.message());
+                }
                 default -> {}
             }
         });
+    }
+
+    private void recordRunError(String sessionId, String rawMessage) {
+        try {
+            String message = (rawMessage != null && !rawMessage.isBlank())
+                    ? rawMessage.trim()
+                    : "Run failed";
+            String leaf = store.currentLeafId(sessionId).orElse(null);
+            store.append(sessionId, new SessionEntry.CustomEntry(
+                    UUID.randomUUID().toString(),
+                    leaf,
+                    Instant.now(),
+                    CUSTOM_RUN_ERROR_TYPE,
+                    Map.of("message", message),
+                    false
+            ));
+        } catch (Exception ignored) {
+            // Best-effort error recording
+        }
     }
 
     private void autoTitleIfBlank(ManagedSession managed) {

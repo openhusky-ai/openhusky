@@ -1387,6 +1387,33 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
       continue;
     }
 
+    if (entry.entryType === 'custom' && entry.type === 'studio:run_error') {
+      const message =
+        typeof entry.payload?.message === 'string' && entry.payload.message.trim()
+          ? entry.payload.message.trim()
+          : 'Run failed';
+      if (!currentAssistantTurn) {
+        currentAssistantTurn = {
+          runId: entry.id,
+          thinking: '',
+          thinkingStreaming: false,
+          text: '',
+          textStreaming: false,
+          toolCalls: [],
+          approvals: [],
+          notices: [],
+        };
+        currentAssistantEntryId = entry.id;
+      }
+      currentAssistantTurn.notices.push({
+        id: entry.id,
+        kind: 'error',
+        message,
+        timestamp: Date.parse(entry.timestamp) || Date.now(),
+      });
+      continue;
+    }
+
     if (entry.entryType !== 'message') {
       continue;
     }
