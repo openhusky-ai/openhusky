@@ -12,7 +12,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
 
   const blocks = parseBlocks(content);
   return (
-    <div className="space-y-2.5 text-[13.5px] leading-relaxed text-slate-800 dark:text-slate-200">
+    <div className="space-y-2.5 text-[13.5px] leading-relaxed text-slate-800 dark:text-slate-200 min-w-0 max-w-full break-words">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
           return <CodeBlock key={idx} language={block.language} code={block.code} />;
@@ -43,7 +43,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
               }
             >
               {block.items.map((item, i) => (
-                <li key={i}>{renderInline(item)}</li>
+                <li key={i} className="break-words">{renderInline(item)}</li>
               ))}
             </ListTag>
           );
@@ -52,7 +52,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
           return (
             <blockquote
               key={idx}
-              className="border-l-2 border-emerald-500/60 pl-3 text-slate-600 dark:text-slate-400 italic"
+              className="border-l-2 border-emerald-500/60 pl-3 text-slate-600 dark:text-slate-400 italic break-words"
             >
               {renderInline(block.text)}
             </blockquote>
@@ -60,12 +60,12 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
         }
         if (block.type === 'table') {
           return (
-            <div key={idx} className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1f2433]">
+            <div key={idx} className="overflow-x-auto max-w-full rounded-lg border border-slate-200 dark:border-[#1f2433]">
               <table className="w-full text-left text-xs border-collapse">
                 <thead className="bg-slate-100 dark:bg-[#161a26] text-slate-700 dark:text-slate-300">
                   <tr>
                     {block.headers.map((h, i) => (
-                      <th key={i} className="px-3 py-1.5 font-medium border-b border-slate-200 dark:border-[#1f2433]">
+                      <th key={i} className="px-2.5 sm:px-3 py-1.5 font-medium border-b border-slate-200 dark:border-[#1f2433] whitespace-nowrap">
                         {renderInline(h)}
                       </th>
                     ))}
@@ -75,7 +75,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
                   {block.rows.map((row, r) => (
                     <tr key={r} className="hover:bg-slate-50 dark:hover:bg-[#151924]">
                       {row.map((cell, c) => (
-                        <td key={c} className="px-3 py-1.5">
+                        <td key={c} className="px-2.5 sm:px-3 py-1.5">
                           {renderInline(cell)}
                         </td>
                       ))}
@@ -107,19 +107,19 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
   };
 
   return (
-    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-900 dark:bg-[#090b10] overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-slate-800/80 dark:bg-[#12151e] border-b border-slate-700/60 dark:border-[#1f2433] text-[11px] text-slate-400">
-        <span className="font-mono uppercase tracking-wider">{language || 'text'}</span>
+    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-900 dark:bg-[#090b10] overflow-hidden min-w-0 max-w-full">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/80 dark:bg-[#12151e] border-b border-slate-700/60 dark:border-[#1f2433] text-[11px] text-slate-400">
+        <span className="font-mono uppercase tracking-wider truncate">{language || 'text'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer shrink-0"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <pre className="p-3 overflow-x-auto text-xs leading-5 text-slate-100 font-mono">
+      <pre className="p-2.5 sm:p-3 overflow-x-auto max-w-full text-xs leading-5 text-slate-100 font-mono">
         <code>{code}</code>
       </pre>
     </div>
@@ -247,7 +247,7 @@ function renderInline(text: string): React.ReactNode[] {
       return (
         <code
           key={idx}
-          className="px-1.5 py-0.5 mx-0.5 rounded bg-slate-200/80 dark:bg-[#1b2030] text-emerald-700 dark:text-emerald-300 font-mono text-[12px]"
+          className="px-1.5 py-0.5 mx-0.5 rounded bg-slate-200/80 dark:bg-[#1b2030] text-emerald-700 dark:text-emerald-300 font-mono text-[12px] break-words [overflow-wrap:anywhere]"
         >
           {tok.slice(1, -1)}
         </code>
@@ -275,7 +275,7 @@ function renderInline(text: string): React.ReactNode[] {
           href={linkMatch[2]}
           target="_blank"
           rel="noreferrer"
-          className="text-emerald-600 dark:text-emerald-400 underline underline-offset-2 hover:opacity-80"
+          className="text-emerald-600 dark:text-emerald-400 underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
         >
           {linkMatch[1]}
         </a>

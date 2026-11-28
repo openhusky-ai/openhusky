@@ -10,11 +10,22 @@
   html, body, #root {
     height: 100%;
     font-family: var(--font-sans);
+    overscroll-behavior: none;
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
   }
+}
+
+/* Hide scrollbars cleanly for horizontal control strips */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Subtle custom scrollbars aligned with dark/light workbench */

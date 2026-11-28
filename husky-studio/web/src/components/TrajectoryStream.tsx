@@ -47,14 +47,14 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 
   if (!hasConversationMessages) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-        <div className="w-12 h-12 rounded-2xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center mb-4">
-          <Sparkles className="w-6 h-6 text-emerald-500" />
+      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center p-5 sm:p-8 [@media(max-height:520px)]:p-3 text-center">
+        <div className="w-11 h-11 sm:w-12 sm:h-12 [@media(max-height:520px)]:w-8 [@media(max-height:520px)]:h-8 rounded-2xl [@media(max-height:520px)]:rounded-xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center mb-3 sm:mb-4 [@media(max-height:520px)]:mb-1.5 shrink-0">
+          <Sparkles className="w-5 h-5 sm:w-6 sm:h-6 [@media(max-height:520px)]:w-4 [@media(max-height:520px)]:h-4 text-emerald-500" />
         </div>
-        <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+        <h2 className="text-base [@media(max-height:520px)]:text-sm font-semibold text-slate-900 dark:text-white">
           {profileName}
         </h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mt-1.5 leading-relaxed">
+        <p className="text-xs [@media(max-height:520px)]:text-[11px] text-slate-500 dark:text-slate-400 max-w-md mt-1.5 [@media(max-height:520px)]:mt-1 leading-relaxed">
           Start a conversation below or pick one of the starter prompts. All tool calls, thinking traces,
           diffs, HITL approvals, and state updates stream live via AG-UI v1.0.
         </p>
@@ -63,21 +63,21 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
-      <div className="max-w-3xl mx-auto space-y-5">
+    <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 sm:py-5 [@media(max-height:520px)]:py-2.5 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3">
+      <div className="max-w-3xl mx-auto w-full min-w-0 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3">
         {items.map((item) => {
           if (item.kind === 'compaction') {
             return (
               <div
                 key={item.id}
-                className="rounded-xl border border-violet-500/30 bg-violet-500/8 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300"
+                className="rounded-xl border border-violet-500/30 bg-violet-500/8 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300 min-w-0 max-w-full break-words"
               >
                 <div className="font-semibold flex items-center gap-1.5">
-                  <Info className="w-3.5 h-3.5" />
-                  Context Compacted ({item.compactionTokensBefore ?? 0} tokens summarized)
+                  <Info className="w-3.5 h-3.5 shrink-0" />
+                  <span>Context Compacted ({item.compactionTokensBefore ?? 0} tokens summarized)</span>
                 </div>
                 {item.compactionSummary && (
-                  <p className="mt-1 text-[11.5px] opacity-90 whitespace-pre-wrap">
+                  <p className="mt-1 text-[11.5px] opacity-90 whitespace-pre-wrap break-words">
                     {item.compactionSummary}
                   </p>
                 )}
@@ -89,9 +89,9 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
             return (
               <div
                 key={item.id}
-                className="flex items-center justify-center text-[11px] text-slate-500 dark:text-slate-400"
+                className="flex items-center justify-center text-[11px] text-slate-500 dark:text-slate-400 min-w-0 max-w-full"
               >
-                <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#12151e] border border-slate-200 dark:border-[#1f2433]">
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#12151e] border border-slate-200 dark:border-[#1f2433] max-w-full truncate">
                   {item.noticeText}
                 </span>
               </div>
@@ -100,8 +100,8 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 
           if (item.kind === 'user') {
             return (
-              <div key={item.id} className="group flex justify-end">
-                <div className="max-w-[85%] flex flex-col items-end gap-1">
+              <div key={item.id} className="group flex justify-end min-w-0">
+                <div className="max-w-[92%] sm:max-w-[85%] min-w-0 flex flex-col items-end gap-1">
                   <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                     {item.isSteering && (
                       <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-medium">
@@ -113,7 +113,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                       You
                     </span>
                   </div>
-                  <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 bg-emerald-600 text-white text-[13.5px] leading-relaxed shadow-xs whitespace-pre-wrap break-words">
+                  <div className="max-w-full rounded-2xl rounded-tr-sm px-3.5 sm:px-4 py-2 sm:py-2.5 bg-emerald-600 text-white text-[13.5px] leading-relaxed shadow-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                     {item.userText}
                   </div>
                   {item.entryId && !isRunning && (
@@ -162,17 +162,17 @@ const AssistantTurnView: React.FC<{
   ) => Promise<void>;
 }> = ({ turn, entryId, isRunning, onForkFrom, onRewindTo, onResolveApproval }) => {
   return (
-    <div className="group flex items-start gap-3">
-      <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-[#161b26] border border-slate-300 dark:border-[#1f2433] flex items-center justify-center shrink-0 mt-0.5">
-        <Bot className="w-4 h-4 text-emerald-500" />
+    <div className="group flex items-start gap-2 sm:gap-3 min-w-0 max-w-full">
+      <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-slate-200 dark:bg-[#161b26] border border-slate-300 dark:border-[#1f2433] flex items-center justify-center shrink-0 mt-0.5">
+        <Bot className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-500" />
       </div>
-      <div className="flex-1 min-w-0 space-y-2.5">
+      <div className="flex-1 min-w-0 max-w-full space-y-2.5">
         {turn.thinking && (
           <ThinkingBlock text={turn.thinking} streaming={turn.thinkingStreaming} />
         )}
 
         {turn.toolCalls.length > 0 && (
-          <div className="space-y-2">
+          <div className="space-y-2 min-w-0 max-w-full">
             {turn.toolCalls.map((tc) => (
               <ToolCallCard key={tc.id} toolCall={tc} />
             ))}
@@ -180,7 +180,7 @@ const AssistantTurnView: React.FC<{
         )}
 
         {turn.approvals.length > 0 && (
-          <div className="space-y-2">
+          <div className="space-y-2 min-w-0 max-w-full">
             {turn.approvals.map((app) => (
               <ApprovalCard key={app.approvalId} approval={app} onResolve={onResolveApproval} />
             ))}
@@ -188,11 +188,11 @@ const AssistantTurnView: React.FC<{
         )}
 
         {turn.notices.length > 0 && (
-          <div className="space-y-1">
+          <div className="space-y-1 min-w-0 max-w-full">
             {turn.notices.map((n) => (
               <div
                 key={n.id}
-                className={`text-xs px-2.5 py-1.5 rounded-lg border ${
+                className={`text-xs px-2.5 py-1.5 rounded-lg border break-words ${
                   n.kind === 'error' || n.kind === 'doom_loop'
                     ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-300'
                     : 'bg-slate-100 dark:bg-[#12151e] border-slate-200 dark:border-[#1f2433] text-slate-600 dark:text-slate-400'
@@ -205,7 +205,7 @@ const AssistantTurnView: React.FC<{
         )}
 
         {turn.text && (
-          <div className="rounded-xl bg-white dark:bg-[#12151e] border border-slate-200 dark:border-[#1f2433] px-4 py-3 shadow-2xs">
+          <div className="rounded-xl bg-white dark:bg-[#12151e] border border-slate-200 dark:border-[#1f2433] px-3 sm:px-4 py-2.5 sm:py-3 shadow-2xs min-w-0 max-w-full overflow-hidden">
             <MarkdownView content={turn.text} />
             {turn.textStreaming && (
               <span className="inline-block w-1.5 h-4 ml-0.5 align-middle bg-emerald-500 animate-pulse" />
@@ -219,7 +219,7 @@ const AssistantTurnView: React.FC<{
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           {turn.usage && (turn.usage.inputTokens > 0 || turn.usage.outputTokens > 0) ? (
             <span className="text-[10.5px] font-mono text-slate-400 dark:text-slate-500">
               {turn.usage.inputTokens} in · {turn.usage.outputTokens} out
@@ -247,18 +247,18 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean }> = ({ text, s
   }, [streaming]);
 
   return (
-    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-50 dark:bg-[#0e1118] overflow-hidden">
+    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-50 dark:bg-[#0e1118] overflow-hidden min-w-0 max-w-full">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#141824] transition-colors cursor-pointer"
       >
-        {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-        <Brain className={`w-3.5 h-3.5 ${streaming ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
-        <span className="font-medium">{streaming ? 'Thinking...' : 'Thought Process'}</span>
+        {open ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
+        <Brain className={`w-3.5 h-3.5 shrink-0 ${streaming ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
+        <span className="font-medium truncate">{streaming ? 'Thinking...' : 'Thought Process'}</span>
       </button>
       {open && (
-        <div className="px-3 py-2 border-t border-slate-200 dark:border-[#1f2433] text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed font-mono">
+        <div className="px-3 py-2 border-t border-slate-200 dark:border-[#1f2433] text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words overflow-x-auto max-w-full leading-relaxed font-mono">
           {text}
         </div>
       )}
@@ -271,7 +271,7 @@ const EntryActions: React.FC<{
   onForkFrom: (entryId: string) => void;
   onRewindTo: (entryId: string) => void;
 }> = ({ entryId, onForkFrom, onRewindTo }) => (
-  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
+  <div className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 flex items-center gap-1 transition-opacity">
     <button
       type="button"
       onClick={() => onForkFrom(entryId)}

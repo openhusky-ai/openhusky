@@ -70,7 +70,10 @@ export const App: React.FC = () => {
 
   // UI state
   const [darkMode, setDarkMode] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
+  );
   const [compacting, setCompacting] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -91,6 +94,21 @@ export const App: React.FC = () => {
       root.classList.remove('dark');
     }
   }, [darkMode]);
+
+  // Close open mobile/tablet drawers on Escape
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (sidebarOpen) {
+        setSidebarOpen(false);
+      }
+      if (inspectorOpen && window.innerWidth < 1280) {
+        setInspectorOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [sidebarOpen, inspectorOpen]);
 
   const refreshWorkspace = useCallback(async () => {
     try {
@@ -634,23 +652,32 @@ export const App: React.FC = () => {
   const effectiveUsage = liveUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-[#f8fafc] dark:bg-[#0b0d12] text-slate-900 dark:text-slate-100">
+    <div className="h-dvh w-full overflow-hidden flex bg-[#f8fafc] dark:bg-[#0b0d12] text-slate-900 dark:text-slate-100">
       <Sidebar
         profiles={meta?.profiles ?? []}
         activeProfileId={selectedProfileId}
-        onSelectProfile={(id) => void handleSelectProfile(id)}
+        onSelectProfile={(id) => {
+          setSidebarOpen(false);
+          void handleSelectProfile(id);
+        }}
         sessions={sessions}
         activeSessionId={activeSessionId}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        onCreateSession={(profileId) => void handleCreateSession(profileId)}
+        onCreateSession={(profileId) => {
+          setSidebarOpen(false);
+          void handleCreateSession(profileId);
+        }}
         onSelectSession={(id) => {
+          setSidebarOpen(false);
           if (!isRunning) void loadSession(id);
         }}
         onDeleteSession={(id) => void handleDeleteSession(id)}
+        mobileOpen={sidebarOpen}
+        onCloseMobile={() => setSidebarOpen(false)}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col h-full">
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         <TopBar
           session={sessionDetail}
           models={meta?.models ?? []}
@@ -662,21 +689,35 @@ export const App: React.FC = () => {
           compacting={compacting}
           darkMode={darkMode}
           inspectorOpen={inspectorOpen}
+          onOpenSidebar={() => {
+            if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+              setInspectorOpen(false);
+            }
+            setSidebarOpen(true);
+          }}
           onChangeModel={(m) => void handleChangeModel(m)}
           onChangeEffort={(e) => void handleChangeEffort(e)}
           onChangePermission={(p) => void handleChangePermission(p)}
           onCompact={() => void handleCompact()}
           onToggleTheme={() => setDarkMode((d) => !d)}
-          onToggleInspector={() => setInspectorOpen((o) => !o)}
+          onToggleInspector={() => {
+            setInspectorOpen((o) => {
+              const next = !o;
+              if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
+                setSidebarOpen(false);
+              }
+              return next;
+            });
+          }}
         />
 
         {errorBanner && (
-          <div className="px-4 py-2 bg-rose-500/12 border-b border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between">
-            <span>{errorBanner}</span>
+          <div className="px-3 sm:px-4 py-2 bg-rose-500/12 border-b border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between gap-2 min-w-0">
+            <span className="min-w-0 break-words">{errorBanner}</span>
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              className="underline cursor-pointer"
+              className="underline cursor-pointer shrink-0"
             >
               Dismiss
             </button>
@@ -704,26 +745,26 @@ export const App: React.FC = () => {
         />
       </div>
 
-      {inspectorOpen && (
-        <InspectorPanel
-          profileId={selectedProfileId}
-          osSandboxCapability={meta?.osSandboxCapability ?? 'UNAVAILABLE'}
-          osSandboxEnabled={meta?.osSandboxEnabled ?? false}
-          workspaceFiles={workspaceFiles}
-          selectedFile={selectedFile}
-          fileLoading={fileLoading}
-          fileError={fileError}
-          onRefreshWorkspace={() => void refreshWorkspace()}
-          onSelectWorkspaceFile={(p) => void handleSelectWorkspaceFile(p)}
-          skills={skillsByProfile[selectedProfileId] ?? []}
-          selectedSkill={selectedSkill}
-          onSelectSkill={(name) => void handleSelectSkill(name)}
-          onReloadSkills={handleReloadSkills}
-          mcpTools={meta?.mcpTools ?? []}
-          projectedState={effectiveProjectedState}
-          usage={effectiveUsage}
-        />
-      )}
+      <InspectorPanel
+        open={inspectorOpen}
+        onClose={() => setInspectorOpen(false)}
+        profileId={selectedProfileId}
+        osSandboxCapability={meta?.osSandboxCapability ?? 'UNAVAILABLE'}
+        osSandboxEnabled={meta?.osSandboxEnabled ?? false}
+        workspaceFiles={workspaceFiles}
+        selectedFile={selectedFile}
+        fileLoading={fileLoading}
+        fileError={fileError}
+        onRefreshWorkspace={() => void refreshWorkspace()}
+        onSelectWorkspaceFile={(p) => void handleSelectWorkspaceFile(p)}
+        skills={skillsByProfile[selectedProfileId] ?? []}
+        selectedSkill={selectedSkill}
+        onSelectSkill={(name) => void handleSelectSkill(name)}
+        onReloadSkills={handleReloadSkills}
+        mcpTools={meta?.mcpTools ?? []}
+        projectedState={effectiveProjectedState}
+        usage={effectiveUsage}
+      />
     </div>
   );
 };

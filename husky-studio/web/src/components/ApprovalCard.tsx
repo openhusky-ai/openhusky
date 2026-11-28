@@ -30,7 +30,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
 
   return (
     <div
-      className={`rounded-xl border p-3.5 transition-colors ${
+      className={`rounded-xl border p-3 sm:p-3.5 transition-colors min-w-0 max-w-full overflow-hidden ${
         isPending
           ? 'border-amber-500/50 bg-amber-500/8 dark:bg-amber-500/10'
           : approval.status === 'approved'
@@ -38,10 +38,10 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
             : 'border-rose-500/30 bg-rose-500/5'
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2 sm:gap-3 min-w-0">
+        <div className="flex items-start gap-2 min-w-0">
           <ShieldAlert
-            className={`w-4 h-4 shrink-0 ${
+            className={`w-4 h-4 shrink-0 mt-0.5 ${
               isPending
                 ? 'text-amber-500'
                 : approval.status === 'approved'
@@ -49,19 +49,19 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
                   : 'text-rose-500'
             }`}
           />
-          <div>
-            <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-slate-900 dark:text-white flex flex-wrap items-center gap-1.5 sm:gap-2">
               <span>Approval Required:</span>
-              <code className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-[#1b2030] font-mono text-[11px] text-amber-700 dark:text-amber-300">
+              <code className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-[#1b2030] font-mono text-[11px] text-amber-700 dark:text-amber-300 break-all">
                 {approval.toolName}
               </code>
             </div>
-            <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">{approval.reason}</div>
+            <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 break-words">{approval.reason}</div>
           </div>
         </div>
         {!isPending && (
           <span
-            className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+            className={`text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 ${
               approval.status === 'approved'
                 ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                 : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
@@ -73,7 +73,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
       </div>
 
       {formattedArgs && formattedArgs !== '{}' && (
-        <pre className="mt-2.5 p-2.5 rounded-lg bg-slate-900 dark:bg-[#090b10] border border-slate-200 dark:border-[#1f2433] text-[11.5px] font-mono text-slate-200 overflow-x-auto max-h-40">
+        <pre className="mt-2.5 p-2.5 rounded-lg bg-slate-900 dark:bg-[#090b10] border border-slate-200 dark:border-[#1f2433] text-[11.5px] font-mono text-slate-200 overflow-x-auto max-w-full max-h-40">
           {formattedArgs}
         </pre>
       )}

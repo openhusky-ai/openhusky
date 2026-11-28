@@ -19,13 +19,13 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, filePath }) => {
   const lines = parseDiffLines(diff);
 
   return (
-    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] overflow-hidden bg-slate-50 dark:bg-[#090b10]">
+    <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] overflow-hidden bg-slate-50 dark:bg-[#090b10] min-w-0 max-w-full">
       {filePath && (
-        <div className="px-3 py-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-[#12151e] border-b border-slate-200 dark:border-[#1f2433]">
+        <div className="px-3 py-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-[#12151e] border-b border-slate-200 dark:border-[#1f2433] truncate">
           {filePath}
         </div>
       )}
-      <div className="overflow-x-auto text-[12px] font-mono leading-5">
+      <div className="overflow-x-auto max-w-full text-[11px] sm:text-[12px] font-mono leading-5">
         {lines.map((line, idx) => {
           const rowClass =
             line.kind === 'added'
@@ -47,9 +47,9 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, filePath }) => {
             line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' ';
 
           return (
-            <div key={idx} className={`flex items-stretch ${rowClass}`}>
+            <div key={idx} className={`flex items-stretch min-w-max ${rowClass}`}>
               <span
-                className={`select-none w-11 shrink-0 px-2 text-right text-[11px] py-0.5 ${gutterClass}`}
+                className={`select-none w-9 sm:w-11 shrink-0 px-1.5 sm:px-2 text-right text-[11px] py-0.5 ${gutterClass}`}
               >
                 {line.lineNumber}
               </span>
