@@ -4,11 +4,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -119,6 +122,20 @@ public final class LocalHostSandbox implements AgentSandbox {
     }
 
     @Override
+    public InputStream openReadStream(String relativePath) {
+        String norm = SandboxPaths.normalizeRelativePath(relativePath);
+        Path realTarget = SandboxPaths.resolveExisting(realRoot, rootDir, norm);
+        if (!Files.isRegularFile(realTarget)) {
+            throw new SandboxException("Not a regular file: " + norm);
+        }
+        try {
+            return Files.newInputStream(realTarget);
+        } catch (IOException e) {
+            throw new SandboxException("Failed to open stream for '" + norm + "': " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public void writeBytes(String relativePath, byte[] content) {
         Objects.requireNonNull(content, "content");
         String norm = SandboxPaths.normalizeRelativePath(relativePath);
@@ -131,7 +148,18 @@ public final class LocalHostSandbox implements AgentSandbox {
                     throw new SandboxException("Parent directory escapes workspace root: " + norm);
                 }
             }
-            Files.write(safeTarget, content);
+            Path tempDir = parent != null ? parent : realRoot;
+            Path tmp = Files.createTempFile(tempDir, ".husky-write-", ".tmp");
+            try {
+                Files.write(tmp, content);
+                try {
+                    Files.move(tmp, safeTarget, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, safeTarget, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
         } catch (IOException e) {
             throw new SandboxException("Failed to write file '" + norm + "': " + e.getMessage(), e);
         }

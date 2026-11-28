@@ -12,11 +12,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -82,13 +85,22 @@ class LocalHostSandboxTest {
                     .collect(java.util.stream.Collectors.toMap(t -> t.spec().name(), t -> t));
             ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
 
-            // read_file pagination
+            // read_file pagination (backward-compatible start_line + Pi continuation notice)
             ToolResult page1 = tools.get("read_file").execute(ctx, Map.of("path", "doc.txt", "start_line", 2, "limit", 3));
             assertFalse(page1.isError());
             assertTrue(page1.plainText().contains("2 | line-2"));
             assertTrue(page1.plainText().contains("4 | line-4"));
-            assertTrue(page1.plainText().contains("Showing lines 2-4 of 10. Call read_file with start_line=5 to continue."));
-            assertEquals(true, page1.details().get("truncated"));
+            assertTrue(page1.plainText().contains("[6 more lines in file. Use offset=5 to continue.]"));
+            assertEquals(false, page1.details().get("truncated"));
+            assertEquals(2, page1.details().get("startLine"));
+            assertEquals(4, page1.details().get("endLine"));
+            assertEquals(10, page1.details().get("totalLines"));
+
+            // read_file offset alias
+            ToolResult page2 = tools.get("read_file").execute(ctx, Map.of("path", "doc.txt", "offset", 5, "limit", 6));
+            assertFalse(page2.isError());
+            assertTrue(page2.plainText().contains("10 | line-10"));
+            assertFalse(page2.plainText().contains("more lines in file"));
 
             // read_file binary rejection
             ToolResult binRes = tools.get("read_file").execute(ctx, Map.of("path", "bin.dat"));
@@ -99,7 +111,7 @@ class LocalHostSandboxTest {
             ToolResult notFound = tools.get("edit_file").execute(ctx, Map.of(
                     "path", "dup.txt", "old_text", "gamma", "new_text", "delta"));
             assertTrue(notFound.isError());
-            assertTrue(notFound.plainText().contains("not found"));
+            assertTrue(notFound.plainText().contains("Could not find"));
 
             // edit_file: >1 matches with replace_all=false
             ToolResult ambiguous = tools.get("edit_file").execute(ctx, Map.of(
@@ -113,6 +125,183 @@ class LocalHostSandboxTest {
             assertFalse(replacedAll.isError());
             assertEquals("$1\\omega\nbeta\n$1\\omega\n",
                     new String(sandbox.readBytes("dup.txt", 4096), StandardCharsets.UTF_8));
+            assertNotNull(replacedAll.details().get("diff"));
+            assertEquals(1, replacedAll.details().get("firstChangedLine"));
+        }
+    }
+
+    @Test
+    void readFileStreamsHugeFileAndReportsFirstLineExceedsLimit() {
+        try (LocalHostSandbox sandbox = LocalHostSandbox.ephemeral()) {
+            // > 500 KiB file (12,000 lines * ~55 bytes = ~660 KiB)
+            StringBuilder big = new StringBuilder();
+            for (int i = 1; i <= 12_000; i++) {
+                big.append("entry-").append(i).append("-payload-0123456789abcdefghijklmnopqrstuvwxyz\n");
+            }
+            sandbox.writeBytes("huge.log", big.toString().getBytes(StandardCharsets.UTF_8));
+
+            // Single over-long line > 50 KiB
+            sandbox.writeBytes("wide.txt", ("w".repeat(60_000) + "\nnext\n").getBytes(StandardCharsets.UTF_8));
+
+            Map<String, AgentTool> tools = SandboxToolkit.tools(sandbox).stream()
+                    .collect(java.util.stream.Collectors.toMap(t -> t.spec().name(), t -> t));
+            ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
+
+            // Default read hits 50KB byte limit and offers offset= continuation
+            ToolResult headPage = tools.get("read_file").execute(ctx, Map.of("path", "huge.log"));
+            assertFalse(headPage.isError());
+            assertEquals(true, headPage.details().get("truncated"));
+            assertEquals("bytes", headPage.details().get("truncatedBy"));
+            assertEquals(12_000, headPage.details().get("totalLines"));
+            assertTrue(headPage.plainText().contains("50.0KB limit). Use offset="));
+
+            // Streaming slice near the end of huge file works cleanly
+            ToolResult tailSlice = tools.get("read_file").execute(ctx, Map.of("path", "huge.log", "offset", 11_998, "limit", 5));
+            assertFalse(tailSlice.isError());
+            assertTrue(tailSlice.plainText().contains("11998 | entry-11998"));
+            assertTrue(tailSlice.plainText().contains("12000 | entry-12000"));
+
+            // Over-long first line notice
+            ToolResult wide = tools.get("read_file").execute(ctx, Map.of("path", "wide.txt"));
+            assertFalse(wide.isError());
+            assertEquals(true, wide.details().get("firstLineExceedsLimit"));
+            assertTrue(wide.plainText().contains("exceeds 50.0KB limit. Use shell_exec or a narrower slice"));
+        }
+    }
+
+    @Test
+    void editFileSupportsBatchJsonStringAndSingleObjectAndAtomicWriteLeavesNoTempFiles() throws Exception {
+        try (LocalHostSandbox sandbox = LocalHostSandbox.ephemeral()) {
+            sandbox.writeBytes("app.txt", "\uFEFFone\r\ntwo\r\nthree\r\nfour\r\n".getBytes(StandardCharsets.UTF_8));
+
+            Map<String, AgentTool> tools = SandboxToolkit.tools(sandbox).stream()
+                    .collect(java.util.stream.Collectors.toMap(t -> t.spec().name(), t -> t));
+            ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
+
+            // Batch edits as List<Map>
+            ToolResult batchRes = tools.get("edit_file").execute(ctx, Map.of(
+                    "path", "app.txt",
+                    "edits", List.of(
+                            Map.of("old_text", "one", "new_text", "ONE"),
+                            Map.of("oldText", "three", "newText", "THREE")
+                    )
+            ));
+            assertFalse(batchRes.isError());
+            assertEquals("\uFEFFONE\r\ntwo\r\nTHREE\r\nfour\r\n",
+                    new String(sandbox.readBytes("app.txt", 4096), StandardCharsets.UTF_8));
+            assertEquals(2, batchRes.details().get("replacements"));
+
+            // edits sent as JSON string by LLM
+            ToolResult strRes = tools.get("edit_file").execute(ctx, Map.of(
+                    "path", "app.txt",
+                    "edits", "[{\"oldText\":\"two\",\"newText\":\"TWO\"}]"
+            ));
+            assertFalse(strRes.isError());
+            assertEquals("\uFEFFONE\r\nTWO\r\nTHREE\r\nfour\r\n",
+                    new String(sandbox.readBytes("app.txt", 4096), StandardCharsets.UTF_8));
+
+            // edits sent as single object
+            ToolResult objRes = tools.get("edit_file").execute(ctx, Map.of(
+                    "path", "app.txt",
+                    "edits", Map.of("old_text", "four", "new_text", "FOUR")
+            ));
+            assertFalse(objRes.isError());
+            assertEquals("\uFEFFONE\r\nTWO\r\nTHREE\r\nFOUR\r\n",
+                    new String(sandbox.readBytes("app.txt", 4096), StandardCharsets.UTF_8));
+
+            // Atomic write_file leaves zero .husky-write-*.tmp files
+            ToolResult writeRes = tools.get("write_file").execute(ctx, Map.of(
+                    "path", "nested/atomic.txt", "content", "atomic-ok\n"));
+            assertFalse(writeRes.isError());
+            try (Stream<Path> files = Files.walk(Path.of(sandbox.workspaceRoot()))) {
+                assertTrue(files.noneMatch(p -> p.getFileName().toString().startsWith(".husky-write-")));
+            }
+        }
+    }
+
+    @Test
+    void grepAndGlobParitySemanticsWithContextLimitsAndMtimeSort() throws Exception {
+        try (LocalHostSandbox sandbox = LocalHostSandbox.ephemeral()) {
+            Path root = Path.of(sandbox.workspaceRoot());
+            sandbox.writeBytes("src/Alpha.java", "class Alpha {\n  String a = \"HitOne\";\n  String b = \"tail\";\n}\n".getBytes(StandardCharsets.UTF_8));
+            sandbox.writeBytes("src/nested/Beta.java", "class Beta {\n  String c = \"hitTwo\";\n  String d = \"HITTHREE\";\n}\n".getBytes(StandardCharsets.UTF_8));
+            sandbox.writeBytes("long.txt", ("prefix " + "x".repeat(600) + " hitLong\n").getBytes(StandardCharsets.UTF_8));
+
+            // Set deterministic distinct mtimes: nested/Beta.java newest, Alpha.java older, long.txt oldest
+            Instant now = Instant.now();
+            Files.setLastModifiedTime(root.resolve("long.txt"), FileTime.from(now.minusSeconds(30)));
+            Files.setLastModifiedTime(root.resolve("src/Alpha.java"), FileTime.from(now.minusSeconds(20)));
+            Files.setLastModifiedTime(root.resolve("src/nested/Beta.java"), FileTime.from(now.minusSeconds(5)));
+
+            Map<String, AgentTool> tools = SandboxToolkit.tools(sandbox).stream()
+                    .collect(java.util.stream.Collectors.toMap(t -> t.spec().name(), t -> t));
+            ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
+
+            // glob_files: pattern without '/' matches at any depth, sorted mtime descending
+            ToolResult anyDepth = tools.get("glob_files").execute(ctx, Map.of("pattern", "*.java"));
+            assertFalse(anyDepth.isError());
+            assertEquals("src/nested/Beta.java\nsrc/Alpha.java", anyDepth.plainText());
+
+            // glob_files: anchored pattern with '/' (and leading ./ stripped)
+            ToolResult anchored = tools.get("glob_files").execute(ctx, Map.of("pattern", "./src/*.java"));
+            assertFalse(anchored.isError());
+            assertEquals("src/Alpha.java", anchored.plainText());
+
+            // glob_files: limit notice
+            ToolResult globLimited = tools.get("glob_files").execute(ctx, Map.of("pattern", "*.java", "limit", 1));
+            assertFalse(globLimited.isError());
+            assertTrue(globLimited.plainText().contains("1 results limit reached. Use limit=2 for more"));
+
+            // grep_files: ignore_case + context + limit notice
+            ToolResult grepCtx = tools.get("grep_files").execute(ctx, Map.of(
+                    "pattern", "hit",
+                    "glob", "*.java",
+                    "ignore_case", true,
+                    "context", 1,
+                    "limit", 2
+            ));
+            assertFalse(grepCtx.isError());
+            assertTrue(grepCtx.plainText().contains("src/Alpha.java-1- class Alpha {"));
+            assertTrue(grepCtx.plainText().contains("src/Alpha.java:2:   String a = \"HitOne\";"));
+            assertTrue(grepCtx.plainText().contains("src/Alpha.java-3-   String b = \"tail\";"));
+            assertTrue(grepCtx.plainText().contains("2 matches limit reached. Use limit=4 for more, or refine pattern"));
+
+            // grep_files: 500-char line truncation notice
+            ToolResult grepLong = tools.get("grep_files").execute(ctx, Map.of("pattern", "hitLong"));
+            assertFalse(grepLong.isError());
+            assertTrue(grepLong.plainText().contains("... [truncated]"));
+            assertTrue(grepLong.plainText().contains("Some lines truncated to 500 chars. Use read_file tool to see full lines"));
+        }
+    }
+
+    @Test
+    void shellExecToolPreservesTailOnLargeOutputAndEmitsThrottledProgress() {
+        Assumptions.assumeFalse(IS_WINDOWS, "POSIX shell subprocess tests");
+
+        try (LocalHostSandbox sandbox = LocalHostSandbox.ephemeral()) {
+            List<AgentTool> tools = SandboxToolkit.builder(sandbox)
+                    .maxOutputBytes(4096)
+                    .build();
+            AgentTool shellExec = tools.stream()
+                    .filter(t -> "shell_exec".equals(t.spec().name()))
+                    .findFirst()
+                    .orElseThrow();
+
+            List<String> progress = new CopyOnWriteArrayList<>();
+            ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(),
+                    AbortSignal.none(), progress::add, Map.of());
+
+            // Produce > 16 KiB of lines ending with FINAL_ERROR_TAIL
+            ToolResult res = shellExec.execute(ctx, Map.of(
+                    "command", "i=1; while [ $i -le 400 ]; do echo \"log-line-$i-0123456789abcdef0123456789abcdef\"; i=$((i+1)); done; echo \"FINAL_ERROR_TAIL\""
+            ));
+            assertFalse(res.isError());
+            assertEquals(true, res.details().get("truncated"));
+            assertTrue(res.plainText().contains("FINAL_ERROR_TAIL"),
+                    "Tail-preserving shell_exec must keep the last output lines: " + res.plainText());
+            assertFalse(res.plainText().contains("log-line-1-0123"),
+                    "Old head lines should be dropped when tail-truncated");
+            assertFalse(progress.isEmpty(), "Expected at least one throttled progress update");
         }
     }
 
@@ -141,15 +330,16 @@ class LocalHostSandboxTest {
             assertTrue(ok.stdout().contains("husky-42"));
             assertTrue(lines.contains("husky-42"));
 
-            // Output truncation without deadlock on large output
+            // Tail-preserving output truncation without deadlock on large output
             ExecResult truncated = sandbox.exec(ExecRequest.builder(
-                            "i=0; while [ $i -lt 500 ]; do echo \"0123456789abcdef0123456789abcdef\"; i=$((i+1)); done")
+                            "i=0; while [ $i -lt 500 ]; do echo \"0123456789abcdef0123456789abcdef\"; i=$((i+1)); done; echo \"TAIL_MARKER\"")
                     .maxOutputBytes(256)
                     .timeout(Duration.ofSeconds(10))
                     .build());
             assertEquals(0, truncated.exitCode());
             assertTrue(truncated.truncated());
             assertTrue(truncated.stdout().getBytes(StandardCharsets.UTF_8).length <= 256);
+            assertTrue(truncated.stdout().contains("TAIL_MARKER"));
 
             // Timeout returns timedOut=true with partial output
             ExecResult timedOut = sandbox.exec(ExecRequest.builder("echo partial-out; sleep 10")

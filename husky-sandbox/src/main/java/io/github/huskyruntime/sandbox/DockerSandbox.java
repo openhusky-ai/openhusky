@@ -35,6 +35,19 @@ public final class DockerSandbox implements AgentSandbox {
                 Consumer<String> onOutputLine,
                 byte[] stdinBytes
         );
+
+        default ProcessRunner.RawResult execute(
+                List<String> command,
+                Map<String, String> env,
+                Duration timeout,
+                AbortSignal abortSignal,
+                int maxOutputBytes,
+                Consumer<String> onOutputLine,
+                byte[] stdinBytes,
+                boolean keepTail
+        ) {
+            return execute(command, env, timeout, abortSignal, maxOutputBytes, onOutputLine, stdinBytes);
+        }
     }
 
     private static final Logger log = LoggerFactory.getLogger(DockerSandbox.class);
@@ -74,8 +87,34 @@ public final class DockerSandbox implements AgentSandbox {
         this.startupTimeout = builder.startupTimeout;
         this.commandExecutor = builder.commandExecutor != null
                 ? builder.commandExecutor
-                : (cmd, env, timeout, signal, maxOut, onLine, stdin) ->
-                        ProcessRunner.runRaw(cmd, null, env, timeout, signal, maxOut, onLine, stdin);
+                : new CommandExecutor() {
+                    @Override
+                    public ProcessRunner.RawResult execute(
+                            List<String> cmd,
+                            Map<String, String> env,
+                            Duration timeout,
+                            AbortSignal signal,
+                            int maxOut,
+                            Consumer<String> onLine,
+                            byte[] stdin
+                    ) {
+                        return ProcessRunner.runRaw(cmd, null, env, timeout, signal, maxOut, onLine, stdin, true);
+                    }
+
+                    @Override
+                    public ProcessRunner.RawResult execute(
+                            List<String> cmd,
+                            Map<String, String> env,
+                            Duration timeout,
+                            AbortSignal signal,
+                            int maxOut,
+                            Consumer<String> onLine,
+                            byte[] stdin,
+                            boolean keepTail
+                    ) {
+                        return ProcessRunner.runRaw(cmd, null, env, timeout, signal, maxOut, onLine, stdin, keepTail);
+                    }
+                };
     }
 
     public static Builder builder(String image) {
@@ -119,14 +158,16 @@ public final class DockerSandbox implements AgentSandbox {
         String cid = ensureStarted();
         String target = containerPath(norm);
 
+        long headCount = (long) maxBytes + 1L;
+        int captureLimit = maxBytes > Integer.MAX_VALUE - 4096 ? Integer.MAX_VALUE : maxBytes + 4096;
         List<String> cmd = List.of(
                 dockerBinary, "exec", cid,
                 "sh", "-c",
                 "if [ ! -f \"$1\" ]; then exit 44; fi; head -c \"$2\" \"$1\"",
-                "_", target, String.valueOf(maxBytes + 1)
+                "_", target, String.valueOf(headCount)
         );
         ProcessRunner.RawResult raw = commandExecutor.execute(
-                cmd, Map.of(), FILE_OP_TIMEOUT, AbortSignal.none(), maxBytes + 4096, null, null);
+                cmd, Map.of(), FILE_OP_TIMEOUT, AbortSignal.none(), captureLimit, null, null, false);
         if (raw.exitCode() == EXIT_NOT_FOUND) {
             throw new SandboxException("File not found: " + norm);
         }

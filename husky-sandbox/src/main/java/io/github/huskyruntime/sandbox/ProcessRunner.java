@@ -52,7 +52,7 @@ final class ProcessRunner {
             Consumer<String> onOutputLine,
             byte[] stdinBytes
     ) {
-        RawResult raw = runRaw(command, workingDirectory, env, timeout, abortSignal, maxOutputBytes, onOutputLine, stdinBytes);
+        RawResult raw = runRaw(command, workingDirectory, env, timeout, abortSignal, maxOutputBytes, onOutputLine, stdinBytes, true);
         return new ExecResult(
                 raw.exitCode(),
                 raw.stdoutString(),
@@ -72,6 +72,20 @@ final class ProcessRunner {
             int maxOutputBytes,
             Consumer<String> onOutputLine,
             byte[] stdinBytes
+    ) {
+        return runRaw(command, workingDirectory, env, timeout, abortSignal, maxOutputBytes, onOutputLine, stdinBytes, true);
+    }
+
+    static RawResult runRaw(
+            List<String> command,
+            Path workingDirectory,
+            Map<String, String> env,
+            Duration timeout,
+            AbortSignal abortSignal,
+            int maxOutputBytes,
+            Consumer<String> onOutputLine,
+            byte[] stdinBytes,
+            boolean keepTail
     ) {
         AbortSignal effectiveSignal = abortSignal == null ? AbortSignal.none() : abortSignal;
         effectiveSignal.throwIfAborted();
@@ -97,14 +111,14 @@ final class ProcessRunner {
 
         Thread stdinThread = startStdinWriter(process.getOutputStream(), stdinBytes);
 
-        ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
-        ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+        StreamSink stdoutSink = keepTail ? new TailStreamSink(effectiveMaxOutput) : new HeadStreamSink(effectiveMaxOutput);
+        StreamSink stderrSink = keepTail ? new TailStreamSink(effectiveMaxOutput) : new HeadStreamSink(effectiveMaxOutput);
         AtomicBoolean truncated = new AtomicBoolean(false);
 
         Thread stdoutThread = Thread.startVirtualThread(
-                () -> drainStream(process.getInputStream(), stdoutBuf, effectiveMaxOutput, truncated, onOutputLine));
+                () -> drainStream(process.getInputStream(), stdoutSink, truncated, onOutputLine));
         Thread stderrThread = Thread.startVirtualThread(
-                () -> drainStream(process.getErrorStream(), stderrBuf, effectiveMaxOutput, truncated, onOutputLine));
+                () -> drainStream(process.getErrorStream(), stderrSink, truncated, onOutputLine));
 
         AtomicBoolean abortedBySignal = new AtomicBoolean(false);
         AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
@@ -148,8 +162,8 @@ final class ProcessRunner {
         long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         return new RawResult(
                 exitCode,
-                stdoutBuf.toByteArray(),
-                stderrBuf.toByteArray(),
+                stdoutSink.toByteArray(),
+                stderrSink.toByteArray(),
                 durationMs,
                 timedOut,
                 truncated.get()
@@ -177,8 +191,7 @@ final class ProcessRunner {
 
     private static void drainStream(
             InputStream stream,
-            ByteArrayOutputStream sink,
-            int maxBytes,
+            StreamSink sink,
             AtomicBoolean truncated,
             Consumer<String> onOutputLine
     ) {
@@ -187,17 +200,9 @@ final class ProcessRunner {
         try (InputStream in = stream) {
             int read;
             while ((read = in.read(buffer)) != -1) {
-                int remaining = maxBytes - sink.size();
-                if (remaining > 0) {
-                    int toWrite = Math.min(read, remaining);
-                    sink.write(buffer, 0, toWrite);
-                    if (read > remaining) {
-                        truncated.set(true);
-                    }
-                } else {
+                if (sink.write(buffer, 0, read)) {
                     truncated.set(true);
                 }
-
                 if (lineBuf != null) {
                     emitLines(buffer, read, lineBuf, onOutputLine);
                 }
@@ -207,6 +212,116 @@ final class ProcessRunner {
             }
         } catch (IOException ignored) {
             // Stream closed on process termination.
+        }
+    }
+
+    private interface StreamSink {
+        boolean write(byte[] src, int off, int len);
+
+        byte[] toByteArray();
+    }
+
+    private static final class HeadStreamSink implements StreamSink {
+        private final int maxBytes;
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        HeadStreamSink(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public boolean write(byte[] src, int off, int len) {
+            int remaining = maxBytes - out.size();
+            if (remaining > 0) {
+                int toWrite = Math.min(len, remaining);
+                out.write(src, off, toWrite);
+                return len > remaining;
+            }
+            return len > 0;
+        }
+
+        @Override
+        public byte[] toByteArray() {
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * Bounded circular tail byte buffer preserving the LAST {@code maxBytes} bytes
+     * while stripping any leading UTF-8 continuation bytes at the truncated cut seam.
+     */
+    private static final class TailStreamSink implements StreamSink {
+        private final int maxBytes;
+        private byte[] ring;
+        private int writePos = 0;
+        private int count = 0;
+        private long totalBytes = 0;
+
+        TailStreamSink(int maxBytes) {
+            this.maxBytes = maxBytes;
+            this.ring = new byte[Math.min(maxBytes, 4096)];
+        }
+
+        @Override
+        public boolean write(byte[] src, int off, int len) {
+            if (len <= 0) {
+                return false;
+            }
+            totalBytes += len;
+            if (len >= maxBytes) {
+                if (ring.length < maxBytes) {
+                    ring = new byte[maxBytes];
+                }
+                System.arraycopy(src, off + (len - maxBytes), ring, 0, maxBytes);
+                writePos = 0;
+                count = maxBytes;
+                return totalBytes > maxBytes;
+            }
+            if (count + len > ring.length && ring.length < maxBytes) {
+                int newCap = Math.min(maxBytes, Math.max(ring.length * 2, count + len));
+                byte[] grown = new byte[newCap];
+                System.arraycopy(ring, 0, grown, 0, count);
+                ring = grown;
+                writePos = count;
+            }
+            int remaining = ring.length - writePos;
+            if (len <= remaining) {
+                System.arraycopy(src, off, ring, writePos, len);
+                writePos = (writePos + len) % ring.length;
+            } else {
+                System.arraycopy(src, off, ring, writePos, remaining);
+                int second = len - remaining;
+                System.arraycopy(src, off + remaining, ring, 0, second);
+                writePos = second % ring.length;
+            }
+            count = Math.min(ring.length, count + len);
+            return totalBytes > maxBytes;
+        }
+
+        @Override
+        public byte[] toByteArray() {
+            if (count == 0) {
+                return new byte[0];
+            }
+            byte[] out = new byte[count];
+            int start = (writePos - count + ring.length) % ring.length;
+            int first = Math.min(count, ring.length - start);
+            System.arraycopy(ring, start, out, 0, first);
+            if (first < count) {
+                System.arraycopy(ring, 0, out, first, count - first);
+            }
+            if (totalBytes > maxBytes) {
+                int utf8Start = 0;
+                while (utf8Start < out.length && (out[utf8Start] & 0xC0) == 0x80) {
+                    utf8Start++;
+                }
+                if (utf8Start > 0) {
+                    byte[] trimmed = new byte[out.length - utf8Start];
+                    System.arraycopy(out, utf8Start, trimmed, 0, trimmed.length);
+                    return trimmed;
+                }
+            }
+            return out;
         }
     }
 

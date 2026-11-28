@@ -1,5 +1,7 @@
 package io.github.huskyruntime.sandbox;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,6 +74,16 @@ public final class InMemorySandbox implements AgentSandbox {
             throw new SandboxException("File '" + norm + "' exceeds maxBytes (" + data.length + " > " + maxBytes + ")");
         }
         return data.clone();
+    }
+
+    @Override
+    public InputStream openReadStream(String relativePath) {
+        String norm = SandboxPaths.normalizeRelativePath(relativePath);
+        byte[] data = files.get(norm);
+        if (data == null) {
+            throw new SandboxException("File not found: " + norm);
+        }
+        return new ByteArrayInputStream(data);
     }
 
     @Override

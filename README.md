@@ -107,7 +107,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 ## Build & Test (Requires JDK 21 LTS)
 
 ```bash
-# Default offline test suite across all 10 reactor projects (161 tests, 100% deterministic)
+# Default offline test suite across all 10 reactor projects (176 tests, 100% deterministic)
 ./mvnw -B -ntp test
 
 # Optional live integration suites (requires LITELLM_BASE_URL / LITELLM_API_KEY / GOOGLE_AI_STUDIO_API_KEY)
@@ -128,3 +128,4 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - [RFC-008: `husky-agui` Pure JDK 21 AG-UI v1.0 Protocol Adapter](docs/rfc/008-husky-agui-spec.md)
 - [RFC-009: Universal Permission Modes & `husky-skills` (`agentskills.io` + `AGENTS.md`)](docs/rfc/009-husky-skills-spec.md)
 - [RFC-010: `husky-sandbox` Pure JDK 21 Unified Execution Plane](docs/rfc/010-husky-sandbox-spec.md)
+- [RFC-010.1: 1:1 `pi-coding-agent` Tool Parity Hardening & `SubagentTool` Upgrade](docs/rfc/010.1-pi-tools-parity-hardening.md)

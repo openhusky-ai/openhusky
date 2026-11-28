@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -120,6 +121,11 @@ public final class LocalOsSandbox implements AgentSandbox {
     @Override
     public byte[] readBytes(String relativePath, int maxBytes) {
         return hostSandbox.readBytes(relativePath, maxBytes);
+    }
+
+    @Override
+    public InputStream openReadStream(String relativePath) {
+        return hostSandbox.openReadStream(relativePath);
     }
 
     @Override

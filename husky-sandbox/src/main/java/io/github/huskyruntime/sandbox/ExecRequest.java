@@ -21,7 +21,7 @@ public record ExecRequest(
         Consumer<String> onOutputLine
 ) {
     public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(60);
-    public static final int DEFAULT_MAX_OUTPUT_BYTES = 65_536;
+    public static final int DEFAULT_MAX_OUTPUT_BYTES = OutputTruncator.DEFAULT_MAX_BYTES;
 
     public ExecRequest {
         if (command == null || command.isBlank()) {

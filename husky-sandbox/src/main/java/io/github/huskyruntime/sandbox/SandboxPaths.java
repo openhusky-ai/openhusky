@@ -49,12 +49,19 @@ final class SandboxPaths {
         if (pattern.indexOf('\\') >= 0) {
             throw new SandboxException("Glob pattern must use forward slashes: " + pattern);
         }
-        for (String seg : pattern.split("/", -1)) {
+        String normalized = pattern;
+        while (normalized.startsWith("./")) {
+            normalized = normalized.substring(2);
+        }
+        if (normalized.isBlank() || ".".equals(normalized)) {
+            throw new SandboxException("Glob pattern must not be blank");
+        }
+        for (String seg : normalized.split("/", -1)) {
             if ("..".equals(seg)) {
                 throw new SandboxException("Path traversal ('..') is not allowed in glob pattern: " + pattern);
             }
         }
-        return pattern;
+        return normalized;
     }
 
     static String join(String normalizedDir, String normalizedChild) {

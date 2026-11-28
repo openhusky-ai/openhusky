@@ -8,6 +8,7 @@ import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.transport.ProviderConfig;
 import io.github.huskyruntime.core.event.AgentEvent;
+import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.runtime.AgentRuntime;
 import io.github.huskyruntime.core.runtime.AgentSession;
 import io.github.huskyruntime.core.runtime.RunResult;
@@ -22,12 +23,14 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
  * Agent-as-Tool primitive enabling hierarchical multi-agent delegation with linked {@link AbortSignal}
- * cancellation, session lineage ({@code parentSessionId}), optional history inheritance, and
- * {@code maxDelegationDepth} recursion protection.
+ * cancellation, session lineage ({@code parentSessionId}), optional history inheritance,
+ * {@code readOnly()} propagation, {@code session_id} resume, and {@code maxDelegationDepth}
+ * recursion protection.
  */
 public final class SubagentTool implements AgentTool {
 
@@ -41,6 +44,7 @@ public final class SubagentTool implements AgentTool {
     private final boolean inheritHistory;
     private final int maxDelegationDepth;
     private final Duration timeout;
+    private final boolean readOnly;
 
     private SubagentTool(Builder builder) {
         this.spec = new ToolSpec(builder.name, builder.description, INPUT_SCHEMA);
@@ -48,6 +52,7 @@ public final class SubagentTool implements AgentTool {
         this.inheritHistory = builder.inheritHistory;
         this.maxDelegationDepth = builder.maxDelegationDepth;
         this.timeout = builder.timeout;
+        this.readOnly = resolveReadOnly(builder.childRuntime, builder.readOnly);
     }
 
     public static Builder builder(String name, String description, AgentRuntime childRuntime) {
@@ -62,6 +67,11 @@ public final class SubagentTool implements AgentTool {
     @Override
     public ToolExecutionMode executionMode() {
         return ToolExecutionMode.PARALLEL_SAFE;
+    }
+
+    @Override
+    public boolean readOnly() {
+        return readOnly;
     }
 
     @Override
@@ -86,17 +96,42 @@ public final class SubagentTool implements AgentTool {
             return ToolResult.error("Missing required argument: task");
         }
 
-        String childSessionId = context.sessionId() + "-sub-" + UUID.randomUUID().toString().substring(0, 8);
-        SessionStore store = childRuntime.sessionStore();
-        SessionHeader childHeader = SessionHeader.builder(childSessionId)
-                .principalId(context.principal().id())
-                .parentSessionId(context.sessionId())
-                .build();
+        Object sessionIdObj = arguments != null ? arguments.get("session_id") : null;
+        String requestedSessionId = sessionIdObj instanceof String s && !s.isBlank() ? s.trim() : null;
 
-        if (inheritHistory && store.getHeader(context.sessionId()).isPresent()) {
-            store.fork(context.sessionId(), null, childHeader);
+        SessionStore store = childRuntime.sessionStore();
+        final String childSessionId;
+        if (requestedSessionId != null) {
+            Optional<SessionHeader> existing;
+            try {
+                SessionHeader.requireSafeSessionId(requestedSessionId);
+                existing = store.getHeader(requestedSessionId);
+            } catch (RuntimeException ex) {
+                return ToolResult.error("Unknown subagent session_id: " + requestedSessionId);
+            }
+            if (existing.isEmpty()) {
+                return ToolResult.error("Unknown subagent session_id: " + requestedSessionId);
+            }
+            SessionHeader header = existing.get();
+            if (!Objects.equals(header.principalId(), context.principal().id())) {
+                return ToolResult.error("Subagent session_id '" + requestedSessionId + "' belongs to a different principal");
+            }
+            if (!Objects.equals(header.parentSessionId(), context.sessionId())) {
+                return ToolResult.error("Subagent session_id '" + requestedSessionId + "' belongs to a different parent session");
+            }
+            childSessionId = requestedSessionId;
         } else {
-            store.create(childHeader);
+            childSessionId = context.sessionId() + "-sub-" + UUID.randomUUID().toString().substring(0, 8);
+            SessionHeader childHeader = SessionHeader.builder(childSessionId)
+                    .principalId(context.principal().id())
+                    .parentSessionId(context.sessionId())
+                    .build();
+
+            if (inheritHistory && store.getHeader(context.sessionId()).isPresent()) {
+                store.fork(context.sessionId(), null, childHeader);
+            } else {
+                store.create(childHeader);
+            }
         }
 
         AgentSession childSession = childRuntime.openSession(childSessionId, context.principal());
@@ -116,6 +151,7 @@ public final class SubagentTool implements AgentTool {
 
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("childSessionId", childSessionId);
+            details.put("resumed", requestedSessionId != null);
             details.put("stepsExecuted", result.stepsExecuted());
             details.put("turnsExecuted", result.turnsExecuted());
             details.put("stopReason", result.stopReason().name());
@@ -130,13 +166,30 @@ public final class SubagentTool implements AgentTool {
                 String errText = result.finalText().isBlank() ? "Subagent ended with ERROR" : result.finalText();
                 return ToolResult.error(errText, details);
             }
-            return ToolResult.okWithDetails(result.finalText(), details);
+            String finalText = result.finalText();
+            String output = finalText.isBlank()
+                    ? "[childSessionId=" + childSessionId + "]"
+                    : finalText + "\n[childSessionId=" + childSessionId + "]";
+            return ToolResult.okWithDetails(output, details);
         } catch (AbortSignal.AbortedException aborted) {
             throw aborted;
         } catch (Exception ex) {
             return ToolResult.error("Subagent '" + spec.name() + "' failed: " + ex.getMessage(),
                     Map.of("childSessionId", childSessionId));
         }
+    }
+
+    private static boolean resolveReadOnly(AgentRuntime childRuntime, Boolean explicitReadOnly) {
+        if (explicitReadOnly != null) {
+            return explicitReadOnly;
+        }
+        PermissionPolicy policy = childRuntime.permissionPolicy();
+        for (AgentTool tool : childRuntime.tools().values()) {
+            if (policy.evaluate(tool) != PermissionPolicy.Decision.DENY && !tool.readOnly()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static ObjectNode buildInputSchema() {
@@ -146,6 +199,9 @@ public final class SubagentTool implements AgentTool {
         props.putObject("task")
                 .put("type", "string")
                 .put("description", "Clear, self-contained task description for the subagent.");
+        props.putObject("session_id")
+                .put("type", "string")
+                .put("description", "Optional childSessionId returned by a previous call to resume the same subagent conversation instead of starting fresh.");
         root.putArray("required").add("task");
         return root;
     }
@@ -157,6 +213,7 @@ public final class SubagentTool implements AgentTool {
         private boolean inheritHistory = false;
         private int maxDelegationDepth = 3;
         private Duration timeout;
+        private Boolean readOnly;
 
         private Builder(String name, String description, AgentRuntime childRuntime) {
             if (name == null || name.isBlank()) {
@@ -182,6 +239,11 @@ public final class SubagentTool implements AgentTool {
 
         public Builder timeout(Duration timeout) {
             this.timeout = timeout;
+            return this;
+        }
+
+        public Builder readOnly(boolean readOnly) {
+            this.readOnly = readOnly;
             return this;
         }
 

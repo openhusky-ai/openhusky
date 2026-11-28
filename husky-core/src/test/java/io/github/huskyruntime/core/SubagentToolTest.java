@@ -6,6 +6,7 @@ import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.TokenUsage;
+import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.policy.PermissionPolicy;
@@ -13,8 +14,11 @@ import io.github.huskyruntime.core.runtime.AgentRuntime;
 import io.github.huskyruntime.core.runtime.AgentSession;
 import io.github.huskyruntime.core.runtime.RunResult;
 import io.github.huskyruntime.core.subagent.SubagentTool;
+import io.github.huskyruntime.core.tool.AgentTool;
 import io.github.huskyruntime.core.tool.Principal;
+import io.github.huskyruntime.core.tool.ToolContext;
 import io.github.huskyruntime.core.tool.ToolExecutionMode;
+import io.github.huskyruntime.core.tool.ToolResult;
 import io.github.huskyruntime.session.InMemorySessionStore;
 import io.github.huskyruntime.session.SessionHeader;
 import org.junit.jupiter.api.Test;
@@ -232,5 +236,164 @@ class SubagentToolTest {
         RunResult abortedRun = abortSession.prompt("start");
         aborter.join(2000);
         assertEquals(StopReason.ABORTED, abortedRun.stopReason());
+    }
+
+    @Test
+    void readOnlyAutoInferenceRespectsChildToolsAndParentReadOnlyPolicy() {
+        InMemorySessionStore store = new InMemorySessionStore();
+        LlmProvider echoProvider = (req, sig, onEvent) -> new ChatResponse(
+                Message.AssistantMessage.text("ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+
+        AgentTool roTool = dummyTool("inspect_code", true);
+        AgentTool rwTool = dummyTool("edit_code", false);
+
+        AgentRuntime roChildRuntime = AgentRuntime.builder()
+                .provider(echoProvider)
+                .model(MODEL)
+                .sessionStore(store)
+                .tool(roTool)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        AgentRuntime rwChildRuntime = AgentRuntime.builder()
+                .provider(echoProvider)
+                .model(MODEL)
+                .sessionStore(store)
+                .tools(roTool, rwTool)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        AgentRuntime rwDeniedByChildPolicyRuntime = AgentRuntime.builder()
+                .provider(echoProvider)
+                .model(MODEL)
+                .sessionStore(store)
+                .tools(roTool, rwTool)
+                .permissionPolicy(PermissionPolicy.readOnly())
+                .build();
+
+        SubagentTool roSub = SubagentTool.builder("research_sub", "read-only researcher", roChildRuntime).build();
+        SubagentTool rwSub = SubagentTool.builder("writer_sub", "writer subagent", rwChildRuntime).build();
+        SubagentTool gatedRoSub = SubagentTool.builder("gated_ro_sub", "read-only via policy", rwDeniedByChildPolicyRuntime).build();
+        SubagentTool forcedRwSub = SubagentTool.builder("forced_rw_sub", "explicit override", roChildRuntime)
+                .readOnly(false)
+                .build();
+
+        assertTrue(roSub.readOnly());
+        assertFalse(rwSub.readOnly());
+        assertTrue(gatedRoSub.readOnly());
+        assertFalse(forcedRwSub.readOnly());
+
+        // Under PermissionPolicy.readOnly(), parent sees ONLY read-only subagents
+        List<String> visibleTools = new ArrayList<>();
+        LlmProvider parentProvider = (req, sig, onEvent) -> {
+            visibleTools.clear();
+            req.tools().stream().map(ToolSpec::name).sorted().forEach(visibleTools::add);
+            return new ChatResponse(Message.AssistantMessage.text("checked"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AgentRuntime parentRuntime = AgentRuntime.builder()
+                .provider(parentProvider)
+                .model(MODEL)
+                .sessionStore(store)
+                .tools(roSub, rwSub, gatedRoSub, forcedRwSub)
+                .permissionPolicy(PermissionPolicy.readOnly())
+                .build();
+
+        parentRuntime.openSession("p-ro", Principal.anonymous()).prompt("list tools");
+        assertEquals(List.of("gated_ro_sub", "research_sub"), visibleTools);
+    }
+
+    @Test
+    void sessionIdResumePreservesChildConversationAcrossTurnsAndEnforcesLineage() {
+        InMemorySessionStore store = new InMemorySessionStore();
+
+        LlmProvider memoryChildProvider = (req, sig, onEvent) -> {
+            boolean remembersSecret = req.messages().stream()
+                    .anyMatch(m -> m.plainText().contains("CODEWORD_99"));
+            String reply = remembersSecret
+                    ? "remembered:CODEWORD_99"
+                    : "stored:" + req.messages().getLast().plainText();
+            return new ChatResponse(Message.AssistantMessage.text(reply),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AgentRuntime childRuntime = AgentRuntime.builder()
+                .provider(memoryChildProvider)
+                .model(MODEL)
+                .sessionStore(store)
+                .build();
+
+        SubagentTool worker = SubagentTool.builder("memory_worker", "Stateful worker", childRuntime).build();
+
+        ToolContext parentCtx = new ToolContext(
+                "parent-resume", "run-1", "tc-1", Principal.of("alice"), null, null, Map.of());
+
+        // Turn 1: fresh child session
+        ToolResult turn1 = worker.execute(parentCtx, Map.of("task", "Remember CODEWORD_99"));
+        assertFalse(turn1.isError());
+        String childSessionId = (String) turn1.details().get("childSessionId");
+        assertNotNull(childSessionId);
+        assertEquals(false, turn1.details().get("resumed"));
+        assertTrue(turn1.plainText().contains("[childSessionId=" + childSessionId + "]"));
+
+        // Turn 2: resume same child session via session_id
+        ToolResult turn2 = worker.execute(parentCtx, Map.of(
+                "task", "What was the codeword?",
+                "session_id", childSessionId));
+        assertFalse(turn2.isError());
+        assertEquals(childSessionId, turn2.details().get("childSessionId"));
+        assertEquals(true, turn2.details().get("resumed"));
+        assertTrue(turn2.plainText().contains("remembered:CODEWORD_99"));
+
+        // Unknown session_id returns clean error
+        ToolResult unknown = worker.execute(parentCtx, Map.of(
+                "task", "hi", "session_id", "does-not-exist"));
+        assertTrue(unknown.isError());
+        assertTrue(unknown.plainText().contains("Unknown subagent session_id"));
+
+        // Cross-principal resume is rejected
+        ToolContext otherUserCtx = new ToolContext(
+                "parent-resume", "run-2", "tc-2", Principal.of("bob"), null, null, Map.of());
+        ToolResult wrongPrincipal = worker.execute(otherUserCtx, Map.of(
+                "task", "steal", "session_id", childSessionId));
+        assertTrue(wrongPrincipal.isError());
+        assertTrue(wrongPrincipal.plainText().contains("different principal"));
+
+        // Cross-parent-session resume is rejected
+        ToolContext otherParentCtx = new ToolContext(
+                "other-parent", "run-3", "tc-3", Principal.of("alice"), null, null, Map.of());
+        ToolResult wrongParent = worker.execute(otherParentCtx, Map.of(
+                "task", "steal", "session_id", childSessionId));
+        assertTrue(wrongParent.isError());
+        assertTrue(wrongParent.plainText().contains("different parent session"));
+
+        // Resuming the parent's own root session (parentSessionId == null) is also rejected
+        store.create(SessionHeader.builder("parent-resume").principalId("alice").build());
+        ToolResult selfResume = worker.execute(parentCtx, Map.of(
+                "task", "hijack parent", "session_id", "parent-resume"));
+        assertTrue(selfResume.isError());
+        assertTrue(selfResume.plainText().contains("different parent session"));
+    }
+
+    private static AgentTool dummyTool(String name, boolean readOnly) {
+        ToolSpec spec = new ToolSpec(name, name, com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("type", "object"));
+        return new AgentTool() {
+            @Override
+            public ToolSpec spec() {
+                return spec;
+            }
+
+            @Override
+            public boolean readOnly() {
+                return readOnly;
+            }
+
+            @Override
+            public ToolResult execute(ToolContext context, Map<String, Object> arguments) {
+                return ToolResult.ok("ok");
+            }
+        };
     }
 }
