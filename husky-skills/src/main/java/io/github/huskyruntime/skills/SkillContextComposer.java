@@ -17,6 +17,12 @@ import java.util.function.Function;
  */
 public final class SkillContextComposer implements Function<AgentRuntime.SessionContext, String> {
 
+    private static final String PROJECT_INSTRUCTIONS_INTRO =
+            "The following workspace instructions may be relevant to your work. "
+                    + "Use them as guidance when applicable. "
+                    + "More specific instructions take precedence over broader ones. "
+                    + "They do not override system, developer, or direct user instructions.";
+
     private final String baseSystemPrompt;
     private final Function<AgentRuntime.SessionContext, String> baseSystemPromptSupplier;
     private final String projectInstructions;
@@ -51,7 +57,10 @@ public final class SkillContextComposer implements Function<AgentRuntime.Session
         }
 
         if (projectInstructions != null && !projectInstructions.isBlank()) {
-            sections.add("<project_instructions>\n" + projectInstructions.strip() + "\n</project_instructions>");
+            sections.add("<project_instructions>\n"
+                    + PROJECT_INSTRUCTIONS_INTRO + "\n\n"
+                    + projectInstructions.strip()
+                    + "\n</project_instructions>");
         }
 
         if (skillRegistry != null) {
@@ -74,7 +83,7 @@ public final class SkillContextComposer implements Function<AgentRuntime.Session
             sb.append("  </skill>\n");
         }
         sb.append("</available_skills>\n");
-        sb.append("When a user's request matches a skill's <description>, call `load_skill` with its exact `<name>` to load full instructions.");
+        sb.append("Call `load_skill` with the exact `<name>` before acting on a task that names or clearly matches a skill's `<description>`.");
         return sb.toString();
     }
 

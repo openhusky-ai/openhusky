@@ -60,8 +60,10 @@ class SkillContextComposerTest {
         int instrIdx = first.indexOf("<project_instructions>");
         int skillsIdx = first.indexOf("<available_skills>");
         assertTrue(baseIdx >= 0 && baseIdx < instrIdx && instrIdx < skillsIdx);
+        assertTrue(first.contains("More specific instructions take precedence over broader ones."));
+        assertTrue(first.contains("They do not override system, developer, or direct user instructions."));
         assertTrue(first.contains("&lt;tags&gt; &amp; &apos;quotes&apos; and &quot;double&quot;"));
-        assertTrue(first.contains("load_skill"));
+        assertTrue(first.contains("Call `load_skill` with the exact `<name>` before acting on a task that names or clearly matches a skill's `<description>`."));
 
         // Add another skill and reload() -> composer reflects it immediately without rebuilding
         Path s2 = skillsDir.resolve("second-skill");

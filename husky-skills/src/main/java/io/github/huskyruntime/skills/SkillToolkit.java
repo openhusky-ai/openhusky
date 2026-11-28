@@ -155,7 +155,7 @@ public final class SkillToolkit {
             req.add("name");
             return new ToolSpec(
                     "load_skill",
-                    "Loads full instructions and bundled resource listing for a named skill.",
+                    "Load the full instructions and bundled resource listing for a named skill. Call it before acting on a task that names or clearly matches a skill in <available_skills>.",
                     schema
             );
         }

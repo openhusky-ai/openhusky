@@ -444,7 +444,7 @@ public final class SandboxToolkit {
             req.add("path");
             return new ToolSpec(
                     "read_file",
-                    "Reads a UTF-8 text file from the sandbox workspace with 1-based line numbers, streaming pagination (offset/limit), and 2000-line / 50KB truncation.",
+                    "Read a UTF-8 text file from the sandbox workspace and return 1-based line-numbered content (supports offset/limit pagination with 2000-line / 50KB truncation).",
                     schema
             );
         }
@@ -553,7 +553,7 @@ public final class SandboxToolkit {
             req.add("pattern");
             return new ToolSpec(
                     "glob_files",
-                    "Finds workspace files matching a glob pattern, sorted by modification time descending.",
+                    "Find files (not directories) matching a glob pattern inside the sandbox workspace, sorted by modification time descending.",
                     schema
             );
         }
@@ -707,7 +707,7 @@ public final class SandboxToolkit {
             req.add("pattern");
             return new ToolSpec(
                     "grep_files",
-                    "Searches UTF-8 text files inside the sandbox workspace for matching lines with optional context and 50KB / 500-char line truncation.",
+                    "Search UTF-8 text files inside the sandbox workspace with a regular expression (or literal substring when literal=true). Returns matching lines with 1-based line numbers and optional context.",
                     schema
             );
         }
@@ -785,7 +785,7 @@ public final class SandboxToolkit {
             req.add("content");
             return new ToolSpec(
                     "write_file",
-                    "Writes or overwrites a UTF-8 text file in the sandbox workspace, creating parent directories automatically.",
+                    "Create or fully replace a UTF-8 text file in the sandbox workspace, creating parent directories automatically. Read an existing file before overwriting and prefer edit_file for targeted changes.",
                     schema
             );
         }
@@ -1014,7 +1014,7 @@ public final class SandboxToolkit {
             req.add("path");
             return new ToolSpec(
                     "edit_file",
-                    "Performs surgical text replacements in a UTF-8 text file (supports batch edits[], BOM/CRLF preservation, fuzzy Unicode/whitespace fallback, and display diff output).",
+                    "Edit an existing UTF-8 text file by replacing literal text (supports batch edits[], replace_all, BOM/CRLF preservation, fuzzy Unicode/whitespace fallback, and unified diff output). When replace_all is false, old_text must match uniquely; use an empty new_text to delete a match.",
                     schema
             );
         }
@@ -1067,6 +1067,7 @@ public final class SandboxToolkit {
             if (command == null) {
                 return ToolResult.error("Missing required argument: command");
             }
+            String description = optionalNonBlankString(arguments, "description");
             String cwd = optionalNonBlankString(arguments, "cwd");
             int defaultSec = (int) Math.max(1L, defaultExecTimeout.toSeconds());
             int maxSec = (int) Math.max(1L, maxExecTimeout.toSeconds());
@@ -1165,6 +1166,9 @@ public final class SandboxToolkit {
             details.put("durationMs", result.durationMs());
             details.put("timedOut", result.timedOut());
             details.put("truncated", effectiveTruncated);
+            if (description != null) {
+                details.put("description", description);
+            }
             if (truncation.truncated()) {
                 details.put("truncatedBy", truncation.truncatedBy());
                 details.put("totalLines", truncation.totalLines());
@@ -1189,6 +1193,9 @@ public final class SandboxToolkit {
             props.putObject("command")
                     .put("type", "string")
                     .put("description", "Shell command to execute inside the sandbox.");
+            props.putObject("description")
+                    .put("type", "string")
+                    .put("description", "Optional clear, concise description of what this command does in active voice (5-10 words, shown in UI).");
             props.putObject("cwd")
                     .put("type", "string")
                     .put("description", "Optional relative working directory inside the workspace (default: '.').");
@@ -1199,7 +1206,7 @@ public final class SandboxToolkit {
             req.add("command");
             return new ToolSpec(
                     "shell_exec",
-                    "Executes a shell command inside the sandbox workspace, preserving the tail (last 2000 lines or 50KB) on truncation.",
+                    "Execute a shell command inside the sandbox workspace and return exitCode, stdout, and stderr (preserving the tail \u2014 last 2000 lines or 50KB \u2014 on truncation). Prefer read_file, edit_file, glob_files, and grep_files over shell equivalents.",
                     schema
             );
         }
