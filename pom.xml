@@ -17,6 +17,7 @@
         <module>husky-session</module>
         <module>husky-session-sqlite</module>
         <module>husky-core</module>
+        <module>husky-mcp</module>
         <module>husky-examples</module>
     </modules>
 
@@ -66,6 +67,11 @@
             <dependency>
                 <groupId>io.github.huskyruntime</groupId>
                 <artifactId>husky-core</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.huskyruntime</groupId>
+                <artifactId>husky-mcp</artifactId>
                 <version>${project.version}</version>
             </dependency>
 

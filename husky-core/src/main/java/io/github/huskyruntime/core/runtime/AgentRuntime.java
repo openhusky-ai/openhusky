@@ -18,6 +18,7 @@ import io.github.huskyruntime.session.SessionStore;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -245,6 +246,15 @@ public final class AgentRuntime {
         }
 
         public Builder tools(AgentTool... tools) {
+            if (tools != null) {
+                for (AgentTool tool : tools) {
+                    tool(tool);
+                }
+            }
+            return this;
+        }
+
+        public Builder tools(Collection<? extends AgentTool> tools) {
             if (tools != null) {
                 for (AgentTool tool : tools) {
                     tool(tool);
