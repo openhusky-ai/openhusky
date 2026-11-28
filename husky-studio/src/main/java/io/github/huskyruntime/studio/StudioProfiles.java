@@ -9,21 +9,18 @@ import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.runtime.AgentRuntime;
 import io.github.huskyruntime.core.subagent.SubagentTool;
 import io.github.huskyruntime.core.tool.AgentTool;
-import io.github.huskyruntime.core.tool.Tool;
-import io.github.huskyruntime.core.tool.ToolContext;
-import io.github.huskyruntime.core.tool.ToolExecutionMode;
-import io.github.huskyruntime.core.tool.ToolParam;
-import io.github.huskyruntime.core.tool.ToolResult;
+import io.github.huskyruntime.mcp.McpAuthProvider;
+import io.github.huskyruntime.mcp.McpClient;
+import io.github.huskyruntime.mcp.McpException;
 import io.github.huskyruntime.mcp.McpServerConfig;
 import io.github.huskyruntime.mcp.McpToolkit;
+import io.github.huskyruntime.mcp.oauth.McpOAuthConfig;
 import io.github.huskyruntime.sandbox.AgentSandbox;
 import io.github.huskyruntime.sandbox.LocalHostSandbox;
 import io.github.huskyruntime.sandbox.LocalOsSandbox;
-import io.github.huskyruntime.sandbox.SandboxToolkit;
 import io.github.huskyruntime.session.SessionStore;
 import io.github.huskyruntime.skills.InstructionLoader;
 import io.github.huskyruntime.skills.SkillContextComposer;
-import io.github.huskyruntime.skills.SkillMetadata;
 import io.github.huskyruntime.skills.SkillRegistry;
 import io.github.huskyruntime.skills.SkillToolkit;
 
@@ -31,18 +28,22 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
- * Defines and builds the two orthogonal Husky Studio agent profiles:
+ * Defines, builds, and hot-reloads the two orthogonal Husky Studio agent profiles:
  * <ul>
- *   <li>{@code coding-ops}: Execution Plane sandbox + skills mounted to {@code .skills/} + {@code AGENTS.md} + read-only subagent + optional MCP</li>
+ *   <li>{@code coding-ops}: Execution Plane sandbox + skills mounted to {@code .skills/} + {@code AGENTS.md} + read-only subagent + optional MCP &amp; web tools</li>
  *   <li>{@code business-support}: Zero shell/filesystem tools + {@code return-policy} SOP + pure Java {@code @Tool} commerce actions</li>
  * </ul>
  */
@@ -136,24 +137,74 @@ public final class StudioProfiles implements AutoCloseable {
             List<String> starterPrompts
     ) {}
 
+    public record McpServerRuntimeStatus(
+            String name,
+            String transport,
+            boolean enabled,
+            String state,
+            List<String> tools,
+            String error,
+            String wwwAuthenticate,
+            String oauthStatus,
+            String oauthExpiresAt,
+            String oauthScope,
+            String source
+    ) {
+        public McpServerRuntimeStatus {
+            tools = tools == null ? List.of() : List.copyOf(tools);
+        }
+    }
+
+    private final StudioConfig config;
+    private final StudioModelRegistry modelRegistry;
+    private final SessionStore sessionStore;
+    private final AgUiApprovalBroker approvalBroker;
     private final AgentSandbox codingSandbox;
     private final LocalOsSandbox.Capability osSandboxCapability;
-    private final McpToolkit mcpToolkit;
-    private final DeepSeekWebTools deepSeekWebTools;
-    private final Map<String, ProfileDescriptor> profiles;
+    private final SkillRegistry codingSkills;
+    private final SkillRegistry businessSkills;
+    private final SubagentTool researchSubagent;
+    private final InstructionLoader instructionLoader;
+    private final List<McpServerConfig> fileMcpConfigs;
+    private final ReentrantLock reloadLock = new ReentrantLock();
+
+    private volatile McpToolkit mcpToolkit;
+    private volatile DeepSeekWebTools deepSeekWebTools;
+    private volatile Map<String, McpServerRuntimeStatus> mcpStatuses = Map.of();
+    private volatile Map<String, ProfileDescriptor> profiles;
 
     private StudioProfiles(
+            StudioConfig config,
+            StudioModelRegistry modelRegistry,
+            SessionStore sessionStore,
+            AgUiApprovalBroker approvalBroker,
             AgentSandbox codingSandbox,
             LocalOsSandbox.Capability osSandboxCapability,
+            SkillRegistry codingSkills,
+            SkillRegistry businessSkills,
+            SubagentTool researchSubagent,
+            InstructionLoader instructionLoader,
+            List<McpServerConfig> fileMcpConfigs,
             McpToolkit mcpToolkit,
             DeepSeekWebTools deepSeekWebTools,
+            Map<String, McpServerRuntimeStatus> mcpStatuses,
             Map<String, ProfileDescriptor> profiles
     ) {
+        this.config = config;
+        this.modelRegistry = modelRegistry;
+        this.sessionStore = sessionStore;
+        this.approvalBroker = approvalBroker;
         this.codingSandbox = codingSandbox;
         this.osSandboxCapability = osSandboxCapability;
+        this.codingSkills = codingSkills;
+        this.businessSkills = businessSkills;
+        this.researchSubagent = researchSubagent;
+        this.instructionLoader = instructionLoader;
+        this.fileMcpConfigs = List.copyOf(fileMcpConfigs);
         this.mcpToolkit = mcpToolkit;
         this.deepSeekWebTools = Objects.requireNonNull(deepSeekWebTools, "deepSeekWebTools");
-        this.profiles = Map.copyOf(profiles);
+        this.mcpStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(mcpStatuses));
+        this.profiles = Collections.unmodifiableMap(new LinkedHashMap<>(profiles));
     }
 
     public static StudioProfiles create(
@@ -185,10 +236,8 @@ public final class StudioProfiles implements AutoCloseable {
                         .build()
                 : LocalHostSandbox.of(config.workspaceDir());
 
-        // Seed a helpful README if workspace is completely empty (ignoring .husky)
         seedWorkspaceIfEmpty(config.workspaceDir());
 
-        // Coding & Ops Skills
         SkillRegistry.Builder codingSkillsBuilder = SkillRegistry.builder()
                 .addSkill(QUOTE_CALCULATOR_SKILL, Map.of("scripts/calc_quote.sh", QUOTE_CALCULATOR_SCRIPT))
                 .addSkill(CODE_REVIEW_SKILL);
@@ -200,24 +249,7 @@ public final class StudioProfiles implements AutoCloseable {
         SkillRegistry codingSkills = codingSkillsBuilder.build();
         codingSandbox.mountBundles(".skills", codingSkills.exportAllFiles());
 
-        // Optional MCP servers
-        McpToolkit mcpToolkit = loadOptionalMcp(config.mcpConfigPath());
-
-        List<AgentTool> codingTools = new ArrayList<>();
-        codingTools.addAll(SandboxToolkit.tools(codingSandbox));
-        codingTools.addAll(SkillToolkit.builder(codingSkills)
-                .workspacePathResolver(meta -> ".skills/" + meta.name())
-                .build());
-        if (mcpToolkit != null) {
-            codingTools.addAll(mcpToolkit.tools());
-        }
-        if (webTools.isConfigured()) {
-            codingTools.addAll(webTools.tools());
-        }
-
         StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
-
-        // Read-only research subagent
         AgentRuntime researchChildRuntime = AgentRuntime.builder()
                 .llmClient(defaultModel.client())
                 .model(defaultModel.spec())
@@ -226,7 +258,7 @@ public final class StudioProfiles implements AutoCloseable {
                         .baseSystemPrompt("You are a read-only research subagent. Inspect files and skills concisely.")
                         .skillRegistry(codingSkills)
                         .build())
-                .tools(SandboxToolkit.readOnlyTools(codingSandbox))
+                .tools(io.github.huskyruntime.sandbox.SandboxToolkit.readOnlyTools(codingSandbox))
                 .tools(SkillToolkit.builder(codingSkills)
                         .workspacePathResolver(meta -> ".skills/" + meta.name())
                         .build())
@@ -239,12 +271,237 @@ public final class StudioProfiles implements AutoCloseable {
                         researchChildRuntime)
                 .readOnly(true)
                 .build();
-        codingTools.add(researchSubagent);
 
         InstructionLoader instructionLoader = InstructionLoader.builder()
                 .rootDir(config.workspaceDir())
                 .workingDir(config.workspaceDir())
                 .build();
+
+        SkillRegistry businessSkills = SkillRegistry.builder()
+                .addSkill(RETURN_POLICY_SKILL, Map.of("references/refund-matrix.md", REFUND_MATRIX_MD))
+                .build();
+
+        List<McpServerConfig> fileMcpConfigs = parseMcpConfigFile(config.mcpConfigPath());
+        McpToolkit mcpToolkit = buildMcpToolkit(fileMcpConfigs, null);
+        Map<String, McpServerRuntimeStatus> initialStatuses = buildMcpStatuses(
+                fileMcpConfigs, Map.of(), Map.of(), mcpToolkit, null);
+
+        Map<String, ProfileDescriptor> map = buildProfilesMap(
+                config, modelRegistry, sessionStore, approvalBroker,
+                codingSandbox, codingSkills, businessSkills, researchSubagent,
+                instructionLoader, mcpToolkit, webTools);
+
+        return new StudioProfiles(
+                config,
+                modelRegistry,
+                sessionStore,
+                approvalBroker,
+                codingSandbox,
+                osCap,
+                codingSkills,
+                businessSkills,
+                researchSubagent,
+                instructionLoader,
+                fileMcpConfigs,
+                mcpToolkit,
+                webTools,
+                initialStatuses,
+                map
+        );
+    }
+
+    public void reloadDynamicConfig(
+            DeepSeekWebTools updatedWebTools,
+            List<McpServerConfig> uiMcpConfigs,
+            Map<String, StudioSettingsStore.McpServerEntry> uiMeta,
+            StudioMcpOAuthManager oauthManager,
+            Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory,
+            Runnable onAfterReload
+    ) {
+        reloadLock.lock();
+        try {
+            DeepSeekWebTools nextWebTools = updatedWebTools != null ? updatedWebTools : this.deepSeekWebTools;
+            Map<String, StudioSettingsStore.McpServerEntry> safeUiMeta = uiMeta == null ? Map.of() : uiMeta;
+
+            // Merge file-based MCP servers with UI-configured servers (UI overrides same name)
+            Map<String, McpServerConfig> mergedConfigs = new LinkedHashMap<>();
+            Map<String, String> sourceByName = new LinkedHashMap<>();
+            for (McpServerConfig cfg : fileMcpConfigs) {
+                mergedConfigs.put(cfg.name(), cfg);
+                sourceByName.put(cfg.name(), "file");
+            }
+            if (uiMcpConfigs != null) {
+                for (McpServerConfig cfg : uiMcpConfigs) {
+                    mergedConfigs.put(cfg.name(), cfg);
+                    sourceByName.put(cfg.name(), "ui");
+                }
+            }
+            for (StudioSettingsStore.McpServerEntry disabledEntry : safeUiMeta.values()) {
+                if (disabledEntry != null && !disabledEntry.enabled() && disabledEntry.name() != null) {
+                    mergedConfigs.remove(disabledEntry.name());
+                    sourceByName.put(disabledEntry.name(), "ui");
+                }
+            }
+
+            McpToolkit previousToolkit = this.mcpToolkit;
+            List<McpServerConfig> activeConfigs = List.copyOf(mergedConfigs.values());
+            McpToolkit nextToolkit = buildMcpToolkit(activeConfigs, authProviderFactory);
+
+            Map<String, McpServerRuntimeStatus> nextStatuses = buildMcpStatuses(
+                    activeConfigs, safeUiMeta, sourceByName, nextToolkit, oauthManager);
+
+            Map<String, ProfileDescriptor> nextProfiles = buildProfilesMap(
+                    config, modelRegistry, sessionStore, approvalBroker,
+                    codingSandbox, codingSkills, businessSkills, researchSubagent,
+                    instructionLoader, nextToolkit, nextWebTools);
+
+            this.mcpToolkit = nextToolkit;
+            this.deepSeekWebTools = nextWebTools;
+            this.mcpStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(nextStatuses));
+            this.profiles = Collections.unmodifiableMap(new LinkedHashMap<>(nextProfiles));
+
+            if (previousToolkit != null) {
+                try {
+                    previousToolkit.close();
+                } catch (Exception ignored) {
+                    // Best-effort close of replaced MCP clients
+                }
+            }
+            if (onAfterReload != null) {
+                onAfterReload.run();
+            }
+        } finally {
+            reloadLock.unlock();
+        }
+    }
+
+    public List<McpServerConfig> fileMcpConfigs() {
+        return fileMcpConfigs;
+    }
+
+    public List<McpServerRuntimeStatus> mcpServerStatuses() {
+        return List.copyOf(mcpStatuses.values());
+    }
+
+    public Optional<McpServerRuntimeStatus> mcpServerStatus(String name) {
+        if (name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(mcpStatuses.get(name.trim()));
+    }
+
+    public DeepSeekWebTools deepSeekWebTools() {
+        return deepSeekWebTools;
+    }
+
+    public List<ProfileDescriptor> list() {
+        return List.copyOf(profiles.values());
+    }
+
+    public Optional<ProfileDescriptor> find(String profileId) {
+        if (profileId == null || profileId.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(profiles.get(profileId.trim()));
+    }
+
+    public ProfileDescriptor require(String profileId) {
+        return find(profileId).orElseThrow(() -> new IllegalArgumentException("Unknown profile: " + profileId));
+    }
+
+    public AgentSandbox codingSandbox() {
+        return codingSandbox;
+    }
+
+    public LocalOsSandbox.Capability osSandboxCapability() {
+        return osSandboxCapability;
+    }
+
+    public List<AgentTool> mcpTools() {
+        McpToolkit tk = this.mcpToolkit;
+        return tk != null ? tk.tools() : List.of();
+    }
+
+    public void reloadSkills() {
+        for (ProfileDescriptor profile : profiles.values()) {
+            profile.skillRegistry().reload();
+        }
+        ProfileDescriptor coding = profiles.get(CODING_OPS);
+        if (coding != null) {
+            codingSandbox.mountBundles(".skills", coding.skillRegistry().exportAllFiles());
+        }
+    }
+
+    @Override
+    public void close() {
+        McpToolkit tk = this.mcpToolkit;
+        if (tk != null) {
+            tk.close();
+        }
+        codingSandbox.close();
+    }
+
+    public static McpServerConfig toMcpServerConfig(StudioSettingsStore.McpServerEntry entry) {
+        if (entry == null || entry.name() == null) {
+            throw new IllegalArgumentException("MCP server name is required");
+        }
+        Duration timeout = entry.timeoutSeconds() != null && entry.timeoutSeconds() > 0
+                ? Duration.ofSeconds(entry.timeoutSeconds())
+                : Duration.ofSeconds(30);
+        boolean trustReadOnly = Boolean.TRUE.equals(entry.trustReadOnlyHint());
+        if ("stdio".equalsIgnoreCase(entry.transport())) {
+            if (entry.command() == null || entry.command().isBlank()) {
+                throw new IllegalArgumentException("Stdio MCP server '" + entry.name() + "' requires a command");
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add(entry.command().trim());
+            if (entry.args() != null) {
+                cmd.addAll(entry.args());
+            }
+            Path cwd = (entry.workingDirectory() != null && !entry.workingDirectory().isBlank())
+                    ? Path.of(entry.workingDirectory().trim())
+                    : null;
+            return new McpServerConfig.Stdio(entry.name(), cmd, entry.env(), cwd, timeout, trustReadOnly);
+        }
+        if (entry.url() == null || entry.url().isBlank()) {
+            throw new IllegalArgumentException("Streamable HTTP MCP server '" + entry.name() + "' requires a url");
+        }
+        StudioSettingsStore.McpOAuthEntry o = entry.oauth() != null
+                ? entry.oauth()
+                : StudioSettingsStore.McpOAuthEntry.empty();
+        McpOAuthConfig oauthCfg = new McpOAuthConfig(
+                o.clientId(), o.clientSecret(), o.scopes(), o.authorizationServerUrl(), null);
+        return new McpServerConfig.StreamableHttp(
+                entry.name(), entry.url().trim(), entry.headers(), timeout, trustReadOnly, oauthCfg);
+    }
+
+    private static Map<String, ProfileDescriptor> buildProfilesMap(
+            StudioConfig config,
+            StudioModelRegistry modelRegistry,
+            SessionStore sessionStore,
+            AgUiApprovalBroker approvalBroker,
+            AgentSandbox codingSandbox,
+            SkillRegistry codingSkills,
+            SkillRegistry businessSkills,
+            SubagentTool researchSubagent,
+            InstructionLoader instructionLoader,
+            McpToolkit mcpToolkit,
+            DeepSeekWebTools webTools
+    ) {
+        StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
+
+        List<AgentTool> codingTools = new ArrayList<>();
+        codingTools.addAll(io.github.huskyruntime.sandbox.SandboxToolkit.tools(codingSandbox));
+        codingTools.addAll(SkillToolkit.builder(codingSkills)
+                .workspacePathResolver(meta -> ".skills/" + meta.name())
+                .build());
+        if (mcpToolkit != null) {
+            codingTools.addAll(mcpToolkit.tools());
+        }
+        if (webTools.isConfigured()) {
+            codingTools.addAll(webTools.tools());
+        }
+        codingTools.add(researchSubagent);
 
         ContextPipeline sharedContextPipeline = ContextPipeline.builder()
                 .compactor(new StructuredCompactor(defaultModel.client(), defaultModel.spec()))
@@ -276,11 +533,6 @@ public final class StudioProfiles implements AutoCloseable {
                         config.workspaceDir().resolve(".husky/offload"),
                         OutputOffloadToolInterceptor.DEFAULT_MAX_INLINE_CHARS))
                 .stepInterceptor(DoomLoopGuardInterceptor.defaults())
-                .build();
-
-        // Business Support Skills & Tools (Zero Shell / Zero Filesystem Tools)
-        SkillRegistry businessSkills = SkillRegistry.builder()
-                .addSkill(RETURN_POLICY_SKILL, Map.of("references/refund-matrix.md", REFUND_MATRIX_MD))
                 .build();
 
         List<AgentTool> businessTools = new ArrayList<>();
@@ -333,76 +585,133 @@ public final class StudioProfiles implements AutoCloseable {
                         "Check return policy and issue refund for ORD-1001"
                 )
         ));
-
-        return new StudioProfiles(codingSandbox, osCap, mcpToolkit, webTools, map);
+        return map;
     }
 
-    public DeepSeekWebTools deepSeekWebTools() {
-        return deepSeekWebTools;
-    }
-
-    public List<ProfileDescriptor> list() {
-        return List.copyOf(profiles.values());
-    }
-
-    public Optional<ProfileDescriptor> find(String profileId) {
-        if (profileId == null || profileId.isBlank()) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(profiles.get(profileId.trim()));
-    }
-
-    public ProfileDescriptor require(String profileId) {
-        return find(profileId).orElseThrow(() -> new IllegalArgumentException("Unknown profile: " + profileId));
-    }
-
-    public AgentSandbox codingSandbox() {
-        return codingSandbox;
-    }
-
-    public LocalOsSandbox.Capability osSandboxCapability() {
-        return osSandboxCapability;
-    }
-
-    public List<AgentTool> mcpTools() {
-        return mcpToolkit != null ? mcpToolkit.tools() : List.of();
-    }
-
-    public void reloadSkills() {
-        for (ProfileDescriptor profile : profiles.values()) {
-            profile.skillRegistry().reload();
-        }
-        ProfileDescriptor coding = profiles.get(CODING_OPS);
-        if (coding != null) {
-            codingSandbox.mountBundles(".skills", coding.skillRegistry().exportAllFiles());
-        }
-    }
-
-    @Override
-    public void close() {
-        if (mcpToolkit != null) {
-            mcpToolkit.close();
-        }
-        codingSandbox.close();
-    }
-
-    private static McpToolkit loadOptionalMcp(Path mcpConfigPath) {
+    private static List<McpServerConfig> parseMcpConfigFile(Path mcpConfigPath) {
         if (mcpConfigPath == null || !Files.isRegularFile(mcpConfigPath)) {
-            return null;
+            return List.of();
         }
         try {
             String json = Files.readString(mcpConfigPath, StandardCharsets.UTF_8);
-            List<McpServerConfig> configs = McpServerConfig.parseMcpJson(json);
-            if (configs.isEmpty()) {
-                return null;
-            }
-            return McpToolkit.builder()
-                    .servers(configs)
-                    .resilientStartup(true)
-                    .build();
+            return McpServerConfig.parseMcpJson(json);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read MCP config: " + mcpConfigPath, e);
         }
+    }
+
+    private static McpToolkit buildMcpToolkit(
+            List<McpServerConfig> configs,
+            Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory
+    ) {
+        if (configs == null || configs.isEmpty()) {
+            return null;
+        }
+        McpToolkit.Builder builder = McpToolkit.builder()
+                .servers(configs)
+                .resilientStartup(true);
+        if (authProviderFactory != null) {
+            builder.authProviderFactory(authProviderFactory);
+        }
+        return builder.build();
+    }
+
+    private static Map<String, McpServerRuntimeStatus> buildMcpStatuses(
+            List<McpServerConfig> activeConfigs,
+            Map<String, StudioSettingsStore.McpServerEntry> uiMeta,
+            Map<String, String> sourceByName,
+            McpToolkit toolkit,
+            StudioMcpOAuthManager oauthManager
+    ) {
+        Map<String, McpServerRuntimeStatus> statuses = new LinkedHashMap<>();
+        for (McpServerConfig cfg : activeConfigs) {
+            String name = cfg.name();
+            String transport = (cfg instanceof McpServerConfig.Stdio) ? "stdio" : "streamable-http";
+            String source = sourceByName.getOrDefault(name, "file");
+            StudioSettingsStore.McpServerEntry entry = uiMeta.get(name);
+            McpClient client = toolkit != null ? toolkit.client(name).orElse(null) : null;
+            Throwable startupError = toolkit != null ? toolkit.startupErrors().get(name) : null;
+
+            boolean is401 = false;
+            String wwwAuth = null;
+            String errorMsg = null;
+            if (startupError != null) {
+                errorMsg = startupError.getMessage();
+                McpException mcpEx = findMcpException(startupError);
+                if (mcpEx != null && Integer.valueOf(401).equals(mcpEx.httpStatus())) {
+                    is401 = true;
+                    wwwAuth = mcpEx.wwwAuthenticate();
+                }
+            }
+
+            List<String> toolNames = List.of();
+            if (client != null && toolkit != null) {
+                String prefix = "mcp__" + sanitizeServerName(name) + "__";
+                toolNames = toolkit.tools().stream()
+                        .map(t -> t.spec().name())
+                        .filter(tName -> tName.startsWith(prefix))
+                        .toList();
+            }
+
+            String state = client != null
+                    ? "CONNECTED"
+                    : (is401 ? "AUTH_REQUIRED" : "ERROR");
+            StudioMcpOAuthManager.OAuthStatus oStatus = oauthManager != null
+                    ? oauthManager.statusFor(entry, is401)
+                    : new StudioMcpOAuthManager.OAuthStatus(is401 ? "needs_auth" : "none", null, null);
+
+            statuses.put(name, new McpServerRuntimeStatus(
+                    name,
+                    transport,
+                    true,
+                    state,
+                    toolNames,
+                    errorMsg,
+                    wwwAuth,
+                    oStatus.status(),
+                    oStatus.expiresAt(),
+                    oStatus.scope(),
+                    source
+            ));
+        }
+
+        for (StudioSettingsStore.McpServerEntry entry : uiMeta.values()) {
+            if (entry != null && entry.name() != null && !entry.enabled() && !statuses.containsKey(entry.name())) {
+                StudioMcpOAuthManager.OAuthStatus oStatus = oauthManager != null
+                        ? oauthManager.statusFor(entry, false)
+                        : new StudioMcpOAuthManager.OAuthStatus("none", null, null);
+                statuses.put(entry.name(), new McpServerRuntimeStatus(
+                        entry.name(),
+                        entry.transport(),
+                        false,
+                        "DISABLED",
+                        List.of(),
+                        null,
+                        null,
+                        oStatus.status(),
+                        oStatus.expiresAt(),
+                        oStatus.scope(),
+                        "ui"
+                ));
+            }
+        }
+        return statuses;
+    }
+
+    private static McpException findMcpException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur instanceof McpException mcpEx) {
+                return mcpEx;
+            }
+            cur = cur.getCause();
+        }
+        return null;
+    }
+
+    private static String sanitizeServerName(String name) {
+        return name.replaceAll("[^a-zA-Z0-9_-]", "_");
     }
 
     private static void seedWorkspaceIfEmpty(Path workspaceDir) {
@@ -435,14 +744,14 @@ public final class StudioProfiles implements AutoCloseable {
                 new Product("HUSKY-JACKET-01", "AlpineShell Windbreaker", "Apparel", 145.00, 4.8, 30)
         );
 
-        @Tool(
+        @io.github.huskyruntime.core.tool.Tool(
                 name = "lookup_product",
                 description = "Searches the e-commerce product catalog by keyword or SKU.",
-                mode = ToolExecutionMode.PARALLEL_SAFE,
+                mode = io.github.huskyruntime.core.tool.ToolExecutionMode.PARALLEL_SAFE,
                 readOnly = true
         )
-        public ToolResult lookupProduct(
-                @ToolParam(name = "query", description = "Search keyword or SKU") String query
+        public io.github.huskyruntime.core.tool.ToolResult lookupProduct(
+                @io.github.huskyruntime.core.tool.ToolParam(name = "query", description = "Search keyword or SKU") String query
         ) {
             String q = query == null ? "" : query.trim().toLowerCase();
             List<Map<String, Object>> matches = new ArrayList<>();
@@ -472,35 +781,35 @@ public final class StudioProfiles implements AutoCloseable {
                     matches.add(row);
                 }
             }
-            return ToolResult.ok("Found " + matches.size() + " matching product(s): " + matches);
+            return io.github.huskyruntime.core.tool.ToolResult.ok("Found " + matches.size() + " matching product(s): " + matches);
         }
 
-        @Tool(
+        @io.github.huskyruntime.core.tool.Tool(
                 name = "lookup_order",
                 description = "Looks up customer order details, category, age in days, and total paid.",
-                mode = ToolExecutionMode.PARALLEL_SAFE,
+                mode = io.github.huskyruntime.core.tool.ToolExecutionMode.PARALLEL_SAFE,
                 readOnly = true
         )
-        public ToolResult lookupOrder(
-                @ToolParam(name = "orderId", description = "Order identifier such as ORD-1001") String orderId
+        public io.github.huskyruntime.core.tool.ToolResult lookupOrder(
+                @io.github.huskyruntime.core.tool.ToolParam(name = "orderId", description = "Order identifier such as ORD-1001") String orderId
         ) {
             String id = (orderId == null || orderId.isBlank()) ? "ORD-1001" : orderId.trim();
             if ("ORD-1002".equalsIgnoreCase(id)) {
-                return ToolResult.ok("{\"orderId\":\"ORD-1002\",\"sku\":\"HUSKY-AUDIO-01\",\"category\":\"Electronics\",\"amount\":249.00,\"ageDays\":22,\"status\":\"DELIVERED\"}");
+                return io.github.huskyruntime.core.tool.ToolResult.ok("{\"orderId\":\"ORD-1002\",\"sku\":\"HUSKY-AUDIO-01\",\"category\":\"Electronics\",\"amount\":249.00,\"ageDays\":22,\"status\":\"DELIVERED\"}");
             }
-            return ToolResult.ok("{\"orderId\":\"" + id + "\",\"sku\":\"HUSKY-RUN-01\",\"category\":\"Footwear\",\"amount\":469.00,\"ageDays\":12,\"tagsIntact\":true,\"status\":\"DELIVERED\"}");
+            return io.github.huskyruntime.core.tool.ToolResult.ok("{\"orderId\":\"" + id + "\",\"sku\":\"HUSKY-RUN-01\",\"category\":\"Footwear\",\"amount\":469.00,\"ageDays\":12,\"tagsIntact\":true,\"status\":\"DELIVERED\"}");
         }
 
-        @Tool(
+        @io.github.huskyruntime.core.tool.Tool(
                 name = "add_to_cart",
                 description = "Adds a product SKU to the customer's live shopping cart and emits a STATE_DELTA update.",
-                mode = ToolExecutionMode.SEQUENTIAL,
+                mode = io.github.huskyruntime.core.tool.ToolExecutionMode.SEQUENTIAL,
                 readOnly = false
         )
-        public ToolResult addToCart(
-                ToolContext context,
-                @ToolParam(name = "sku", description = "Product SKU") String sku,
-                @ToolParam(name = "quantity", description = "Quantity to add", required = false) Integer quantity
+        public io.github.huskyruntime.core.tool.ToolResult addToCart(
+                io.github.huskyruntime.core.tool.ToolContext context,
+                @io.github.huskyruntime.core.tool.ToolParam(name = "sku", description = "Product SKU") String sku,
+                @io.github.huskyruntime.core.tool.ToolParam(name = "quantity", description = "Quantity to add", required = false) Integer quantity
         ) {
             String effectiveSku = (sku == null || sku.isBlank()) ? "HUSKY-RUN-01" : sku.trim();
             int qty = (quantity != null && quantity > 0) ? quantity : 1;
@@ -537,24 +846,24 @@ public final class StudioProfiles implements AutoCloseable {
             patch.put("subtotal", Math.round((prevTotal + product.price() * qty) * 100.0) / 100.0);
             patch.put("currency", "USD");
 
-            return ToolResult.okWithState(
+            return io.github.huskyruntime.core.tool.ToolResult.okWithState(
                     "Added " + qty + "x " + product.title() + " (" + product.sku() + ") to cart.",
                     "cart",
                     patch
             );
         }
 
-        @Tool(
+        @io.github.huskyruntime.core.tool.Tool(
                 name = "issue_refund",
                 description = "Issues a monetary refund for an eligible order and records it in the refunds state namespace.",
-                mode = ToolExecutionMode.SEQUENTIAL,
+                mode = io.github.huskyruntime.core.tool.ToolExecutionMode.SEQUENTIAL,
                 readOnly = false
         )
-        public ToolResult issueRefund(
-                ToolContext context,
-                @ToolParam(name = "orderId", description = "Order identifier") String orderId,
-                @ToolParam(name = "amount", description = "Refund amount in USD") Double amount,
-                @ToolParam(name = "reason", description = "Refund justification") String reason
+        public io.github.huskyruntime.core.tool.ToolResult issueRefund(
+                io.github.huskyruntime.core.tool.ToolContext context,
+                @io.github.huskyruntime.core.tool.ToolParam(name = "orderId", description = "Order identifier") String orderId,
+                @io.github.huskyruntime.core.tool.ToolParam(name = "amount", description = "Refund amount in USD") Double amount,
+                @io.github.huskyruntime.core.tool.ToolParam(name = "reason", description = "Refund justification") String reason
         ) {
             String effectiveOrderId = (orderId == null || orderId.isBlank()) ? "ORD-1001" : orderId.trim();
             double effectiveAmount = (amount != null && amount > 0) ? amount : 129.00;
@@ -586,7 +895,7 @@ public final class StudioProfiles implements AutoCloseable {
             patch.put("lastAmount", effectiveAmount);
             patch.put("records", records);
 
-            return ToolResult.okWithState(
+            return io.github.huskyruntime.core.tool.ToolResult.okWithState(
                     "Issued refund " + refundId + " for order " + effectiveOrderId + " ($" + effectiveAmount + ").",
                     "refunds",
                     patch
@@ -594,7 +903,7 @@ public final class StudioProfiles implements AutoCloseable {
         }
 
         @SuppressWarnings("unchecked")
-        private static Map<String, Object> readNamespaceState(ToolContext context, String namespace) {
+        private static Map<String, Object> readNamespaceState(io.github.huskyruntime.core.tool.ToolContext context, String namespace) {
             if (context == null || context.attributes() == null) {
                 return Map.of();
             }

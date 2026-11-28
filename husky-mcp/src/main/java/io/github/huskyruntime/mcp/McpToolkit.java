@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 /**
  * Multi-server MCP lifecycle manager that initializes configured servers, aggregates their
@@ -39,7 +40,7 @@ public final class McpToolkit implements AutoCloseable {
 
         List<McpClient> candidates = new ArrayList<>(builder.clients);
         for (McpServerConfig config : builder.servers) {
-            candidates.add(createClient(config));
+            candidates.add(createClient(config, builder.authProviderFactory));
         }
 
         for (McpClient client : candidates) {
@@ -120,7 +121,10 @@ public final class McpToolkit implements AutoCloseable {
         }
     }
 
-    private static McpClient createClient(McpServerConfig config) {
+    private static McpClient createClient(
+            McpServerConfig config,
+            Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory
+    ) {
         return switch (config) {
             case McpServerConfig.Stdio stdio -> {
                 StdioMcpTransport transport = StdioMcpTransport.builder(stdio.command())
@@ -137,6 +141,12 @@ public final class McpToolkit implements AutoCloseable {
             case McpServerConfig.StreamableHttp http -> {
                 StreamableHttpMcpTransport.Builder tb = StreamableHttpMcpTransport.builder(http.url())
                         .headers(http.headers());
+                if (authProviderFactory != null) {
+                    McpAuthProvider authProvider = authProviderFactory.apply(http);
+                    if (authProvider != null) {
+                        tb.authProvider(authProvider);
+                    }
+                }
                 if (http.timeout() != null) {
                     tb.requestTimeout(http.timeout());
                 }
@@ -163,6 +173,7 @@ public final class McpToolkit implements AutoCloseable {
         private final List<McpClient> clients = new ArrayList<>();
         private McpToolNaming naming = McpToolNaming.MCP_PREFIXED;
         private boolean resilientStartup = false;
+        private Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory;
 
         public Builder server(McpServerConfig server) {
             this.servers.add(Objects.requireNonNull(server, "server"));
@@ -196,6 +207,11 @@ public final class McpToolkit implements AutoCloseable {
 
         public Builder resilientStartup(boolean resilientStartup) {
             this.resilientStartup = resilientStartup;
+            return this;
+        }
+
+        public Builder authProviderFactory(Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory) {
+            this.authProviderFactory = authProviderFactory;
             return this;
         }
 

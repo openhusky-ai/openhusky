@@ -58,7 +58,7 @@ import { DropOverlay } from './components/DropOverlay';
 import { ImageLightbox } from './components/ImageLightbox';
 import { InputBar } from './components/InputBar';
 import { InspectorPanel } from './components/InspectorPanel';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TrajectoryStream, type MessageActionTarget } from './components/TrajectoryStream';
 import { GitBranch, History, X } from 'lucide-react';
@@ -111,6 +111,7 @@ export const App: React.FC = () => {
   // Transient UI state
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('general');
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
   );
@@ -599,6 +600,27 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSettingsChanged = useCallback(
+    async (toast?: string) => {
+      const updatedMeta = await fetchMeta();
+      setMeta(updatedMeta);
+      setSkillsByProfile(updatedMeta.skills);
+      if (activeSessionId) {
+        try {
+          const detail = await fetchSessionDetail(activeSessionId);
+          setSessionDetail(detail);
+        } catch {
+          // ignore transient reload error
+        }
+      }
+      await refreshSessions();
+      if (toast) {
+        showToast(toast);
+      }
+    },
+    [activeSessionId, refreshSessions, showToast],
+  );
+
   const applyAgUiEvent = useCallback(
     (event: AgUiEvent, activeThreadId: string) => {
       if (event.type === 'STATE_SNAPSHOT' && event.snapshot) {
@@ -1035,6 +1057,7 @@ export const App: React.FC = () => {
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onOpenSettings={() => {
           setMobileSidebarOpen(false);
+          setSettingsInitialTab('general');
           setSettingsOpen(true);
         }}
         isRunning={isRunning}
@@ -1060,7 +1083,10 @@ export const App: React.FC = () => {
               readingWidth: prefs.readingWidth === 'standard' ? 'wide' : 'standard',
             })
           }
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab('general');
+            setSettingsOpen(true);
+          }}
           onToggleInspector={() => {
             setInspectorOpen((o) => {
               const next = !o;
@@ -1130,6 +1156,10 @@ export const App: React.FC = () => {
           onChangeModel={(m) => void handleChangeModel(m)}
           onChangeEffort={(e) => void handleChangeEffort(e)}
           onChangePermission={(p) => void handleChangePermission(p)}
+          onOpenModelSettings={() => {
+            setSettingsInitialTab('providers');
+            setSettingsOpen(true);
+          }}
           onSend={(text) => void handleSend(text)}
           onSteer={handleSteer}
           onAbort={handleAbort}
@@ -1160,7 +1190,9 @@ export const App: React.FC = () => {
 
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
+        configMode={meta?.configMode ?? 'editable'}
         preferences={prefs}
         onUpdatePreferences={updatePreferences}
         models={meta?.models ?? []}
@@ -1176,8 +1208,8 @@ export const App: React.FC = () => {
         webToolsEnabled={meta?.webToolsEnabled ?? false}
         activeProfileName={activeProfileMeta?.name ?? selectedProfileId}
         skills={skillsByProfile[selectedProfileId] ?? []}
-        mcpTools={meta?.mcpTools ?? []}
         onReloadSkills={handleReloadSkills}
+        onSettingsChanged={handleSettingsChanged}
         t={t}
       />
 

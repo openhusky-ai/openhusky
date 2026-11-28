@@ -1,10 +1,19 @@
 import type {
   DeepSeekBalanceResult,
+  McpOAuthStartResult,
+  McpServerDto,
+  McpServerStatusDto,
+  McpServerUpsertPayload,
+  ProviderConfigDto,
+  ProviderTestResult,
+  ProviderUpsertPayload,
   SessionDetail,
   SessionSummary,
   SkillDetail,
   SkillMeta,
   StudioMeta,
+  StudioSettingsResponse,
+  WebSearchSettingsDto,
   WorkspaceFileContent,
   WorkspaceFileEntry,
 } from './types';
@@ -42,6 +51,106 @@ export function fetchMeta(): Promise<StudioMeta> {
 
 export function fetchDeepSeekBalance(): Promise<DeepSeekBalanceResult> {
   return requestJson<DeepSeekBalanceResult>('/api/deepseek/balance');
+}
+
+export function fetchSettings(): Promise<StudioSettingsResponse> {
+  return requestJson<StudioSettingsResponse>('/api/settings');
+}
+
+export function createProvider(
+  payload: ProviderUpsertPayload,
+): Promise<{ provider: ProviderConfigDto; defaultModelId: string }> {
+  return requestJson('/api/settings/providers', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateProvider(
+  id: string,
+  payload: ProviderUpsertPayload,
+): Promise<{ provider: ProviderConfigDto; defaultModelId: string }> {
+  return requestJson(`/api/settings/providers/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProvider(id: string): Promise<{ deleted: boolean; id: string; defaultModelId: string }> {
+  return requestJson(`/api/settings/providers/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function testProviderConnection(payload: Partial<ProviderUpsertPayload>): Promise<ProviderTestResult> {
+  return requestJson<ProviderTestResult>('/api/settings/providers/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateWebSearchSettings(payload: {
+  enabled?: boolean | null;
+  deepseekApiKey?: string;
+  clearApiKey?: boolean;
+  deepseekBaseUrl?: string;
+}): Promise<{ webSearch: WebSearchSettingsDto; webToolsEnabled: boolean }> {
+  return requestJson('/api/settings/web-search', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createMcpServer(payload: McpServerUpsertPayload): Promise<{ server: McpServerDto }> {
+  return requestJson('/api/settings/mcp', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateMcpServer(name: string, payload: McpServerUpsertPayload): Promise<{ server: McpServerDto }> {
+  return requestJson(`/api/settings/mcp/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteMcpServer(name: string): Promise<{ deleted: boolean; name: string }> {
+  return requestJson(`/api/settings/mcp/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function reconnectMcpServer(name: string): Promise<{ server: McpServerStatusDto }> {
+  return requestJson(`/api/settings/mcp/${encodeURIComponent(name)}/reconnect`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export function importMcpServers(json: string): Promise<{ imported: number; mcpServers: McpServerDto[] }> {
+  return requestJson('/api/settings/mcp/import', {
+    method: 'POST',
+    body: JSON.stringify({ json }),
+  });
+}
+
+export function exportMcpServers(): Promise<{ mcpServers: Record<string, unknown> }> {
+  return requestJson('/api/settings/mcp/export');
+}
+
+export function startMcpOAuth(name: string, origin?: string): Promise<McpOAuthStartResult> {
+  return requestJson<McpOAuthStartResult>(`/api/mcp/oauth/${encodeURIComponent(name)}/start`, {
+    method: 'POST',
+    body: JSON.stringify(origin ? { origin } : {}),
+  });
+}
+
+export function disconnectMcpOAuth(name: string): Promise<{ disconnected: boolean; name: string }> {
+  return requestJson(`/api/mcp/oauth/${encodeURIComponent(name)}/disconnect`, {
+    method: 'POST',
+    body: '{}',
+  });
 }
 
 export async function fetchSessions(query?: string, limit = 50): Promise<SessionSummary[]> {

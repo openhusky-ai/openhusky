@@ -106,6 +106,7 @@ public final class DeepSeekWebTools {
 
     private final String apiKey;
     private final String baseUrl;
+    private final boolean enabled;
     private final URI parsedBaseUri;
     private final HttpClient httpClient;
     private final int requestsPerSecond;
@@ -114,11 +115,11 @@ public final class DeepSeekWebTools {
     private final Deque<Long> searchStartNanos = new ArrayDeque<>();
 
     public DeepSeekWebTools(String apiKey, String baseUrl) {
-        this(apiKey, baseUrl, defaultHttpClient(), DEFAULT_REQUESTS_PER_SECOND, DEFAULT_FETCH_MAX_OUTPUT_CHARS);
+        this(apiKey, baseUrl, defaultHttpClient(), DEFAULT_REQUESTS_PER_SECOND, DEFAULT_FETCH_MAX_OUTPUT_CHARS, true);
     }
 
     public DeepSeekWebTools(String apiKey, String baseUrl, HttpClient httpClient) {
-        this(apiKey, baseUrl, httpClient, DEFAULT_REQUESTS_PER_SECOND, DEFAULT_FETCH_MAX_OUTPUT_CHARS);
+        this(apiKey, baseUrl, httpClient, DEFAULT_REQUESTS_PER_SECOND, DEFAULT_FETCH_MAX_OUTPUT_CHARS, true);
     }
 
     DeepSeekWebTools(
@@ -128,6 +129,17 @@ public final class DeepSeekWebTools {
             int requestsPerSecond,
             int fetchMaxOutputChars
     ) {
+        this(apiKey, baseUrl, httpClient, requestsPerSecond, fetchMaxOutputChars, true);
+    }
+
+    DeepSeekWebTools(
+            String apiKey,
+            String baseUrl,
+            HttpClient httpClient,
+            int requestsPerSecond,
+            int fetchMaxOutputChars,
+            boolean enabled
+    ) {
         this.apiKey = nonBlank(apiKey);
         String resolvedBase = nonBlank(baseUrl);
         this.baseUrl = trimTrailingSlashes(resolvedBase != null ? resolvedBase : DEFAULT_BASE_URL);
@@ -135,6 +147,18 @@ public final class DeepSeekWebTools {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
         this.requestsPerSecond = Math.max(1, requestsPerSecond);
         this.fetchMaxOutputChars = Math.max(256, fetchMaxOutputChars);
+        this.enabled = enabled;
+    }
+
+    public static DeepSeekWebTools of(String apiKey, String baseUrl, boolean enabled) {
+        return new DeepSeekWebTools(
+                apiKey,
+                baseUrl,
+                defaultHttpClient(),
+                DEFAULT_REQUESTS_PER_SECOND,
+                DEFAULT_FETCH_MAX_OUTPUT_CHARS,
+                enabled
+        );
     }
 
     public static DeepSeekWebTools fromEnvironment() {
@@ -156,7 +180,19 @@ public final class DeepSeekWebTools {
     }
 
     public boolean isConfigured() {
-        return apiKey != null && parsedBaseUri != null;
+        return enabled && apiKey != null && parsedBaseUri != null;
+    }
+
+    public boolean hasApiKey() {
+        return apiKey != null;
+    }
+
+    String rawApiKey() {
+        return apiKey;
+    }
+
+    public String baseUrl() {
+        return baseUrl;
     }
 
     public List<AgentTool> tools() {

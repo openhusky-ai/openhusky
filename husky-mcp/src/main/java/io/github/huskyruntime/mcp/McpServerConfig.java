@@ -2,6 +2,7 @@ package io.github.huskyruntime.mcp;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import io.github.huskyruntime.mcp.oauth.McpOAuthConfig;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -62,12 +63,14 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
             String url,
             Map<String, String> headers,
             Duration timeout,
-            boolean trustReadOnlyHint
+            boolean trustReadOnlyHint,
+            McpOAuthConfig oauth
     ) implements McpServerConfig {
         public StreamableHttp {
             name = Objects.requireNonNull(name, "name");
             url = Objects.requireNonNull(url, "url");
             headers = headers == null ? Map.of() : Map.copyOf(headers);
+            oauth = oauth == null ? McpOAuthConfig.empty() : oauth;
         }
 
         public StreamableHttp(
@@ -76,7 +79,17 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
                 Map<String, String> headers,
                 Duration timeout
         ) {
-            this(name, url, headers, timeout, false);
+            this(name, url, headers, timeout, false, McpOAuthConfig.empty());
+        }
+
+        public StreamableHttp(
+                String name,
+                String url,
+                Map<String, String> headers,
+                Duration timeout,
+                boolean trustReadOnlyHint
+        ) {
+            this(name, url, headers, timeout, trustReadOnlyHint, McpOAuthConfig.empty());
         }
     }
 
@@ -155,7 +168,41 @@ public sealed interface McpServerConfig permits McpServerConfig.Stdio, McpServer
         String url = expandPlaceholders(cfg.get("url").asText(), resolver);
         Map<String, String> headers = readExpandedMap(cfg.get("headers"), resolver);
         boolean trustReadOnlyHint = cfg.path("trustReadOnlyHint").asBoolean(false);
-        return new StreamableHttp(serverName, url, headers, timeout, trustReadOnlyHint);
+        McpOAuthConfig oauth = parseOAuth(cfg.get("oauth"), resolver);
+        return new StreamableHttp(serverName, url, headers, timeout, trustReadOnlyHint, oauth);
+    }
+
+    private static McpOAuthConfig parseOAuth(JsonNode node, Function<String, String> resolver) {
+        if (node == null || !node.isObject()) {
+            return McpOAuthConfig.empty();
+        }
+        String clientId = expandOptionalText(node.get("clientId"), resolver);
+        String clientSecret = expandOptionalText(node.get("clientSecret"), resolver);
+        String authServerUrl = expandOptionalText(node.get("authorizationServerUrl"), resolver);
+        String redirectUri = expandOptionalText(node.get("redirectUri"), resolver);
+        List<String> scopes = new ArrayList<>();
+        JsonNode scopesNode = node.get("scopes");
+        if (scopesNode != null && scopesNode.isArray()) {
+            for (JsonNode s : scopesNode) {
+                if (s != null && s.isTextual() && !s.asText().isBlank()) {
+                    scopes.add(expandPlaceholders(s.asText(), resolver));
+                }
+            }
+        } else if (scopesNode != null && scopesNode.isTextual() && !scopesNode.asText().isBlank()) {
+            for (String part : expandPlaceholders(scopesNode.asText(), resolver).split("\\s+")) {
+                if (!part.isBlank()) {
+                    scopes.add(part.trim());
+                }
+            }
+        }
+        return new McpOAuthConfig(clientId, clientSecret, scopes, authServerUrl, redirectUri);
+    }
+
+    private static String expandOptionalText(JsonNode node, Function<String, String> resolver) {
+        if (node == null || !node.isTextual() || node.asText().isBlank()) {
+            return null;
+        }
+        return expandPlaceholders(node.asText(), resolver);
     }
 
     private static Duration parseTimeout(JsonNode cfg) {

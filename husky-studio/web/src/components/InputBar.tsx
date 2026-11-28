@@ -43,6 +43,7 @@ interface InputBarProps {
   onChangeModel: (modelId: string) => void;
   onChangeEffort: (effort: ReasoningEffort) => void;
   onChangePermission: (mode: string) => void;
+  onOpenModelSettings?: () => void;
   onSend: (text: string) => void;
   onSteer: (instruction: string) => Promise<void>;
   onAbort: () => Promise<void>;
@@ -71,6 +72,7 @@ export const InputBar: React.FC<InputBarProps> = ({
   onChangeModel,
   onChangeEffort,
   onChangePermission,
+  onOpenModelSettings,
   onSend,
   onSteer,
   onAbort,
@@ -252,6 +254,8 @@ export const InputBar: React.FC<InputBarProps> = ({
   const hasTextInput = input.trim().length > 0;
   const canSend = hasTextInput || attachments.length > 0;
   const atAttachmentLimit = attachments.length >= MAX_IMAGE_ATTACHMENTS;
+  const visionUnsupported =
+    attachments.length > 0 && activeModel != null && !activeModel.capabilities.vision;
 
   return (
     <div className="shrink-0 px-3 sm:px-6 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-[max(1rem,env(safe-area-inset-bottom))] [@media(max-height:520px)]:pt-1 [@media(max-height:520px)]:pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-[var(--bg-base)] min-w-0 max-w-full">
@@ -317,6 +321,21 @@ export const InputBar: React.FC<InputBarProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {visionUnsupported && (
+            <div className="mb-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11.5px] text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2 flex-wrap">
+              <span>{t('composer.visionNotice', { model: fullModelLabel })}</span>
+              {onOpenModelSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenModelSettings}
+                  className="font-medium underline cursor-pointer shrink-0"
+                >
+                  {t('composer.visionOpenSettings')}
+                </button>
+              )}
             </div>
           )}
 

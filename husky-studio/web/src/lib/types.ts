@@ -2,6 +2,15 @@ export type SessionStatus = 'IDLE' | 'RUNNING' | 'WAITING_APPROVAL';
 
 export type ReasoningEffort = 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH';
 
+export type ConfigMode = 'editable' | 'readonly';
+
+export type ProviderProtocol =
+  | 'OPENAI_CHAT_COMPLETIONS'
+  | 'OPENAI_RESPONSES'
+  | 'ANTHROPIC_MESSAGES'
+  | 'GOOGLE_GEMINI'
+  | 'LITELLM_PROXY';
+
 export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
@@ -22,6 +31,8 @@ export interface PendingApproval {
 export interface ModelMeta {
   id: string;
   provider: string;
+  providerId?: string;
+  protocol?: string;
   displayName: string;
   source: string;
   contextWindow: number;
@@ -91,9 +102,23 @@ export interface DeepSeekBalanceResult {
   error?: string | null;
 }
 
+export interface McpServerStatusDto {
+  name: string;
+  transport: string;
+  enabled: boolean;
+  state: 'CONNECTED' | 'AUTH_REQUIRED' | 'ERROR' | 'DISABLED';
+  tools: string[];
+  error: string | null;
+  oauthStatus: 'none' | 'needs_auth' | 'authorized' | 'expired';
+  oauthExpiresAt: string | null;
+  oauthScope: string | null;
+  source: string;
+}
+
 export interface StudioMeta {
   name: string;
   version: string;
+  configMode?: ConfigMode;
   workspaceDir: string;
   osSandboxEnabled: boolean;
   osSandboxCapability: string;
@@ -105,6 +130,146 @@ export interface StudioMeta {
   permissionModes: PermissionModeMeta[];
   skills: Record<string, SkillMeta[]>;
   mcpTools: Array<{ name: string; description: string; readOnly: boolean }>;
+  mcpServers?: McpServerStatusDto[];
+}
+
+export interface ModelEntryDto {
+  id: string;
+  modelId: string;
+  displayName: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  vision: boolean;
+  reasoning: boolean;
+  toolCalling: boolean;
+  promptCaching: boolean;
+  enabled: boolean;
+}
+
+export interface ProviderConfigDto {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  defaultHeaders: Record<string, string>;
+  enabled: boolean;
+  models: ModelEntryDto[];
+}
+
+export interface EnvProviderSummaryDto {
+  id: string;
+  name: string;
+  protocol: string;
+  source: string;
+  readOnly: boolean;
+  models: Array<{
+    id: string;
+    displayName: string;
+    contextWindow: number;
+    maxOutputTokens: number;
+    capabilities: ModelMeta['capabilities'];
+  }>;
+}
+
+export interface ProviderUpsertPayload {
+  id?: string;
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  defaultHeaders?: Record<string, string>;
+  enabled: boolean;
+  models: ModelEntryDto[];
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  discoveredModels: Array<{ id: string; displayName: string }>;
+  error: string | null;
+}
+
+export interface WebSearchSettingsDto {
+  enabled: boolean;
+  configuredEnabled: boolean | null;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  hasUiApiKey: boolean;
+  hasEnvApiKey: boolean;
+  source: 'ui' | 'env' | 'none';
+  deepseekBaseUrl: string;
+}
+
+export interface McpOAuthDto {
+  clientId: string | null;
+  hasClientSecret: boolean;
+  maskedClientSecret: string | null;
+  scopes: string[];
+  authorizationServerUrl: string | null;
+}
+
+export interface McpServerDto {
+  name: string;
+  transport: 'streamable-http' | 'stdio';
+  enabled: boolean;
+  timeoutSeconds: number;
+  trustReadOnlyHint: boolean;
+  url: string | null;
+  headers: Record<string, string>;
+  oauthEnabled: boolean;
+  oauth: McpOAuthDto;
+  command: string | null;
+  args: string[];
+  env: Record<string, string>;
+  workingDirectory: string | null;
+  source: 'ui' | 'file';
+  readOnly: boolean;
+  state: 'CONNECTED' | 'AUTH_REQUIRED' | 'ERROR' | 'DISABLED';
+  tools: string[];
+  error: string | null;
+  oauthStatus: 'none' | 'needs_auth' | 'authorized' | 'expired';
+  oauthExpiresAt: string | null;
+  oauthScope: string | null;
+}
+
+export interface McpServerUpsertPayload {
+  name: string;
+  transport: 'streamable-http' | 'stdio';
+  enabled: boolean;
+  timeoutSeconds: number;
+  trustReadOnlyHint: boolean;
+  url?: string;
+  headers?: Record<string, string>;
+  oauthEnabled?: boolean;
+  clearClientSecret?: boolean;
+  oauth?: {
+    clientId?: string;
+    clientSecret?: string;
+    scopes?: string[];
+    authorizationServerUrl?: string;
+  };
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  workingDirectory?: string;
+}
+
+export interface McpOAuthStartResult {
+  authorizationUrl: string;
+  state: string;
+}
+
+export interface StudioSettingsResponse {
+  configMode: ConfigMode;
+  providers: {
+    env: EnvProviderSummaryDto[];
+    ui: ProviderConfigDto[];
+  };
+  webSearch: WebSearchSettingsDto;
+  mcpServers: McpServerDto[];
 }
 
 export interface SessionSummary {

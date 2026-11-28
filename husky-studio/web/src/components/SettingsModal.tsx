@@ -2,20 +2,28 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BookOpen,
+  Boxes,
   Check,
   Cpu,
+  Eye,
+  EyeOff,
   Globe,
+  Lock,
   Monitor,
   Moon,
+  Plug,
   RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
   Wallet,
-  Wrench,
   X,
 } from 'lucide-react';
-import { fetchDeepSeekBalance } from '../lib/api';
+import {
+  fetchDeepSeekBalance,
+  fetchSettings,
+  updateWebSearchSettings,
+} from '../lib/api';
 import type { MessageKey, TranslateFn } from '../lib/i18n';
 import type {
   Locale,
@@ -26,19 +34,25 @@ import type {
   TranscriptView,
 } from '../lib/preferences';
 import type {
+  ConfigMode,
   DeepSeekBalanceResult,
   ModelMeta,
   PermissionModeMeta,
   ReasoningEffort,
   SkillMeta,
+  StudioSettingsResponse,
 } from '../lib/types';
 import { PermissionShieldIcon } from './InputBar';
+import { McpSettingsTab } from './settings/McpSettingsTab';
+import { ProvidersSettingsTab } from './settings/ProvidersSettingsTab';
 
-export type SettingsTab = 'general' | 'runtime' | 'skills';
+export type SettingsTab = 'general' | 'providers' | 'runtime' | 'mcp' | 'skills';
 
 interface SettingsModalProps {
   open: boolean;
+  initialTab?: SettingsTab;
   onClose: () => void;
+  configMode: ConfigMode;
   preferences: StudioPreferences;
   onUpdatePreferences: (patch: Partial<StudioPreferences>) => void;
   models: ModelMeta[];
@@ -54,8 +68,8 @@ interface SettingsModalProps {
   webToolsEnabled: boolean;
   activeProfileName: string;
   skills: SkillMeta[];
-  mcpTools: Array<{ name: string; description: string; readOnly: boolean }>;
   onReloadSkills: () => Promise<void>;
+  onSettingsChanged: (toast?: string) => Promise<void>;
   t: TranslateFn;
 }
 
@@ -63,7 +77,9 @@ const EFFORTS: ReasoningEffort[] = ['NONE', 'LOW', 'MEDIUM', 'HIGH'];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
+  initialTab,
   onClose,
+  configMode,
   preferences,
   onUpdatePreferences,
   models,
@@ -79,14 +95,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   webToolsEnabled,
   activeProfileName,
   skills,
-  mcpTools,
   onReloadSkills,
+  onSettingsChanged,
   t,
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
   const [reloadingSkills, setReloadingSkills] = useState(false);
+  const [settingsData, setSettingsData] = useState<StudioSettingsResponse | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  // Web search form state
+  const [wsEnabled, setWsEnabled] = useState(webToolsEnabled);
+  const [wsApiKey, setWsApiKey] = useState('');
+  const [wsBaseUrl, setWsBaseUrl] = useState('https://api.deepseek.com/v1/tools');
+  const [wsShowKey, setWsShowKey] = useState(false);
+  const [wsClearKey, setWsClearKey] = useState(false);
+  const [wsSaving, setWsSaving] = useState(false);
+  const [wsError, setWsError] = useState<string | null>(null);
+
   const [balance, setBalance] = useState<DeepSeekBalanceResult | null>(null);
   const [balanceLoading, setBalanceLoading] = useState(false);
+
+  const effectiveConfigMode = settingsData?.configMode ?? configMode;
+  const readonlyMode = effectiveConfigMode === 'readonly';
+
+  const loadSettings = useCallback(async () => {
+    setSettingsLoading(true);
+    setSettingsError(null);
+    try {
+      const data = await fetchSettings();
+      setSettingsData(data);
+      setWsEnabled(data.webSearch.enabled);
+      setWsBaseUrl(data.webSearch.deepseekBaseUrl || 'https://api.deepseek.com/v1/tools');
+      setWsApiKey('');
+      setWsClearKey(false);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : 'Failed to load settings');
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
 
   const loadBalance = useCallback(async () => {
     setBalanceLoading(true);
@@ -106,30 +155,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [webToolsEnabled]);
 
   useEffect(() => {
+    if (open && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadSettings();
+  }, [open, loadSettings]);
+
+  useEffect(() => {
     if (!open || activeTab !== 'runtime') return;
-    let active = true;
-    setBalanceLoading(true);
-    void fetchDeepSeekBalance()
-      .then((res) => {
-        if (active) setBalance(res);
-      })
-      .catch((err) => {
-        if (active) {
-          setBalance({
-            configured: webToolsEnabled,
-            available: false,
-            balances: [],
-            error: err instanceof Error ? err.message : 'Failed to load balance',
-          });
-        }
-      })
-      .finally(() => {
-        if (active) setBalanceLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open, activeTab, webToolsEnabled]);
+    void loadBalance();
+  }, [open, activeTab, loadBalance]);
 
   useEffect(() => {
     if (!open) return;
@@ -145,6 +184,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const handleChanged = async (toast?: string) => {
+    await onSettingsChanged(toast);
+    await loadSettings();
+  };
+
+  const handleSaveWebSearch = async () => {
+    if (readonlyMode) return;
+    setWsSaving(true);
+    setWsError(null);
+    try {
+      await updateWebSearchSettings({
+        enabled: wsEnabled,
+        deepseekApiKey: wsApiKey.trim() || undefined,
+        clearApiKey: wsClearKey,
+        deepseekBaseUrl: wsBaseUrl.trim() || undefined,
+      });
+      await handleChanged(t('toast.settingsSaved'));
+      await loadBalance();
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : 'Failed to save web search settings');
+    } finally {
+      setWsSaving(false);
+    }
+  };
+
   const handleReload = async () => {
     setReloadingSkills(true);
     try {
@@ -156,7 +220,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: 'general', label: t('settings.tab.general'), icon: <Settings className="w-4 h-4 shrink-0" /> },
+    { id: 'providers', label: t('settings.tab.providers'), icon: <Boxes className="w-4 h-4 shrink-0" /> },
     { id: 'runtime', label: t('settings.tab.runtime'), icon: <Cpu className="w-4 h-4 shrink-0" /> },
+    { id: 'mcp', label: t('settings.tab.mcp'), icon: <Plug className="w-4 h-4 shrink-0" /> },
     { id: 'skills', label: t('settings.tab.skills'), icon: <BookOpen className="w-4 h-4 shrink-0" /> },
   ];
 
@@ -166,30 +232,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return translated !== key ? translated : fallback;
   };
 
+  const wsMeta = settingsData?.webSearch;
+  const wsSourceBadge =
+    wsMeta?.source === 'ui'
+      ? t('settings.runtime.webToolsSourceUi')
+      : wsMeta?.source === 'env'
+        ? t('settings.runtime.webToolsSourceEnv')
+        : t('settings.runtime.webToolsSourceNone');
+
   return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center sm:p-4"
       role="presentation"
     >
-      {/* Backdrop mask */}
       <div
         className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
         onClick={onClose}
         aria-hidden="true"
       />
 
-      {/* Responsive Modal: full-screen sheet on narrow phones, centered DSH panel on sm+ */}
       <div
         role="dialog"
         aria-modal="true"
         aria-label={t('settings.title')}
-        className="relative z-10 modal-surface w-full h-full sm:h-[min(600px,calc(100dvh-2.5rem))] sm:max-w-2xl sm:rounded-2xl overflow-hidden flex flex-col sm:grid sm:grid-cols-[188px_minmax(0,1fr)] sm:grid-rows-[auto_minmax(0,1fr)]"
+        className="relative z-10 modal-surface w-full h-full sm:h-[min(680px,calc(100dvh-2.5rem))] sm:max-w-3xl sm:rounded-2xl overflow-hidden flex flex-col sm:grid sm:grid-cols-[196px_minmax(0,1fr)] sm:grid-rows-[auto_minmax(0,1fr)]"
       >
-        {/* Top Row: Title (desktop left) + Close button */}
+        {/* Top Row */}
         <div className="flex items-center justify-between px-4 sm:px-5 pt-4 pb-2 sm:pb-3 sm:col-span-2 border-b border-[var(--border-l1)] shrink-0">
-          <h2 className="text-base font-semibold text-[var(--label-primary)]">
-            {t('settings.title')}
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold text-[var(--label-primary)]">
+              {t('settings.title')}
+            </h2>
+            {readonlyMode && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                <Lock className="w-3 h-3" />
+                <span>Read-Only</span>
+              </span>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -200,7 +280,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Navigation: horizontal strip on < sm, left rail on sm+ */}
+        {/* Left Navigation */}
         <nav className="shrink-0 sm:border-r border-b sm:border-b-0 border-[var(--border-l1)] px-3 py-2 sm:py-3 overflow-x-auto sm:overflow-y-auto no-scrollbar">
           <div className="flex sm:flex-col gap-1 min-w-max sm:min-w-0">
             {tabs.map((tab) => {
@@ -226,8 +306,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </nav>
 
-        {/* Active Section Body */}
+        {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 space-y-5">
+          {readonlyMode && activeTab !== 'general' && activeTab !== 'skills' && (
+            <div className="p-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>{t('settings.readonlyBanner')}</span>
+            </div>
+          )}
+
+          {settingsError && (
+            <div className="p-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300">
+              {settingsError}
+            </div>
+          )}
+
           {activeTab === 'general' && (
             <>
               <SettingRow
@@ -303,6 +396,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </>
           )}
 
+          {activeTab === 'providers' && (
+            <>
+              {settingsLoading && !settingsData ? (
+                <div className="text-xs text-[var(--label-caption)]">{t('common.loading')}</div>
+              ) : (
+                <ProvidersSettingsTab
+                  readonlyMode={readonlyMode}
+                  envProviders={settingsData?.providers.env ?? []}
+                  uiProviders={settingsData?.providers.ui ?? []}
+                  onChanged={handleChanged}
+                  t={t}
+                />
+              )}
+            </>
+          )}
+
           {activeTab === 'runtime' && (
             <>
               {/* Active Model */}
@@ -321,11 +430,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => onChangeModel(e.target.value)}
                   className="w-full h-9 px-3 rounded-xl text-sm sm:text-xs font-medium bg-[var(--bg-elevated)] border border-[var(--border-l2)] text-[var(--label-primary)] focus:outline-none focus:border-[var(--accent-primary)] cursor-pointer"
                 >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id} className="bg-[var(--bg-surface)] text-[var(--label-primary)]">
-                      {m.displayName} ({m.provider})
-                    </option>
-                  ))}
+                  {models.map((m) => {
+                    const caps = [
+                      m.capabilities?.vision ? t('settings.providers.cap.vision') : null,
+                      m.capabilities?.thinking ? t('settings.providers.cap.reasoning') : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <option key={m.id} value={m.id} className="bg-[var(--bg-surface)] text-[var(--label-primary)]">
+                        {m.displayName} ({m.provider}){caps ? ` [${caps}]` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -394,7 +511,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* OS Sandbox Status */}
-              <div className="pt-3 border-t border-[var(--border-l1)] space-y-2.5">
+              <div className="pt-3 border-t border-[var(--border-l1)] space-y-3">
                 <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/70 flex items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5 min-w-0">
                     <ShieldCheck
@@ -424,8 +541,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                 </div>
 
-                {/* DeepSeek Web Search & Fetch + Balance */}
-                <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/70 space-y-3">
+                {/* DeepSeek Web Search & Fetch + Balance Configuration Card */}
+                <div className="p-3.5 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/70 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-start gap-2.5 min-w-0">
                       <Globe
@@ -434,8 +551,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }`}
                       />
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--label-primary)]">
-                          {t('settings.runtime.webTools')}
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-medium text-[var(--label-primary)]">
+                            {t('settings.runtime.webTools')}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-[var(--bg-active)] text-[var(--label-secondary)]">
+                            {wsSourceBadge}
+                          </span>
                         </div>
                         <div className="text-[11px] text-[var(--label-tertiary)] mt-0.5">
                           {t('settings.runtime.webToolsDesc')}
@@ -455,6 +577,100 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
 
+                  {/* Web Search Edit Controls */}
+                  <div className="pt-2.5 border-t border-[var(--border-l1)] space-y-2.5">
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <span className="text-xs font-medium text-[var(--label-secondary)]">
+                        {t('settings.runtime.webToolsToggle')}
+                      </span>
+                      <input
+                        type="checkbox"
+                        disabled={readonlyMode}
+                        checked={wsEnabled}
+                        onChange={(e) => setWsEnabled(e.target.checked)}
+                        className="rounded border-[var(--border-l3)]"
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-[var(--label-secondary)]">
+                            {t('settings.runtime.webToolsApiKey')}
+                          </span>
+                          {wsMeta?.hasUiApiKey && !wsClearKey && !readonlyMode && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setWsClearKey(true);
+                                setWsApiKey('');
+                              }}
+                              className="text-[10.5px] text-rose-500 hover:underline cursor-pointer"
+                            >
+                              {t('common.clear')}
+                            </button>
+                          )}
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={wsShowKey ? 'text' : 'password'}
+                            disabled={readonlyMode}
+                            value={wsApiKey}
+                            onChange={(e) => {
+                              setWsApiKey(e.target.value);
+                              setWsClearKey(false);
+                            }}
+                            placeholder={
+                              wsMeta?.hasApiKey && !wsClearKey
+                                ? t('settings.providers.form.apiKeyKeepHint', {
+                                    masked: wsMeta.maskedApiKey ?? '****',
+                                  })
+                                : 'sk-...'
+                            }
+                            className="w-full h-8 pl-2.5 pr-8 rounded-lg text-xs font-mono bg-[var(--bg-surface)] border border-[var(--border-l2)] text-[var(--label-primary)] disabled:opacity-50"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setWsShowKey((s) => !s)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--label-tertiary)] hover:text-[var(--label-primary)] cursor-pointer"
+                          >
+                            {wsShowKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="space-y-1">
+                        <span className="block text-[11px] font-medium text-[var(--label-secondary)]">
+                          {t('settings.runtime.webToolsBaseUrl')}
+                        </span>
+                        <input
+                          type="url"
+                          disabled={readonlyMode}
+                          value={wsBaseUrl}
+                          onChange={(e) => setWsBaseUrl(e.target.value)}
+                          placeholder="https://api.deepseek.com/v1/tools"
+                          className="w-full h-8 px-2.5 rounded-lg text-xs font-mono bg-[var(--bg-surface)] border border-[var(--border-l2)] text-[var(--label-primary)] disabled:opacity-50"
+                        />
+                      </label>
+                    </div>
+
+                    {wsError && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-300">{wsError}</div>
+                    )}
+
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={readonlyMode || wsSaving}
+                        onClick={() => void handleSaveWebSearch()}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white disabled:opacity-40 cursor-pointer"
+                      >
+                        {wsSaving ? t('common.saving') : t('common.save')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Live Balance */}
                   <div className="pt-2.5 border-t border-[var(--border-l1)] flex items-start justify-between gap-3">
                     <div className="flex items-start gap-2.5 min-w-0">
                       <Wallet className="w-4 h-4 shrink-0 mt-0.5 text-[var(--label-tertiary)]" />
@@ -522,95 +738,72 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </>
           )}
 
-          {activeTab === 'skills' && (
+          {activeTab === 'mcp' && (
             <>
-              <div className="space-y-2.5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="text-[13.5px] font-medium text-[var(--label-primary)]">
-                      {t('settings.skills.heading')} ({skills.length})
-                    </div>
-                    <div className="text-xs text-[var(--label-tertiary)] mt-0.5">
-                      {t('settings.skills.desc', { profile: activeProfileName })}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={reloadingSkills}
-                    onClick={() => void handleReload()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-l2)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-active)] text-[var(--label-primary)] transition-colors cursor-pointer shrink-0"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${reloadingSkills ? 'animate-spin' : ''}`} />
-                    <span>{t('inspector.reloadSkills')}</span>
-                  </button>
-                </div>
+              {settingsLoading && !settingsData ? (
+                <div className="text-xs text-[var(--label-caption)]">{t('common.loading')}</div>
+              ) : (
+                <McpSettingsTab
+                  readonlyMode={readonlyMode}
+                  mcpServers={settingsData?.mcpServers ?? []}
+                  onChanged={handleChanged}
+                  t={t}
+                />
+              )}
+            </>
+          )}
 
-                {skills.length === 0 ? (
-                  <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/50 text-xs text-[var(--label-tertiary)]">
-                    {t('settings.skills.empty')}
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {skills.map((skill) => (
-                      <div
-                        key={skill.name}
-                        className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/60"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-xs font-semibold text-[var(--label-primary)] truncate">
-                            {skill.name}
-                          </span>
-                          {skill.resources.length > 0 && (
-                            <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-active)] text-[var(--label-secondary)] shrink-0">
-                              {skill.resources.length} res
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-[var(--label-tertiary)] mt-1 leading-relaxed break-words">
-                          {skill.description}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2.5 pt-3 border-t border-[var(--border-l1)]">
+          {activeTab === 'skills' && (
+            <div className="space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="text-[13.5px] font-medium text-[var(--label-primary)] flex items-center gap-1.5">
-                    <Wrench className="w-3.5 h-3.5 text-[var(--label-tertiary)]" />
-                    <span>
-                      {t('settings.skills.mcpHeading')} ({mcpTools.length})
-                    </span>
+                  <div className="text-[13.5px] font-medium text-[var(--label-primary)]">
+                    {t('settings.skills.heading')} ({skills.length})
                   </div>
                   <div className="text-xs text-[var(--label-tertiary)] mt-0.5">
-                    {t('settings.skills.mcpDesc')}
+                    {t('settings.skills.desc', { profile: activeProfileName })}
                   </div>
                 </div>
-
-                {mcpTools.length === 0 ? (
-                  <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/50 text-xs text-[var(--label-tertiary)] break-words">
-                    {t('inspector.mcpEmpty')}
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {mcpTools.map((tool) => (
-                      <div
-                        key={tool.name}
-                        className="p-2.5 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/60"
-                      >
-                        <div className="font-mono text-xs font-medium text-[var(--label-primary)] truncate">
-                          {tool.name}
-                        </div>
-                        <div className="text-[11.5px] text-[var(--label-tertiary)] mt-0.5 break-words">
-                          {tool.description}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <button
+                  type="button"
+                  disabled={reloadingSkills}
+                  onClick={() => void handleReload()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-l2)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-active)] text-[var(--label-primary)] transition-colors cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reloadingSkills ? 'animate-spin' : ''}`} />
+                  <span>{t('inspector.reloadSkills')}</span>
+                </button>
               </div>
-            </>
+
+              {skills.length === 0 ? (
+                <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/50 text-xs text-[var(--label-tertiary)]">
+                  {t('settings.skills.empty')}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {skills.map((skill) => (
+                    <div
+                      key={skill.name}
+                      className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/60"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold text-[var(--label-primary)] truncate">
+                          {skill.name}
+                        </span>
+                        {skill.resources.length > 0 && (
+                          <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-active)] text-[var(--label-secondary)] shrink-0">
+                            {skill.resources.length} res
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[var(--label-tertiary)] mt-1 leading-relaxed break-words">
+                        {skill.description}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

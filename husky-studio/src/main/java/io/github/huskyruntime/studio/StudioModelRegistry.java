@@ -23,8 +23,17 @@ import io.github.huskyruntime.ai.transport.Providers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,12 +41,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
- * Discovers live LLM providers from environment variables (without ever logging or exposing secrets)
- * and always provides a deterministic offline {@code demo-mock} provider for zero-key operation and testing.
+ * Discovers live LLM providers from environment variables and persisted UI settings
+ * (without ever logging or exposing secrets), supports hot-reload + connection testing,
+ * and always provides a deterministic offline {@code demo-mock} provider.
  */
 public final class StudioModelRegistry {
 
@@ -45,6 +56,7 @@ public final class StudioModelRegistry {
 
     private static final Logger log = LoggerFactory.getLogger(StudioModelRegistry.class);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
+    private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(10);
 
     public record RegisteredModel(
             ModelSpec spec,
@@ -54,12 +66,36 @@ public final class StudioModelRegistry {
             boolean live
     ) {}
 
-    private final Map<String, RegisteredModel> modelsById;
-    private final String defaultModelId;
+    public record DiscoveredModel(
+            String id,
+            String displayName
+    ) {}
 
-    private StudioModelRegistry(Map<String, RegisteredModel> modelsById, String defaultModelId) {
-        this.modelsById = Map.copyOf(modelsById);
-        this.defaultModelId = Objects.requireNonNull(defaultModelId, "defaultModelId");
+    public record ProviderTestResult(
+            boolean ok,
+            long latencyMs,
+            List<DiscoveredModel> discoveredModels,
+            String error
+    ) {
+        public ProviderTestResult {
+            discoveredModels = discoveredModels == null ? List.of() : List.copyOf(discoveredModels);
+        }
+    }
+
+    private record RegistrySnapshot(
+            Map<String, RegisteredModel> modelsById,
+            String defaultModelId
+    ) {}
+
+    private final Map<String, RegisteredModel> baseEnvModels;
+    private final String basePreferredDefault;
+    private final AtomicReference<RegistrySnapshot> snapshotRef;
+
+    private StudioModelRegistry(Map<String, RegisteredModel> baseEnvModels, String basePreferredDefault) {
+        this.baseEnvModels = Collections.unmodifiableMap(new LinkedHashMap<>(baseEnvModels));
+        this.basePreferredDefault = basePreferredDefault;
+        String effectiveDefault = basePreferredDefault != null ? basePreferredDefault : DEMO_MODEL_ID;
+        this.snapshotRef = new AtomicReference<>(new RegistrySnapshot(this.baseEnvModels, effectiveDefault));
     }
 
     public static StudioModelRegistry fromEnvironment() {
@@ -174,19 +210,209 @@ public final class StudioModelRegistry {
                 false
         ));
 
-        String effectiveDefault = preferredDefault != null ? preferredDefault : DEMO_MODEL_ID;
-        return new StudioModelRegistry(models, effectiveDefault);
+        return new StudioModelRegistry(models, preferredDefault);
+    }
+
+    public void applyCustomProviders(List<StudioSettingsStore.ProviderEntry> customProviders) {
+        Map<String, RegisteredModel> merged = new LinkedHashMap<>();
+        for (Map.Entry<String, RegisteredModel> entry : baseEnvModels.entrySet()) {
+            if (!DEMO_MODEL_ID.equals(entry.getKey())) {
+                merged.put(entry.getKey(), entry.getValue());
+            }
+        }
+
+        String firstCustomModelId = null;
+        if (customProviders != null) {
+            for (StudioSettingsStore.ProviderEntry entry : customProviders) {
+                if (entry == null || !entry.enabled() || entry.id() == null || entry.baseUrl() == null) {
+                    continue;
+                }
+                ModelSpec.Protocol protocol = parseProtocol(entry.protocol());
+                String trimmedBase = trimTrailingSlashes(entry.baseUrl());
+                ProviderConfig.Builder cfgBuilder = ProviderConfig.builder(entry.id(), trimmedBase)
+                        .apiKey(entry.apiKey() != null ? entry.apiKey() : "")
+                        .defaultHeaders(entry.defaultHeaders());
+                applyEndpointPathIfNeeded(cfgBuilder, protocol, trimmedBase);
+
+                LlmProvider provider = Providers.forConfig(protocol, cfgBuilder.build());
+                LlmClient baseClient = LlmClient.of(provider);
+                if (protocol == ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS
+                        || protocol == ModelSpec.Protocol.LITELLM_PROXY
+                        || protocol == ModelSpec.Protocol.OPENAI_RESPONSES) {
+                    baseClient = baseClient.withInterceptor(reasoningEffortFallbackInterceptor());
+                }
+
+                for (StudioSettingsStore.ModelEntry modelEntry : entry.models()) {
+                    if (modelEntry == null || !modelEntry.enabled() || modelEntry.id() == null) {
+                        continue;
+                    }
+                    String studioId = modelEntry.id();
+                    if (DEMO_MODEL_ID.equals(studioId)) {
+                        continue;
+                    }
+                    String wireModelId = modelEntry.modelId() != null ? modelEntry.modelId() : studioId;
+                    ModelSpec.Capabilities caps = new ModelSpec.Capabilities(
+                            modelEntry.toolCalling(),
+                            modelEntry.reasoning(),
+                            modelEntry.vision(),
+                            modelEntry.promptCaching()
+                    );
+                    ModelSpec spec = new ModelSpec(
+                            studioId,
+                            entry.id(),
+                            protocol,
+                            modelEntry.contextWindow(),
+                            modelEntry.maxOutputTokens(),
+                            caps,
+                            ModelSpec.Pricing.ZERO
+                    );
+                    LlmClient effectiveClient = baseClient;
+                    if (!studioId.equals(wireModelId)) {
+                        ModelSpec wireSpec = new ModelSpec(
+                                wireModelId,
+                                entry.id(),
+                                protocol,
+                                modelEntry.contextWindow(),
+                                modelEntry.maxOutputTokens(),
+                                caps,
+                                ModelSpec.Pricing.ZERO
+                        );
+                        effectiveClient = baseClient.withInterceptor(
+                                (request, signal, onEvent, next) ->
+                                        next.proceed(request.withModel(wireSpec), signal, onEvent));
+                    }
+                    String display = modelEntry.displayName() != null ? modelEntry.displayName() : studioId;
+                    merged.put(studioId, new RegisteredModel(
+                            spec, display, "ui:" + entry.id(), effectiveClient, true));
+                    if (firstCustomModelId == null) {
+                        firstCustomModelId = studioId;
+                    }
+                }
+            }
+        }
+
+        RegisteredModel demoModel = baseEnvModels.get(DEMO_MODEL_ID);
+        if (demoModel != null) {
+            merged.put(DEMO_MODEL_ID, demoModel);
+        }
+
+        String prevDefault = snapshotRef.get().defaultModelId();
+        String nextDefault;
+        if (DEMO_MODEL_ID.equals(prevDefault)) {
+            nextDefault = firstCustomModelId != null ? firstCustomModelId : DEMO_MODEL_ID;
+        } else if (merged.containsKey(prevDefault)) {
+            nextDefault = prevDefault;
+        } else if (firstCustomModelId != null) {
+            nextDefault = firstCustomModelId;
+        } else if (basePreferredDefault != null && merged.containsKey(basePreferredDefault)) {
+            nextDefault = basePreferredDefault;
+        } else {
+            nextDefault = DEMO_MODEL_ID;
+        }
+
+        snapshotRef.set(new RegistrySnapshot(Collections.unmodifiableMap(new LinkedHashMap<>(merged)), nextDefault));
+    }
+
+    public List<RegisteredModel> envModels() {
+        return baseEnvModels.values().stream()
+                .filter(rm -> !DEMO_MODEL_ID.equals(rm.spec().id()))
+                .toList();
+    }
+
+    public ProviderTestResult testAndDiscoverModels(StudioSettingsStore.ProviderEntry entry) {
+        if (entry == null || entry.baseUrl() == null || entry.baseUrl().isBlank()) {
+            return new ProviderTestResult(false, 0, List.of(), "Base URL is required");
+        }
+        String rawBase = trimTrailingSlashes(entry.baseUrl().trim());
+        URI parsedBase;
+        try {
+            parsedBase = URI.create(rawBase);
+            String scheme = parsedBase.getScheme();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || parsedBase.getHost() == null || parsedBase.getHost().isBlank()) {
+                return new ProviderTestResult(false, 0, List.of(), "Base URL must be a valid http:// or https:// URL");
+            }
+        } catch (IllegalArgumentException e) {
+            return new ProviderTestResult(false, 0, List.of(), "Invalid Base URL");
+        }
+
+        ModelSpec.Protocol protocol;
+        try {
+            protocol = parseProtocol(entry.protocol());
+        } catch (IllegalArgumentException e) {
+            return new ProviderTestResult(false, 0, List.of(), e.getMessage());
+        }
+
+        String apiKey = nonBlank(entry.apiKey());
+        String probeUrl = buildModelsProbeUrl(protocol, rawBase, apiKey);
+
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(PROBE_TIMEOUT)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(probeUrl))
+                .timeout(PROBE_TIMEOUT)
+                .header("Accept", "application/json")
+                .GET();
+
+        if (entry.defaultHeaders() != null) {
+            for (Map.Entry<String, String> h : entry.defaultHeaders().entrySet()) {
+                if (h.getKey() != null && !h.getKey().isBlank() && h.getValue() != null) {
+                    reqBuilder.header(h.getKey().trim(), h.getValue());
+                }
+            }
+        }
+
+        if (apiKey != null) {
+            switch (protocol) {
+                case ANTHROPIC_MESSAGES -> {
+                    reqBuilder.header("x-api-key", apiKey);
+                    reqBuilder.header("anthropic-version", "2023-06-01");
+                }
+                case GOOGLE_GEMINI -> {
+                    // Key already passed in ?key=... query parameter; also no auth header conflict
+                }
+                default -> reqBuilder.header("Authorization", "Bearer " + apiKey);
+            }
+        } else if (protocol == ModelSpec.Protocol.ANTHROPIC_MESSAGES) {
+            reqBuilder.header("anthropic-version", "2023-06-01");
+        }
+
+        long startNanos = System.nanoTime();
+        try {
+            HttpResponse<String> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            long latencyMs = Math.max(1L, (System.nanoTime() - startNanos) / 1_000_000L);
+            int status = response.statusCode();
+            if (status >= 300 && status < 400) {
+                return new ProviderTestResult(false, latencyMs, List.of(),
+                        "Endpoint returned redirect (HTTP " + status + ")");
+            }
+            if (status < 200 || status >= 300) {
+                String msg = extractProbeError(response.body(), status);
+                return new ProviderTestResult(false, latencyMs, List.of(), redactSecret(msg, apiKey));
+            }
+            List<DiscoveredModel> discovered = parseDiscoveredModels(protocol, response.body());
+            return new ProviderTestResult(true, latencyMs, discovered, null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            long latencyMs = Math.max(1L, (System.nanoTime() - startNanos) / 1_000_000L);
+            return new ProviderTestResult(false, latencyMs, List.of(), "Connection test interrupted");
+        } catch (Exception e) {
+            long latencyMs = Math.max(1L, (System.nanoTime() - startNanos) / 1_000_000L);
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            return new ProviderTestResult(false, latencyMs, List.of(), redactSecret("Connection failed: " + msg, apiKey));
+        }
     }
 
     public List<RegisteredModel> list() {
-        return List.copyOf(modelsById.values());
+        return List.copyOf(snapshotRef.get().modelsById().values());
     }
 
     public Optional<RegisteredModel> find(String modelId) {
         if (modelId == null || modelId.isBlank()) {
             return Optional.empty();
         }
-        return Optional.ofNullable(modelsById.get(modelId.trim()));
+        return Optional.ofNullable(snapshotRef.get().modelsById().get(modelId.trim()));
     }
 
     public RegisteredModel require(String modelId) {
@@ -194,11 +420,156 @@ public final class StudioModelRegistry {
     }
 
     public RegisteredModel defaultModel() {
-        return modelsById.get(defaultModelId);
+        RegistrySnapshot snap = snapshotRef.get();
+        return snap.modelsById().get(snap.defaultModelId());
     }
 
     public String defaultModelId() {
-        return defaultModelId;
+        return snapshotRef.get().defaultModelId();
+    }
+
+    public static ModelSpec.Protocol parseProtocol(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS;
+        }
+        try {
+            ModelSpec.Protocol protocol = ModelSpec.Protocol.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            if (protocol == ModelSpec.Protocol.CUSTOM) {
+                throw new IllegalArgumentException("Unsupported provider protocol: " + raw);
+            }
+            return protocol;
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Unsupported provider protocol: " + raw);
+        }
+    }
+
+    private static void applyEndpointPathIfNeeded(
+            ProviderConfig.Builder builder,
+            ModelSpec.Protocol protocol,
+            String trimmedBase
+    ) {
+        if (trimmedBase.endsWith("/v1")) {
+            switch (protocol) {
+                case OPENAI_CHAT_COMPLETIONS, LITELLM_PROXY -> builder.endpointPath("/chat/completions");
+                case OPENAI_RESPONSES -> builder.endpointPath("/responses");
+                case ANTHROPIC_MESSAGES -> builder.endpointPath("/messages");
+                default -> {}
+            }
+        }
+    }
+
+    private static String buildModelsProbeUrl(ModelSpec.Protocol protocol, String rawBase, String apiKey) {
+        return switch (protocol) {
+            case GOOGLE_GEMINI -> {
+                String path = (rawBase.endsWith("/v1beta") || rawBase.endsWith("/v1"))
+                        ? rawBase + "/models"
+                        : rawBase + "/v1beta/models";
+                if (apiKey != null) {
+                    yield path + "?key=" + URLEncoder.encode(apiKey, StandardCharsets.UTF_8);
+                }
+                yield path;
+            }
+            default -> rawBase.endsWith("/v1") ? rawBase + "/models" : rawBase + "/v1/models";
+        };
+    }
+
+    private static List<DiscoveredModel> parseDiscoveredModels(ModelSpec.Protocol protocol, String body) {
+        if (body == null || body.isBlank()) {
+            return List.of();
+        }
+        try {
+            JsonNode root = MAPPER.readTree(body);
+            if (root == null) {
+                return List.of();
+            }
+            Map<String, DiscoveredModel> seen = new LinkedHashMap<>();
+            if (protocol == ModelSpec.Protocol.GOOGLE_GEMINI && root.has("models") && root.get("models").isArray()) {
+                for (JsonNode item : root.get("models")) {
+                    String rawName = nonBlank(textOrNull(item, "name"));
+                    if (rawName == null) {
+                        continue;
+                    }
+                    String id = rawName.startsWith("models/") ? rawName.substring("models/".length()) : rawName;
+                    String display = nonBlank(textOrNull(item, "displayName"));
+                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id));
+                }
+                return List.copyOf(seen.values());
+            }
+            JsonNode arr = root.has("data") && root.get("data").isArray()
+                    ? root.get("data")
+                    : (root.has("models") && root.get("models").isArray()
+                    ? root.get("models")
+                    : (root.isArray() ? root : null));
+            if (arr != null) {
+                for (JsonNode item : arr) {
+                    if (item.isTextual()) {
+                        String id = nonBlank(item.asText());
+                        if (id != null) {
+                            seen.putIfAbsent(id, new DiscoveredModel(id, id));
+                        }
+                        continue;
+                    }
+                    if (!item.isObject()) {
+                        continue;
+                    }
+                    String id = nonBlank(textOrNull(item, "id"));
+                    if (id == null) {
+                        id = nonBlank(textOrNull(item, "model"));
+                    }
+                    if (id == null) {
+                        id = nonBlank(textOrNull(item, "name"));
+                    }
+                    if (id == null) {
+                        continue;
+                    }
+                    String display = nonBlank(textOrNull(item, "display_name"));
+                    if (display == null) {
+                        display = nonBlank(textOrNull(item, "displayName"));
+                    }
+                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id));
+                }
+            }
+            return List.copyOf(seen.values());
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private static String extractProbeError(String body, int status) {
+        String base = "HTTP " + status;
+        if (body == null || body.isBlank()) {
+            return base;
+        }
+        try {
+            JsonNode root = MAPPER.readTree(body);
+            if (root != null && root.isObject()) {
+                JsonNode err = root.get("error");
+                if (err != null && err.isTextual() && !err.asText().isBlank()) {
+                    return base + ": " + err.asText();
+                }
+                if (err != null && err.isObject() && err.hasNonNull("message")) {
+                    return base + ": " + err.get("message").asText();
+                }
+                if (root.hasNonNull("message")) {
+                    return base + ": " + root.get("message").asText();
+                }
+            }
+        } catch (Exception ignored) {
+            // Non-JSON error body
+        }
+        return base;
+    }
+
+    private static String redactSecret(String message, String secret) {
+        if (message == null || secret == null || secret.isBlank()) {
+            return message;
+        }
+        String sanitized = message.replace(secret, "[REDACTED]");
+        String encoded = URLEncoder.encode(secret, StandardCharsets.UTF_8);
+        if (!encoded.isEmpty()) {
+            sanitized = sanitized.replace(encoded, "[REDACTED]");
+        }
+        return sanitized;
     }
 
     private static void register(Map<String, RegisteredModel> map, RegisteredModel model) {
@@ -221,6 +592,22 @@ public final class StudioModelRegistry {
 
     private static String nonBlank(String s) {
         return (s == null || s.isBlank()) ? null : s.trim();
+    }
+
+    private static String textOrNull(JsonNode node, String field) {
+        JsonNode child = node.get(field);
+        return (child != null && child.isTextual()) ? child.asText() : null;
+    }
+
+    private static String trimTrailingSlashes(String s) {
+        if (s == null) {
+            return "";
+        }
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '/') {
+            end--;
+        }
+        return s.substring(0, end);
     }
 
     /**
@@ -403,7 +790,6 @@ public final class StudioModelRegistry {
                 );
             }
 
-            // Step >= 1: examine tool result(s)
             ContentBlock.ToolResultBlock lastResult = ctx.toolResults().getLast();
             if ("edit_file".equals(lastResult.toolName()) && lastResult.isError() && availableTools.contains("write_file")) {
                 return emitSingleToolCall(

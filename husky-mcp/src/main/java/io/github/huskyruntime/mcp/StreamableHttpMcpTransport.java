@@ -31,7 +31,8 @@ import java.util.function.Consumer;
 /**
  * Pure JDK 21 Streamable HTTP {@link McpTransport} built on {@link HttpClient} and {@link SseReader}.
  * Supports both {@code application/json} and {@code text/event-stream} responses, {@code Mcp-Session-Id}
- * tracking, lock-protected HTTP 404 session re-initialization, and instant {@link AbortSignal} stream close.
+ * tracking, lock-protected HTTP 404 session re-initialization, dynamic {@link McpAuthProvider} auth headers
+ * with single-shot 401 refresh retry, and instant {@link AbortSignal} stream close.
  */
 public final class StreamableHttpMcpTransport implements McpTransport {
 
@@ -40,6 +41,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
     private final URI endpointUri;
     private final Map<String, String> customHeaders;
+    private final McpAuthProvider authProvider;
     private final Duration requestTimeout;
     private final HttpClient httpClient;
     private final ReentrantLock reinitLock = new ReentrantLock();
@@ -53,6 +55,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private StreamableHttpMcpTransport(Builder builder) {
         this.endpointUri = URI.create(Objects.requireNonNull(builder.endpointUrl, "endpointUrl"));
         this.customHeaders = Map.copyOf(builder.headers);
+        this.authProvider = builder.authProvider;
         this.requestTimeout = builder.requestTimeout;
         this.httpClient = builder.httpClient != null
                 ? builder.httpClient
@@ -114,7 +117,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             throw new McpException("Failed to serialize MCP request '" + method + "'", e);
         }
 
-        return sendRequestInternal(requestId, method, payload, timeout, effectiveSignal, onNotification, true);
+        return sendRequestInternal(requestId, method, payload, timeout, effectiveSignal, onNotification, true, true);
     }
 
     @Override
@@ -128,7 +131,10 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         } catch (JsonProcessingException e) {
             throw new McpException("Failed to serialize MCP notification '" + method + "'", e);
         }
+        sendNotificationInternal(method, payload, true);
+    }
 
+    private void sendNotificationInternal(String method, String payload, boolean allowAuthRetry) {
         HttpRequest httpRequest = newPostBuilder(requestTimeout)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
@@ -137,6 +143,17 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             try (InputStream body = response.body()) {
                 captureSessionId(response);
                 int status = response.statusCode();
+                if (status == 401) {
+                    String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
+                    if (allowAuthRetry && authProvider != null && authProvider.onUnauthorized(401, wwwAuth)) {
+                        body.close();
+                        sendNotificationInternal(method, payload, false);
+                        return;
+                    }
+                    String errBody = readBounded(body);
+                    throw new McpException(
+                            "MCP HTTP notification error (401): " + errBody, null, 401, wwwAuth, null);
+                }
                 if (status < 200 || status >= 300) {
                     String errBody = readBounded(body);
                     throw new McpException("MCP HTTP notification error (" + status + "): " + errBody, null, status, null);
@@ -182,7 +199,8 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                                          Duration timeout,
                                          AbortSignal effectiveSignal,
                                          Consumer<JsonNode> onNotification,
-                                         boolean allowSessionRetry) {
+                                         boolean allowSessionRetry,
+                                         boolean allowAuthRetry) {
         effectiveSignal.throwIfAborted();
         Duration effectiveTimeout = (timeout != null && !timeout.isZero() && !timeout.isNegative())
                 ? timeout
@@ -219,6 +237,18 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                 captureSessionId(response);
                 int status = response.statusCode();
 
+                if (status == 401) {
+                    String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
+                    if (allowAuthRetry && authProvider != null && authProvider.onUnauthorized(401, wwwAuth)) {
+                        bodyStream.close();
+                        return sendRequestInternal(
+                                requestId, method, payload, timeout, effectiveSignal, onNotification,
+                                allowSessionRetry, false);
+                    }
+                    String errorBody = readBounded(bodyStream);
+                    throw new McpException("MCP HTTP error (401): " + errorBody, null, 401, wwwAuth, null);
+                }
+
                 if (status == 404
                         && allowSessionRetry
                         && usedSessionId != null
@@ -226,7 +256,9 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                         && sessionExpiredHandler != null) {
                     bodyStream.close();
                     reinitializeIfStale(usedSessionId);
-                    return sendRequestInternal(requestId, method, payload, timeout, effectiveSignal, onNotification, false);
+                    return sendRequestInternal(
+                            requestId, method, payload, timeout, effectiveSignal, onNotification,
+                            false, allowAuthRetry);
                 }
 
                 if (status < 200 || status >= 300) {
@@ -368,6 +400,16 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                 builder.setHeader(entry.getKey(), entry.getValue());
             }
         }
+        if (authProvider != null) {
+            Map<String, String> dynamicHeaders = authProvider.authorizationHeaders();
+            if (dynamicHeaders != null) {
+                for (Map.Entry<String, String> entry : dynamicHeaders.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        builder.setHeader(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        }
     }
 
     private void captureSessionId(HttpResponse<?> response) {
@@ -436,6 +478,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     public static final class Builder {
         private final String endpointUrl;
         private Map<String, String> headers = new LinkedHashMap<>();
+        private McpAuthProvider authProvider;
         private Duration connectTimeout = Duration.ofSeconds(15);
         private Duration requestTimeout = Duration.ofSeconds(60);
         private ProxySelector proxySelector = EnvProxySelector.systemDefault();
@@ -447,6 +490,11 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
         public Builder headers(Map<String, String> headers) {
             this.headers = headers == null ? Map.of() : new LinkedHashMap<>(headers);
+            return this;
+        }
+
+        public Builder authProvider(McpAuthProvider authProvider) {
+            this.authProvider = authProvider;
             return this;
         }
 

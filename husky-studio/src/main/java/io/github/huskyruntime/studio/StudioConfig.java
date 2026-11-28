@@ -20,10 +20,26 @@ public record StudioConfig(
         List<Path> skillsDirs,
         Path mcpConfigPath,
         Path webDir,
-        boolean osSandbox
+        boolean osSandbox,
+        StudioConfigMode configMode,
+        Path settingsPath
 ) {
     public static final String DEFAULT_HOST = "127.0.0.1";
     public static final int DEFAULT_PORT = 3080;
+
+    public StudioConfig(
+            String host,
+            int port,
+            Path workspaceDir,
+            Path dbPath,
+            List<Path> skillsDirs,
+            Path mcpConfigPath,
+            Path webDir,
+            boolean osSandbox
+    ) {
+        this(host, port, workspaceDir, dbPath, skillsDirs, mcpConfigPath, webDir, osSandbox,
+                StudioConfigMode.EDITABLE, null);
+    }
 
     public StudioConfig {
         host = (host == null || host.isBlank()) ? DEFAULT_HOST : host.trim();
@@ -38,6 +54,10 @@ public record StudioConfig(
                 .toList();
         mcpConfigPath = mcpConfigPath != null ? mcpConfigPath.toAbsolutePath().normalize() : null;
         webDir = webDir != null ? webDir.toAbsolutePath().normalize() : null;
+        configMode = configMode == null ? StudioConfigMode.EDITABLE : configMode;
+        settingsPath = (settingsPath != null
+                ? settingsPath
+                : workspaceDir.resolve(".husky/studio-settings.json")).toAbsolutePath().normalize();
     }
 
     public static Builder builder() {
@@ -85,6 +105,14 @@ public record StudioConfig(
         if (envOsSandbox != null) {
             builder.osSandbox(Boolean.parseBoolean(envOsSandbox));
         }
+        String envConfigMode = nonBlank(safeEnv.get("HUSKY_STUDIO_CONFIG_MODE"));
+        if (envConfigMode != null) {
+            builder.configMode(StudioConfigMode.fromString(envConfigMode));
+        }
+        String envSettingsFile = nonBlank(safeEnv.get("HUSKY_STUDIO_SETTINGS_FILE"));
+        if (envSettingsFile != null) {
+            builder.settingsPath(Path.of(envSettingsFile));
+        }
 
         if (args != null) {
             for (int i = 0; i < args.length; i++) {
@@ -114,9 +142,16 @@ public record StudioConfig(
                             builder.osSandbox(true);
                         }
                     }
+                    case "--config-mode" ->
+                            builder.configMode(StudioConfigMode.fromString(nextValue(flag, inlineValue, args, ++i)));
+                    case "--readonly-config" -> {
+                        boolean ro = inlineValue == null || Boolean.parseBoolean(inlineValue);
+                        builder.configMode(ro ? StudioConfigMode.READONLY : StudioConfigMode.EDITABLE);
+                    }
+                    case "--settings-file" -> builder.settingsPath(Path.of(nextValue(flag, inlineValue, args, ++i)));
                     default -> throw new IllegalArgumentException("Unknown CLI option: " + arg);
                 }
-                if (inlineValue != null && !"--os-sandbox".equals(flag)) {
+                if (inlineValue != null && !"--os-sandbox".equals(flag) && !"--readonly-config".equals(flag)) {
                     i--;
                 }
             }
@@ -155,6 +190,8 @@ public record StudioConfig(
         private Path mcpConfigPath;
         private Path webDir;
         private boolean osSandbox = false;
+        private StudioConfigMode configMode = StudioConfigMode.EDITABLE;
+        private Path settingsPath;
 
         public Builder host(String host) {
             this.host = host;
@@ -206,6 +243,16 @@ public record StudioConfig(
             return this;
         }
 
+        public Builder configMode(StudioConfigMode configMode) {
+            this.configMode = configMode == null ? StudioConfigMode.EDITABLE : configMode;
+            return this;
+        }
+
+        public Builder settingsPath(Path settingsPath) {
+            this.settingsPath = settingsPath;
+            return this;
+        }
+
         public StudioConfig build() {
             Path effectiveWorkspace = workspaceDir;
             if (effectiveWorkspace == null) {
@@ -221,7 +268,18 @@ public record StudioConfig(
                     throw new UncheckedIOException("Failed to create workspace directory: " + effectiveWorkspace, e);
                 }
             }
-            return new StudioConfig(host, port, effectiveWorkspace, dbPath, skillsDirs, mcpConfigPath, webDir, osSandbox);
+            return new StudioConfig(
+                    host,
+                    port,
+                    effectiveWorkspace,
+                    dbPath,
+                    skillsDirs,
+                    mcpConfigPath,
+                    webDir,
+                    osSandbox,
+                    configMode,
+                    settingsPath
+            );
         }
     }
 }

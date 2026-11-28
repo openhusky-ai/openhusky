@@ -332,7 +332,7 @@ public final class StudioSessionManager {
 
         StudioModelRegistry.RegisteredModel targetModel = (modelId != null && !modelId.isBlank())
                 ? modelRegistry.require(modelId)
-                : modelRegistry.require(managed.modelId);
+                : modelRegistry.find(managed.modelId).orElseGet(modelRegistry::defaultModel);
         ReasoningEffort targetEffort = (reasoningEffortRaw != null && !reasoningEffortRaw.isBlank())
                 ? parseEffort(reasoningEffortRaw, managed.reasoningEffort)
                 : managed.reasoningEffort;
@@ -409,6 +409,19 @@ public final class StudioSessionManager {
         }
         activeHandles.remove(sessionId);
         return store.delete(sessionId);
+    }
+
+    /**
+     * Evicts cached {@link AgentSession} handles for idle sessions so newly hot-reloaded
+     * providers, MCP tools, or web search tools take effect on the next turn without disrupting active runs.
+     */
+    public void invalidateIdleHandles() {
+        lifecycleLock.lock();
+        try {
+            activeHandles.keySet().removeIf(sessionId -> !isRunning(sessionId));
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     private ManagedSession ensureHandle(SessionHeader header, List<SessionEntry> branch) {
