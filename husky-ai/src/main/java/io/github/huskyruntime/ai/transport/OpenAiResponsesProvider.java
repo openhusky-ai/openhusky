@@ -22,6 +22,7 @@ import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.ContextOverflowException;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.ai.transform.MessageTransformer;
+import io.github.huskyruntime.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -350,7 +351,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         root.put("store", false);
 
         if (!request.systemPrompt().isBlank()) {
-            root.put("instructions", request.systemPrompt());
+            root.put("instructions", UnicodeSanitizer.sanitizeSurrogates(request.systemPrompt()));
         }
         if (request.temperature() != null) {
             root.put("temperature", request.temperature());
@@ -383,7 +384,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 ObjectNode toolObj = toolsArray.addObject();
                 toolObj.put("type", "function");
                 toolObj.put("name", tool.name());
-                toolObj.put("description", tool.description());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 toolObj.set("parameters", tool.inputSchema());
             }
         }
@@ -400,7 +401,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         for (Message msg : messages) {
             switch (msg) {
                 case Message.SystemMessage sm -> {
-                    String text = sm.plainText();
+                    String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
                     if (!text.isEmpty()) {
                         out.addObject().put("role", instructionRole).put("content", text);
                     }
@@ -411,7 +412,8 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                     ArrayNode content = userItem.putArray("content");
                     for (ContentBlock block : um.content()) {
                         if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                            content.addObject().put("type", "input_text").put("text", tb.text());
+                            content.addObject().put("type", "input_text")
+                                    .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                         } else if (block instanceof ContentBlock.ImageBlock ib) {
                             content.addObject()
                                     .put("type", "input_image")
@@ -443,7 +445,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                             ArrayNode content = msgItem.putArray("content");
                             ObjectNode textPart = content.addObject();
                             textPart.put("type", "output_text");
-                            textPart.put("text", tb.text());
+                            textPart.put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                             textPart.putArray("annotations");
                         } else if (block instanceof ContentBlock.ToolCallBlock tc) {
                             String[] parts = splitToolCallId(tc.id());
@@ -454,7 +456,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                                 fnCall.put("id", parts[1]);
                             }
                             fnCall.put("name", tc.name());
-                            fnCall.put("arguments", tc.argumentsJson());
+                            fnCall.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
                             fnCall.put("status", "completed");
                         }
                     }
@@ -467,7 +469,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                         outItem.put("call_id", callId);
 
                         boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                        String text = tr.plainText();
+                        String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
                         if (!hasImgs || !model.capabilities().vision()) {
                             String strOut = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
                             outItem.put("output", strOut);

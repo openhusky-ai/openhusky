@@ -49,11 +49,19 @@ public sealed interface ContentBlock permits
         }
     }
 
-    record ToolCallBlock(String id, String name, String argumentsJson) implements ContentBlock {
+    record ToolCallBlock(String id, String name, String argumentsJson, String thoughtSignature) implements ContentBlock {
         public ToolCallBlock {
             id = Objects.requireNonNull(id, "id");
             name = Objects.requireNonNull(name, "name");
             argumentsJson = argumentsJson == null || argumentsJson.isBlank() ? "{}" : argumentsJson;
+        }
+
+        public ToolCallBlock(String id, String name, String argumentsJson) {
+            this(id, name, argumentsJson, null);
+        }
+
+        public static ToolCallBlock signed(String id, String name, String argumentsJson, String thoughtSignature) {
+            return new ToolCallBlock(id, name, argumentsJson, thoughtSignature);
         }
     }
 

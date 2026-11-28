@@ -22,6 +22,7 @@ import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.ContextOverflowException;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.ai.transform.MessageTransformer;
+import io.github.huskyruntime.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -380,7 +381,7 @@ public final class AnthropicMessagesProvider implements LlmProvider {
             ArrayNode sysArr = root.putArray("system");
             ObjectNode sysBlock = sysArr.addObject();
             sysBlock.put("type", "text");
-            sysBlock.put("text", systemText);
+            sysBlock.put("text", UnicodeSanitizer.sanitizeSurrogates(systemText));
             if (cacheControl != null) {
                 sysBlock.set("cache_control", cacheControl.deepCopy());
             }
@@ -399,7 +400,7 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                 ToolSpec tool = request.tools().get(i);
                 ObjectNode toolObj = toolsArray.addObject();
                 toolObj.put("name", tool.name());
-                toolObj.put("description", tool.description());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
                 if (cacheControl != null && i == request.tools().size() - 1) {
                     toolObj.set("cache_control", cacheControl.deepCopy());
@@ -442,7 +443,8 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                     ArrayNode content = mapper.createArrayNode();
                     for (ContentBlock block : um.content()) {
                         if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
-                            content.addObject().put("type", "text").put("text", tb.text());
+                            content.addObject().put("type", "text")
+                                    .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                         } else if (block instanceof ContentBlock.ImageBlock ib) {
                             content.add(buildImageBlock(ib));
                         }
@@ -464,17 +466,18 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                             } else if (th.signature() != null && !th.signature().isBlank()) {
                                 ObjectNode t = content.addObject();
                                 t.put("type", "thinking");
-                                t.put("thinking", th.thinking());
+                                t.put("thinking", UnicodeSanitizer.sanitizeSurrogates(th.thinking()));
                                 t.put("signature", th.signature());
                             }
                         } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
-                            content.addObject().put("type", "text").put("text", tb.text());
+                            content.addObject().put("type", "text")
+                                    .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                         } else if (block instanceof ContentBlock.ToolCallBlock tc) {
                             ObjectNode tu = content.addObject();
                             tu.put("type", "tool_use");
                             tu.put("id", tc.id());
                             tu.put("name", tc.name());
-                            tu.set("input", parseToolInput(tc.argumentsJson()));
+                            tu.set("input", parseToolInput(UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson())));
                         }
                     }
                     if (!content.isEmpty()) {
@@ -499,7 +502,7 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                             boolean hasImages = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
                             if (hasImages && tr.isError() && model.capabilities().vision()) {
                                 // Anthropic rejects images inside is_error=true tool_result; place them after tool_results.
-                                String text = tr.plainText();
+                                String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
                                 String withNote = text.isBlank()
                                         ? "(image attached after the tool results)"
                                         : text + "\n(image attached after the tool results)";
@@ -518,7 +521,8 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                                 boolean addedText = false;
                                 for (ContentBlock b : tr.content()) {
                                     if (b instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                                        trContent.addObject().put("type", "text").put("text", tb.text());
+                                        trContent.addObject().put("type", "text")
+                                                .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                                         addedText = true;
                                     } else if (b instanceof ContentBlock.ImageBlock ib) {
                                         trContent.add(buildImageBlock(ib));
@@ -528,7 +532,7 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                                     trContent.insertObject(0).put("type", "text").put("text", "(see attached image)");
                                 }
                             } else {
-                                String text = tr.plainText();
+                                String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
                                 resultBlock.put("content", !text.isBlank() ? text : "(no tool output)");
                             }
                         }

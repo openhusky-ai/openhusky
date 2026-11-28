@@ -26,7 +26,8 @@ public record ProviderConfig(
         Duration readTimeout,
         Map<String, String> defaultHeaders,
         boolean includeStreamUsage,
-        HttpClient httpClient
+        HttpClient httpClient,
+        OpenAiCompat openAiCompat
 ) {
     public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
     public static final Duration DEFAULT_READ_TIMEOUT = Duration.ofMinutes(5);
@@ -38,6 +39,7 @@ public record ProviderConfig(
     private static final class DefaultHttpClientHolder {
         static final HttpClient INSTANCE = HttpClient.newBuilder()
                 .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
+                .proxy(EnvProxySelector.systemDefault())
                 .build();
     }
 
@@ -53,6 +55,21 @@ public record ProviderConfig(
         defaultHeaders = defaultHeaders == null ? Map.of() : Map.copyOf(defaultHeaders);
     }
 
+    public ProviderConfig(
+            String providerId,
+            String baseUrl,
+            String apiKey,
+            String endpointPath,
+            Duration connectTimeout,
+            Duration readTimeout,
+            Map<String, String> defaultHeaders,
+            boolean includeStreamUsage,
+            HttpClient httpClient
+    ) {
+        this(providerId, baseUrl, apiKey, endpointPath, connectTimeout, readTimeout,
+                defaultHeaders, includeStreamUsage, httpClient, null);
+    }
+
     public static ObjectMapper sharedObjectMapper() {
         return SHARED_OBJECT_MAPPER;
     }
@@ -65,7 +82,14 @@ public record ProviderConfig(
             return DefaultHttpClientHolder.INSTANCE;
         }
         return CUSTOM_TIMEOUT_CLIENTS.computeIfAbsent(connectTimeout,
-                timeout -> HttpClient.newBuilder().connectTimeout(timeout).build());
+                timeout -> HttpClient.newBuilder()
+                        .connectTimeout(timeout)
+                        .proxy(EnvProxySelector.systemDefault())
+                        .build());
+    }
+
+    public OpenAiCompat effectiveOpenAiCompat() {
+        return openAiCompat != null ? openAiCompat : OpenAiCompat.autoDetect(providerId, baseUrl);
     }
 
     public static Builder builder(String providerId, String baseUrl) {
@@ -90,6 +114,7 @@ public record ProviderConfig(
         private Map<String, String> defaultHeaders = Map.of();
         private boolean includeStreamUsage = true;
         private HttpClient httpClient;
+        private OpenAiCompat openAiCompat;
 
         private Builder(String providerId, String baseUrl) {
             this.providerId = providerId;
@@ -103,10 +128,11 @@ public record ProviderConfig(
         public Builder defaultHeaders(Map<String, String> defaultHeaders) { this.defaultHeaders = defaultHeaders; return this; }
         public Builder includeStreamUsage(boolean includeStreamUsage) { this.includeStreamUsage = includeStreamUsage; return this; }
         public Builder httpClient(HttpClient httpClient) { this.httpClient = httpClient; return this; }
+        public Builder openAiCompat(OpenAiCompat openAiCompat) { this.openAiCompat = openAiCompat; return this; }
 
         public ProviderConfig build() {
             return new ProviderConfig(providerId, baseUrl, apiKey, endpointPath,
-                    connectTimeout, readTimeout, defaultHeaders, includeStreamUsage, httpClient);
+                    connectTimeout, readTimeout, defaultHeaders, includeStreamUsage, httpClient, openAiCompat);
         }
     }
 }

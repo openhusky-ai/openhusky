@@ -22,6 +22,7 @@ import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.ContextOverflowException;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.ai.transform.MessageTransformer;
+import io.github.huskyruntime.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -280,11 +281,11 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         ObjectMapper mapper = TransportSupport.mapper();
         ObjectNode root = mapper.createObjectNode();
         ModelSpec model = request.model();
-        boolean isDeepSeek = isDeepSeek();
+        OpenAiCompat compat = config.effectiveOpenAiCompat();
 
         root.put("model", model.id());
         root.put("stream", streaming);
-        if (streaming && config.includeStreamUsage()) {
+        if (streaming && config.includeStreamUsage() && compat.supportsStreamUsage()) {
             root.putObject("stream_options").put("include_usage", true);
         }
 
@@ -292,28 +293,31 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
             root.put("temperature", request.temperature());
         }
         if (request.maxOutputTokens() != null) {
-            String maxTokensField = isDeepSeek ? "max_tokens" : "max_completion_tokens";
+            String maxTokensField = compat.maxTokensField() == OpenAiCompat.MaxTokensField.MAX_TOKENS
+                    ? "max_tokens"
+                    : "max_completion_tokens";
             root.put(maxTokensField, request.maxOutputTokens());
         }
-        if (request.reasoningEffort() != ReasoningEffort.NONE) {
-            root.put("reasoning_effort", request.reasoningEffort().name().toLowerCase(Locale.ROOT));
-        }
-        if (request.cacheRetention() != CacheRetention.NONE) {
+        applyThinkingOptions(root, request.reasoningEffort(), compat);
+        if (compat.supportsPromptCacheKey() && request.cacheRetention() != CacheRetention.NONE) {
             String clampedKey = TransportSupport.clampPromptCacheKey(request.cacheKey());
             if (clampedKey != null) {
                 root.put("prompt_cache_key", clampedKey);
             }
         }
 
+        String instructionRole = (compat.supportsDeveloperRole() && model.capabilities().thinking())
+                ? "developer"
+                : "system";
         ArrayNode messagesArray = root.putArray("messages");
         if (!request.systemPrompt().isBlank()) {
             ObjectNode sys = messagesArray.addObject();
-            sys.put("role", "system");
-            sys.put("content", request.systemPrompt());
+            sys.put("role", instructionRole);
+            sys.put("content", UnicodeSanitizer.sanitizeSurrogates(request.systemPrompt()));
         }
 
         List<Message> transformed = MessageTransformer.transform(request.messages(), model);
-        appendConvertedMessages(messagesArray, transformed, model, isDeepSeek);
+        appendConvertedMessages(messagesArray, transformed, model, compat, instructionRole);
 
         if (!request.tools().isEmpty()) {
             ArrayNode toolsArray = root.putArray("tools");
@@ -322,7 +326,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                 toolObj.put("type", "function");
                 ObjectNode fn = toolObj.putObject("function");
                 fn.put("name", tool.name());
-                fn.put("description", tool.description());
+                fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 fn.set("parameters", tool.inputSchema());
             }
         }
@@ -331,16 +335,54 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         return root;
     }
 
-    private void appendConvertedMessages(ArrayNode out, List<Message> messages, ModelSpec model, boolean isDeepSeek) {
+    private static void applyThinkingOptions(ObjectNode root, ReasoningEffort effort, OpenAiCompat compat) {
+        switch (compat.thinkingFormat()) {
+            case OPENAI_REASONING_EFFORT, DEEPSEEK_REASONING -> {
+                if (effort != ReasoningEffort.NONE) {
+                    root.put("reasoning_effort", effort.name().toLowerCase(Locale.ROOT));
+                }
+            }
+            case QWEN_ENABLE_THINKING -> {
+                if (effort != ReasoningEffort.NONE) {
+                    root.put("enable_thinking", true);
+                    root.put("thinking_budget", qwenThinkingBudgetFor(effort));
+                }
+            }
+            case ZHIPU_THINKING -> root.putObject("thinking")
+                    .put("type", effort != ReasoningEffort.NONE ? "enabled" : "disabled");
+            case NONE -> {
+                // Provider does not accept thinking/reasoning parameters.
+            }
+        }
+    }
+
+    private static int qwenThinkingBudgetFor(ReasoningEffort effort) {
+        return switch (effort) {
+            case NONE -> 0;
+            case MINIMAL -> 1024;
+            case LOW -> 2048;
+            case MEDIUM -> 8192;
+            case HIGH -> 16384;
+            case XHIGH -> 32768;
+        };
+    }
+
+    private void appendConvertedMessages(
+            ArrayNode out,
+            List<Message> messages,
+            ModelSpec model,
+            OpenAiCompat compat,
+            String instructionRole
+    ) {
         ObjectMapper mapper = TransportSupport.mapper();
         for (int i = 0; i < messages.size(); i++) {
             Message msg = messages.get(i);
             switch (msg) {
                 case Message.SystemMessage sm -> {
-                    String text = sm.plainText();
+                    String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
                     if (!text.isEmpty()) {
                         ObjectNode node = out.addObject();
-                        node.put("role", "system");
+                        node.put("role", instructionRole);
                         node.put("content", text);
                     }
                 }
@@ -349,7 +391,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                     if (!hasImages) {
                         ObjectNode node = out.addObject();
                         node.put("role", "user");
-                        node.put("content", um.plainText());
+                        node.put("content", UnicodeSanitizer.sanitizeSurrogates(um.plainText()));
                     } else {
                         ObjectNode node = out.addObject();
                         node.put("role", "user");
@@ -358,7 +400,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                             if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
                                 ObjectNode part = parts.addObject();
                                 part.put("type", "text");
-                                part.put("text", tb.text());
+                                part.put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                             } else if (block instanceof ContentBlock.ImageBlock ib) {
                                 ObjectNode part = parts.addObject();
                                 part.put("type", "image_url");
@@ -393,7 +435,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                     }
 
                     if (!text.isEmpty()) {
-                        node.put("content", text.toString());
+                        node.put("content", UnicodeSanitizer.sanitizeSurrogates(text.toString()));
                     } else if (toolCalls.isEmpty()) {
                         node.put("content", "");
                     } else {
@@ -402,8 +444,10 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
 
                     if (!thinking.isEmpty()) {
                         String field = reasoningField != null ? reasoningField : "reasoning_content";
-                        node.put(field, thinking.toString());
-                    } else if (isDeepSeek && model.capabilities().thinking() && !toolCalls.isEmpty()) {
+                        node.put(field, UnicodeSanitizer.sanitizeSurrogates(thinking.toString()));
+                    } else if (compat.requiresThinkingReplayOnToolTurn()
+                            && model.capabilities().thinking()
+                            && !toolCalls.isEmpty()) {
                         node.put("reasoning_content", "");
                     }
 
@@ -415,7 +459,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                             tcObj.put("type", "function");
                             ObjectNode fn = tcObj.putObject("function");
                             fn.put("name", tc.name());
-                            fn.put("arguments", tc.argumentsJson());
+                            fn.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
                         }
                     }
                 }
@@ -424,13 +468,16 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                     int j = i;
                     while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
                         for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                            String text = tr.plainText();
+                            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
                             boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
                             String wireText = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
 
                             ObjectNode toolNode = out.addObject();
                             toolNode.put("role", "tool");
                             toolNode.put("tool_call_id", tr.toolCallId());
+                            if (compat.requiresToolResultName() && !tr.toolName().isBlank()) {
+                                toolNode.put("name", tr.toolName());
+                            }
                             toolNode.put("content", wireText);
 
                             if (hasImgs && model.capabilities().vision()) {
@@ -459,11 +506,6 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                 }
             }
         }
-    }
-
-    private boolean isDeepSeek() {
-        return "deepseek".equalsIgnoreCase(config.providerId())
-                || config.baseUrl().toLowerCase(Locale.ROOT).contains("deepseek.com");
     }
 
     private static boolean isReasoningFieldName(String signature) {

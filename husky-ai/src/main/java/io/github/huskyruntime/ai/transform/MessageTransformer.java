@@ -133,9 +133,12 @@ public final class MessageTransformer {
                 }
             } else if (block instanceof ContentBlock.ToolCallBlock tc) {
                 String normalizedId = normalizeToolCallId(tc.id(), target, sameModel);
-                if (!normalizedId.equals(tc.id())) {
-                    toolCallIdMap.put(tc.id(), normalizedId);
-                    outBlocks.add(new ContentBlock.ToolCallBlock(normalizedId, tc.name(), tc.argumentsJson()));
+                String keptSignature = sameModel ? tc.thoughtSignature() : null;
+                if (!normalizedId.equals(tc.id()) || !Objects.equals(keptSignature, tc.thoughtSignature())) {
+                    if (!normalizedId.equals(tc.id())) {
+                        toolCallIdMap.put(tc.id(), normalizedId);
+                    }
+                    outBlocks.add(new ContentBlock.ToolCallBlock(normalizedId, tc.name(), tc.argumentsJson(), keptSignature));
                 } else {
                     outBlocks.add(tc);
                 }
@@ -285,6 +288,14 @@ public final class MessageTransformer {
                 return callPart + "|" + itemPart;
             }
             return sanitizeTruncate(id, 64);
+        }
+
+        if (target.protocol() == ModelSpec.Protocol.GOOGLE_GEMINI && !sameModel) {
+            if (ANTHROPIC_ID_PATTERN.matcher(id).matches()) {
+                return id;
+            }
+            String sanitized = sanitizeTruncate(id, 64);
+            return sanitized.isEmpty() ? "tc_" + shortHash(id, 12) : sanitized;
         }
 
         return id;
