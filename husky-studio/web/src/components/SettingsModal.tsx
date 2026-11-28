@@ -1,18 +1,21 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BookOpen,
   Check,
   Cpu,
+  Globe,
   Monitor,
   Moon,
   RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
+  Wallet,
   Wrench,
   X,
 } from 'lucide-react';
+import { fetchDeepSeekBalance } from '../lib/api';
 import type { MessageKey, TranslateFn } from '../lib/i18n';
 import type {
   Locale,
@@ -22,7 +25,13 @@ import type {
   ThemeMode,
   TranscriptView,
 } from '../lib/preferences';
-import type { ModelMeta, PermissionModeMeta, ReasoningEffort, SkillMeta } from '../lib/types';
+import type {
+  DeepSeekBalanceResult,
+  ModelMeta,
+  PermissionModeMeta,
+  ReasoningEffort,
+  SkillMeta,
+} from '../lib/types';
 import { PermissionShieldIcon } from './InputBar';
 
 export type SettingsTab = 'general' | 'runtime' | 'skills';
@@ -42,6 +51,7 @@ interface SettingsModalProps {
   onChangePermission: (mode: string) => void;
   osSandboxEnabled: boolean;
   osSandboxCapability: string;
+  webToolsEnabled: boolean;
   activeProfileName: string;
   skills: SkillMeta[];
   mcpTools: Array<{ name: string; description: string; readOnly: boolean }>;
@@ -66,6 +76,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangePermission,
   osSandboxEnabled,
   osSandboxCapability,
+  webToolsEnabled,
   activeProfileName,
   skills,
   mcpTools,
@@ -74,6 +85,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [reloadingSkills, setReloadingSkills] = useState(false);
+  const [balance, setBalance] = useState<DeepSeekBalanceResult | null>(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+
+  const loadBalance = useCallback(async () => {
+    setBalanceLoading(true);
+    try {
+      const res = await fetchDeepSeekBalance();
+      setBalance(res);
+    } catch (err) {
+      setBalance({
+        configured: webToolsEnabled,
+        available: false,
+        balances: [],
+        error: err instanceof Error ? err.message : 'Failed to load balance',
+      });
+    } finally {
+      setBalanceLoading(false);
+    }
+  }, [webToolsEnabled]);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'runtime') return;
+    let active = true;
+    setBalanceLoading(true);
+    void fetchDeepSeekBalance()
+      .then((res) => {
+        if (active) setBalance(res);
+      })
+      .catch((err) => {
+        if (active) {
+          setBalance({
+            configured: webToolsEnabled,
+            available: false,
+            balances: [],
+            error: err instanceof Error ? err.message : 'Failed to load balance',
+          });
+        }
+      })
+      .finally(() => {
+        if (active) setBalanceLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, activeTab, webToolsEnabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -338,7 +394,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* OS Sandbox Status */}
-              <div className="pt-3 border-t border-[var(--border-l1)]">
+              <div className="pt-3 border-t border-[var(--border-l1)] space-y-2.5">
                 <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/70 flex items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5 min-w-0">
                     <ShieldCheck
@@ -366,6 +422,101 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ? `${t('settings.runtime.sandboxEnabled')} (${osSandboxCapability})`
                       : `${t('settings.runtime.sandboxHost')} (${osSandboxCapability})`}
                   </span>
+                </div>
+
+                {/* DeepSeek Web Search & Fetch + Balance */}
+                <div className="p-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/70 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Globe
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          webToolsEnabled ? 'text-[var(--accent-primary)]' : 'text-[var(--label-tertiary)]'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-[var(--label-primary)]">
+                          {t('settings.runtime.webTools')}
+                        </div>
+                        <div className="text-[11px] text-[var(--label-tertiary)] mt-0.5">
+                          {t('settings.runtime.webToolsDesc')}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 px-2.5 py-1 rounded-lg font-mono text-[11px] font-medium ${
+                        webToolsEnabled
+                          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-[var(--bg-active)] text-[var(--label-secondary)]'
+                      }`}
+                    >
+                      {webToolsEnabled
+                        ? t('settings.runtime.webToolsEnabled')
+                        : t('settings.runtime.webToolsDisabled')}
+                    </span>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-[var(--border-l1)] flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Wallet className="w-4 h-4 shrink-0 mt-0.5 text-[var(--label-tertiary)]" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-[var(--label-primary)]">
+                          {t('settings.runtime.balance')}
+                        </div>
+                        <div className="text-[11px] text-[var(--label-tertiary)] mt-0.5">
+                          {webToolsEnabled
+                            ? t('settings.runtime.balanceDesc')
+                            : t('settings.runtime.balanceNotConfigured')}
+                        </div>
+                        {balanceLoading && !balance && (
+                          <div className="text-[11px] text-[var(--label-caption)] mt-1.5">
+                            {t('common.loading')}
+                          </div>
+                        )}
+                        {balance && balance.configured && balance.balances.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {balance.balances.map((entry, idx) => (
+                              <div
+                                key={`${entry.currency}-${idx}`}
+                                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-l2)]"
+                              >
+                                <div className="font-mono tabular-nums text-xs font-semibold text-[var(--label-primary)]">
+                                  {formatBalanceAmount(entry.currency, entry.totalBalance)}
+                                </div>
+                                <div className="text-[10.5px] font-mono tabular-nums text-[var(--label-caption)] mt-0.5">
+                                  {t('settings.runtime.balanceToppedUp', { amount: entry.toppedUpBalance })} ·{' '}
+                                  {t('settings.runtime.balanceGranted', { amount: entry.grantedBalance })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {balance && balance.configured && balance.error && (
+                          <div className="mt-1.5 text-[11px] text-rose-600 dark:text-rose-300 break-words">
+                            {balance.error}
+                          </div>
+                        )}
+                        {balance && balance.configured && !balance.error && balance.balances.length === 0 && (
+                          <div className="mt-1.5 text-[11px] text-[var(--label-caption)]">
+                            {t('settings.runtime.balanceUnavailable')}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {webToolsEnabled && (
+                      <button
+                        type="button"
+                        disabled={balanceLoading}
+                        onClick={() => void loadBalance()}
+                        title={t('common.refresh')}
+                        aria-label={t('common.refresh')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-l2)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--label-primary)] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${balanceLoading ? 'animate-spin' : ''}`} />
+                        <span>{t('common.refresh')}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </>
@@ -467,6 +618,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     document.body,
   );
 };
+
+function formatBalanceAmount(currency: string, total: string): string {
+  const code = currency.toUpperCase();
+  if (code === 'CNY') return `¥${total} CNY`;
+  if (code === 'USD') return `$${total} USD`;
+  return `${total} ${code}`;
+}
 
 const SettingRow: React.FC<{
   title: string;

@@ -31,10 +31,14 @@ export type AgUiEvent = AgUiBaseEvent & {
   value?: Record<string, unknown>;
 };
 
+export type AgUiMessagePart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType: string; data: string };
+
 export interface AgUiRunRequest {
   threadId: string;
   runId?: string;
-  messages: Array<{ id?: string; role: 'user'; content: string }>;
+  messages: Array<{ id?: string; role: 'user'; content: string | AgUiMessagePart[] }>;
   forwardedProps?: Record<string, unknown>;
 }
 

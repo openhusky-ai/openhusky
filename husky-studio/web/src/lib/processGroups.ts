@@ -17,6 +17,8 @@ const DEFAULT_READ_ONLY_TOOLS = new Set([
   'search_kb',
   'get_customer',
   'list_tickets',
+  'web_search',
+  'web_fetch',
 ]);
 
 export function hasInlineDiff(tc: LiveToolCall): boolean {

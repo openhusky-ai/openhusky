@@ -43,6 +43,10 @@ class StudioServerIntegrationTest {
     }
 
     private StudioServer startTestServer(Path skillsDir) throws Exception {
+        return startTestServer(skillsDir, DeepSeekWebTools.fromEnvironment(Map.of()));
+    }
+
+    private StudioServer startTestServer(Path skillsDir, DeepSeekWebTools webTools) throws Exception {
         Path workspace = tempDir.resolve("workspace");
         Path dbPath = tempDir.resolve("studio.db");
         StudioConfig.Builder cfgBuilder = StudioConfig.builder()
@@ -54,7 +58,7 @@ class StudioServerIntegrationTest {
             cfgBuilder.addSkillsDir(skillsDir);
         }
         StudioModelRegistry offlineRegistry = StudioModelRegistry.fromEnvironment(Map.of());
-        server = StudioServer.start(cfgBuilder.build(), offlineRegistry);
+        server = StudioServer.start(cfgBuilder.build(), offlineRegistry, webTools);
         return server;
     }
 
@@ -283,6 +287,116 @@ class StudioServerIntegrationTest {
         JsonNode afterRefund = getJson(base.resolve("/api/sessions/" + sessionId));
         assertTrue(afterRefund.get("projectedState").has("refunds"));
         assertEquals("ORD-1001", afterRefund.get("projectedState").get("refunds").get("lastOrderId").asText());
+    }
+
+    @Test
+    void deepSeekWebToolsMetaBalanceAndMultimodalImagePersistenceWorkEndToEnd() throws Exception {
+        String fakeKey = "sk-deepseek-secret-do-not-leak";
+        com.sun.net.httpserver.HttpServer mockDeepSeek =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        mockDeepSeek.createContext("/user/balance", exchange -> {
+            byte[] resp = """
+                    {"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"90.37","granted_balance":"0.00","topped_up_balance":"90.37"}]}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            try (var os = exchange.getResponseBody()) {
+                os.write(resp);
+            }
+            exchange.close();
+        });
+        mockDeepSeek.start();
+        try {
+            String dsBaseUrl = "http://127.0.0.1:" + mockDeepSeek.getAddress().getPort() + "/v1/tools";
+            startTestServer(null, new DeepSeekWebTools(fakeKey, dsBaseUrl));
+            URI base = URI.create(server.baseUrl());
+
+            // 1. /api/meta reports webToolsEnabled=true and registers web_search + web_fetch only on coding-ops
+            JsonNode meta = getJson(base.resolve("/api/meta"));
+            assertTrue(meta.get("webToolsEnabled").asBoolean());
+            assertFalse(meta.toString().contains(fakeKey));
+
+            boolean codingHasWebSearch = false;
+            boolean codingHasWebFetch = false;
+            boolean businessHasWebSearch = false;
+            for (JsonNode p : meta.get("profiles")) {
+                String pid = p.get("id").asText();
+                for (JsonNode tool : p.get("tools")) {
+                    String tName = tool.get("name").asText();
+                    if ("coding-ops".equals(pid) && "web_search".equals(tName)) codingHasWebSearch = true;
+                    if ("coding-ops".equals(pid) && "web_fetch".equals(tName)) codingHasWebFetch = true;
+                    if ("business-support".equals(pid) && "web_search".equals(tName)) businessHasWebSearch = true;
+                }
+            }
+            assertTrue(codingHasWebSearch);
+            assertTrue(codingHasWebFetch);
+            assertFalse(businessHasWebSearch);
+
+            // 2. /api/deepseek/balance returns safe balance DTO with zero secret leakage
+            JsonNode balance = getJson(base.resolve("/api/deepseek/balance"));
+            assertTrue(balance.get("configured").asBoolean());
+            assertTrue(balance.get("available").asBoolean());
+            assertEquals("CNY", balance.get("balances").get(0).get("currency").asText());
+            assertEquals("90.37", balance.get("balances").get(0).get("totalBalance").asText());
+            assertFalse(balance.toString().contains(fakeKey));
+
+            // 3. Multimodal base64 image (including image-only prompt) persists and returns data: URL on reload
+            JsonNode created = postJson(base.resolve("/api/sessions"),
+                    "{\"profileId\":\"coding-ops\",\"permissionMode\":\"read-only\"}", 201);
+            String sessionId = created.get("id").asText();
+            String tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+            List<JsonNode> events = new CopyOnWriteArrayList<>();
+            streamSse(base.resolve("/ag-ui"), """
+                    {
+                      "threadId": "%s",
+                      "messages": [
+                        {
+                          "role": "user",
+                          "content": [
+                            {"type": "image", "mimeType": "image/png", "data": "%s"}
+                          ]
+                        }
+                      ]
+                    }
+                    """.formatted(sessionId, tinyPngBase64), events::add);
+            assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+
+            JsonNode detail = getJson(base.resolve("/api/sessions/" + sessionId));
+            assertEquals("[Image]", detail.get("title").asText());
+
+            boolean foundPersistedDataUrl = false;
+            for (JsonNode entry : detail.get("entries")) {
+                if ("message".equals(entry.path("entryType").asText()) && "user".equals(entry.path("role").asText())) {
+                    for (JsonNode block : entry.path("blocks")) {
+                        if ("image".equals(block.path("type").asText())) {
+                            assertEquals("image/png", block.path("mediaType").asText());
+                            assertEquals("data:image/png;base64," + tinyPngBase64, block.path("url").asText());
+                            foundPersistedDataUrl = true;
+                        }
+                    }
+                }
+            }
+            assertTrue(foundPersistedDataUrl, "Persisted user message must expose base64 image as data: URL");
+        } finally {
+            mockDeepSeek.stop(0);
+        }
+    }
+
+    @Test
+    void unconfiguredDeepSeekWebToolsAreHiddenFromMetaAndBalance() throws Exception {
+        startTestServer(null, DeepSeekWebTools.fromEnvironment(Map.of()));
+        URI base = URI.create(server.baseUrl());
+
+        JsonNode meta = getJson(base.resolve("/api/meta"));
+        assertFalse(meta.get("webToolsEnabled").asBoolean());
+        assertFalse(meta.toString().contains("\"web_search\""));
+        assertFalse(meta.toString().contains("\"web_fetch\""));
+
+        JsonNode balance = getJson(base.resolve("/api/deepseek/balance"));
+        assertFalse(balance.get("configured").asBoolean());
+        assertFalse(balance.get("available").asBoolean());
+        assertEquals(0, balance.get("balances").size());
     }
 
     private HttpResponse<String> get(URI uri) throws Exception {

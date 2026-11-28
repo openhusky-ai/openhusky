@@ -95,6 +95,8 @@ class AgUiSseCodecAndInputTest {
                       "content": [
                         {"type": "text", "text": "What is in these images?"},
                         {"type": "binary", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+                        {"type": "image", "mimeType": "image/webp", "data": "UklGRg=="},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="}},
                         {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
                       ]
                     }
@@ -105,10 +107,30 @@ class AgUiSseCodecAndInputTest {
         assertFalse(mmInput.effectiveThreadId().isBlank());
         assertFalse(mmInput.effectiveRunId().isBlank());
         Message.UserMessage mmUser = mmInput.extractLatestUserMessage().orElseThrow();
-        assertEquals(3, mmUser.content().size());
+        assertEquals(5, mmUser.content().size());
         assertEquals(new ContentBlock.TextBlock("What is in these images?"), mmUser.content().get(0));
         assertEquals(ContentBlock.ImageBlock.fromBase64("image/png", "iVBORw0KGgo="), mmUser.content().get(1));
-        assertEquals(ContentBlock.ImageBlock.fromUrl("https://example.com/a.png"), mmUser.content().get(2));
+        assertEquals(ContentBlock.ImageBlock.fromBase64("image/webp", "UklGRg=="), mmUser.content().get(2));
+        assertEquals(ContentBlock.ImageBlock.fromBase64("image/jpeg", "/9j/4AAQSkZJRg=="), mmUser.content().get(3));
+        assertEquals(ContentBlock.ImageBlock.fromUrl("https://example.com/a.png"), mmUser.content().get(4));
+
+        // Image-only user message (no text block)
+        String imageOnlyJson = """
+                {
+                  "messages": [
+                    {
+                      "role": "user",
+                      "content": [
+                        {"type": "image", "mimeType": "image/png", "data": "AAAA"}
+                      ]
+                    }
+                  ]
+                }
+                """;
+        Message.UserMessage imageOnlyUser = AgUiRunInput.fromJson(imageOnlyJson).extractLatestUserMessage().orElseThrow();
+        assertEquals(1, imageOnlyUser.content().size());
+        assertEquals(ContentBlock.ImageBlock.fromBase64("image/png", "AAAA"), imageOnlyUser.content().get(0));
+        assertEquals("", imageOnlyUser.plainText());
 
         assertThrows(IllegalArgumentException.class, () -> AgUiRunInput.fromJson("{not-valid"));
         assertTrue(AgUiRunInput.fromJson("{\"messages\":[]}").extractLatestUserMessage().isEmpty());

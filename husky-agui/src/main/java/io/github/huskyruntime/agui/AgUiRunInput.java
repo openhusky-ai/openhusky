@@ -134,9 +134,36 @@ public record AgUiRunInput(
             }
         }
         if (url != null && !url.isBlank()) {
+            ContentBlock.ImageBlock dataUriImage = parseBase64DataUri(url, mimeType);
+            if (dataUriImage != null) {
+                return dataUriImage;
+            }
             return ContentBlock.ImageBlock.fromUrl(url);
         }
         return null;
+    }
+
+    private static ContentBlock.ImageBlock parseBase64DataUri(String url, String fallbackMimeType) {
+        String trimmed = url.trim();
+        if (trimmed.length() < 5 || !trimmed.regionMatches(true, 0, "data:", 0, 5)) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        int markerIdx = lower.indexOf(";base64,", 5);
+        if (markerIdx < 0) {
+            return null;
+        }
+        String header = trimmed.substring(5, markerIdx).trim();
+        int paramIdx = header.indexOf(';');
+        String parsedMime = (paramIdx >= 0 ? header.substring(0, paramIdx) : header).trim();
+        String effectiveMime = !parsedMime.isEmpty()
+                ? parsedMime
+                : (fallbackMimeType != null && !fallbackMimeType.isBlank() ? fallbackMimeType.trim() : "image/png");
+        String base64Payload = trimmed.substring(markerIdx + ";base64,".length()).trim();
+        if (base64Payload.isEmpty()) {
+            return null;
+        }
+        return ContentBlock.ImageBlock.fromBase64(effectiveMime, base64Payload);
     }
 
     private static String stringVal(Object value) {

@@ -1,4 +1,5 @@
 import type {
+  DeepSeekBalanceResult,
   SessionDetail,
   SessionSummary,
   SkillDetail,
@@ -37,6 +38,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function fetchMeta(): Promise<StudioMeta> {
   return requestJson<StudioMeta>('/api/meta');
+}
+
+export function fetchDeepSeekBalance(): Promise<DeepSeekBalanceResult> {
+  return requestJson<DeepSeekBalanceResult>('/api/deepseek/balance');
 }
 
 export async function fetchSessions(query?: string, limit = 50): Promise<SessionSummary[]> {

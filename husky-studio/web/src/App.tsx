@@ -22,8 +22,13 @@ import {
   steerRun,
   streamAgUiRun,
   type AgUiEvent,
+  type AgUiMessagePart,
 } from './lib/agui';
 import { createTranslator } from './lib/i18n';
+import {
+  processImageFiles,
+  type PendingImageAttachment,
+} from './lib/images';
 import {
   loadPreferences,
   resolveEffectiveDark,
@@ -43,11 +48,14 @@ import type {
   StudioMeta,
   TokenUsage,
   TrajectoryItem,
+  UserMessageImage,
   WorkspaceFileContent,
   WorkspaceFileEntry,
 } from './lib/types';
 import { ApprovalPanel } from './components/ApprovalPanel';
 import { ConversationHeader } from './components/ConversationHeader';
+import { DropOverlay } from './components/DropOverlay';
+import { ImageLightbox } from './components/ImageLightbox';
 import { InputBar } from './components/InputBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { SettingsModal } from './components/SettingsModal';
@@ -74,10 +82,19 @@ export const App: React.FC = () => {
   // Live streaming state
   const [isRunning, setIsRunning] = useState(false);
   const [liveUserPrompt, setLiveUserPrompt] = useState<string | null>(null);
+  const [liveUserImages, setLiveUserImages] = useState<UserMessageImage[] | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveAssistantTurn | null>(null);
   const [liveState, setLiveState] = useState<Record<string, Record<string, unknown>> | null>(null);
   const [liveUsage, setLiveUsage] = useState<TokenUsage | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
+
+  // Multimodal image attachments, drag-and-drop overlay, and lightbox state
+  const [pendingAttachments, setPendingAttachments] = useState<PendingImageAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; alt?: string } | null>(null);
+  const dragDepthRef = useRef(0);
+  const pendingAttachmentsRef = useRef<PendingImageAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
 
   // Persisted DSH-aligned UI Preferences
   const [prefs, setPrefs] = useState<StudioPreferences>(() => loadPreferences());
@@ -132,6 +149,101 @@ export const App: React.FC = () => {
       toastTimerRef.current = null;
     }, 2800);
   }, []);
+
+  const handleAddImageFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const { attachments, errors } = await processImageFiles(
+        files,
+        pendingAttachmentsRef.current.length,
+      );
+      if (attachments.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...attachments]);
+      }
+      if (errors.length > 0) {
+        const first = errors[0];
+        if (first.code === 'unsupported') {
+          showToast(t('image.error.unsupported', { name: first.fileName }));
+        } else if (first.code === 'too_large') {
+          showToast(t('image.error.tooLarge', { name: first.fileName }));
+        } else if (first.code === 'limit_reached') {
+          showToast(t('image.error.limitReached', { max: first.max }));
+        } else {
+          showToast(t('image.error.readFailed', { name: first.fileName }));
+        }
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  // Full-pane DSH-style drag-and-drop listeners with drag-depth counter (zero child flicker)
+  useEffect(() => {
+    const hasFiles = (e: DragEvent): DataTransfer | null => {
+      const dt = e.dataTransfer;
+      if (!dt || !dt.types.includes('Files')) return null;
+      return dt;
+    };
+    const reset = () => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    };
+    const onDragEnter = (e: DragEvent) => {
+      if (settingsOpen || pendingDialog !== null) return;
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragActive(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (settingsOpen || pendingDialog !== null) return;
+      const dt = hasFiles(e);
+      if (!dt) return;
+      e.preventDefault();
+      dt.dropEffect = isRunning ? 'none' : 'copy';
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setDragActive(false);
+      }
+      const leftViewport =
+        e.clientX <= 0 ||
+        e.clientY <= 0 ||
+        e.clientX >= window.innerWidth ||
+        e.clientY >= window.innerHeight;
+      if ((e.target === document.documentElement || e.target === document.body) && leftViewport) {
+        reset();
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      const dt = hasFiles(e);
+      if (!dt) return;
+      e.preventDefault();
+      reset();
+      if (isRunning || settingsOpen || pendingDialog !== null) return;
+      const dropped = Array.from(dt.files ?? []);
+      if (dropped.length > 0) {
+        void handleAddImageFiles(dropped);
+      }
+    };
+    document.addEventListener('dragenter', onDragEnter);
+    document.addEventListener('dragover', onDragOver);
+    document.addEventListener('dragleave', onDragLeave);
+    document.addEventListener('drop', onDrop);
+    window.addEventListener('dragend', reset);
+    return () => {
+      document.removeEventListener('dragenter', onDragEnter);
+      document.removeEventListener('dragover', onDragOver);
+      document.removeEventListener('dragleave', onDragLeave);
+      document.removeEventListener('drop', onDrop);
+      window.removeEventListener('dragend', reset);
+    };
+  }, [handleAddImageFiles, isRunning, pendingDialog, settingsOpen]);
 
   // Workspace & Skills Inspector state
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
@@ -200,6 +312,7 @@ export const App: React.FC = () => {
     setActiveSessionId(detail.id);
     setSessionDetail(detail);
     setSelectedProfileId(detail.profileId);
+    setPendingAttachments([]);
     setLiveState(null);
     setLiveUsage(null);
   }, []);
@@ -704,7 +817,11 @@ export const App: React.FC = () => {
 
   const handleSend = async (promptText: string) => {
     if (isRunning) return;
+    const imagesToSend = pendingAttachmentsRef.current;
+    if (!promptText.trim() && imagesToSend.length === 0) return;
+
     setErrorBanner(null);
+    setPendingAttachments([]);
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
       const created = await createSession({
@@ -719,6 +836,15 @@ export const App: React.FC = () => {
     runAbortRef.current = controller;
     setIsRunning(true);
     setLiveUserPrompt(promptText);
+    setLiveUserImages(
+      imagesToSend.length > 0
+        ? imagesToSend.map((img) => ({
+            url: img.dataUrl,
+            mediaType: img.mimeType,
+            name: img.name,
+          }))
+        : null,
+    );
     setLiveTurn({
       runId: 'pending',
       thinking: '',
@@ -733,11 +859,25 @@ export const App: React.FC = () => {
       list.map((s) => (s.id === targetSessionId ? { ...s, status: 'RUNNING' } : s)),
     );
 
+    const messageContent: string | AgUiMessagePart[] =
+      imagesToSend.length === 0
+        ? promptText
+        : [
+            ...(promptText.trim().length > 0
+              ? [{ type: 'text' as const, text: promptText }]
+              : []),
+            ...imagesToSend.map((img) => ({
+              type: 'image' as const,
+              mimeType: img.mimeType,
+              data: img.base64Data,
+            })),
+          ];
+
     try {
       await streamAgUiRun(
         {
           threadId: targetSessionId,
-          messages: [{ role: 'user', content: promptText }],
+          messages: [{ role: 'user', content: messageContent }],
           forwardedProps: { profileId: selectedProfileId },
         },
         (ev) => applyAgUiEvent(ev, targetSessionId),
@@ -758,11 +898,13 @@ export const App: React.FC = () => {
         setLiveState(null);
         setLiveUsage(null);
         setLiveUserPrompt(null);
+        setLiveUserImages(null);
         setLiveTurn(null);
         setIsRunning(false);
       } catch {
         setIsRunning(false);
         setLiveUserPrompt(null);
+        setLiveUserImages(null);
         setLiveTurn(null);
       }
       void refreshSessions();
@@ -790,11 +932,12 @@ export const App: React.FC = () => {
   // Build trajectory items from persisted entries + active live turn
   const trajectoryItems = useMemo(() => {
     const items = buildTrajectoryFromEntries(sessionDetail?.entries ?? []);
-    if (liveUserPrompt) {
+    if ((liveUserPrompt && liveUserPrompt.length > 0) || (liveUserImages && liveUserImages.length > 0)) {
       items.push({
         id: 'live-user',
         kind: 'user',
-        userText: liveUserPrompt,
+        userText: liveUserPrompt ?? '',
+        userImages: liveUserImages ?? undefined,
       });
     }
     if (liveTurn) {
@@ -805,7 +948,7 @@ export const App: React.FC = () => {
       });
     }
     return items;
-  }, [sessionDetail?.entries, liveUserPrompt, liveTurn]);
+  }, [sessionDetail?.entries, liveUserPrompt, liveUserImages, liveTurn]);
 
   const activeProfileMeta = useMemo(
     () => meta?.profiles.find((p) => p.id === selectedProfileId) ?? meta?.profiles[0],
@@ -957,6 +1100,7 @@ export const App: React.FC = () => {
           onSelectStarterPrompt={(prompt) => void handleSend(prompt)}
           onForkFrom={requestForkFrom}
           onRewindTo={requestRewindTo}
+          onPreviewImage={setLightboxImage}
           onResolveApproval={handleResolveApproval}
         />
 
@@ -979,6 +1123,10 @@ export const App: React.FC = () => {
           t={t}
           draftText={composerDraft}
           onDraftApplied={() => setComposerDraft(null)}
+          attachments={pendingAttachments}
+          onAddFiles={handleAddImageFiles}
+          onRemoveAttachment={handleRemoveAttachment}
+          onPreviewImage={setLightboxImage}
           onChangeModel={(m) => void handleChangeModel(m)}
           onChangeEffort={(e) => void handleChangeEffort(e)}
           onChangePermission={(p) => void handleChangePermission(p)}
@@ -1025,6 +1173,7 @@ export const App: React.FC = () => {
         onChangePermission={(p) => void handleChangePermission(p)}
         osSandboxEnabled={meta?.osSandboxEnabled ?? false}
         osSandboxCapability={meta?.osSandboxCapability ?? 'UNAVAILABLE'}
+        webToolsEnabled={meta?.webToolsEnabled ?? false}
         activeProfileName={activeProfileMeta?.name ?? selectedProfileId}
         skills={skillsByProfile[selectedProfileId] ?? []}
         mcpTools={meta?.mcpTools ?? []}
@@ -1150,6 +1299,17 @@ export const App: React.FC = () => {
           {toastMessage}
         </div>
       )}
+
+      {dragActive && <DropOverlay disabled={isRunning} t={t} />}
+
+      {lightboxImage && (
+        <ImageLightbox
+          src={lightboxImage.url}
+          alt={lightboxImage.alt}
+          onClose={() => setLightboxImage(null)}
+          t={t}
+        />
+      )}
     </div>
   );
 };
@@ -1205,11 +1365,18 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
         .filter((b) => b.type === 'text' && b.text)
         .map((b) => b.text ?? '')
         .join('\n');
+      const userImages: UserMessageImage[] = (entry.blocks ?? [])
+        .filter((b) => b.type === 'image' && b.url)
+        .map((b) => ({
+          url: b.url!,
+          mediaType: b.mediaType,
+        }));
       items.push({
         id: entry.id,
         entryId: entry.id,
         kind: 'user',
         userText,
+        userImages: userImages.length > 0 ? userImages : undefined,
         isSteering: Boolean(entry.metadata?.steering),
         timestamp: entry.timestamp,
       });

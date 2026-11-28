@@ -77,12 +77,27 @@ export interface SkillDetail {
   resources: Array<{ relativePath: string; sizeBytes: number }>;
 }
 
+export interface DeepSeekBalanceEntry {
+  currency: string;
+  totalBalance: string;
+  grantedBalance: string;
+  toppedUpBalance: string;
+}
+
+export interface DeepSeekBalanceResult {
+  configured: boolean;
+  available: boolean;
+  balances: DeepSeekBalanceEntry[];
+  error?: string | null;
+}
+
 export interface StudioMeta {
   name: string;
   version: string;
   workspaceDir: string;
   osSandboxEnabled: boolean;
   osSandboxCapability: string;
+  webToolsEnabled?: boolean;
   defaultProfileId: string;
   defaultModelId: string;
   models: ModelMeta[];
@@ -210,11 +225,18 @@ export interface LiveAssistantTurn {
   usage?: TokenUsage;
 }
 
+export interface UserMessageImage {
+  url: string;
+  mediaType?: string;
+  name?: string;
+}
+
 export interface TrajectoryItem {
   id: string;
   entryId?: string;
   kind: 'user' | 'assistant' | 'compaction' | 'notice';
   userText?: string;
+  userImages?: UserMessageImage[];
   isSteering?: boolean;
   timestamp?: string;
   assistantTurn?: LiveAssistantTurn;

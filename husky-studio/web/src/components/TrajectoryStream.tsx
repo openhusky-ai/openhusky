@@ -46,6 +46,7 @@ interface TrajectoryStreamProps {
   onSelectStarterPrompt: (prompt: string) => void;
   onForkFrom: (target: MessageActionTarget) => void;
   onRewindTo: (target: MessageActionTarget) => void;
+  onPreviewImage: (img: { url: string; alt?: string }) => void;
   onResolveApproval: (
     approvalId: string,
     decision: 'APPROVE_ONCE' | 'APPROVE_SESSION' | 'REJECT',
@@ -69,6 +70,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   onSelectStarterPrompt,
   onForkFrom,
   onRewindTo,
+  onPreviewImage,
   onResolveApproval,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -193,9 +195,11 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
             }
 
             if (item.kind === 'user') {
+              const images = item.userImages ?? [];
+              const hasText = Boolean(item.userText && item.userText.length > 0);
               return (
                 <div key={item.id} className="group flex justify-end min-w-0">
-                  <div className="max-w-[92%] sm:max-w-[82%] min-w-0 flex flex-col items-end gap-1">
+                  <div className="max-w-[92%] sm:max-w-[82%] min-w-0 flex flex-col items-end gap-1.5">
                     <div className="flex items-center gap-2 text-[11px] text-[var(--label-caption)]">
                       {item.isSteering && (
                         <span className="px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
@@ -207,11 +211,45 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                         {t('trajectory.you')}
                       </span>
                     </div>
-                    <div className="max-w-full rounded-2xl rounded-tr-sm px-3.5 sm:px-4 py-2 sm:py-2.5 bg-[var(--bg-user-bubble)] border border-[var(--border-l1)] text-[var(--label-primary)] text-[14px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                      {item.userText}
-                    </div>
+                    {images.length > 0 && (
+                      <div
+                        className={
+                          images.length === 1
+                            ? 'flex justify-end max-w-full'
+                            : 'grid grid-cols-2 gap-1.5 max-w-[296px] w-full'
+                        }
+                      >
+                        {images.map((img, idx) => (
+                          <button
+                            key={`${item.id}-img-${idx}`}
+                            type="button"
+                            onClick={() => onPreviewImage({ url: img.url, alt: img.name })}
+                            title={t('image.openOriginal')}
+                            className={`overflow-hidden rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)] cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50 transition-transform hover:scale-[1.01] ${
+                              images.length === 1 ? 'max-w-[260px]' : 'w-full h-28 sm:h-32'
+                            }`}
+                          >
+                            <img
+                              src={img.url}
+                              alt={img.name || t('image.preview')}
+                              className={
+                                images.length === 1
+                                  ? 'max-h-56 w-auto max-w-full object-cover block'
+                                  : 'w-full h-full object-cover block'
+                              }
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {hasText && (
+                      <div className="max-w-full rounded-2xl rounded-tr-sm px-3.5 sm:px-4 py-2 sm:py-2.5 bg-[var(--bg-user-bubble)] border border-[var(--border-l1)] text-[var(--label-primary)] text-[14px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                        {item.userText}
+                      </div>
+                    )}
                     <MessageActions
-                      copyText={item.userText}
+                      copyText={hasText ? item.userText : undefined}
+                      fallbackPreviewText={images.length > 0 ? t('image.placeholder') : undefined}
                       entryId={!isRunning ? item.entryId : undefined}
                       itemKind="user"
                       canRewind={Boolean(!isRunning && item.entryId)}
@@ -506,18 +544,19 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
 
 const MessageActions: React.FC<{
   copyText?: string;
+  fallbackPreviewText?: string;
   entryId?: string;
   itemKind: 'user' | 'assistant';
   canRewind: boolean;
   onForkFrom: (target: MessageActionTarget) => void;
   onRewindTo: (target: MessageActionTarget) => void;
   t: TranslateFn;
-}> = ({ copyText, entryId, itemKind, canRewind, onForkFrom, onRewindTo, t }) => {
+}> = ({ copyText, fallbackPreviewText, entryId, itemKind, canRewind, onForkFrom, onRewindTo, t }) => {
   const [copied, setCopied] = useState(false);
 
   if (!copyText && !entryId) return null;
 
-  const previewText = (copyText ?? '').trim().replace(/\s+/g, ' ').slice(0, 80);
+  const previewText = ((copyText ?? '').trim() || fallbackPreviewText || '').replace(/\s+/g, ' ').slice(0, 80);
 
   const handleCopy = () => {
     if (!copyText) return;

@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  ExternalLink,
+  Globe,
   Loader2,
   ShieldAlert,
   Wrench,
@@ -18,6 +20,14 @@ interface ToolCallCardProps {
   t: TranslateFn;
 }
 
+interface WebSearchSourceChip {
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  publishedAt?: string;
+}
+
 export const ToolCallCard: React.FC<ToolCallCardProps> = ({ toolCall, t }) => {
   const diffFromDetails =
     toolCall.details && typeof toolCall.details.diff === 'string'
@@ -29,15 +39,24 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ toolCall, t }) => {
       ? toolCall.details.path
       : undefined;
 
-  const [expanded, setExpanded] = useState(() => Boolean(diffFromDetails) || Boolean(toolCall.isError));
+  const webSources = useMemo(
+    () => (toolCall.name === 'web_search' ? extractWebSearchSources(toolCall) : []),
+    [toolCall],
+  );
+
+  const [expanded, setExpanded] = useState(
+    () => Boolean(diffFromDetails) || Boolean(toolCall.isError) || webSources.length > 0,
+  );
+  const [showRawWebOutput, setShowRawWebOutput] = useState(false);
 
   useEffect(() => {
-    if (diffFromDetails || toolCall.isError) {
+    if (diffFromDetails || toolCall.isError || webSources.length > 0) {
       setExpanded(true);
     }
-  }, [diffFromDetails, toolCall.isError]);
+  }, [diffFromDetails, toolCall.isError, webSources.length]);
 
   const prettyArgs = formatJsonPreview(toolCall.argumentsJson);
+  const isWebTool = toolCall.name === 'web_search' || toolCall.name === 'web_fetch';
 
   const statusBadge = () => {
     if (toolCall.status === 'streaming' || toolCall.status === 'running') {
@@ -85,13 +104,22 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ toolCall, t }) => {
           ) : (
             <ChevronRight className="w-3.5 h-3.5 text-[var(--label-caption)] shrink-0" />
           )}
-          <Wrench className="w-3.5 h-3.5 text-[var(--label-tertiary)] shrink-0" />
+          {isWebTool ? (
+            <Globe className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+          ) : (
+            <Wrench className="w-3.5 h-3.5 text-[var(--label-tertiary)] shrink-0" />
+          )}
           <span className="font-mono text-xs font-medium text-[var(--label-primary)] truncate">
             {toolCall.name}
           </span>
           {filePathFromDetails && (
             <span className="font-mono text-[11px] text-[var(--label-tertiary)] truncate">
               {filePathFromDetails}
+            </span>
+          )}
+          {webSources.length > 0 && (
+            <span className="text-[11px] text-[var(--label-caption)] shrink-0">
+              · {webSources.length}
             </span>
           )}
         </div>
@@ -134,27 +162,138 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ toolCall, t }) => {
             </div>
           )}
 
-          {toolCall.resultContent !== undefined && toolCall.resultContent.length > 0 && !diffFromDetails && (
-            <div className="min-w-0 max-w-full">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--label-caption)] mb-1">
-                {t('tool.section.output')}
+          {webSources.length > 0 && (
+            <div className="min-w-0 max-w-full space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--label-caption)]">
+                  {t('tool.section.sources', { count: webSources.length })}
+                </div>
+                {toolCall.resultContent && (
+                  <button
+                    type="button"
+                    onClick={() => setShowRawWebOutput((prev) => !prev)}
+                    className="text-[11px] text-[var(--label-tertiary)] hover:text-[var(--label-primary)] transition-colors cursor-pointer"
+                  >
+                    {showRawWebOutput ? t('tool.web.hideRaw') : t('tool.web.showRaw')}
+                  </button>
+                )}
               </div>
-              <pre
-                className={`p-2.5 rounded-lg border text-[11.5px] font-mono overflow-x-auto max-w-full max-h-60 whitespace-pre-wrap break-words ${
-                  toolCall.isError
-                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-200'
-                    : 'bg-[var(--bg-code)] border-[var(--border-l1)] text-[var(--label-secondary)]'
-                }`}
-              >
-                {toolCall.resultContent}
-              </pre>
+              <div className="flex flex-wrap gap-1.5">
+                {webSources.map((src, idx) => (
+                  <a
+                    key={`${src.url}-${idx}`}
+                    href={src.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={src.snippet ? `${src.title}\n${src.snippet}` : src.title}
+                    className="group/chip inline-flex items-center gap-1.5 max-w-full sm:max-w-[290px] px-2.5 py-1.5 rounded-lg border border-[var(--border-l2)] bg-[var(--bg-surface)] hover:border-[var(--accent-primary)]/50 hover:bg-[var(--accent-soft)]/50 transition-colors text-left"
+                  >
+                    <Globe className="w-3 h-3 text-[var(--accent-primary)] shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11.5px] font-medium text-[var(--label-primary)] truncate leading-tight">
+                        {src.title}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--label-caption)] truncate mt-0.5">
+                        <span className="truncate">{src.domain}</span>
+                        {src.publishedAt && (
+                          <>
+                            <span>·</span>
+                            <span className="shrink-0">{src.publishedAt}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <ExternalLink className="w-3 h-3 text-[var(--label-caption)] group-hover/chip:text-[var(--accent-primary)] shrink-0 transition-colors" />
+                  </a>
+                ))}
+              </div>
             </div>
           )}
+
+          {toolCall.resultContent !== undefined &&
+            toolCall.resultContent.length > 0 &&
+            !diffFromDetails &&
+            (webSources.length === 0 || showRawWebOutput) && (
+              <div className="min-w-0 max-w-full">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--label-caption)] mb-1">
+                  {t('tool.section.output')}
+                </div>
+                <pre
+                  className={`p-2.5 rounded-lg border text-[11.5px] font-mono overflow-x-auto max-w-full max-h-60 whitespace-pre-wrap break-words ${
+                    toolCall.isError
+                      ? 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-200'
+                      : 'bg-[var(--bg-code)] border-[var(--border-l1)] text-[var(--label-secondary)]'
+                  }`}
+                >
+                  {toolCall.resultContent}
+                </pre>
+              </div>
+            )}
         </div>
       )}
     </div>
   );
 };
+
+function extractWebSearchSources(toolCall: LiveToolCall): WebSearchSourceChip[] {
+  const detailsSources = toolCall.details?.sources;
+  if (Array.isArray(detailsSources) && detailsSources.length > 0) {
+    const chips: WebSearchSourceChip[] = [];
+    for (const item of detailsSources) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+      if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) continue;
+      const domain =
+        typeof rec.siteName === 'string' && rec.siteName.trim().length > 0
+          ? rec.siteName.trim()
+          : hostnameOf(url);
+      const title =
+        typeof rec.title === 'string' && rec.title.trim().length > 0 ? rec.title.trim() : domain;
+      const snippet = typeof rec.snippet === 'string' && rec.snippet.trim().length > 0 ? rec.snippet.trim() : undefined;
+      const publishedAt =
+        typeof rec.publishedAt === 'string' && rec.publishedAt.trim().length > 0
+          ? rec.publishedAt.trim()
+          : undefined;
+      chips.push({ title, url, domain, snippet, publishedAt });
+    }
+    if (chips.length > 0) return chips;
+  }
+
+  // Replay fallback: parse DSH formatted `Sources:\n- [Title](https://...) — snippet (date)`
+  if (!toolCall.resultContent) return [];
+  const chips: WebSearchSourceChip[] = [];
+  const lineRegex = /^- \[([^\]]+)\]\((https?:\/\/[^)\s]+)\)(?: — (.*))?$/;
+  for (const rawLine of toolCall.resultContent.split('\n')) {
+    const match = lineRegex.exec(rawLine.trim());
+    if (!match) continue;
+    const title = match[1].trim();
+    const url = match[2].trim();
+    let rest = (match[3] ?? '').trim();
+    let publishedAt: string | undefined;
+    const dateMatch = /\(([^()]{4,32})\)$/.exec(rest);
+    if (dateMatch) {
+      publishedAt = dateMatch[1].trim();
+      rest = rest.slice(0, dateMatch.index).trim();
+    }
+    chips.push({
+      title: title || hostnameOf(url),
+      url,
+      domain: hostnameOf(url),
+      snippet: rest || undefined,
+      publishedAt,
+    });
+  }
+  return chips;
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+}
 
 function formatJsonPreview(raw: string): string {
   if (!raw || !raw.trim()) return '';

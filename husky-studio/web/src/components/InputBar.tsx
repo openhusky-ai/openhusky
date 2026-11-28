@@ -6,14 +6,21 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  ImagePlus,
   Navigation,
   Shield,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Square,
+  X,
 } from 'lucide-react';
 import type { MessageKey, TranslateFn } from '../lib/i18n';
+import {
+  formatImageBytes,
+  MAX_IMAGE_ATTACHMENTS,
+  type PendingImageAttachment,
+} from '../lib/images';
 import type { ReadingWidth, SendShortcut } from '../lib/preferences';
 import type { ModelMeta, PermissionModeMeta, ReasoningEffort } from '../lib/types';
 
@@ -29,6 +36,10 @@ interface InputBarProps {
   t: TranslateFn;
   draftText?: string | null;
   onDraftApplied?: () => void;
+  attachments: PendingImageAttachment[];
+  onAddFiles: (files: File[]) => void | Promise<void>;
+  onRemoveAttachment: (id: string) => void;
+  onPreviewImage: (img: { url: string; alt?: string }) => void;
   onChangeModel: (modelId: string) => void;
   onChangeEffort: (effort: ReasoningEffort) => void;
   onChangePermission: (mode: string) => void;
@@ -53,6 +64,10 @@ export const InputBar: React.FC<InputBarProps> = ({
   t,
   draftText,
   onDraftApplied,
+  attachments,
+  onAddFiles,
+  onRemoveAttachment,
+  onPreviewImage,
   onChangeModel,
   onChangeEffort,
   onChangePermission,
@@ -69,6 +84,7 @@ export const InputBar: React.FC<InputBarProps> = ({
   );
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const modelBtnRef = useRef<HTMLButtonElement>(null);
   const effortBtnRef = useRef<HTMLButtonElement>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
@@ -152,14 +168,55 @@ export const InputBar: React.FC<InputBarProps> = ({
 
   const handleSubmit = async () => {
     const trimmed = input.trim();
-    if (!trimmed) return;
-    setInput('');
     if (isRunning) {
+      if (!trimmed) return;
+      setInput('');
       await onSteer(trimmed);
       setSteerStatus(t('composer.steerSent'));
       setTimeout(() => setSteerStatus(null), 2000);
     } else {
+      if (!trimmed && attachments.length === 0) return;
+      setInput('');
       onSend(trimmed);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (isRunning) return;
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+
+    const imageFiles: File[] = [];
+    for (const item of Array.from(clipboard.items ?? [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0 && clipboard.files && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        if (file.type.startsWith('image/')) {
+          imageFiles.push(file);
+        }
+      }
+    }
+
+    if (imageFiles.length > 0) {
+      const plainText = clipboard.getData('text/plain');
+      if (!plainText) {
+        e.preventDefault();
+      }
+      void onAddFiles(imageFiles);
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length > 0) {
+      void onAddFiles(files);
     }
   };
 
@@ -192,7 +249,9 @@ export const InputBar: React.FC<InputBarProps> = ({
   const activePermLabel = permissionLabel(activePermissionMode, activePermMeta?.label);
 
   const widthClass = readingWidth === 'wide' ? 'max-w-5xl' : 'max-w-3xl';
-  const hasInput = input.trim().length > 0;
+  const hasTextInput = input.trim().length > 0;
+  const canSend = hasTextInput || attachments.length > 0;
+  const atAttachmentLimit = attachments.length >= MAX_IMAGE_ATTACHMENTS;
 
   return (
     <div className="shrink-0 px-3 sm:px-6 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-[max(1rem,env(safe-area-inset-bottom))] [@media(max-height:520px)]:pt-1 [@media(max-height:520px)]:pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-[var(--bg-base)] min-w-0 max-w-full">
@@ -211,12 +270,63 @@ export const InputBar: React.FC<InputBarProps> = ({
             isRunning ? 'ring-1 ring-amber-500/35' : ''
           }`}
         >
+          {/* Hidden Mobile & Desktop Image File Picker */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="hidden"
+            onChange={handleFileChange}
+          />
+
+          {/* DSH-style Thumbnail Attachment Rail */}
+          {attachments.length > 0 && (
+            <div
+              role="group"
+              aria-label={t('composer.attachImage')}
+              className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-2 mb-1 px-0.5"
+            >
+              {attachments.map((att) => {
+                const metaTitle = `${att.name} (${formatImageBytes(att.sizeBytes)}${
+                  att.width && att.height ? ` · ${att.width}×${att.height}` : ''
+                })`;
+                return (
+                  <div key={att.id} className="relative shrink-0 group/thumb pt-1 pr-1">
+                    <button
+                      type="button"
+                      title={metaTitle}
+                      onClick={() => onPreviewImage({ url: att.dataUrl, alt: att.name })}
+                      className="w-14 h-14 rounded-xl overflow-hidden border border-[var(--border-l2)] bg-[var(--bg-elevated)] block cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50 transition-transform hover:scale-[1.02]"
+                    >
+                      <img
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      aria-label={t('image.remove', { name: att.name })}
+                      title={t('image.remove', { name: att.name })}
+                      className="absolute top-0 right-0 w-5 h-5 rounded-full bg-slate-900/85 hover:bg-rose-600 text-white border border-white/25 inline-flex items-center justify-center shadow-sm transition-colors cursor-pointer"
+                    >
+                      <X className="w-3 h-3 stroke-[2.5]" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={
               isRunning ? t('composer.placeholder.running') : t('composer.placeholder.idle')
             }
@@ -227,6 +337,21 @@ export const InputBar: React.FC<InputBarProps> = ({
           <div className="flex items-center justify-between gap-2 pt-1.5 [@media(max-height:520px)]:pt-1 min-w-0">
             {/* Left pill strip (scrollable cleanly on very narrow screens without clipping popovers) */}
             <div className="flex items-center gap-1 sm:gap-1.5 overflow-x-auto no-scrollbar min-w-0 flex-1">
+              {/* Image Picker Button (Desktop + Mobile Camera Roll) */}
+              <button
+                type="button"
+                disabled={isRunning || atAttachmentLimit}
+                title={
+                  atAttachmentLimit
+                    ? t('composer.attachLimit', { max: MAX_IMAGE_ATTACHMENTS })
+                    : t('composer.attachImage')
+                }
+                aria-label={t('composer.attachImage')}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center justify-center h-7 w-7 rounded-lg text-[var(--label-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] disabled:opacity-35 disabled:cursor-default shrink-0 transition-colors cursor-pointer"
+              >
+                <ImagePlus className="w-4 h-4" />
+              </button>
               {/* Model Selector Pill */}
               <button
                 ref={modelBtnRef}
@@ -310,7 +435,7 @@ export const InputBar: React.FC<InputBarProps> = ({
             <div className="flex items-center gap-1.5 shrink-0">
               {isRunning ? (
                 <>
-                  {hasInput && (
+                  {hasTextInput && (
                     <button
                       type="button"
                       onClick={() => void handleSubmit()}
@@ -335,7 +460,7 @@ export const InputBar: React.FC<InputBarProps> = ({
               ) : (
                 <button
                   type="button"
-                  disabled={!hasInput}
+                  disabled={!canSend}
                   onClick={() => void handleSubmit()}
                   title={
                     sendShortcut === 'mod+enter'

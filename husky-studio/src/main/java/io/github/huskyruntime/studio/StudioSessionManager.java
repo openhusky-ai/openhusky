@@ -565,17 +565,16 @@ public final class StudioSessionManager {
 
     private void autoTitleIfBlank(ManagedSession managed) {
         String prompt = managed.lastUserPrompt;
-        if (prompt == null || prompt.isBlank()) {
-            return;
-        }
         try {
             List<SessionEntry> branch = store.getActiveBranch(managed.id);
             String projectedTitle = SessionProjector.project(branch).title();
             if (projectedTitle != null && !projectedTitle.isBlank()) {
                 return;
             }
-            String singleLine = prompt.replaceAll("\\s+", " ").trim();
-            String autoTitle = singleLine.length() > 56 ? singleLine.substring(0, 53) + "..." : singleLine;
+            String autoTitle = deriveAutoTitle(prompt, branch);
+            if (autoTitle == null || autoTitle.isBlank()) {
+                return;
+            }
             String leaf = store.currentLeafId(managed.id).orElse(null);
             store.append(managed.id, new SessionEntry.SessionInfoEntry(
                     UUID.randomUUID().toString(),
@@ -587,6 +586,30 @@ public final class StudioSessionManager {
         } catch (Exception ignored) {
             // Best-effort auto-titling
         }
+    }
+
+    private static String deriveAutoTitle(String lastUserPrompt, List<SessionEntry> branch) {
+        if (lastUserPrompt != null && !lastUserPrompt.isBlank()) {
+            String singleLine = lastUserPrompt.replaceAll("\\s+", " ").trim();
+            return singleLine.length() > 56 ? singleLine.substring(0, 53) + "..." : singleLine;
+        }
+        boolean foundUserImage = false;
+        for (SessionEntry entry : branch) {
+            if (entry instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.UserMessage um) {
+                String text = um.plainText();
+                if (text != null && !text.isBlank()) {
+                    String singleLine = text.replaceAll("\\s+", " ").trim();
+                    return singleLine.length() > 56 ? singleLine.substring(0, 53) + "..." : singleLine;
+                }
+                for (ContentBlock cb : um.content()) {
+                    if (cb instanceof ContentBlock.ImageBlock) {
+                        foundUserImage = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return foundUserImage ? "[Image]" : null;
     }
 
     private SessionSummaryDto toSummaryDto(SessionSummary summary) {
@@ -874,7 +897,14 @@ public final class StudioSessionManager {
             case ContentBlock.ImageBlock img -> {
                 map.put("type", "image");
                 map.put("mediaType", img.mediaType());
-                map.put("url", img.url());
+                if (img.url() != null && !img.url().isBlank()) {
+                    map.put("url", img.url());
+                } else if (img.base64Data() != null && !img.base64Data().isBlank()) {
+                    String mediaType = (img.mediaType() != null && !img.mediaType().isBlank())
+                            ? img.mediaType()
+                            : "image/png";
+                    map.put("url", "data:" + mediaType + ";base64," + img.base64Data());
+                }
             }
             case ContentBlock.ToolCallBlock tc -> {
                 map.put("type", "tool_call");

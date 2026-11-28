@@ -94,16 +94,24 @@ public final class StudioServer implements AutoCloseable {
     }
 
     public static StudioServer start(StudioConfig config) throws IOException {
-        return start(config, StudioModelRegistry.fromEnvironment());
+        return start(config, StudioModelRegistry.fromEnvironment(), DeepSeekWebTools.fromEnvironment());
     }
 
     public static StudioServer start(StudioConfig config, StudioModelRegistry modelRegistry) throws IOException {
+        return start(config, modelRegistry, DeepSeekWebTools.fromEnvironment());
+    }
+
+    public static StudioServer start(
+            StudioConfig config,
+            StudioModelRegistry modelRegistry,
+            DeepSeekWebTools deepSeekWebTools
+    ) throws IOException {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(modelRegistry, "modelRegistry");
 
         SqliteSessionStore sessionStore = SqliteSessionStore.open(config.dbPath());
         AgUiApprovalBroker approvalBroker = new AgUiApprovalBroker(Duration.ofMinutes(10));
-        StudioProfiles profiles = StudioProfiles.create(config, modelRegistry, sessionStore, approvalBroker);
+        StudioProfiles profiles = StudioProfiles.create(config, modelRegistry, sessionStore, approvalBroker, deepSeekWebTools);
         StudioSessionManager sessionManager = new StudioSessionManager(sessionStore, profiles, modelRegistry);
 
         StudioProfiles.ProfileDescriptor defaultProfile = profiles.require(StudioProfiles.CODING_OPS);
@@ -209,6 +217,10 @@ public final class StudioServer implements AutoCloseable {
                 handleGetMeta(exchange);
                 return;
             }
+            if ("/deepseek/balance".equals(rel) && "GET".equals(method)) {
+                sendJson(exchange, 200, profiles.deepSeekWebTools().fetchBalance());
+                return;
+            }
             if ("/sessions".equals(rel)) {
                 if ("GET".equals(method)) {
                     String q = query.get("q");
@@ -253,6 +265,7 @@ public final class StudioServer implements AutoCloseable {
             meta.put("workspaceDir", config.workspaceDir().toString());
             meta.put("osSandboxEnabled", config.osSandbox());
             meta.put("osSandboxCapability", profiles.osSandboxCapability().name());
+            meta.put("webToolsEnabled", profiles.deepSeekWebTools().isConfigured());
             meta.put("defaultProfileId", StudioProfiles.CODING_OPS);
             meta.put("defaultModelId", modelRegistry.defaultModelId());
 
