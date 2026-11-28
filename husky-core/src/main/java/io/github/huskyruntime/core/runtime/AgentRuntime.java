@@ -1,6 +1,8 @@
 package io.github.huskyruntime.core.runtime;
 
+import io.github.huskyruntime.ai.model.CacheRetention;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.provider.LlmClient;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.core.context.ContextPipeline;
@@ -9,16 +11,19 @@ import io.github.huskyruntime.core.interceptor.ToolInterceptor;
 import io.github.huskyruntime.core.policy.ApprovalDecision;
 import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.tool.AgentTool;
+import io.github.huskyruntime.core.tool.AnnotatedToolScanner;
 import io.github.huskyruntime.core.tool.Principal;
 import io.github.huskyruntime.session.InMemorySessionStore;
 import io.github.huskyruntime.session.SessionStore;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * Immutable, thread-safe Agent Runtime configuration.
@@ -26,12 +31,26 @@ import java.util.UUID;
  */
 public final class AgentRuntime {
 
+    public record SessionContext(
+            String sessionId,
+            Principal principal,
+            ModelSpec model,
+            Map<String, Map<String, Object>> state
+    ) {}
+
     private final LlmClient llmClient;
     private final ModelSpec modelSpec;
     private final String systemPrompt;
+    private final Function<SessionContext, String> systemPromptSupplier;
     private final Double temperature;
     private final Integer maxOutputTokens;
     private final int maxStepsPerTurn;
+    private final ReasoningEffort reasoningEffort;
+    private final CacheRetention cacheRetention;
+    private final String cacheKey;
+    private final Duration toolTimeout;
+    private final int maxTotalTokensPerRun;
+    private final Duration maxRunDuration;
     private final Map<String, AgentTool> tools;
     private final PermissionPolicy permissionPolicy;
     private final ApprovalDecision.Handler approvalHandler;
@@ -44,9 +63,16 @@ public final class AgentRuntime {
         this.llmClient = Objects.requireNonNull(builder.llmClient, "llmClient is required");
         this.modelSpec = Objects.requireNonNull(builder.modelSpec, "modelSpec is required");
         this.systemPrompt = builder.systemPrompt == null ? "" : builder.systemPrompt;
+        this.systemPromptSupplier = builder.systemPromptSupplier;
         this.temperature = builder.temperature;
         this.maxOutputTokens = builder.maxOutputTokens;
         this.maxStepsPerTurn = builder.maxStepsPerTurn;
+        this.reasoningEffort = builder.reasoningEffort != null ? builder.reasoningEffort : ReasoningEffort.NONE;
+        this.cacheRetention = builder.cacheRetention != null ? builder.cacheRetention : CacheRetention.SHORT;
+        this.cacheKey = builder.cacheKey;
+        this.toolTimeout = builder.toolTimeout;
+        this.maxTotalTokensPerRun = builder.maxTotalTokensPerRun;
+        this.maxRunDuration = builder.maxRunDuration;
         this.tools = Map.copyOf(builder.tools);
         this.permissionPolicy = builder.permissionPolicy != null ? builder.permissionPolicy : PermissionPolicy.failClosed().build();
         this.approvalHandler = builder.approvalHandler;
@@ -60,6 +86,31 @@ public final class AgentRuntime {
         return new Builder();
     }
 
+    public Builder toBuilder() {
+        Builder builder = new Builder()
+                .llmClient(llmClient)
+                .model(modelSpec)
+                .systemPrompt(systemPrompt)
+                .systemPromptSupplier(systemPromptSupplier)
+                .temperature(temperature)
+                .maxOutputTokens(maxOutputTokens)
+                .maxStepsPerTurn(maxStepsPerTurn)
+                .reasoningEffort(reasoningEffort)
+                .cacheRetention(cacheRetention)
+                .cacheKey(cacheKey)
+                .toolTimeout(toolTimeout)
+                .maxTotalTokensPerRun(maxTotalTokensPerRun)
+                .maxRunDuration(maxRunDuration)
+                .permissionPolicy(permissionPolicy)
+                .approvalHandler(approvalHandler)
+                .sessionStore(sessionStore)
+                .contextPipeline(contextPipeline);
+        tools.values().forEach(builder::tool);
+        stepInterceptors.forEach(builder::stepInterceptor);
+        toolInterceptors.forEach(builder::toolInterceptor);
+        return builder;
+    }
+
     public AgentSession openSession() {
         return openSession(UUID.randomUUID().toString(), Principal.anonymous());
     }
@@ -71,9 +122,16 @@ public final class AgentRuntime {
     public LlmClient llmClient() { return llmClient; }
     public ModelSpec modelSpec() { return modelSpec; }
     public String systemPrompt() { return systemPrompt; }
+    public Function<SessionContext, String> systemPromptSupplier() { return systemPromptSupplier; }
     public Double temperature() { return temperature; }
     public Integer maxOutputTokens() { return maxOutputTokens; }
     public int maxStepsPerTurn() { return maxStepsPerTurn; }
+    public ReasoningEffort reasoningEffort() { return reasoningEffort; }
+    public CacheRetention cacheRetention() { return cacheRetention; }
+    public String cacheKey() { return cacheKey; }
+    public Duration toolTimeout() { return toolTimeout; }
+    public int maxTotalTokensPerRun() { return maxTotalTokensPerRun; }
+    public Duration maxRunDuration() { return maxRunDuration; }
     public Map<String, AgentTool> tools() { return tools; }
     public PermissionPolicy permissionPolicy() { return permissionPolicy; }
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
@@ -86,9 +144,16 @@ public final class AgentRuntime {
         private LlmClient llmClient;
         private ModelSpec modelSpec;
         private String systemPrompt = "";
+        private Function<SessionContext, String> systemPromptSupplier;
         private Double temperature;
         private Integer maxOutputTokens;
         private int maxStepsPerTurn = 32;
+        private ReasoningEffort reasoningEffort = ReasoningEffort.NONE;
+        private CacheRetention cacheRetention = CacheRetention.SHORT;
+        private String cacheKey;
+        private Duration toolTimeout = Duration.ofMinutes(2);
+        private int maxTotalTokensPerRun = 0;
+        private Duration maxRunDuration;
         private final Map<String, AgentTool> tools = new LinkedHashMap<>();
         private PermissionPolicy permissionPolicy;
         private ApprovalDecision.Handler approvalHandler;
@@ -117,6 +182,11 @@ public final class AgentRuntime {
             return this;
         }
 
+        public Builder systemPromptSupplier(Function<SessionContext, String> systemPromptSupplier) {
+            this.systemPromptSupplier = systemPromptSupplier;
+            return this;
+        }
+
         public Builder temperature(Double temperature) {
             this.temperature = temperature;
             return this;
@@ -135,6 +205,39 @@ public final class AgentRuntime {
             return this;
         }
 
+        public Builder reasoningEffort(ReasoningEffort reasoningEffort) {
+            this.reasoningEffort = reasoningEffort != null ? reasoningEffort : ReasoningEffort.NONE;
+            return this;
+        }
+
+        public Builder cacheRetention(CacheRetention cacheRetention) {
+            this.cacheRetention = cacheRetention != null ? cacheRetention : CacheRetention.SHORT;
+            return this;
+        }
+
+        public Builder cacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+            return this;
+        }
+
+        public Builder toolTimeout(Duration toolTimeout) {
+            this.toolTimeout = toolTimeout;
+            return this;
+        }
+
+        public Builder maxTotalTokensPerRun(int maxTotalTokensPerRun) {
+            if (maxTotalTokensPerRun < 0) {
+                throw new IllegalArgumentException("maxTotalTokensPerRun must be >= 0");
+            }
+            this.maxTotalTokensPerRun = maxTotalTokensPerRun;
+            return this;
+        }
+
+        public Builder maxRunDuration(Duration maxRunDuration) {
+            this.maxRunDuration = maxRunDuration;
+            return this;
+        }
+
         public Builder tool(AgentTool tool) {
             Objects.requireNonNull(tool, "tool");
             this.tools.put(tool.spec().name(), tool);
@@ -147,6 +250,25 @@ public final class AgentRuntime {
                     tool(tool);
                 }
             }
+            return this;
+        }
+
+        public Builder toolsFrom(Object... beans) {
+            for (AgentTool tool : AnnotatedToolScanner.scan(beans)) {
+                tool(tool);
+            }
+            return this;
+        }
+
+        public Builder removeTool(String toolName) {
+            if (toolName != null) {
+                this.tools.remove(toolName);
+            }
+            return this;
+        }
+
+        public Builder clearTools() {
+            this.tools.clear();
             return this;
         }
 

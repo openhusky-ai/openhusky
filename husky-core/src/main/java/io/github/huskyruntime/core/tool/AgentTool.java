@@ -2,6 +2,7 @@ package io.github.huskyruntime.core.tool;
 
 import io.github.huskyruntime.ai.model.ToolSpec;
 
+import java.time.Duration;
 import java.util.Map;
 
 /**
@@ -13,6 +14,13 @@ public interface AgentTool {
 
     default ToolExecutionMode executionMode() {
         return ToolExecutionMode.SEQUENTIAL;
+    }
+
+    /**
+     * Optional per-tool execution timeout; {@code null} inherits {@code AgentRuntime.toolTimeout()}.
+     */
+    default Duration timeout() {
+        return null;
     }
 
     ToolResult execute(ToolContext context, Map<String, Object> arguments);

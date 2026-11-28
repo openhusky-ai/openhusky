@@ -3,9 +3,12 @@ package io.github.huskyruntime.core.context;
 import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.session.SessionEntry;
+import io.github.huskyruntime.session.SessionProjector;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * In-loop context governance pipeline executed before EVERY model step.
@@ -14,45 +17,122 @@ import java.util.List;
  * <ul>
  *   <li>L1: {@link ToolPairSanitizer} ensures protocol-valid tool_call / tool_result pairing.</li>
  *   <li>L2: Micro-pruning trims oversized older tool outputs without ever stripping {@code ToolCallBlock}s.</li>
- *   <li>L3: Pluggable compaction trigger when estimated tokens exceed the model-derived budget.</li>
+ *   <li>L3: Cut-point-safe compaction trigger when estimated tokens exceed the model-derived budget.</li>
  * </ul>
  */
 public final class ContextPipeline {
 
+    public static final int DEFAULT_KEEP_RECENT_TOKENS = 8_000;
+
     private final double compactionThresholdRatio;
     private final int maxOldToolResultChars;
     private final int protectedTailMessages;
+    private final int keepRecentTokens;
     private final Compactor compactor;
 
     public ContextPipeline(double compactionThresholdRatio,
                            int maxOldToolResultChars,
                            int protectedTailMessages,
                            Compactor compactor) {
+        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages, DEFAULT_KEEP_RECENT_TOKENS, compactor);
+    }
+
+    public ContextPipeline(double compactionThresholdRatio,
+                           int maxOldToolResultChars,
+                           int protectedTailMessages,
+                           int keepRecentTokens,
+                           Compactor compactor) {
         this.compactionThresholdRatio = compactionThresholdRatio;
         this.maxOldToolResultChars = Math.max(256, maxOldToolResultChars);
         this.protectedTailMessages = Math.max(2, protectedTailMessages);
+        this.keepRecentTokens = Math.max(0, keepRecentTokens);
         this.compactor = compactor;
     }
 
     public static ContextPipeline defaults() {
-        return new ContextPipeline(0.80, 4000, 6, null);
+        return builder().build();
     }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public double compactionThresholdRatio() { return compactionThresholdRatio; }
+    public int maxOldToolResultChars() { return maxOldToolResultChars; }
+    public int protectedTailMessages() { return protectedTailMessages; }
+    public int keepRecentTokens() { return keepRecentTokens; }
+    public Compactor compactor() { return compactor; }
 
     public PreparedContext prepare(List<Message> rawMessages, ModelSpec modelSpec, boolean forceCompact) {
         List<Message> sanitized = ToolPairSanitizer.sanitize(rawMessages);
         List<Message> pruned = microPruneOldToolResults(sanitized);
 
         int estimatedTokens = estimateTokens(pruned);
-        int threshold = (int) (Math.max(1024, modelSpec.contextWindow() - modelSpec.maxOutputTokens()) * compactionThresholdRatio);
+        int threshold = computeThreshold(modelSpec);
 
         if ((forceCompact || estimatedTokens >= threshold) && compactor != null && pruned.size() > protectedTailMessages) {
             CompactionOutcome outcome = compactor.compact(pruned, modelSpec, estimatedTokens);
             if (outcome != null && outcome.compactedMessages() != null && !outcome.compactedMessages().isEmpty()) {
                 List<Message> finalMessages = ToolPairSanitizer.sanitize(outcome.compactedMessages());
-                return new PreparedContext(finalMessages, true, outcome.summary(), pruned.size(), finalMessages.size());
+                return new PreparedContext(finalMessages, true, outcome.summary(), null, pruned.size(), finalMessages.size());
             }
         }
-        return new PreparedContext(pruned, false, null, sanitized.size(), pruned.size());
+        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
+    }
+
+    public PreparedContext prepareBranch(List<SessionEntry> activeBranch, ModelSpec modelSpec, boolean forceCompact) {
+        List<Message> projected = SessionProjector.project(activeBranch).messages();
+        List<Message> sanitized = ToolPairSanitizer.sanitize(projected);
+        List<Message> pruned = microPruneOldToolResults(sanitized);
+
+        int estimatedTokens = estimateTokens(pruned);
+        int threshold = computeThreshold(modelSpec);
+
+        if ((forceCompact || estimatedTokens >= threshold) && compactor != null) {
+            Optional<CompactionCutPoint.CutResult> cutOpt =
+                    CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages);
+            if (cutOpt.isEmpty() && forceCompact && keepRecentTokens > 0) {
+                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages);
+            }
+            if (cutOpt.isPresent()) {
+                CompactionCutPoint.CutResult cut = cutOpt.get();
+                List<Message> toCompact = ToolPairSanitizer.sanitize(
+                        SessionProjector.project(cut.entriesToCompact()).messages());
+                List<Message> kept = SessionProjector.project(cut.keptEntries()).messages();
+                CompactionOutcome outcome = compactor.compact(toCompact, modelSpec, estimatedTokens, cut.previousSummary());
+                if (outcome != null) {
+                    String summary = outcome.summary() != null ? outcome.summary() : "";
+                    List<Message> combined = new ArrayList<>();
+                    if (outcome.compactedMessages() != null && !outcome.compactedMessages().isEmpty()) {
+                        combined.addAll(outcome.compactedMessages());
+                    } else if (!summary.isBlank()) {
+                        combined.add(Message.UserMessage.of("<compacted_history>\n" + summary + "\n</compacted_history>"));
+                    }
+                    combined.addAll(kept);
+                    List<Message> finalMessages = ToolPairSanitizer.sanitize(combined);
+                    if (!finalMessages.isEmpty()) {
+                        return new PreparedContext(
+                                finalMessages,
+                                true,
+                                summary,
+                                cut.firstKeptEntryId(),
+                                pruned.size(),
+                                finalMessages.size()
+                        );
+                    }
+                }
+            }
+            if (CompactionCutPoint.activeWindowSize(activeBranch) <= protectedTailMessages) {
+                return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
+            }
+            return prepare(projected, modelSpec, forceCompact);
+        }
+
+        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
+    }
+
+    private int computeThreshold(ModelSpec modelSpec) {
+        return (int) (Math.max(1024, modelSpec.contextWindow() - modelSpec.maxOutputTokens()) * compactionThresholdRatio);
     }
 
     private List<Message> microPruneOldToolResults(List<Message> messages) {
@@ -85,6 +165,9 @@ public final class ContextPipeline {
 
     /** Fast CJK-friendly heuristic token estimator (pluggable tiktoken/jtokkit can be added later). */
     public static int estimateTokens(List<Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return 0;
+        }
         int chars = 0;
         for (Message m : messages) {
             for (ContentBlock block : m.content()) {
@@ -103,6 +186,13 @@ public final class ContextPipeline {
     @FunctionalInterface
     public interface Compactor {
         CompactionOutcome compact(List<Message> messages, ModelSpec modelSpec, int estimatedTokens);
+
+        default CompactionOutcome compact(List<Message> messages,
+                                          ModelSpec modelSpec,
+                                          int estimatedTokens,
+                                          String previousSummary) {
+            return compact(messages, modelSpec, estimatedTokens);
+        }
     }
 
     public record CompactionOutcome(String summary, List<Message> compactedMessages) {}
@@ -111,7 +201,63 @@ public final class ContextPipeline {
             List<Message> messages,
             boolean compacted,
             String compactionSummary,
+            String firstKeptEntryId,
             int messagesBefore,
             int messagesAfter
-    ) {}
+    ) {
+        public PreparedContext(
+                List<Message> messages,
+                boolean compacted,
+                String compactionSummary,
+                int messagesBefore,
+                int messagesAfter
+        ) {
+            this(messages, compacted, compactionSummary, null, messagesBefore, messagesAfter);
+        }
+    }
+
+    public static final class Builder {
+        private double compactionThresholdRatio = 0.80;
+        private int maxOldToolResultChars = 4000;
+        private int protectedTailMessages = 6;
+        private int keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS;
+        private Compactor compactor;
+
+        private Builder() {}
+
+        public Builder compactionThresholdRatio(double compactionThresholdRatio) {
+            this.compactionThresholdRatio = compactionThresholdRatio;
+            return this;
+        }
+
+        public Builder maxOldToolResultChars(int maxOldToolResultChars) {
+            this.maxOldToolResultChars = maxOldToolResultChars;
+            return this;
+        }
+
+        public Builder protectedTailMessages(int protectedTailMessages) {
+            this.protectedTailMessages = protectedTailMessages;
+            return this;
+        }
+
+        public Builder keepRecentTokens(int keepRecentTokens) {
+            this.keepRecentTokens = keepRecentTokens;
+            return this;
+        }
+
+        public Builder compactor(Compactor compactor) {
+            this.compactor = compactor;
+            return this;
+        }
+
+        public ContextPipeline build() {
+            return new ContextPipeline(
+                    compactionThresholdRatio,
+                    maxOldToolResultChars,
+                    protectedTailMessages,
+                    keepRecentTokens,
+                    compactor
+            );
+        }
+    }
 }

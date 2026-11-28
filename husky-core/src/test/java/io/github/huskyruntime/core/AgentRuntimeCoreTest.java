@@ -1,17 +1,20 @@
 package io.github.huskyruntime.core;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.huskyruntime.ai.model.CacheRetention;
 import io.github.huskyruntime.ai.model.ChatRequest;
 import io.github.huskyruntime.ai.model.ChatResponse;
 import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.StreamEvent;
 import io.github.huskyruntime.ai.model.TokenUsage;
 import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.ContextOverflowException;
+import io.github.huskyruntime.ai.provider.LlmClient;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.core.context.ContextPipeline;
 import io.github.huskyruntime.core.context.ToolPairSanitizer;
@@ -29,10 +32,16 @@ import io.github.huskyruntime.core.tool.ToolResult;
 import io.github.huskyruntime.session.SessionEntry;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -231,6 +240,253 @@ class AgentRuntimeCoreTest {
         session.rewindTo(checkpointEntryId);
         assertEquals(initialHistory.size(), session.history().size());
         assertEquals(Map.of("items", 1), session.projectedState().get("cart"));
+    }
+
+    @Test
+    void multimodalPromptAndLiveModelSwitchingWithStreamingDeltas() {
+        AtomicReference<ChatRequest> capturedReq = new AtomicReference<>();
+        LlmProvider primary = (req, sig, onEvent) -> {
+            capturedReq.set(req);
+            onEvent.accept(new StreamEvent.ToolCallStart(0, "tc-1", "echo"));
+            onEvent.accept(new StreamEvent.ToolCallDelta(0, "tc-1", "{\"msg\":"));
+            onEvent.accept(new StreamEvent.ToolCallDelta(0, "tc-1", "\"hi\"}"));
+            return new ChatResponse(Message.AssistantMessage.text("image-seen"),
+                    StopReason.END_TURN, TokenUsage.ZERO, req.model().id());
+        };
+
+        ModelSpec upgradedModel = ModelSpec.custom("model-v2", 64_000, 8_192);
+        AtomicReference<ChatRequest> upgradedReq = new AtomicReference<>();
+        LlmClient upgradedClient = LlmClient.of((req, sig, onEvent) -> {
+            upgradedReq.set(req);
+            return new ChatResponse(Message.AssistantMessage.text("v2-reply"),
+                    StopReason.END_TURN, TokenUsage.ZERO, upgradedModel.id());
+        });
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(primary)
+                .model(TEST_MODEL)
+                .reasoningEffort(ReasoningEffort.LOW)
+                .cacheRetention(CacheRetention.LONG)
+                .cacheKey("tenant-cache-1")
+                .systemPromptSupplier(ctx -> "Session=" + ctx.sessionId() + ",Model=" + ctx.model().id())
+                .build();
+
+        AgentSession session = runtime.openSession("s-multi", Principal.of("u-multi"));
+        List<AgentEvent> events = new ArrayList<>();
+        session.subscribe(events::add);
+
+        var multimodal = new Message.UserMessage(List.of(
+                new ContentBlock.TextBlock("Describe this"),
+                ContentBlock.ImageBlock.fromUrl("https://example.com/a.png")
+        ), Map.of());
+
+        RunResult r1 = session.prompt(multimodal);
+        assertEquals("image-seen", r1.finalText());
+        assertEquals(2, capturedReq.get().messages().get(0).content().size());
+        assertEquals(ReasoningEffort.LOW, capturedReq.get().reasoningEffort());
+        assertEquals(CacheRetention.LONG, capturedReq.get().cacheRetention());
+        assertEquals("tenant-cache-1", capturedReq.get().cacheKey());
+        assertEquals("Session=s-multi,Model=test-model", capturedReq.get().systemPrompt());
+
+        List<AgentEvent.ToolCallDelta> deltas = events.stream()
+                .filter(AgentEvent.ToolCallDelta.class::isInstance)
+                .map(AgentEvent.ToolCallDelta.class::cast)
+                .toList();
+        assertEquals(3, deltas.size());
+        assertEquals("echo", deltas.get(1).toolName());
+        assertEquals("{\"msg\":", deltas.get(1).argumentsDelta());
+
+        // Live switch model + reasoning effort
+        session.setModel(upgradedModel, upgradedClient);
+        session.setReasoningEffort(ReasoningEffort.HIGH);
+
+        assertEquals(upgradedModel, session.activeModel());
+        assertEquals(ReasoningEffort.HIGH, session.activeReasoningEffort());
+        assertTrue(events.stream().filter(AgentEvent.ModelChanged.class::isInstance).count() == 2);
+        assertTrue(session.history().stream().anyMatch(e -> e instanceof SessionEntry.ModelChangeEntry mc
+                && "model-v2".equals(mc.modelId()) && "HIGH".equals(mc.reasoningEffort())));
+
+        RunResult r2 = session.prompt("Next");
+        assertEquals("v2-reply", r2.finalText());
+        assertEquals("model-v2", upgradedReq.get().model().id());
+        assertEquals(ReasoningEffort.HIGH, upgradedReq.get().reasoningEffort());
+        assertEquals("Session=s-multi,Model=model-v2", upgradedReq.get().systemPrompt());
+    }
+
+    @Test
+    void malformedJsonArgsReturnErrorForSelfCorrectionAndNullStateDeltaDeletesKey() {
+        AtomicInteger step = new AtomicInteger();
+        AtomicInteger toolExecutions = new AtomicInteger();
+
+        LlmProvider scripted = (req, sig, onEvent) -> {
+            int n = step.incrementAndGet();
+            if (n == 1) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("bad-1", "mutate", "{not-json")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            if (n == 2) {
+                // Verify invalid JSON error was returned to model; now send non-object JSON
+                boolean sawInvalidErr = req.messages().stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .flatMap(tm -> tm.toolResults().stream())
+                        .anyMatch(tr -> tr.plainText().contains("Invalid JSON arguments"));
+                assertTrue(sawInvalidErr);
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("bad-2", "mutate", "[1,2,3]")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            if (n == 3) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("ok-1", "mutate", "{\"op\":\"set\"}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            if (n == 4) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("ok-2", "mutate", "{\"op\":\"delete\"}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("Self-corrected"),
+                    StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+        };
+
+        AgentTool mutate = simpleTool("mutate", ToolExecutionMode.SEQUENTIAL, (ctx, args) -> {
+            toolExecutions.incrementAndGet();
+            if ("set".equals(args.get("op"))) {
+                return ToolResult.okWithState("set", "cart", Map.of("coupon", "SAVE10", "item", "shoe"));
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Map<String, Object>> projected = (Map<String, Map<String, Object>>) ctx.attributes().get("projectedState");
+            assertEquals("SAVE10", projected.get("cart").get("coupon"));
+            Map<String, Object> deletePatch = new LinkedHashMap<>();
+            deletePatch.put("coupon", null);
+            return ToolResult.okWithState("deleted", "cart", deletePatch);
+        });
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(scripted)
+                .model(TEST_MODEL)
+                .tool(mutate)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        AgentSession session = runtime.openSession("s-json-state", Principal.anonymous());
+        RunResult result = session.prompt("Update cart");
+        assertEquals("Self-corrected", result.finalText());
+        assertEquals(2, toolExecutions.get(), "Malformed JSON calls must not invoke tool");
+        assertEquals(Map.of("item", "shoe"), session.projectedState().get("cart"));
+        assertFalse(session.projectedState().get("cart").containsKey("coupon"));
+    }
+
+    @Test
+    void toolTimeoutAbortsLinkedSignalAndSingleActiveRunGuardRejectsConcurrentPrompt() throws Exception {
+        AtomicBoolean linkedSignalAborted = new AtomicBoolean(false);
+        CountDownLatch slowStarted = new CountDownLatch(1);
+
+        AgentTool slowTool = new AgentTool() {
+            private final ToolSpec spec = new ToolSpec("slow_op", "slow", MAPPER.createObjectNode().put("type", "object"));
+            @Override public ToolSpec spec() { return spec; }
+            @Override public Duration timeout() { return Duration.ofMillis(60); }
+            @Override public ToolResult execute(ToolContext context, Map<String, Object> arguments) {
+                slowStarted.countDown();
+                try {
+                    Thread.sleep(2_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                linkedSignalAborted.set(context.abortSignal().isAborted());
+                return ToolResult.ok("late");
+            }
+        };
+
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            if (step.incrementAndGet() == 1) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c1", "slow_op", "{}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, TEST_MODEL.id());
+            }
+            boolean sawTimeout = req.messages().stream()
+                    .filter(Message.ToolMessage.class::isInstance)
+                    .map(Message.ToolMessage.class::cast)
+                    .flatMap(tm -> tm.toolResults().stream())
+                    .anyMatch(tr -> tr.plainText().contains("timed out"));
+            assertTrue(sawTimeout);
+            return new ChatResponse(Message.AssistantMessage.text("Handled timeout"),
+                    StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+        };
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(TEST_MODEL)
+                .tool(slowTool)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        AgentSession session = runtime.openSession("s-timeout", Principal.anonymous());
+        AtomicReference<Throwable> concurrentErr = new AtomicReference<>();
+
+        Thread concurrentCaller = Thread.ofVirtual().start(() -> {
+            try {
+                if (slowStarted.await(2, TimeUnit.SECONDS)) {
+                    session.prompt("concurrent");
+                }
+            } catch (Throwable t) {
+                concurrentErr.set(t);
+            }
+        });
+
+        RunResult result = session.prompt("Run slow op");
+        concurrentCaller.join(2000);
+
+        assertEquals("Handled timeout", result.finalText());
+        assertInstanceOf(IllegalStateException.class, concurrentErr.get());
+        // Wait briefly for interrupted virtual thread to record signal state
+        long deadline = System.currentTimeMillis() + 500;
+        while (!linkedSignalAborted.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5);
+        }
+        assertTrue(linkedSignalAborted.get(), "Timed-out tool's linked AbortSignal must be aborted");
+    }
+
+    @Test
+    void budgetGuardsAndToBuilderWorkCorrectly() {
+        AtomicInteger calls = new AtomicInteger();
+        LlmProvider greedyProvider = (req, sig, onEvent) -> {
+            int n = calls.incrementAndGet();
+            return new ChatResponse(new Message.AssistantMessage(
+                    List.of(new ContentBlock.ToolCallBlock("c-" + n, "ping", "{}")),
+                    StopReason.TOOL_USE, new TokenUsage(60, 40, 0, 0), Map.of()),
+                    StopReason.TOOL_USE, new TokenUsage(60, 40, 0, 0), TEST_MODEL.id());
+        };
+
+        AgentRuntime base = AgentRuntime.builder()
+                .provider(greedyProvider)
+                .model(TEST_MODEL)
+                .systemPrompt("base")
+                .tool(simpleTool("ping", ToolExecutionMode.SEQUENTIAL, (c, a) -> ToolResult.ok("pong")))
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .maxTotalTokensPerRun(150)
+                .build();
+
+        RunResult tokenLimited = base.openSession("s-tok", Principal.anonymous()).prompt("loop");
+        assertEquals(StopReason.MAX_TOKENS, tokenLimited.stopReason());
+        assertEquals(2, tokenLimited.stepsExecuted(), "Should stop before step 3 once totalTokens=200 >= 150");
+
+        // Verify toBuilder preserves settings and allows overriding maxRunDuration
+        AgentRuntime durationLimited = base.toBuilder()
+                .maxTotalTokensPerRun(0)
+                .maxRunDuration(Duration.ofMillis(30))
+                .tool(simpleTool("ping", ToolExecutionMode.SEQUENTIAL, (c, a) -> {
+                    try { Thread.sleep(40); } catch (InterruptedException ignored) {}
+                    return ToolResult.ok("pong");
+                }))
+                .build();
+
+        assertEquals("base", durationLimited.systemPrompt());
+        RunResult timeLimited = durationLimited.openSession("s-dur", Principal.anonymous()).prompt("loop");
+        assertEquals(StopReason.MAX_TOKENS, timeLimited.stopReason());
     }
 
     private static AgentTool simpleTool(String name, ToolExecutionMode mode,

@@ -5,6 +5,7 @@ import io.github.huskyruntime.ai.catalog.ModelCatalog;
 import io.github.huskyruntime.ai.gateway.CostTrackerInterceptor;
 import io.github.huskyruntime.ai.gateway.RetryInterceptor;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.LlmClient;
@@ -12,14 +13,21 @@ import io.github.huskyruntime.ai.transport.AnthropicMessagesProvider;
 import io.github.huskyruntime.ai.transport.GoogleGeminiProvider;
 import io.github.huskyruntime.ai.transport.OpenAiChatCompletionsProvider;
 import io.github.huskyruntime.ai.transport.Providers;
+import io.github.huskyruntime.core.context.ContextPipeline;
+import io.github.huskyruntime.core.context.StructuredCompactor;
+import io.github.huskyruntime.core.event.AgentEvent;
+import io.github.huskyruntime.core.interceptor.OutputOffloadToolInterceptor;
 import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.runtime.AgentRuntime;
 import io.github.huskyruntime.core.runtime.AgentSession;
 import io.github.huskyruntime.core.runtime.RunResult;
+import io.github.huskyruntime.core.subagent.SubagentTool;
 import io.github.huskyruntime.core.tool.AgentTool;
 import io.github.huskyruntime.core.tool.Principal;
+import io.github.huskyruntime.core.tool.Tool;
 import io.github.huskyruntime.core.tool.ToolContext;
 import io.github.huskyruntime.core.tool.ToolExecutionMode;
+import io.github.huskyruntime.core.tool.ToolParam;
 import io.github.huskyruntime.core.tool.ToolResult;
 import io.github.huskyruntime.session.JsonlSessionStore;
 import io.github.huskyruntime.session.SessionEntry;
@@ -34,11 +42,14 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -235,6 +246,136 @@ class MultiProviderSessionLiveTest {
             assertEquals(MODEL_DEEPSEEK, projected.activeModel().modelId());
             assertEquals("VIP", projected.state().get("ticket").get("tier"));
             assertTrue(projected.messages().size() >= 4);
+        }
+    }
+
+    public enum Priority { LOW, HIGH }
+
+    public record TicketNote(String code, Priority priority, String summary) {}
+
+    public static final class LiveAnnotatedTools {
+        @Tool(description = "Fetches a verbose diagnostic log for a service.", mode = ToolExecutionMode.PARALLEL_SAFE)
+        public String fetchDiagnosticLog(
+                @ToolParam(description = "Service name") String service,
+                @ToolParam(description = "Optional filter") Optional<String> filter,
+                ToolContext ctx
+        ) {
+            // Deliberately emit >4KB so OutputOffloadToolInterceptor spills to disk while keeping head + tail
+            return "HEADER service=" + service + " user=" + ctx.principal().id() + "\n"
+                    + "LOG_PADDING_LINE\n".repeat(300)
+                    + "ROOT_CAUSE_TAIL: ERROR_CODE_HUSKY_7749\n";
+        }
+    }
+
+    @Test
+    void rfc006LiveAnnotatedToolsOutputOffloadSubagentDelegationAndStructuredCompaction(@TempDir Path tempDir) throws Exception {
+        String googleKey = System.getenv("GOOGLE_AI_STUDIO_API_KEY");
+        String litellmUrl = System.getenv("LITELLM_BASE_URL");
+        String litellmKey = System.getenv("LITELLM_API_KEY");
+        Assumptions.assumeTrue(googleKey != null && !googleKey.isBlank(), "GOOGLE_AI_STUDIO_API_KEY not set");
+        Assumptions.assumeTrue(litellmUrl != null && !litellmUrl.isBlank(), "LITELLM_BASE_URL not set");
+        Assumptions.assumeTrue(litellmKey != null && !litellmKey.isBlank(), "LITELLM_API_KEY not set");
+
+        ModelSpec geminiModel = new ModelSpec(
+                MODEL_HYDROGEN, "google", ModelSpec.Protocol.GOOGLE_GEMINI,
+                1_048_576, 65_536, new ModelSpec.Capabilities(true, true, true, true), ModelSpec.Pricing.ZERO);
+        ModelSpec deepseekModel = new ModelSpec(
+                MODEL_DEEPSEEK, "litellm", ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                128_000, 16_384, new ModelSpec.Capabilities(true, false, false, true), ModelSpec.Pricing.ZERO);
+
+        LlmClient geminiClient = LlmClient.of(Providers.gemini(googleKey));
+        LlmClient openAiClient = LlmClient.of(Providers.litellm(litellmUrl, litellmKey));
+
+        Path offloadDir = tempDir.resolve("offload");
+        Path dbPath = tempDir.resolve("rfc006-live.db");
+
+        try (SqliteSessionStore store = SqliteSessionStore.open(dbPath)) {
+            // Child subagent running on LiteLLM DeepSeek with @Tool + OutputOffloadToolInterceptor
+            AgentRuntime diagnosticsSubagentRuntime = AgentRuntime.builder()
+                    .llmClient(openAiClient)
+                    .model(deepseekModel)
+                    .sessionStore(store)
+                    .systemPrompt("You are a diagnostics specialist. Call fetch_diagnostic_log and report the exact ROOT_CAUSE_TAIL error code.")
+                    .maxOutputTokens(512)
+                    .toolsFrom(new LiveAnnotatedTools())
+                    .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(offloadDir, 600))
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build();
+
+            SubagentTool diagnosticsTool = SubagentTool.builder(
+                    "delegate_diagnostics",
+                    "Delegates log diagnostics for a service to a specialist subagent.",
+                    diagnosticsSubagentRuntime
+            ).build();
+
+            // Parent agent running on Google Gemini 4 Hydrogen with StructuredCompactor (using DeepSeek for cheap summarization)
+            ContextPipeline compactionPipeline = ContextPipeline.builder()
+                    .protectedTailMessages(2)
+                    .keepRecentTokens(0)
+                    .compactor(StructuredCompactor.builder(openAiClient, deepseekModel).maxSummaryTokens(512).build())
+                    .build();
+
+            AgentRuntime parentRuntime = AgentRuntime.builder()
+                    .llmClient(geminiClient)
+                    .model(geminiModel)
+                    .reasoningEffort(ReasoningEffort.LOW)
+                    .sessionStore(store)
+                    .contextPipeline(compactionPipeline)
+                    .systemPrompt("You are a coordinator. Always call delegate_diagnostics when asked to inspect a service.")
+                    .maxOutputTokens(2048)
+                    .tool(diagnosticsTool)
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build();
+
+            AgentSession parentSession = parentRuntime.openSession("rfc006-parent", Principal.of("sre-lead"));
+            List<AgentEvent> events = new ArrayList<>();
+            RunResult r1 = parentSession.prompt(
+                    "Please inspect the 'checkout-api' service using delegate_diagnostics and report the exact error code.",
+                    events::add);
+
+            System.out.printf("[LIVE][RFC-006 Subagent+Offload] steps=%d text=%s%n",
+                    r1.stepsExecuted(), r1.finalText().trim());
+            assertEquals(StopReason.END_TURN, r1.stopReason());
+            assertTrue(r1.finalText().contains("HUSKY_7749"),
+                    "Parent did not receive subagent's offloaded tail root cause: " + r1.finalText());
+
+            // Verify offload file was written to disk
+            try (var walked = Files.walk(offloadDir)) {
+                long spilledFiles = walked.filter(Files::isRegularFile).count();
+                assertTrue(spilledFiles >= 1, "Expected at least 1 spilled offload file on disk");
+            }
+
+            // Verify SubagentTool emitted details with childSessionId and SQLite recorded parentSessionId lineage
+            AgentEvent.ToolCallFinished finished = events.stream()
+                    .filter(AgentEvent.ToolCallFinished.class::isInstance)
+                    .map(AgentEvent.ToolCallFinished.class::cast)
+                    .filter(e -> "delegate_diagnostics".equals(e.toolName()))
+                    .findFirst()
+                    .orElseThrow();
+            String childSessionId = String.valueOf(finished.details().get("childSessionId"));
+            assertNotNull(childSessionId);
+            assertEquals("rfc006-parent", store.getHeader(childSessionId).orElseThrow().parentSessionId());
+
+            // Live hot-switch model inside AgentSession + manual StructuredCompactor compactNow()
+            parentSession.setModel(deepseekModel, openAiClient);
+            parentSession.setReasoningEffort(ReasoningEffort.NONE);
+            boolean compacted = parentSession.compactNow();
+            assertTrue(compacted, "Expected compactNow() to persist a StructuredCompactor CompactionEntry");
+
+            SessionEntry.CompactionEntry compactionEntry = store.getActiveBranch("rfc006-parent").stream()
+                    .filter(SessionEntry.CompactionEntry.class::isInstance)
+                    .map(SessionEntry.CompactionEntry.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertNotNull(compactionEntry.firstKeptEntryId(), "CompactionEntry MUST persist non-null firstKeptEntryId");
+            assertTrue(compactionEntry.summary().contains("## Goal"),
+                    "Expected structured Markdown summary sections, got: " + compactionEntry.summary());
+
+            RunResult r2 = parentSession.prompt("Which error code did we just uncover for checkout-api?");
+            System.out.printf("[LIVE][RFC-006 Post-Compaction+ModelSwitch] summaryLen=%d answer=%s%n",
+                    compactionEntry.summary().length(), r2.finalText().trim());
+            assertTrue(r2.finalText().contains("HUSKY_7749"),
+                    "Model lost compacted root cause after hot-switch + compactNow(): " + r2.finalText());
         }
     }
 }

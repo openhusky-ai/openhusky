@@ -21,7 +21,21 @@ public final class AbortSignal {
     }
 
     public static Controller create() {
-        return new Controller(new AbortSignal());
+        return new Controller(new AbortSignal(), null);
+    }
+
+    /**
+     * Creates a child {@link AbortSignal} whose {@link Controller} automatically aborts when {@code parent}
+     * aborts, without propagating child aborts back to {@code parent}.
+     * Call {@link Controller#close()} when the child scope ends to detach the listener from {@code parent}.
+     */
+    public static Controller createLinked(AbortSignal parent) {
+        AbortSignal child = new AbortSignal();
+        if (parent == null || parent == NEVER) {
+            return new Controller(child, null);
+        }
+        AutoCloseable registration = parent.onAbort(() -> child.trigger(parent.reason()));
+        return new Controller(child, registration);
     }
 
     public boolean isAborted() {
@@ -70,11 +84,13 @@ public final class AbortSignal {
         }
     }
 
-    public static final class Controller {
+    public static final class Controller implements AutoCloseable {
         private final AbortSignal signal;
+        private final AtomicReference<AutoCloseable> parentRegistration;
 
-        private Controller(AbortSignal signal) {
+        private Controller(AbortSignal signal, AutoCloseable parentRegistration) {
             this.signal = signal;
+            this.parentRegistration = new AtomicReference<>(parentRegistration);
         }
 
         public AbortSignal signal() {
@@ -87,6 +103,18 @@ public final class AbortSignal {
 
         public void abort() {
             signal.trigger("Aborted");
+        }
+
+        @Override
+        public void close() {
+            AutoCloseable reg = parentRegistration.getAndSet(null);
+            if (reg != null) {
+                try {
+                    reg.close();
+                } catch (Exception ignored) {
+                    // Best-effort parent listener detachment.
+                }
+            }
         }
     }
 

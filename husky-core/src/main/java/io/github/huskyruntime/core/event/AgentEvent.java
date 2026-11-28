@@ -5,6 +5,8 @@ import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.TokenUsage;
 
 import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -17,6 +19,7 @@ public sealed interface AgentEvent permits
         AgentEvent.StepStarted,
         AgentEvent.TextDelta,
         AgentEvent.ThinkingDelta,
+        AgentEvent.ToolCallDelta,
         AgentEvent.ToolCallStarted,
         AgentEvent.ToolCallProgress,
         AgentEvent.ToolCallFinished,
@@ -25,6 +28,8 @@ public sealed interface AgentEvent permits
         AgentEvent.StateDelta,
         AgentEvent.SteeringApplied,
         AgentEvent.CompactionApplied,
+        AgentEvent.ModelChanged,
+        AgentEvent.DoomLoopDetected,
         AgentEvent.TurnFinished,
         AgentEvent.RunFinished,
         AgentEvent.RunError {
@@ -43,11 +48,42 @@ public sealed interface AgentEvent permits
 
     record ThinkingDelta(String sessionId, String runId, String delta, Instant timestamp) implements AgentEvent {}
 
+    record ToolCallDelta(String sessionId, String runId, String toolCallId, String toolName, String argumentsDelta, Instant timestamp) implements AgentEvent {}
+
     record ToolCallStarted(String sessionId, String runId, String toolCallId, String toolName, String argumentsJson, Instant timestamp) implements AgentEvent {}
 
     record ToolCallProgress(String sessionId, String runId, String toolCallId, String toolName, String message, Instant timestamp) implements AgentEvent {}
 
-    record ToolCallFinished(String sessionId, String runId, String toolCallId, String toolName, String outputPreview, boolean isError, long durationMs, Instant timestamp) implements AgentEvent {}
+    record ToolCallFinished(
+            String sessionId,
+            String runId,
+            String toolCallId,
+            String toolName,
+            String outputPreview,
+            boolean isError,
+            long durationMs,
+            Map<String, Object> details,
+            Instant timestamp
+    ) implements AgentEvent {
+        public ToolCallFinished {
+            details = details == null || details.isEmpty()
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(details));
+        }
+
+        public ToolCallFinished(
+                String sessionId,
+                String runId,
+                String toolCallId,
+                String toolName,
+                String outputPreview,
+                boolean isError,
+                long durationMs,
+                Instant timestamp
+        ) {
+            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, Map.of(), timestamp);
+        }
+    }
 
     record ApprovalRequested(String sessionId, String runId, String approvalId, String toolCallId, String toolName, String argumentsJson, String reason, Instant timestamp) implements AgentEvent {}
 
@@ -58,6 +94,10 @@ public sealed interface AgentEvent permits
     record SteeringApplied(String sessionId, String runId, String steeringText, int skippedToolsCount, Instant timestamp) implements AgentEvent {}
 
     record CompactionApplied(String sessionId, String runId, int messagesBefore, int messagesAfter, Instant timestamp) implements AgentEvent {}
+
+    record ModelChanged(String sessionId, String runId, String providerId, String modelId, String reasoningEffort, Instant timestamp) implements AgentEvent {}
+
+    record DoomLoopDetected(String sessionId, String runId, String toolName, int consecutiveCount, String action, Instant timestamp) implements AgentEvent {}
 
     record TurnFinished(String sessionId, String runId, int turnIndex, Message.AssistantMessage finalMessage, TokenUsage usage, Instant timestamp) implements AgentEvent {}
 

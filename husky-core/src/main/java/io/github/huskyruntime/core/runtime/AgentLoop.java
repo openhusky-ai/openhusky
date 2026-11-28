@@ -1,12 +1,14 @@
 package io.github.huskyruntime.core.runtime;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.huskyruntime.ai.model.ChatRequest;
 import io.github.huskyruntime.ai.model.ChatResponse;
 import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.StreamEvent;
 import io.github.huskyruntime.ai.model.TokenUsage;
@@ -14,6 +16,7 @@ import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.ContextOverflowException;
 import io.github.huskyruntime.ai.provider.LlmClient;
+import io.github.huskyruntime.ai.transport.ProviderConfig;
 import io.github.huskyruntime.core.context.ContextPipeline;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.interceptor.StepInterceptor;
@@ -26,21 +29,30 @@ import io.github.huskyruntime.core.tool.ToolContext;
 import io.github.huskyruntime.core.tool.ToolExecutionMode;
 import io.github.huskyruntime.core.tool.ToolResult;
 import io.github.huskyruntime.session.SessionEntry;
+import io.github.huskyruntime.session.SessionProjection;
 import io.github.huskyruntime.session.SessionProjector;
 import io.github.huskyruntime.session.SessionStore;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Pure Java 21 Virtual-Thread Agent Loop.
@@ -50,8 +62,9 @@ import java.util.function.Consumer;
  */
 final class AgentLoop {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
+    private static final ExecutorService TOOL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
 
     private final AgentRuntime runtime;
     private final String sessionId;
@@ -64,13 +77,18 @@ final class AgentLoop {
         this.principal = principal;
     }
 
-    RunResult run(String initialPrompt,
+    RunResult run(Message.UserMessage initialUserMessage,
+                  Supplier<ModelSpec> modelSupplier,
+                  Supplier<LlmClient> clientSupplier,
+                  Supplier<ReasoningEffort> effortSupplier,
                   Queue<String> steeringQueue,
                   Queue<String> followUpQueue,
                   AbortSignal signal,
+                  Map<String, Object> inheritedAttributes,
                   Consumer<AgentEvent> emitter) {
         String runId = UUID.randomUUID().toString();
-        emit(emitter, new AgentEvent.RunStarted(sessionId, runId, Instant.now()));
+        Instant runStartedAt = Instant.now();
+        emit(emitter, new AgentEvent.RunStarted(sessionId, runId, runStartedAt));
 
         TokenUsage totalUsage = TokenUsage.ZERO;
         Message.AssistantMessage lastAssistant = null;
@@ -78,30 +96,34 @@ final class AgentLoop {
         int turnsExecuted = 0;
         int totalSteps = 0;
 
-        String nextTurnPrompt = initialPrompt;
+        Message.UserMessage nextTurnMessage = initialUserMessage;
         try {
-            while (nextTurnPrompt != null) {
+            while (nextTurnMessage != null) {
                 signal.throwIfAborted();
                 turnsExecuted++;
                 int turnIndex = turnsExecuted;
-                emit(emitter, new AgentEvent.TurnStarted(sessionId, runId, turnIndex, nextTurnPrompt, Instant.now()));
-                appendMessage(Message.UserMessage.of(nextTurnPrompt));
+                emit(emitter, new AgentEvent.TurnStarted(sessionId, runId, turnIndex, nextTurnMessage.plainText(), Instant.now()));
+                appendMessage(nextTurnMessage);
 
                 TokenUsage turnUsage = TokenUsage.ZERO;
                 int stepInTurn = 0;
+                boolean budgetExhausted = false;
 
                 while (true) {
                     signal.throwIfAborted();
                     stepInTurn++;
-                    totalSteps++;
-                    if (stepInTurn > runtime.maxStepsPerTurn()) {
+                    boolean exhausted = isBudgetExhausted(totalUsage, runStartedAt);
+                    if (stepInTurn > runtime.maxStepsPerTurn() || exhausted) {
                         finalStopReason = StopReason.MAX_TOKENS;
+                        budgetExhausted = exhausted;
                         break;
                     }
+                    totalSteps++;
 
                     emit(emitter, new AgentEvent.StepStarted(sessionId, runId, totalSteps, Instant.now()));
 
-                    ChatResponse response = executeModelStep(runId, totalSteps, signal, emitter);
+                    ChatResponse response = executeModelStep(
+                            runId, totalSteps, modelSupplier.get(), clientSupplier.get(), effortSupplier.get(), signal, emitter);
                     lastAssistant = response.message();
                     turnUsage = turnUsage.plus(response.usage());
                     totalUsage = totalUsage.plus(response.usage());
@@ -110,7 +132,6 @@ final class AgentLoop {
 
                     List<ContentBlock.ToolCallBlock> toolCalls = lastAssistant.toolCalls();
                     if (toolCalls.isEmpty()) {
-                        // Drain any steering message that arrived during final streaming
                         String lateSteering = drainQueueMerged(steeringQueue);
                         if (lateSteering != null) {
                             emit(emitter, new AgentEvent.SteeringApplied(sessionId, runId, lateSteering, 0, Instant.now()));
@@ -120,7 +141,8 @@ final class AgentLoop {
                         break;
                     }
 
-                    ToolBatchOutcome batchOutcome = executeToolBatch(runId, toolCalls, steeringQueue, signal, emitter);
+                    ToolBatchOutcome batchOutcome = executeToolBatch(
+                            runId, toolCalls, steeringQueue, signal, inheritedAttributes, emitter);
                     appendMessage(Message.ToolMessage.of(batchOutcome.results()));
 
                     if (batchOutcome.steeringText() != null) {
@@ -131,7 +153,12 @@ final class AgentLoop {
                 }
 
                 emit(emitter, new AgentEvent.TurnFinished(sessionId, runId, turnIndex, lastAssistant, turnUsage, Instant.now()));
-                nextTurnPrompt = followUpQueue.poll();
+                if (budgetExhausted) {
+                    nextTurnMessage = null;
+                } else {
+                    String nextPrompt = followUpQueue.poll();
+                    nextTurnMessage = nextPrompt != null ? Message.UserMessage.of(nextPrompt) : null;
+                }
             }
 
             emit(emitter, new AgentEvent.RunFinished(sessionId, runId, finalStopReason, totalUsage, Instant.now()));
@@ -146,51 +173,94 @@ final class AgentLoop {
         }
     }
 
-    private ChatResponse executeModelStep(String runId, int stepIndex, AbortSignal signal, Consumer<AgentEvent> emitter) {
-        ModelSpec model = runtime.modelSpec();
-        SessionStore store = runtime.sessionStore();
-        List<Message> projected = SessionProjector.deriveMessages(store.getActiveBranch(sessionId));
+    private boolean isBudgetExhausted(TokenUsage totalUsage, Instant runStartedAt) {
+        if (runtime.maxTotalTokensPerRun() > 0 && totalUsage.totalTokens() >= runtime.maxTotalTokensPerRun()) {
+            return true;
+        }
+        Duration maxDuration = runtime.maxRunDuration();
+        if (maxDuration != null && !maxDuration.isZero() && !maxDuration.isNegative()) {
+            return Duration.between(runStartedAt, Instant.now()).compareTo(maxDuration) >= 0;
+        }
+        return false;
+    }
 
-        ContextPipeline.PreparedContext prepared = runtime.contextPipeline().prepare(projected, model, false);
+    private ChatResponse executeModelStep(String runId,
+                                          int stepIndex,
+                                          ModelSpec model,
+                                          LlmClient llmClient,
+                                          ReasoningEffort effort,
+                                          AbortSignal signal,
+                                          Consumer<AgentEvent> emitter) {
+        SessionStore store = runtime.sessionStore();
+        List<SessionEntry> branch = store.getActiveBranch(sessionId);
+        SessionProjection projection = SessionProjector.project(branch);
+
+        ContextPipeline.PreparedContext prepared = runtime.contextPipeline().prepareBranch(branch, model, false);
         recordCompactionIfApplied(runId, prepared, emitter);
 
-        ChatRequest request = buildChatRequest(model, prepared.messages());
+        ChatRequest request = buildChatRequest(model, effort, projection.state(), prepared.messages());
         try {
-            return invokeStepChain(runId, stepIndex, request, signal, emitter);
+            return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter);
         } catch (ContextOverflowException overflow) {
-            // Emergency auto-compaction & single retry on provider context overflow
-            ContextPipeline.PreparedContext emergency = runtime.contextPipeline().prepare(projected, model, true);
+            ContextPipeline.PreparedContext emergency = runtime.contextPipeline().prepareBranch(branch, model, true);
             if (!emergency.compacted()) {
                 throw overflow;
             }
             recordCompactionIfApplied(runId, emergency, emitter);
-            ChatRequest retriedRequest = buildChatRequest(model, emergency.messages());
-            return invokeStepChain(runId, stepIndex, retriedRequest, signal, emitter);
+            ChatRequest retriedRequest = buildChatRequest(model, effort, projection.state(), emergency.messages());
+            return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter);
         }
     }
 
-    private ChatRequest buildChatRequest(ModelSpec model, List<Message> messages) {
+    private ChatRequest buildChatRequest(ModelSpec model,
+                                         ReasoningEffort effort,
+                                         Map<String, Map<String, Object>> state,
+                                         List<Message> messages) {
         List<ToolSpec> visibleTools = runtime.tools().values().stream()
                 .filter(tool -> runtime.permissionPolicy().evaluate(tool.spec().name()) != PermissionPolicy.Decision.DENY)
                 .map(AgentTool::spec)
                 .toList();
+
+        String systemPrompt = runtime.systemPrompt();
+        if (runtime.systemPromptSupplier() != null) {
+            String supplied = runtime.systemPromptSupplier().apply(
+                    new AgentRuntime.SessionContext(sessionId, principal, model, state));
+            systemPrompt = supplied != null ? supplied : "";
+        }
+
         return ChatRequest.builder(model)
-                .systemPrompt(runtime.systemPrompt())
+                .systemPrompt(systemPrompt)
                 .messages(messages)
                 .tools(visibleTools)
                 .temperature(runtime.temperature())
                 .maxOutputTokens(runtime.maxOutputTokens())
+                .reasoningEffort(effort)
+                .cacheRetention(runtime.cacheRetention())
+                .cacheKey(runtime.cacheKey())
                 .build();
     }
 
-    private ChatResponse invokeStepChain(String runId, int stepIndex, ChatRequest request,
-                                         AbortSignal signal, Consumer<AgentEvent> emitter) {
-        LlmClient llmClient = runtime.llmClient();
+    private ChatResponse invokeStepChain(String runId,
+                                         int stepIndex,
+                                         LlmClient llmClient,
+                                         ChatRequest request,
+                                         AbortSignal signal,
+                                         Consumer<AgentEvent> emitter) {
+        Map<String, String> activeToolNames = new ConcurrentHashMap<>();
         StepInterceptor.Chain terminal = ctx -> llmClient.stream(ctx.request(), signal, streamEvent -> {
             if (streamEvent instanceof StreamEvent.TextDelta td) {
                 emit(emitter, new AgentEvent.TextDelta(sessionId, runId, td.delta(), Instant.now()));
             } else if (streamEvent instanceof StreamEvent.ThinkingDelta th) {
                 emit(emitter, new AgentEvent.ThinkingDelta(sessionId, runId, th.delta(), Instant.now()));
+            } else if (streamEvent instanceof StreamEvent.ToolCallStart tcs) {
+                activeToolNames.put(tcs.id(), tcs.name());
+                emit(emitter, new AgentEvent.ToolCallDelta(
+                        sessionId, runId, tcs.id(), tcs.name(), "", Instant.now()));
+            } else if (streamEvent instanceof StreamEvent.ToolCallDelta tcd) {
+                String toolName = activeToolNames.getOrDefault(tcd.id(), "");
+                String delta = tcd.argumentsDelta() != null ? tcd.argumentsDelta() : "";
+                emit(emitter, new AgentEvent.ToolCallDelta(
+                        sessionId, runId, tcd.id(), toolName, delta, Instant.now()));
             }
         });
 
@@ -208,10 +278,10 @@ final class AgentLoop {
                                               List<ContentBlock.ToolCallBlock> calls,
                                               Queue<String> steeringQueue,
                                               AbortSignal signal,
+                                              Map<String, Object> inheritedAttributes,
                                               Consumer<AgentEvent> emitter) {
         List<ContentBlock.ToolResultBlock> results = new ArrayList<>(calls.size());
 
-        // Partition: execute leading parallel-safe calls concurrently on virtual threads if no steering is queued.
         List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
         List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
         for (ContentBlock.ToolCallBlock call : calls) {
@@ -230,15 +300,24 @@ final class AgentLoop {
             try (ExecutorService vthreads = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<CompletableFuture<ContentBlock.ToolResultBlock>> futures = parallelSafe.stream()
                         .map(call -> CompletableFuture.supplyAsync(
-                                () -> executeSingleTool(runId, call, signal, emitter), vthreads))
+                                () -> executeSingleTool(runId, call, signal, inheritedAttributes, emitter), vthreads))
                         .toList();
                 for (CompletableFuture<ContentBlock.ToolResultBlock> future : futures) {
-                    results.add(future.join());
+                    try {
+                        results.add(future.join());
+                    } catch (CompletionException ce) {
+                        if (ce.getCause() instanceof AbortSignal.AbortedException ae) {
+                            throw ae;
+                        }
+                        if (ce.getCause() instanceof RuntimeException re) {
+                            throw re;
+                        }
+                        throw ce;
+                    }
                 }
             }
         }
 
-        // Check steering right after parallel batch before starting sequential/sensitive tools!
         String steering = drainQueueMerged(steeringQueue);
         int skipped = 0;
         if (steering != null && !sequential.isEmpty()) {
@@ -261,10 +340,9 @@ final class AgentLoop {
                     return new ToolBatchOutcome(results, midSteering, skipped);
                 }
             }
-            results.add(executeSingleTool(runId, sequential.get(i), signal, emitter));
+            results.add(executeSingleTool(runId, sequential.get(i), signal, inheritedAttributes, emitter));
         }
 
-        // Also check if steering arrived during the final tool call
         if (steering == null) {
             steering = drainQueueMerged(steeringQueue);
         }
@@ -274,6 +352,7 @@ final class AgentLoop {
     private ContentBlock.ToolResultBlock executeSingleTool(String runId,
                                                            ContentBlock.ToolCallBlock call,
                                                            AbortSignal signal,
+                                                           Map<String, Object> inheritedAttributes,
                                                            Consumer<AgentEvent> emitter) {
         long startNanos = System.nanoTime();
         String toolName = call.name();
@@ -289,7 +368,14 @@ final class AgentLoop {
             return finishTool(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter);
         }
 
-        Map<String, Object> parsedArgs = parseArgs(call.argumentsJson());
+        final Map<String, Object> parsedArgs;
+        try {
+            parsedArgs = parseArgsStrict(call.argumentsJson());
+        } catch (Exception ex) {
+            return finishTool(runId, call,
+                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
+                    startNanos, emitter);
+        }
 
         if (decision == PermissionPolicy.Decision.REQUIRE_APPROVAL && !sessionApprovedTools.contains(toolName)) {
             ApprovalDecision.Handler handler = runtime.approvalHandler();
@@ -319,18 +405,27 @@ final class AgentLoop {
             }
         }
 
-        ToolContext toolContext = new ToolContext(
-                sessionId,
-                runId,
-                call.id(),
-                principal,
-                signal,
-                msg -> emit(emitter, new AgentEvent.ToolCallProgress(sessionId, runId, call.id(), toolName, msg, Instant.now())),
-                Map.of()
-        );
+        Map<String, Map<String, Object>> projectedState =
+                SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
+            attrs.putAll(inheritedAttributes);
+        }
+        attrs.put("projectedState", projectedState);
 
-        try {
-            ToolResult result = invokeToolChain(new ToolInterceptor.Invocation(tool, toolContext, parsedArgs));
+        Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runtime.toolTimeout();
+        try (AbortSignal.Controller toolAbort = AbortSignal.createLinked(signal)) {
+            ToolContext toolContext = new ToolContext(
+                    sessionId,
+                    runId,
+                    call.id(),
+                    principal,
+                    toolAbort.signal(),
+                    msg -> emit(emitter, new AgentEvent.ToolCallProgress(sessionId, runId, call.id(), toolName, msg, Instant.now())),
+                    attrs
+            );
+
+            ToolResult result = invokeWithOptionalTimeout(tool, toolContext, parsedArgs, effectiveTimeout, toolAbort, signal);
             if (result == null) {
                 result = ToolResult.ok("");
             }
@@ -341,9 +436,57 @@ final class AgentLoop {
             }
             return finishTool(runId, call, result, startNanos, emitter);
         } catch (AbortSignal.AbortedException aborted) {
-            throw aborted;
+            if (signal.isAborted()) {
+                throw aborted;
+            }
+            return finishTool(runId, call,
+                    ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
+                    startNanos, emitter);
         } catch (Exception ex) {
             return finishTool(runId, call, ToolResult.error("Tool execution failed: " + ex.getMessage()), startNanos, emitter);
+        }
+    }
+
+    private ToolResult invokeWithOptionalTimeout(AgentTool tool,
+                                                 ToolContext toolContext,
+                                                 Map<String, Object> parsedArgs,
+                                                 Duration effectiveTimeout,
+                                                 AbortSignal.Controller toolAbort,
+                                                 AbortSignal parentSignal) {
+        if (effectiveTimeout == null || effectiveTimeout.isZero() || effectiveTimeout.isNegative()) {
+            return invokeToolChain(new ToolInterceptor.Invocation(tool, toolContext, parsedArgs));
+        }
+
+        String toolName = tool.spec().name();
+        Future<ToolResult> future = TOOL_EXECUTOR.submit(() ->
+                invokeToolChain(new ToolInterceptor.Invocation(tool, toolContext, parsedArgs)));
+        try {
+            return future.get(effectiveTimeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException te) {
+            toolAbort.abort("Tool '" + toolName + "' timed out after " + effectiveTimeout);
+            future.cancel(true);
+            if (parentSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(parentSignal.reason());
+            }
+            return ToolResult.error("Tool '" + toolName + "' timed out after " + effectiveTimeout);
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause();
+            if (cause instanceof AbortSignal.AbortedException aborted) {
+                throw aborted;
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(cause);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            if (parentSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(parentSignal.reason());
+            }
+            return ToolResult.error("Tool '" + toolName + "' interrupted");
         }
     }
 
@@ -367,7 +510,7 @@ final class AgentLoop {
         long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
         String preview = truncate(result.plainText(), 240);
         emit(emitter, new AgentEvent.ToolCallFinished(
-                sessionId, runId, call.id(), call.name(), preview, result.isError(), durationMs, Instant.now()));
+                sessionId, runId, call.id(), call.name(), preview, result.isError(), durationMs, result.details(), Instant.now()));
         return new ContentBlock.ToolResultBlock(call.id(), call.name(), result.content(), result.isError());
     }
 
@@ -391,7 +534,7 @@ final class AgentLoop {
                 parentId,
                 Instant.now(),
                 prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
-                null,
+                prepared.firstKeptEntryId(),
                 prepared.messagesBefore(),
                 Map.of("messagesAfter", prepared.messagesAfter())
         ));
@@ -424,15 +567,15 @@ final class AgentLoop {
         return items.isEmpty() ? null : String.join("\n", items);
     }
 
-    private static Map<String, Object> parseArgs(String json) {
+    private static Map<String, Object> parseArgsStrict(String json) throws Exception {
         if (json == null || json.isBlank()) {
             return Map.of();
         }
-        try {
-            return MAPPER.readValue(json, MAP_TYPE);
-        } catch (Exception e) {
-            return Map.of();
+        JsonNode node = MAPPER.readTree(json);
+        if (node == null || !node.isObject()) {
+            throw new IllegalArgumentException("Arguments must be a JSON object");
         }
+        return MAPPER.convertValue(node, MAP_TYPE);
     }
 
     private static String truncate(String s, int max) {
