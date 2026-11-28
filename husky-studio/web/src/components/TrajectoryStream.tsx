@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Bot,
   Brain,
   ChevronDown,
@@ -16,6 +17,7 @@ import { MarkdownView } from './MarkdownView';
 import { ToolCallCard } from './ToolCallCard';
 
 interface TrajectoryStreamProps {
+  sessionKey: string;
   items: TrajectoryItem[];
   profileName: string;
   isRunning: boolean;
@@ -27,7 +29,10 @@ interface TrajectoryStreamProps {
   ) => Promise<void>;
 }
 
+const NEAR_BOTTOM_THRESHOLD_PX = 80;
+
 export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
+  sessionKey,
   items,
   profileName,
   isRunning,
@@ -35,11 +40,63 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   onRewindTo,
   onResolveApproval,
 }) => {
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const shouldFollowRef = useRef(true);
+  const prevItemCountRef = useRef(0);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [items.length, items[items.length - 1]?.assistantTurn?.text, items[items.length - 1]?.assistantTurn?.thinking]);
+  const scrollToBottomInstant = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+    shouldFollowRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom && el.scrollHeight > el.clientHeight + 120);
+  }, []);
+
+  // Reset follow & jump instantly when switching sessions
+  useLayoutEffect(() => {
+    shouldFollowRef.current = true;
+    setShowJumpToLatest(false);
+    prevItemCountRef.current = items.length;
+    scrollToBottomInstant();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey]);
+
+  const lastItem = items[items.length - 1];
+  const streamSignature = lastItem?.assistantTurn
+    ? `${lastItem.id}:${lastItem.assistantTurn.text.length}:${lastItem.assistantTurn.thinking.length}:${lastItem.assistantTurn.toolCalls.length}:${lastItem.assistantTurn.approvals.length}`
+    : `${lastItem?.id ?? 'empty'}`;
+
+  // Sticky-bottom pin: instant scrollTop update (zero smooth-animation rubber-banding),
+  // and only when user hasn't manually scrolled up to read earlier messages.
+  useLayoutEffect(() => {
+    const grew = items.length > prevItemCountRef.current;
+    prevItemCountRef.current = items.length;
+    if (grew && lastItem?.kind === 'user') {
+      // User just sent a message: always re-engage follow
+      shouldFollowRef.current = true;
+      setShowJumpToLatest(false);
+    }
+    if (shouldFollowRef.current) {
+      scrollToBottomInstant();
+    }
+  }, [items.length, streamSignature, lastItem?.kind, scrollToBottomInstant]);
+
+  const handleJumpToLatest = () => {
+    shouldFollowRef.current = true;
+    setShowJumpToLatest(false);
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  };
 
   const hasConversationMessages = items.some(
     (item) => item.kind === 'user' || item.kind === 'assistant' || item.kind === 'compaction',
@@ -63,8 +120,13 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 sm:py-5 [@media(max-height:520px)]:py-2.5 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3">
-      <div className="max-w-3xl mx-auto w-full min-w-0 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3">
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 sm:py-5 [@media(max-height:520px)]:py-2.5 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3"
+      >
+        <div className="max-w-3xl mx-auto w-full min-w-0 space-y-4 sm:space-y-5 [@media(max-height:520px)]:space-y-3">
         {items.map((item) => {
           if (item.kind === 'compaction') {
             return (
@@ -144,8 +206,19 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 
           return null;
         })}
-        <div ref={bottomRef} />
+        </div>
       </div>
+
+      {showJumpToLatest && (
+        <button
+          type="button"
+          onClick={handleJumpToLatest}
+          className="absolute bottom-3 right-4 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-slate-900/90 dark:bg-[#1b2030]/95 text-white border border-slate-700/60 shadow-lg hover:bg-slate-800 dark:hover:bg-[#252c42] transition-colors cursor-pointer"
+        >
+          <ArrowDown className="w-3.5 h-3.5" />
+          <span>{isRunning ? 'Follow live' : 'Jump to bottom'}</span>
+        </button>
+      )}
     </div>
   );
 };
@@ -239,18 +312,33 @@ const AssistantTurnView: React.FC<{
 
 const ThinkingBlock: React.FC<{ text: string; streaming: boolean }> = ({ text, streaming }) => {
   const [open, setOpen] = useState(streaming);
+  const userToggledRef = useRef(false);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (userToggledRef.current) return;
     if (streaming) {
       setOpen(true);
+    } else {
+      // Smoothly collapse once thinking finishes so final persisted render has identical height (zero scroll jump)
+      setOpen(false);
     }
   }, [streaming]);
+
+  useEffect(() => {
+    if (streaming && open && contentRef.current) {
+      contentRef.current.scrollTop = contentRef.current.scrollHeight;
+    }
+  }, [text, streaming, open]);
 
   return (
     <div className="rounded-lg border border-slate-200 dark:border-[#1f2433] bg-slate-50 dark:bg-[#0e1118] overflow-hidden min-w-0 max-w-full">
       <button
         type="button"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((prev) => !prev);
+        }}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#141824] transition-colors cursor-pointer"
       >
         {open ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
@@ -258,7 +346,10 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean }> = ({ text, s
         <span className="font-medium truncate">{streaming ? 'Thinking...' : 'Thought Process'}</span>
       </button>
       {open && (
-        <div className="px-3 py-2 border-t border-slate-200 dark:border-[#1f2433] text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words overflow-x-auto max-w-full leading-relaxed font-mono">
+        <div
+          ref={contentRef}
+          className="px-3 py-2 border-t border-slate-200 dark:border-[#1f2433] text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words overflow-y-auto overflow-x-auto max-h-56 max-w-full leading-relaxed font-mono"
+        >
           {text}
         </div>
       )}

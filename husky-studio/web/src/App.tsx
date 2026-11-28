@@ -398,9 +398,11 @@ export const App: React.FC = () => {
           turn.thinkingStreaming = false;
           break;
         case 'TEXT_MESSAGE_START':
+          turn.thinkingStreaming = false;
           turn.textStreaming = true;
           break;
         case 'TEXT_MESSAGE_CONTENT':
+          turn.thinkingStreaming = false;
           turn.textStreaming = true;
           turn.text += event.delta ?? '';
           break;
@@ -408,6 +410,7 @@ export const App: React.FC = () => {
           turn.textStreaming = false;
           break;
         case 'TOOL_CALL_START': {
+          turn.thinkingStreaming = false;
           const callId = event.toolCallId ?? `tc-${turn.toolCalls.length}`;
           const existing = turn.toolCalls.find((tc) => tc.id === callId);
           if (!existing) {
@@ -598,12 +601,24 @@ export const App: React.FC = () => {
       }
     } finally {
       runAbortRef.current = null;
-      setIsRunning(false);
-      setLiveUserPrompt(null);
-      setLiveTurn(null);
-      await loadSession(targetSessionId);
-      await refreshSessions();
-      await refreshWorkspace();
+      try {
+        const detail = await fetchSessionDetail(targetSessionId);
+        // Atomic React 19 state batch: swap live turn -> persisted entries in one render (zero flicker/scroll jump)
+        setActiveSessionId(detail.id);
+        setSessionDetail(detail);
+        setSelectedProfileId(detail.profileId);
+        setLiveState(null);
+        setLiveUsage(null);
+        setLiveUserPrompt(null);
+        setLiveTurn(null);
+        setIsRunning(false);
+      } catch {
+        setIsRunning(false);
+        setLiveUserPrompt(null);
+        setLiveTurn(null);
+      }
+      void refreshSessions();
+      void refreshWorkspace();
     }
   };
 
@@ -627,14 +642,14 @@ export const App: React.FC = () => {
   // Build trajectory items from persisted entries + active live turn
   const trajectoryItems = useMemo(() => {
     const items = buildTrajectoryFromEntries(sessionDetail?.entries ?? []);
-    if (isRunning && liveUserPrompt) {
+    if (liveUserPrompt) {
       items.push({
         id: 'live-user',
         kind: 'user',
         userText: liveUserPrompt,
       });
     }
-    if (isRunning && liveTurn) {
+    if (liveTurn) {
       items.push({
         id: 'live-assistant',
         kind: 'assistant',
@@ -642,7 +657,7 @@ export const App: React.FC = () => {
       });
     }
     return items;
-  }, [sessionDetail?.entries, isRunning, liveUserPrompt, liveTurn]);
+  }, [sessionDetail?.entries, liveUserPrompt, liveTurn]);
 
   const activeProfileMeta = useMemo(
     () => meta?.profiles.find((p) => p.id === selectedProfileId) ?? meta?.profiles[0],
@@ -726,6 +741,7 @@ export const App: React.FC = () => {
         )}
 
         <TrajectoryStream
+          sessionKey={activeSessionId ?? 'none'}
           items={trajectoryItems}
           profileName={activeProfileMeta?.name ?? 'Husky Studio'}
           isRunning={isRunning}
