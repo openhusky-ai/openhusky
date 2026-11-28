@@ -29,7 +29,19 @@
         <logback.version>1.5.17</logback.version>
         <junit.version>5.12.1</junit.version>
         <archunit.version>1.4.0</archunit.version>
+        <junit.excluded.groups>live</junit.excluded.groups>
+        <surefire.failIfNoSpecifiedTests>true</surefire.failIfNoSpecifiedTests>
     </properties>
+
+    <profiles>
+        <profile>
+            <id>live-tests</id>
+            <properties>
+                <junit.excluded.groups></junit.excluded.groups>
+                <surefire.failIfNoSpecifiedTests>false</surefire.failIfNoSpecifiedTests>
+            </properties>
+        </profile>
+    </profiles>
 
     <dependencyManagement>
         <dependencies>
@@ -104,6 +116,10 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.5.2</version>
+                    <configuration>
+                        <excludedGroups>${junit.excluded.groups}</excludedGroups>
+                        <failIfNoSpecifiedTests>${surefire.failIfNoSpecifiedTests}</failIfNoSpecifiedTests>
+                    </configuration>
                 </plugin>
             </plugins>
         </pluginManagement>
