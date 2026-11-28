@@ -513,6 +513,7 @@ export const App: React.FC = () => {
         case 'RUN_ERROR':
           turn.thinkingStreaming = false;
           turn.textStreaming = false;
+          setErrorBanner(event.message ?? 'Run failed');
           turn.notices.push({
             id: `err-${event.timestamp}`,
             kind: 'error',

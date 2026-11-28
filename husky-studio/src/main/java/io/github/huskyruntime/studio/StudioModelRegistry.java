@@ -3,17 +3,20 @@ package io.github.huskyruntime.studio;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.huskyruntime.ai.catalog.ModelCatalog;
+import io.github.huskyruntime.ai.error.InvalidRequestException;
 import io.github.huskyruntime.ai.model.ChatRequest;
 import io.github.huskyruntime.ai.model.ChatResponse;
 import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.StreamEvent;
 import io.github.huskyruntime.ai.model.TokenUsage;
 import io.github.huskyruntime.ai.model.ToolSpec;
 import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.provider.LlmClient;
+import io.github.huskyruntime.ai.provider.LlmInterceptor;
 import io.github.huskyruntime.ai.provider.LlmProvider;
 import io.github.huskyruntime.ai.transport.ProviderConfig;
 import io.github.huskyruntime.ai.transport.Providers;
@@ -94,7 +97,8 @@ public final class StudioModelRegistry {
         String litellmBaseUrl = nonBlank(safeEnv.get("LITELLM_BASE_URL"));
         String litellmKey = nonBlank(safeEnv.get("LITELLM_API_KEY"));
         if (litellmBaseUrl != null && litellmKey != null) {
-            LlmClient client = LlmClient.of(Providers.litellm(litellmBaseUrl, litellmKey));
+            LlmClient client = LlmClient.of(Providers.litellm(litellmBaseUrl, litellmKey))
+                    .withInterceptor(reasoningEffortFallbackInterceptor());
             String rawList = nonBlank(safeEnv.get("LITELLM_MODELS"));
             List<String> modelIds = parseCsv(rawList, List.of("deepseek-v4-1-flash-1017", "zai-glm-5-3-flash"));
             for (String modelId : modelIds) {
@@ -217,6 +221,35 @@ public final class StudioModelRegistry {
 
     private static String nonBlank(String s) {
         return (s == null || s.isBlank()) ? null : s.trim();
+    }
+
+    /**
+     * Automatically adapts unsupported {@code reasoning_effort} levels on OpenAI-compatible gateways
+     * (e.g., Mistral-backed LiteLLM models that accept {@code ['none', 'low', 'high', ...]} but reject {@code 'medium'}).
+     */
+    static LlmInterceptor reasoningEffortFallbackInterceptor() {
+        return (request, signal, onEvent, next) -> {
+            try {
+                return next.proceed(request, signal, onEvent);
+            } catch (InvalidRequestException e) {
+                ReasoningEffort requested = request.reasoningEffort();
+                String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+                if (requested == null || requested == ReasoningEffort.NONE || !msg.contains("reasoning_effort")) {
+                    throw e;
+                }
+                ReasoningEffort fallback;
+                if (requested == ReasoningEffort.MEDIUM && msg.contains("'high'")) {
+                    fallback = ReasoningEffort.HIGH;
+                } else if (requested != ReasoningEffort.LOW && msg.contains("'low'")) {
+                    fallback = ReasoningEffort.LOW;
+                } else {
+                    fallback = ReasoningEffort.NONE;
+                }
+                log.info("Model '{}' rejected reasoning_effort={}; retrying with {}",
+                        request.model().id(), requested, fallback);
+                return next.proceed(request.toBuilder().reasoningEffort(fallback).build(), signal, onEvent);
+            }
+        };
     }
 
     /**

@@ -339,10 +339,15 @@ public final class StudioSessionManager {
 
         managed.lock.lock();
         try {
+            boolean modelChanged = !targetModel.spec().id().equals(managed.agentSession.activeModel().id());
+            boolean effortChanged = reasoningEffortRaw != null && !reasoningEffortRaw.isBlank()
+                    && targetEffort != managed.agentSession.activeReasoningEffort();
             managed.modelId = targetModel.spec().id();
             managed.reasoningEffort = targetEffort;
-            managed.agentSession.setModel(targetModel.spec(), targetModel.client());
-            if (reasoningEffortRaw != null && !reasoningEffortRaw.isBlank()) {
+            if (modelChanged) {
+                managed.agentSession.setModel(targetModel.spec(), targetModel.client());
+            }
+            if (effortChanged) {
                 managed.agentSession.setReasoningEffort(targetEffort);
             }
         } finally {
