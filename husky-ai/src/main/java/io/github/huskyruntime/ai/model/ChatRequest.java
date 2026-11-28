@@ -14,6 +14,10 @@ public record ChatRequest(
         List<ToolSpec> tools,
         Double temperature,
         Integer maxOutputTokens,
+        ReasoningEffort reasoningEffort,
+        CacheRetention cacheRetention,
+        String cacheKey,
+        Map<String, String> extraHeaders,
         Map<String, Object> extraOptions
 ) {
     public ChatRequest {
@@ -21,11 +25,19 @@ public record ChatRequest(
         systemPrompt = systemPrompt == null ? "" : systemPrompt;
         messages = messages == null ? List.of() : List.copyOf(messages);
         tools = tools == null ? List.of() : List.copyOf(tools);
+        reasoningEffort = reasoningEffort == null ? ReasoningEffort.NONE : reasoningEffort;
+        cacheRetention = cacheRetention == null ? CacheRetention.SHORT : cacheRetention;
+        extraHeaders = extraHeaders == null ? Map.of() : Map.copyOf(extraHeaders);
         extraOptions = extraOptions == null ? Map.of() : Map.copyOf(extraOptions);
     }
 
     public static Builder builder(ModelSpec model) {
         return new Builder(model);
+    }
+
+    public ChatRequest withModel(ModelSpec newModel) {
+        return new ChatRequest(newModel, systemPrompt, messages, tools, temperature, maxOutputTokens,
+                reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions);
     }
 
     public Builder toBuilder() {
@@ -35,6 +47,10 @@ public record ChatRequest(
                 .tools(tools)
                 .temperature(temperature)
                 .maxOutputTokens(maxOutputTokens)
+                .reasoningEffort(reasoningEffort)
+                .cacheRetention(cacheRetention)
+                .cacheKey(cacheKey)
+                .extraHeaders(extraHeaders)
                 .extraOptions(extraOptions);
     }
 
@@ -45,6 +61,10 @@ public record ChatRequest(
         private List<ToolSpec> tools = List.of();
         private Double temperature;
         private Integer maxOutputTokens;
+        private ReasoningEffort reasoningEffort = ReasoningEffort.NONE;
+        private CacheRetention cacheRetention = CacheRetention.SHORT;
+        private String cacheKey;
+        private Map<String, String> extraHeaders = Map.of();
         private Map<String, Object> extraOptions = Map.of();
 
         private Builder(ModelSpec model) {
@@ -76,13 +96,34 @@ public record ChatRequest(
             return this;
         }
 
+        public Builder reasoningEffort(ReasoningEffort reasoningEffort) {
+            this.reasoningEffort = reasoningEffort;
+            return this;
+        }
+
+        public Builder cacheRetention(CacheRetention cacheRetention) {
+            this.cacheRetention = cacheRetention;
+            return this;
+        }
+
+        public Builder cacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+            return this;
+        }
+
+        public Builder extraHeaders(Map<String, String> extraHeaders) {
+            this.extraHeaders = extraHeaders;
+            return this;
+        }
+
         public Builder extraOptions(Map<String, Object> extraOptions) {
             this.extraOptions = extraOptions;
             return this;
         }
 
         public ChatRequest build() {
-            return new ChatRequest(model, systemPrompt, messages, tools, temperature, maxOutputTokens, extraOptions);
+            return new ChatRequest(model, systemPrompt, messages, tools, temperature, maxOutputTokens,
+                    reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions);
         }
     }
 }
