@@ -21,6 +21,10 @@ public record Principal(
         return new Principal(id, "default", Map.of());
     }
 
+    public static Principal of(String id, String tenantId) {
+        return new Principal(id, tenantId, Map.of());
+    }
+
     public static Principal anonymous() {
         return new Principal("anonymous", "default", Map.of());
     }

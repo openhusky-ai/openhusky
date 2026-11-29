@@ -153,7 +153,7 @@ class MultiProviderSessionLiveTest {
                     .permissionPolicy(PermissionPolicy.allowAll())
                     .build();
 
-            AgentSession session = geminiRuntime.openSession(rootSessionId, Principal.of("user-42"));
+            AgentSession session = geminiRuntime.openSession(rootSessionId, Principal.of("user-42", "acme"));
             RunResult r1 = session.prompt("Check order ORD-9001 using lookup_order and summarize it.");
             System.out.printf("[LIVE][Core+SQLite T1 Gemini] steps=%d text=%s%n", r1.stepsExecuted(), r1.finalText().trim());
 
@@ -191,7 +191,7 @@ class MultiProviderSessionLiveTest {
                     .permissionPolicy(PermissionPolicy.allowAll())
                     .build();
 
-            AgentSession openAiSession = openAiRuntime.openSession(branchOpenAiId, Principal.of("user-42"));
+            AgentSession openAiSession = openAiRuntime.openSession(branchOpenAiId, Principal.of("user-42", "acme"));
             RunResult r2OpenAi = openAiSession.prompt("What carrier is shipping order ORD-9001, and what was the exact total?");
             System.out.printf("[LIVE][Core+SQLite ForkA OpenAI] text=%s%n", r2OpenAi.finalText().trim());
             assertTrue(r2OpenAi.finalText().contains("HuskyExpress") && r2OpenAi.finalText().contains("249.99"),
@@ -212,7 +212,7 @@ class MultiProviderSessionLiveTest {
                     .permissionPolicy(PermissionPolicy.allowAll())
                     .build();
 
-            AgentSession anthropicSession = anthropicRuntime.openSession(branchAnthropicId, Principal.of("user-42"));
+            AgentSession anthropicSession = anthropicRuntime.openSession(branchAnthropicId, Principal.of("user-42", "acme"));
             RunResult r2Anthropic = anthropicSession.prompt("Reply ONLY with the carrier name and status of ORD-9001.");
             System.out.printf("[LIVE][Core+SQLite ForkB Anthropic] text=%s%n", r2Anthropic.finalText().trim());
             assertTrue(r2Anthropic.finalText().contains("HuskyExpress")

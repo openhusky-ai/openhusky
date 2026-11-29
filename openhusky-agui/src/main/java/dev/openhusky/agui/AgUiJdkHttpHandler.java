@@ -6,6 +6,9 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionCorruptionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -60,12 +63,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     private final String corsAllowOrigin;
     private final Duration heartbeatInterval;
     private final DisconnectPolicy disconnectPolicy;
+    private final AgUiHttpPrincipalResolver httpPrincipalResolver;
 
     private AgUiJdkHttpHandler(Builder builder) {
         this.runner = Objects.requireNonNull(builder.runner, "runner");
         this.corsAllowOrigin = builder.corsAllowOrigin;
         this.heartbeatInterval = builder.heartbeatInterval;
         this.disconnectPolicy = builder.disconnectPolicy;
+        this.httpPrincipalResolver = builder.httpPrincipalResolver;
     }
 
     public static AgUiJdkHttpHandler of(AgUiRunner runner) {
@@ -108,7 +113,30 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         }
     }
 
+    private record AuthOutcome(boolean authenticated, Principal principal) {}
+
+    private AuthOutcome authenticate(HttpExchange exchange) throws IOException {
+        if (httpPrincipalResolver == null) {
+            return new AuthOutcome(true, null);
+        }
+        try {
+            Principal resolved = httpPrincipalResolver.resolve(exchange);
+            if (resolved == null) {
+                sendJson(exchange, 401, Map.of("error", "Unauthorized"));
+                return new AuthOutcome(false, null);
+            }
+            return new AuthOutcome(true, resolved);
+        } catch (AgUiAuthException ex) {
+            sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+            return new AuthOutcome(false, null);
+        }
+    }
+
     private void handleRun(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         final AgUiRunInput input;
         try {
@@ -122,19 +150,13 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
 
-        Headers headers = exchange.getResponseHeaders();
-        applyCorsHeaders(headers);
-        headers.set("Content-Type", "text/event-stream; charset=utf-8");
-        headers.set("Cache-Control", "no-cache");
-        headers.set("Connection", "keep-alive");
-        exchange.sendResponseHeaders(200, 0);
-
-        OutputStream out = exchange.getResponseBody();
         ReentrantLock writeLock = new ReentrantLock();
+        AtomicBoolean headersSent = new AtomicBoolean(false);
         AtomicBoolean runErrorEmitted = new AtomicBoolean(false);
         AtomicBoolean streamBroken = new AtomicBoolean(false);
         AtomicBoolean runCompleted = new AtomicBoolean(false);
         AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
+        AtomicReference<OutputStream> outRef = new AtomicReference<>();
 
         try (AbortSignal.Controller controller = AbortSignal.create()) {
             Runnable cancelHeartbeat = () -> {
@@ -168,6 +190,10 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                     if (streamBroken.get()) {
                         return;
                     }
+                    if (headersSent.compareAndSet(false, true)) {
+                        commitSseHeaders(exchange, outRef);
+                    }
+                    OutputStream out = outRef.get();
                     out.write(bytes);
                     out.flush();
                 } catch (IOException ioe) {
@@ -196,8 +222,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                             cancelHeartbeat.run();
                             return;
                         }
-                        out.write(HEARTBEAT_FRAME);
-                        out.flush();
+                        if (!headersSent.get()) {
+                            return;
+                        }
+                        OutputStream out = outRef.get();
+                        if (out != null) {
+                            out.write(HEARTBEAT_FRAME);
+                            out.flush();
+                        }
                     } catch (IOException ioe) {
                         handleWriteFailure.accept(ioe);
                     } finally {
@@ -211,17 +243,31 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             }
 
             try {
-                runner.run(input, controller.signal(), sink);
+                runner.run(input, auth.principal(), controller.signal(), sink);
+            } catch (SessionAccessDeniedException ex) {
+                log.debug("AG-UI access denied for threadId={}", input.threadId(), ex);
+                if (!headersSent.get()) {
+                    sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+                    return;
+                }
+                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+            } catch (AgUiAuthException ex) {
+                log.debug("AG-UI auth failed for threadId={}", input.threadId(), ex);
+                if (!headersSent.get()) {
+                    sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+                    return;
+                }
+                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+            } catch (SessionCorruptionException | IllegalArgumentException ex) {
+                log.debug("AG-UI invalid request for threadId={}", input.threadId(), ex);
+                if (!headersSent.get()) {
+                    sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+                    return;
+                }
+                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
             } catch (Exception ex) {
                 log.debug("AG-UI run failed for threadId={}", input.threadId(), ex);
-                if (!streamBroken.get() && !runErrorEmitted.get()) {
-                    sink.accept(new AgUiEvent.RunError(
-                            ex.getMessage() != null ? ex.getMessage() : "Run failed",
-                            ex.getClass().getName(),
-                            System.currentTimeMillis(),
-                            Map.of()
-                    ));
-                }
+                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
             } finally {
                 writeLock.lock();
                 try {
@@ -232,16 +278,54 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 }
             }
         } finally {
-            try {
-                out.close();
-            } catch (IOException ignored) {
-                // Client may have already disconnected.
+            OutputStream out = outRef.get();
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                    // Client may have already disconnected.
+                }
             }
             exchange.close();
         }
     }
 
+    private void commitSseHeaders(HttpExchange exchange, AtomicReference<OutputStream> outRef) throws IOException {
+        Headers headers = exchange.getResponseHeaders();
+        applyCorsHeaders(headers);
+        headers.set("Content-Type", "text/event-stream; charset=utf-8");
+        headers.set("Cache-Control", "no-cache");
+        headers.set("Connection", "keep-alive");
+        exchange.sendResponseHeaders(200, 0);
+        outRef.set(exchange.getResponseBody());
+    }
+
+    private static void emitRunErrorIfNeeded(
+            Consumer<AgUiEvent> sink,
+            AtomicBoolean streamBroken,
+            AtomicBoolean runErrorEmitted,
+            Exception ex
+    ) {
+        if (!streamBroken.get() && !runErrorEmitted.get()) {
+            sink.accept(new AgUiEvent.RunError(
+                    messageOrDefault(ex, "Run failed"),
+                    ex.getClass().getName(),
+                    System.currentTimeMillis(),
+                    Map.of()
+            ));
+        }
+    }
+
+    private static String messageOrDefault(Throwable ex, String fallback) {
+        String msg = ex.getMessage();
+        return (msg != null && !msg.isBlank()) ? msg : fallback;
+    }
+
     private void handleSteer(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
         JsonNode node = parseJsonObject(exchange);
         if (node == null) {
             return;
@@ -252,11 +336,21 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             sendJson(exchange, 400, Map.of("error", "Fields 'threadId' and 'instruction' are required"));
             return;
         }
-        boolean accepted = runner.steer(threadId, instruction);
-        sendJson(exchange, 200, Map.of("accepted", accepted));
+        try {
+            boolean accepted = auth.principal() != null
+                    ? runner.steer(threadId, instruction, auth.principal())
+                    : runner.steer(threadId, instruction);
+            sendJson(exchange, 200, Map.of("accepted", accepted));
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        }
     }
 
     private void handleAbort(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
         JsonNode node = parseJsonObject(exchange);
         if (node == null) {
             return;
@@ -267,11 +361,22 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
         String reason = textOrNull(node, "reason");
-        boolean aborted = runner.abort(threadId, (reason == null || reason.isBlank()) ? "Aborted by client" : reason);
-        sendJson(exchange, 200, Map.of("aborted", aborted));
+        String effectiveReason = (reason == null || reason.isBlank()) ? "Aborted by client" : reason;
+        try {
+            boolean aborted = auth.principal() != null
+                    ? runner.abort(threadId, effectiveReason, auth.principal())
+                    : runner.abort(threadId, effectiveReason);
+            sendJson(exchange, 200, Map.of("aborted", aborted));
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        }
     }
 
     private void handleApprove(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
         JsonNode node = parseJsonObject(exchange);
         if (node == null) {
             return;
@@ -293,8 +398,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 return;
             }
         }
-        boolean resolved = runner.approve(approvalId, decision);
-        sendJson(exchange, 200, Map.of("resolved", resolved));
+        try {
+            boolean resolved = auth.principal() != null
+                    ? runner.approve(approvalId, decision, auth.principal())
+                    : runner.approve(approvalId, decision);
+            sendJson(exchange, 200, Map.of("resolved", resolved));
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        }
     }
 
     private JsonNode parseJsonObject(HttpExchange exchange) throws IOException {
@@ -370,9 +481,15 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         private String corsAllowOrigin = "*";
         private Duration heartbeatInterval = Duration.ofSeconds(15);
         private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
+        private AgUiHttpPrincipalResolver httpPrincipalResolver;
 
         private Builder(AgUiRunner runner) {
             this.runner = Objects.requireNonNull(runner, "runner");
+        }
+
+        public Builder principalResolver(AgUiHttpPrincipalResolver httpPrincipalResolver) {
+            this.httpPrincipalResolver = httpPrincipalResolver;
+            return this;
         }
 
         public Builder corsAllowOrigin(String corsAllowOrigin) {

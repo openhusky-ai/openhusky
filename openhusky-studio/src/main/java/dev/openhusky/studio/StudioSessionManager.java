@@ -5,6 +5,7 @@ import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.core.runtime.AgentSession;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;
@@ -241,6 +242,7 @@ public final class StudioSessionManager {
                         : profile.defaultPermissionMode();
 
                 SessionHeader header = SessionHeader.builder(threadId)
+                        .tenantId(principal != null ? principal.tenantId() : SessionHeader.DEFAULT_TENANT_ID)
                         .principalId(principal != null ? principal.id() : SessionHeader.DEFAULT_PRINCIPAL_ID)
                         .agentId(profileId)
                         .metadata(Map.of(META_PROFILE_ID, profileId))
@@ -251,6 +253,12 @@ public final class StudioSessionManager {
                 return managed.agentSession;
             }
             SessionHeader header = existing.get();
+            String profileId = StudioSessionViewMapper.extractProfileId(header);
+            StudioProfiles.ProfileDescriptor profile = profiles.find(profileId)
+                    .orElseGet(() -> profiles.require(StudioProfiles.CODING_OPS));
+            if (!profile.runtime().sessionAccessPolicy().permits(header, principal)) {
+                throw new SessionAccessDeniedException(threadId, profile.runtime().sessionAccessPolicy());
+            }
             List<SessionEntry> branch = store.getActiveBranch(threadId);
             ManagedSession managed = ensureHandle(header, branch);
             return managed.agentSession;

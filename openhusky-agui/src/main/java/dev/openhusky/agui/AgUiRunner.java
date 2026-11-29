@@ -6,12 +6,15 @@ import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.RunResult;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionHeader;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -35,7 +38,7 @@ public final class AgUiRunner {
         this.emitInitialStateSnapshot = builder.emitInitialStateSnapshot;
         this.principalResolver = builder.principalResolver != null
                 ? builder.principalResolver
-                : AgUiRunner::defaultPrincipalResolver;
+                : ignored -> Principal.anonymous();
         this.sessionResolver = builder.sessionResolver != null
                 ? builder.sessionResolver
                 : (input, principal) -> this.runtime.openSession(input.effectiveThreadId(), principal);
@@ -59,6 +62,19 @@ public final class AgUiRunner {
      * streaming mapped {@link AgUiEvent}s to {@code sink}.
      */
     public RunResult run(AgUiRunInput input, AbortSignal signal, Consumer<AgUiEvent> sink) {
+        return run(input, null, signal, sink);
+    }
+
+    /**
+     * Executes a single AG-UI run using an explicitly authenticated {@link Principal}
+     * (bypassing {@code Builder.principalResolver} when non-null), streaming mapped {@link AgUiEvent}s to {@code sink}.
+     */
+    public RunResult run(
+            AgUiRunInput input,
+            Principal authenticatedPrincipal,
+            AbortSignal signal,
+            Consumer<AgUiEvent> sink
+    ) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(sink, "sink");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
@@ -68,7 +84,9 @@ public final class AgUiRunner {
         String threadId = input.effectiveThreadId();
         String runId = input.effectiveRunId();
 
-        Principal principal = principalResolver.apply(input);
+        Principal principal = authenticatedPrincipal != null
+                ? authenticatedPrincipal
+                : principalResolver.apply(input);
         if (principal == null) {
             principal = Principal.anonymous();
         }
@@ -76,7 +94,14 @@ public final class AgUiRunner {
         AgentSession session = Objects.requireNonNull(
                 sessionResolver.apply(input, principal),
                 "sessionResolver returned null session");
-        if (activeSessions.putIfAbsent(threadId, session) != null) {
+        if (!runtime.sessionAccessPolicy().permits(session.principal(), principal)) {
+            throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
+        }
+        AgentSession existingActive = activeSessions.putIfAbsent(threadId, session);
+        if (existingActive != null) {
+            if (!runtime.sessionAccessPolicy().permits(existingActive.principal(), principal)) {
+                throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
+            }
             throw new IllegalStateException("Thread '" + threadId + "' already has an active run");
         }
 
@@ -132,6 +157,23 @@ public final class AgUiRunner {
     }
 
     /**
+     * Sends a mid-run steering instruction to an active {@code threadId} after verifying
+     * {@code principal} is permitted by {@link AgentRuntime#sessionAccessPolicy()}.
+     */
+    public boolean steer(String threadId, String instruction, Principal principal) {
+        if (threadId == null || threadId.isBlank() || instruction == null || instruction.isBlank()) {
+            return false;
+        }
+        AgentSession session = activeSessions.get(threadId);
+        if (session == null) {
+            return false;
+        }
+        verifyControlAccess(threadId, session.principal(), principal);
+        session.steer(instruction);
+        return true;
+    }
+
+    /**
      * Cooperatively aborts an active {@code threadId}.
      */
     public boolean abort(String threadId, String reason) {
@@ -150,6 +192,26 @@ public final class AgUiRunner {
     }
 
     /**
+     * Cooperatively aborts an active {@code threadId} after verifying {@code principal}
+     * is permitted by {@link AgentRuntime#sessionAccessPolicy()}.
+     */
+    public boolean abort(String threadId, String reason, Principal principal) {
+        if (threadId == null || threadId.isBlank()) {
+            return false;
+        }
+        AgentSession session = activeSessions.get(threadId);
+        if (session == null) {
+            return false;
+        }
+        verifyControlAccess(threadId, session.principal(), principal);
+        session.abort(reason);
+        if (approvalBroker != null) {
+            approvalBroker.cancelForSession(threadId, reason);
+        }
+        return true;
+    }
+
+    /**
      * Resolves a pending HITL approval request via the configured {@link AgUiApprovalBroker}.
      */
     public boolean approve(String approvalId, ApprovalDecision decision) {
@@ -159,14 +221,35 @@ public final class AgUiRunner {
         return approvalBroker.resolve(approvalId, decision);
     }
 
-    private static Principal defaultPrincipalResolver(AgUiRunInput input) {
-        Object principalId = input.forwardedProps().get("principalId");
-        if (principalId instanceof String id && !id.isBlank()) {
-            Object tenantIdObj = input.forwardedProps().get("tenantId");
-            String tenantId = (tenantIdObj instanceof String t && !t.isBlank()) ? t : "default";
-            return new Principal(id, tenantId, Map.of());
+    /**
+     * Resolves a pending HITL approval request after verifying {@code principal} is permitted
+     * to access the owning session under {@link AgentRuntime#sessionAccessPolicy()}.
+     */
+    public boolean approve(String approvalId, ApprovalDecision decision, Principal principal) {
+        if (approvalBroker == null || approvalId == null || approvalId.isBlank() || decision == null) {
+            return false;
         }
-        return Principal.anonymous();
+        Optional<String> sessionIdOpt = approvalBroker.sessionIdFor(approvalId);
+        if (sessionIdOpt.isEmpty()) {
+            return false;
+        }
+        String sessionId = sessionIdOpt.get();
+        AgentSession active = activeSessions.get(sessionId);
+        if (active != null) {
+            verifyControlAccess(sessionId, active.principal(), principal);
+        } else {
+            Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
+            if (header.isPresent() && !runtime.sessionAccessPolicy().permits(header.get(), principal)) {
+                throw new SessionAccessDeniedException(sessionId, runtime.sessionAccessPolicy());
+            }
+        }
+        return approvalBroker.resolve(approvalId, decision);
+    }
+
+    private void verifyControlAccess(String sessionId, Principal owner, Principal caller) {
+        if (!runtime.sessionAccessPolicy().permits(owner, caller)) {
+            throw new SessionAccessDeniedException(sessionId, runtime.sessionAccessPolicy());
+        }
     }
 
     public static final class Builder {

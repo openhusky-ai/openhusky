@@ -14,7 +14,9 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.AnnotatedToolScanner;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.SessionSummary;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -60,6 +62,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final PermissionPolicy permissionPolicy;
     private final ApprovalDecision.Handler approvalHandler;
     private final SessionStore sessionStore;
+    private final SessionAccessPolicy sessionAccessPolicy;
     private final ContextPipeline contextPipeline;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
@@ -85,6 +88,9 @@ public final class AgentRuntime implements AutoCloseable {
         this.permissionPolicy = builder.permissionPolicy != null ? builder.permissionPolicy : PermissionPolicy.failClosed().build();
         this.approvalHandler = builder.approvalHandler;
         this.sessionStore = builder.sessionStore != null ? builder.sessionStore : new InMemorySessionStore();
+        this.sessionAccessPolicy = builder.sessionAccessPolicy != null
+                ? builder.sessionAccessPolicy
+                : SessionAccessPolicy.TENANT_ISOLATED;
         this.contextPipeline = builder.contextPipeline != null
                 ? builder.contextPipeline
                 : ContextPipeline.withDefaultCompactor();
@@ -122,6 +128,7 @@ public final class AgentRuntime implements AutoCloseable {
                 .permissionPolicy(permissionPolicy)
                 .approvalHandler(approvalHandler)
                 .sessionStore(sessionStore)
+                .sessionAccessPolicy(sessionAccessPolicy)
                 .contextPipeline(contextPipeline);
         if (!ownsToolExecutor) {
             builder.toolExecutor(toolExecutor);
@@ -138,6 +145,47 @@ public final class AgentRuntime implements AutoCloseable {
 
     public AgentSession openSession(String sessionId, Principal principal) {
         return new AgentSession(this, sessionId, principal);
+    }
+
+    public List<SessionSummary> listSessions(Principal principal) {
+        return listSessions(principal, SessionQuery.builder().build());
+    }
+
+    public List<SessionSummary> listSessions(Principal principal, SessionQuery query) {
+        Principal effective = principal == null ? Principal.anonymous() : principal;
+        SessionQuery q = query == null ? SessionQuery.builder().build() : query;
+        SessionQuery enforced = switch (sessionAccessPolicy) {
+            case UNRESTRICTED -> q;
+            case TENANT_ISOLATED -> {
+                if (q.tenantId() != null && !q.tenantId().equals(effective.tenantId())) {
+                    throw new SessionAccessDeniedException("*", sessionAccessPolicy);
+                }
+                yield copyQueryWithScope(q, effective.tenantId(), q.principalId());
+            }
+            case PRINCIPAL_ISOLATED -> {
+                if (q.tenantId() != null && !q.tenantId().equals(effective.tenantId())) {
+                    throw new SessionAccessDeniedException("*", sessionAccessPolicy);
+                }
+                if (q.principalId() != null && !q.principalId().equals(effective.id())) {
+                    throw new SessionAccessDeniedException("*", sessionAccessPolicy);
+                }
+                yield copyQueryWithScope(q, effective.tenantId(), effective.id());
+            }
+        };
+        return sessionStore.list(enforced);
+    }
+
+    private static SessionQuery copyQueryWithScope(SessionQuery q, String tenantId, String principalId) {
+        return SessionQuery.builder()
+                .tenantId(tenantId)
+                .principalId(principalId)
+                .agentId(q.agentId())
+                .sessionKey(q.sessionKey())
+                .textQuery(q.textQuery())
+                .includeForkedChildren(q.includeForkedChildren())
+                .limit(q.limit())
+                .offset(q.offset())
+                .build();
     }
 
     @Override
@@ -165,6 +213,7 @@ public final class AgentRuntime implements AutoCloseable {
     public PermissionPolicy permissionPolicy() { return permissionPolicy; }
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
     public SessionStore sessionStore() { return sessionStore; }
+    public SessionAccessPolicy sessionAccessPolicy() { return sessionAccessPolicy; }
     public ContextPipeline contextPipeline() { return contextPipeline; }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
@@ -189,6 +238,7 @@ public final class AgentRuntime implements AutoCloseable {
         private PermissionPolicy permissionPolicy;
         private ApprovalDecision.Handler approvalHandler;
         private SessionStore sessionStore;
+        private SessionAccessPolicy sessionAccessPolicy = SessionAccessPolicy.TENANT_ISOLATED;
         private ContextPipeline contextPipeline;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
@@ -336,6 +386,13 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder sessionStore(SessionStore sessionStore) {
             this.sessionStore = sessionStore;
+            return this;
+        }
+
+        public Builder sessionAccessPolicy(SessionAccessPolicy sessionAccessPolicy) {
+            this.sessionAccessPolicy = sessionAccessPolicy != null
+                    ? sessionAccessPolicy
+                    : SessionAccessPolicy.TENANT_ISOLATED;
             return this;
         }
 

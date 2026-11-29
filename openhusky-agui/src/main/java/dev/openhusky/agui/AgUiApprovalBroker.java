@@ -5,6 +5,7 @@ import dev.openhusky.core.policy.ApprovalDecision;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -120,6 +121,17 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
 
     public boolean hasPending(String approvalId) {
         return approvalId != null && pending.containsKey(approvalId);
+    }
+
+    /**
+     * Returns the {@code sessionId} associated with a pending approval without resolving or removing it.
+     */
+    public Optional<String> sessionIdFor(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        PendingApproval entry = pending.get(approvalId);
+        return entry == null ? Optional.empty() : Optional.ofNullable(entry.sessionId());
     }
 
     public int pendingCount() {

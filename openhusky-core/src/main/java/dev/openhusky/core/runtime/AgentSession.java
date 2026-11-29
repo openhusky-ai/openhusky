@@ -10,6 +10,8 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionException;
+import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
 import org.slf4j.Logger;
@@ -19,6 +21,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -73,8 +76,9 @@ public final class AgentSession {
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
-        this.sessionId = Objects.requireNonNull(sessionId, "sessionId");
+        this.sessionId = SessionHeader.requireSafeSessionId(sessionId);
         this.principal = principal == null ? Principal.anonymous() : principal;
+        runtime.sessionStore().getHeader(this.sessionId).ifPresent(this::verifyAccess);
         this.modelBinding = new AtomicReference<>(new ModelBinding(
                 runtime.modelSpec(),
                 runtime.llmClient(),
@@ -116,6 +120,7 @@ public final class AgentSession {
      */
     public void setModel(ModelSpec model) {
         Objects.requireNonNull(model, "model");
+        ensureSessionAuthorizedAndCreated();
         ModelBinding updated = modelBinding.updateAndGet(current -> {
             if (current.model().protocol() != model.protocol()
                     || !Objects.equals(current.model().provider(), model.provider())) {
@@ -137,6 +142,7 @@ public final class AgentSession {
     public void setModel(ModelSpec model, LlmClient client) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(client, "client");
+        ensureSessionAuthorizedAndCreated();
         ModelBinding updated = modelBinding.updateAndGet(
                 current -> new ModelBinding(model, client, current.reasoningEffort()));
         persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
@@ -149,6 +155,7 @@ public final class AgentSession {
     public void setModel(ModelSpec model, LlmClient client, ReasoningEffort effort) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(client, "client");
+        ensureSessionAuthorizedAndCreated();
         ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
         ModelBinding updated = new ModelBinding(model, client, effectiveEffort);
         modelBinding.set(updated);
@@ -156,6 +163,7 @@ public final class AgentSession {
     }
 
     public void setReasoningEffort(ReasoningEffort effort) {
+        ensureSessionAuthorizedAndCreated();
         ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
         ModelBinding updated = modelBinding.updateAndGet(
                 current -> new ModelBinding(current.model(), current.client(), effectiveEffort));
@@ -217,6 +225,7 @@ public final class AgentSession {
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
+        ensureSessionAuthorizedAndCreated();
         try (SessionExecutionCoordinator.Lease ignoredLease =
                      SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "prompt");
              AbortSignal.Controller controller = AbortSignal.createLinked(parentSignal)) {
@@ -261,8 +270,10 @@ public final class AgentSession {
      */
     public boolean compactNow(AbortSignal signal) {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        verifyAccessIfExists();
         try (SessionExecutionCoordinator.Lease ignoredLease =
                      SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "compact")) {
+            verifyAccessIfExists();
             SessionStore store = runtime.sessionStore();
             List<SessionEntry> branch = store.getActiveBranch(sessionId);
             ModelBinding binding = modelBinding.get();
@@ -319,23 +330,69 @@ public final class AgentSession {
     }
 
     public List<SessionEntry> history() {
+        Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
+        if (header.isEmpty()) {
+            return List.of();
+        }
+        verifyAccess(header.get());
         return runtime.sessionStore().getActiveBranch(sessionId);
     }
 
     public void rewindTo(String entryId) {
+        verifyAccessIfExists();
         try (SessionExecutionCoordinator.Lease ignoredLease =
                      SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "rewind")) {
+            verifyAccessIfExists();
             runtime.sessionStore().setLeaf(sessionId, entryId);
         }
     }
 
     public Map<String, Map<String, Object>> projectedState() {
-        return SessionProjector.project(history()).state();
+        Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
+        if (header.isEmpty()) {
+            return Map.of();
+        }
+        verifyAccess(header.get());
+        return SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
     }
 
     public AgentSession fork(String fromEntryId, String newSessionId) {
+        verifyAccessIfExists();
         String forkedId = runtime.sessionStore().fork(sessionId, fromEntryId, newSessionId);
         return runtime.openSession(forkedId, principal);
+    }
+
+    private void verifyAccess(SessionHeader header) {
+        if (!runtime.sessionAccessPolicy().permits(header, principal)) {
+            throw new SessionAccessDeniedException(sessionId, runtime.sessionAccessPolicy());
+        }
+    }
+
+    private void verifyAccessIfExists() {
+        runtime.sessionStore().getHeader(sessionId).ifPresent(this::verifyAccess);
+    }
+
+    private void ensureSessionAuthorizedAndCreated() {
+        SessionStore store = runtime.sessionStore();
+        Optional<SessionHeader> existing = store.getHeader(sessionId);
+        if (existing.isPresent()) {
+            verifyAccess(existing.get());
+            return;
+        }
+        SessionHeader header = SessionHeader.builder(sessionId)
+                .tenantId(principal.tenantId())
+                .principalId(principal.id())
+                .build();
+        try {
+            store.create(header);
+        } catch (SessionException ex) {
+            Optional<SessionHeader> raced = store.getHeader(sessionId);
+            if (raced.isPresent()) {
+                verifyAccess(raced.get());
+                return;
+            }
+            throw ex;
+        }
     }
 
     private void persistAndEmitModelChange(ModelSpec model, ReasoningEffort effort) {

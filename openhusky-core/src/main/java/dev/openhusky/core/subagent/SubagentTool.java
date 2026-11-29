@@ -113,6 +113,9 @@ public final class SubagentTool implements AgentTool {
                 return ToolResult.error("Unknown subagent session_id: " + requestedSessionId);
             }
             SessionHeader header = existing.get();
+            if (!Objects.equals(header.tenantId(), context.principal().tenantId())) {
+                return ToolResult.error("Subagent session_id '" + requestedSessionId + "' belongs to a different tenant");
+            }
             if (!Objects.equals(header.principalId(), context.principal().id())) {
                 return ToolResult.error("Subagent session_id '" + requestedSessionId + "' belongs to a different principal");
             }
@@ -123,6 +126,7 @@ public final class SubagentTool implements AgentTool {
         } else {
             childSessionId = context.sessionId() + "-sub-" + UUID.randomUUID().toString().substring(0, 8);
             SessionHeader childHeader = SessionHeader.builder(childSessionId)
+                    .tenantId(context.principal().tenantId())
                     .principalId(context.principal().id())
                     .parentSessionId(context.sessionId())
                     .build();
