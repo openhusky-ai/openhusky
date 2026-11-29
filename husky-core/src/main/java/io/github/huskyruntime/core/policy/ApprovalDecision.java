@@ -1,5 +1,7 @@
 package io.github.huskyruntime.core.policy;
 
+import io.github.huskyruntime.ai.provider.AbortSignal;
+
 import java.util.Map;
 
 /**
@@ -33,7 +35,11 @@ public record ApprovalDecision(
 
     @FunctionalInterface
     public interface Handler {
-        ApprovalDecision requestApproval(Request request);
+        /**
+         * Requests human approval for a tool execution. Implementations should honor {@code signal}
+         * promptly (e.g. via {@link AbortSignal#onAbort(Runnable)}) so run cancellation never hangs.
+         */
+        ApprovalDecision requestApproval(Request request, AbortSignal signal);
     }
 
     public record Request(

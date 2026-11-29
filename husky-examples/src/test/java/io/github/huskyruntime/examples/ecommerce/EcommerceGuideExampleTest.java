@@ -16,7 +16,7 @@ class EcommerceGuideExampleTest {
     @Test
     void runsEndToEndEcommerceFlowWithStateDeltaAndApproval() {
         List<AgentEvent> events = new ArrayList<>();
-        RunResult result = EcommerceGuideExample.runDemo(req -> ApprovalDecision.approveOnce(), events::add);
+        RunResult result = EcommerceGuideExample.runDemo((req, sig) -> ApprovalDecision.approveOnce(), events::add);
 
         assertEquals(StopReason.END_TURN, result.stopReason());
         assertTrue(result.finalText().contains("ORD-20261128-001"));

@@ -3,8 +3,12 @@ package io.github.huskyruntime.core.context;
 import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ModelSpec;
+import io.github.huskyruntime.ai.provider.AbortSignal;
+import io.github.huskyruntime.ai.provider.LlmClient;
 import io.github.huskyruntime.session.SessionEntry;
 import io.github.huskyruntime.session.SessionProjector;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +26,8 @@ import java.util.Optional;
  */
 public final class ContextPipeline {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ContextPipeline.class);
+
     public static final int DEFAULT_KEEP_RECENT_TOKENS = 8_000;
 
     private final double compactionThresholdRatio;
@@ -29,13 +35,6 @@ public final class ContextPipeline {
     private final int protectedTailMessages;
     private final int keepRecentTokens;
     private final Compactor compactor;
-
-    public ContextPipeline(double compactionThresholdRatio,
-                           int maxOldToolResultChars,
-                           int protectedTailMessages,
-                           Compactor compactor) {
-        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages, DEFAULT_KEEP_RECENT_TOKENS, compactor);
-    }
 
     public ContextPipeline(double compactionThresholdRatio,
                            int maxOldToolResultChars,
@@ -49,7 +48,18 @@ public final class ContextPipeline {
         this.compactor = compactor;
     }
 
-    public static ContextPipeline defaults() {
+    /**
+     * Default production pipeline: L1 sanitize + L2 micro-prune + L3 {@link StructuredCompactor}
+     * using whichever {@link LlmClient} and {@link ModelSpec} is active on the session.
+     */
+    public static ContextPipeline withDefaultCompactor() {
+        return builder().compactor(StructuredCompactor.usingActiveClient()).build();
+    }
+
+    /**
+     * Pipeline with L1 sanitize + L2 micro-prune only (compaction disabled).
+     */
+    public static ContextPipeline none() {
         return builder().build();
     }
 
@@ -63,7 +73,14 @@ public final class ContextPipeline {
     public int keepRecentTokens() { return keepRecentTokens; }
     public Compactor compactor() { return compactor; }
 
-    public PreparedContext prepare(List<Message> rawMessages, ModelSpec modelSpec, boolean forceCompact) {
+    public PreparedContext prepare(List<Message> rawMessages,
+                                   ModelSpec modelSpec,
+                                   LlmClient activeClient,
+                                   boolean forceCompact,
+                                   AbortSignal signal) {
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+
         List<Message> sanitized = ToolPairSanitizer.sanitize(rawMessages);
         List<Message> pruned = microPruneOldToolResults(sanitized);
 
@@ -71,7 +88,9 @@ public final class ContextPipeline {
         int threshold = computeThreshold(modelSpec);
 
         if ((forceCompact || estimatedTokens >= threshold) && compactor != null && pruned.size() > protectedTailMessages) {
-            CompactionOutcome outcome = compactor.compact(pruned, modelSpec, estimatedTokens);
+            CompactionOutcome outcome = compactor.compact(
+                    new CompactionRequest(pruned, modelSpec, activeClient, estimatedTokens, null, effectiveSignal));
+            effectiveSignal.throwIfAborted();
             if (outcome != null && outcome.compactedMessages() != null && !outcome.compactedMessages().isEmpty()) {
                 List<Message> finalMessages = ToolPairSanitizer.sanitize(outcome.compactedMessages());
                 return new PreparedContext(finalMessages, true, outcome.summary(), null, pruned.size(), finalMessages.size());
@@ -80,26 +99,51 @@ public final class ContextPipeline {
         return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
     }
 
-    public PreparedContext prepareBranch(List<SessionEntry> activeBranch, ModelSpec modelSpec, boolean forceCompact) {
+    public enum CompactionMode {
+        /** Triggered only when estimated tokens exceed the configured threshold. */
+        PROACTIVE,
+        /** Triggered explicitly by {@code AgentSession#compactNow()}; respects {@code protectedTailMessages}. */
+        MANUAL,
+        /** Triggered after {@code ContextOverflowException}; relaxes down to 1 protected tail message to recover. */
+        EMERGENCY
+    }
+
+    public PreparedContext prepareBranch(List<SessionEntry> activeBranch,
+                                         ModelSpec modelSpec,
+                                         LlmClient activeClient,
+                                         CompactionMode mode,
+                                         AbortSignal signal) {
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+        CompactionMode effectiveMode = mode == null ? CompactionMode.PROACTIVE : mode;
+
         List<Message> projected = SessionProjector.project(activeBranch).messages();
         List<Message> sanitized = ToolPairSanitizer.sanitize(projected);
         List<Message> pruned = microPruneOldToolResults(sanitized);
 
         int estimatedTokens = estimateTokens(pruned);
         int threshold = computeThreshold(modelSpec);
+        boolean forceCompact = effectiveMode != CompactionMode.PROACTIVE;
 
         if ((forceCompact || estimatedTokens >= threshold) && compactor != null) {
             Optional<CompactionCutPoint.CutResult> cutOpt =
                     CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages);
-            if (cutOpt.isEmpty() && forceCompact && keepRecentTokens > 0) {
+            if (cutOpt.isEmpty() && keepRecentTokens > 0) {
                 cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages);
+            }
+            boolean allowMinimumTailRelaxation = effectiveMode == CompactionMode.EMERGENCY
+                    || estimatedTokens >= threshold;
+            if (cutOpt.isEmpty() && allowMinimumTailRelaxation && protectedTailMessages > 1) {
+                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, 1);
             }
             if (cutOpt.isPresent()) {
                 CompactionCutPoint.CutResult cut = cutOpt.get();
                 List<Message> toCompact = ToolPairSanitizer.sanitize(
                         SessionProjector.project(cut.entriesToCompact()).messages());
                 List<Message> kept = SessionProjector.project(cut.keptEntries()).messages();
-                CompactionOutcome outcome = compactor.compact(toCompact, modelSpec, estimatedTokens, cut.previousSummary());
+                CompactionOutcome outcome = compactor.compact(new CompactionRequest(
+                        toCompact, modelSpec, activeClient, estimatedTokens, cut.previousSummary(), effectiveSignal));
+                effectiveSignal.throwIfAborted();
                 if (outcome != null) {
                     String summary = outcome.summary() != null ? outcome.summary() : "";
                     List<Message> combined = new ArrayList<>();
@@ -121,11 +165,11 @@ public final class ContextPipeline {
                         );
                     }
                 }
+            } else {
+                LOG.warn("Skipped compaction: no safe cut point found for active window of {} message entries "
+                                + "(mode={}, estimatedTokens={}, threshold={}); keeping current turn intact.",
+                        CompactionCutPoint.activeWindowSize(activeBranch), effectiveMode, estimatedTokens, threshold);
             }
-            if (CompactionCutPoint.activeWindowSize(activeBranch) <= protectedTailMessages) {
-                return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
-            }
-            return prepare(projected, modelSpec, forceCompact);
         }
 
         return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
@@ -183,16 +227,23 @@ public final class ContextPipeline {
         return Math.max(1, chars / 3);
     }
 
+    public record CompactionRequest(
+            List<Message> messages,
+            ModelSpec modelSpec,
+            LlmClient activeClient,
+            int estimatedTokens,
+            String previousSummary,
+            AbortSignal signal
+    ) {
+        public CompactionRequest {
+            messages = messages == null ? List.of() : List.copyOf(messages);
+            signal = signal == null ? AbortSignal.none() : signal;
+        }
+    }
+
     @FunctionalInterface
     public interface Compactor {
-        CompactionOutcome compact(List<Message> messages, ModelSpec modelSpec, int estimatedTokens);
-
-        default CompactionOutcome compact(List<Message> messages,
-                                          ModelSpec modelSpec,
-                                          int estimatedTokens,
-                                          String previousSummary) {
-            return compact(messages, modelSpec, estimatedTokens);
-        }
+        CompactionOutcome compact(CompactionRequest request);
     }
 
     public record CompactionOutcome(String summary, List<Message> compactedMessages) {}
@@ -204,17 +255,7 @@ public final class ContextPipeline {
             String firstKeptEntryId,
             int messagesBefore,
             int messagesAfter
-    ) {
-        public PreparedContext(
-                List<Message> messages,
-                boolean compacted,
-                String compactionSummary,
-                int messagesBefore,
-                int messagesAfter
-        ) {
-            this(messages, compacted, compactionSummary, null, messagesBefore, messagesAfter);
-        }
-    }
+    ) {}
 
     public static final class Builder {
         private double compactionThresholdRatio = 0.80;

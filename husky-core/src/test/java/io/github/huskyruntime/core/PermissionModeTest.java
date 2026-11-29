@@ -133,7 +133,7 @@ class PermissionModeTest {
                 .model(TEST_MODEL)
                 .tools(readDoc, writeDoc)
                 .permissionPolicy(PermissionPolicy.readOnly())
-                .approvalHandler(req -> {
+                .approvalHandler((req, sig) -> {
                     approvalPromptCount.incrementAndGet();
                     return ApprovalDecision.approveForSession();
                 })

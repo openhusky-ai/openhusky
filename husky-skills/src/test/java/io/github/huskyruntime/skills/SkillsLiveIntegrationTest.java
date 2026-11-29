@@ -104,7 +104,7 @@ class SkillsLiveIntegrationTest {
                 .tools(SkillToolkit.tools(registry))
                 .toolsFrom(refundService)
                 .permissionPolicy(PermissionPolicy.readOnly())
-                .approvalHandler(req -> {
+                .approvalHandler((req, sig) -> {
                     approvalRequestedTools.add(req.toolName());
                     return ApprovalDecision.approveOnce();
                 })

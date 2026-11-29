@@ -210,6 +210,52 @@ public abstract class SessionStoreContractTest {
         }
     }
 
+    @Test
+    void appendToLeafMaintainsStrictLinearChainUnderConcurrency(@TempDir Path tempDir) throws Exception {
+        SessionStore store = createStore(tempDir);
+        try {
+            String sid = "concurrent-leaf-session";
+            store.create(SessionHeader.defaults(sid));
+            int workers = 16;
+            java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+            try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>(workers);
+                for (int i = 0; i < workers; i++) {
+                    final int idx = i;
+                    futures.add(exec.submit(() -> {
+                        try {
+                            startGate.await();
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(ie);
+                        }
+                        store.appendToLeaf(sid, parentId -> new SessionEntry.StatePatchEntry(
+                                "patch-" + idx,
+                                parentId,
+                                Instant.now(),
+                                "parallel",
+                                Map.of("k" + idx, idx)
+                        ));
+                    }));
+                }
+                startGate.countDown();
+                for (var f : futures) {
+                    f.get();
+                }
+            }
+
+            List<SessionEntry> all = store.getAllEntries(sid);
+            List<SessionEntry> branch = store.getActiveBranch(sid);
+            assertEquals(workers, all.size(), "All entries must be stored");
+            assertEquals(workers, branch.size(), "Active branch must include every entry with zero sibling forks");
+            Map<String, Object> ns = SessionProjector.project(branch).state().get("parallel");
+            assertNotNull(ns);
+            assertEquals(workers, ns.size(), "Projected state must preserve every concurrent state patch");
+        } finally {
+            closeQuietly(store);
+        }
+    }
+
     private static void closeQuietly(SessionStore store) throws Exception {
         if (store instanceof AutoCloseable closeable) {
             closeable.close();

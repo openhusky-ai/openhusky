@@ -14,21 +14,26 @@ import java.util.Objects;
 
 /**
  * LLM-driven structured context compactor producing Goal / Constraints / Progress / Artifacts / Next Steps
- * summaries with incremental merging and deterministic fallback on non-abort LLM failures.
+ * summaries with incremental merging, {@link AbortSignal} cancellation, and deterministic fallback on
+ * non-abort LLM failures.
+ *
+ * <p>Can either dynamically follow the session's active {@code (LlmClient, ModelSpec)} via
+ * {@link #usingActiveClient()}, or pin a dedicated summarization client/model via
+ * {@link #builder(LlmClient, ModelSpec)}.</p>
  */
 public final class StructuredCompactor implements ContextPipeline.Compactor {
 
     private static final int DEFAULT_MAX_SUMMARY_TOKENS = 1500;
     private static final int MAX_BLOCK_TRANSCRIPT_CHARS = 2000;
 
-    private final LlmClient llmClient;
-    private final ModelSpec modelSpec;
+    private final LlmClient pinnedClient;
+    private final ModelSpec pinnedModel;
     private final String customInstructions;
     private final int maxSummaryTokens;
 
     private StructuredCompactor(Builder builder) {
-        this.llmClient = Objects.requireNonNull(builder.llmClient, "llmClient");
-        this.modelSpec = Objects.requireNonNull(builder.modelSpec, "modelSpec");
+        this.pinnedClient = builder.pinnedClient;
+        this.pinnedModel = builder.pinnedModel;
         this.customInstructions = builder.customInstructions;
         this.maxSummaryTokens = builder.maxSummaryTokens;
     }
@@ -37,42 +42,60 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
         this(builder(llmClient, modelSpec));
     }
 
+    /**
+     * Creates a compactor that dynamically uses whichever {@link LlmClient} and {@link ModelSpec}
+     * is currently active on the session (safe across model hot-switches).
+     */
+    public static StructuredCompactor usingActiveClient() {
+        return builder().build();
+    }
+
+    public static Builder builder() {
+        return new Builder(null, null);
+    }
+
     public static Builder builder(LlmClient llmClient, ModelSpec modelSpec) {
-        return new Builder(llmClient, modelSpec);
+        return new Builder(
+                Objects.requireNonNull(llmClient, "llmClient"),
+                Objects.requireNonNull(modelSpec, "modelSpec"));
     }
 
     @Override
-    public ContextPipeline.CompactionOutcome compact(List<Message> messages,
-                                                     ModelSpec activeModel,
-                                                     int estimatedTokens) {
-        return compact(messages, activeModel, estimatedTokens, null);
-    }
+    public ContextPipeline.CompactionOutcome compact(ContextPipeline.CompactionRequest request) {
+        Objects.requireNonNull(request, "request");
+        AbortSignal signal = request.signal();
+        signal.throwIfAborted();
 
-    @Override
-    public ContextPipeline.CompactionOutcome compact(List<Message> messages,
-                                                     ModelSpec activeModel,
-                                                     int estimatedTokens,
-                                                     String previousSummary) {
-        List<Message> safeMessages = messages == null ? List.of() : messages;
-        String transcript = formatTranscript(safeMessages);
-        String prompt = buildCompactionPrompt(transcript, previousSummary);
-
-        ChatRequest request = ChatRequest.builder(modelSpec)
-                .systemPrompt("You are a precise conversation-state summarizer. Preserve all concrete facts, file paths, decisions, constraints, and pending tasks.")
-                .messages(List.of(Message.UserMessage.of(prompt)))
-                .maxOutputTokens(maxSummaryTokens)
-                .temperature(0.0)
-                .build();
+        List<Message> safeMessages = request.messages();
+        String previousSummary = request.previousSummary();
+        LlmClient effectiveClient = pinnedClient != null ? pinnedClient : request.activeClient();
+        ModelSpec effectiveModel = pinnedModel != null ? pinnedModel : request.modelSpec();
 
         String summary;
-        try {
-            ChatResponse response = llmClient.complete(request, AbortSignal.none());
-            String text = response != null && response.message() != null ? response.message().plainText().trim() : "";
-            summary = text.isBlank() ? deterministicFallback(safeMessages, previousSummary) : text;
-        } catch (AbortSignal.AbortedException aborted) {
-            throw aborted;
-        } catch (Exception ex) {
+        if (effectiveClient == null || effectiveModel == null) {
             summary = deterministicFallback(safeMessages, previousSummary);
+        } else {
+            String transcript = formatTranscript(safeMessages);
+            String prompt = buildCompactionPrompt(transcript, previousSummary);
+
+            ChatRequest chatRequest = ChatRequest.builder(effectiveModel)
+                    .systemPrompt("You are a precise conversation-state summarizer. Preserve all concrete facts, file paths, decisions, constraints, and pending tasks.")
+                    .messages(List.of(Message.UserMessage.of(prompt)))
+                    .maxOutputTokens(maxSummaryTokens)
+                    .temperature(0.0)
+                    .build();
+
+            try {
+                ChatResponse response = effectiveClient.complete(chatRequest, signal);
+                signal.throwIfAborted();
+                String text = response != null && response.message() != null ? response.message().plainText().trim() : "";
+                summary = text.isBlank() ? deterministicFallback(safeMessages, previousSummary) : text;
+            } catch (AbortSignal.AbortedException aborted) {
+                throw aborted;
+            } catch (Exception ex) {
+                signal.throwIfAborted();
+                summary = deterministicFallback(safeMessages, previousSummary);
+            }
         }
 
         return new ContextPipeline.CompactionOutcome(
@@ -200,14 +223,14 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
     }
 
     public static final class Builder {
-        private final LlmClient llmClient;
-        private final ModelSpec modelSpec;
+        private final LlmClient pinnedClient;
+        private final ModelSpec pinnedModel;
         private String customInstructions;
         private int maxSummaryTokens = DEFAULT_MAX_SUMMARY_TOKENS;
 
-        private Builder(LlmClient llmClient, ModelSpec modelSpec) {
-            this.llmClient = Objects.requireNonNull(llmClient, "llmClient");
-            this.modelSpec = Objects.requireNonNull(modelSpec, "modelSpec");
+        private Builder(LlmClient pinnedClient, ModelSpec pinnedModel) {
+            this.pinnedClient = pinnedClient;
+            this.pinnedModel = pinnedModel;
         }
 
         public Builder customInstructions(String customInstructions) {

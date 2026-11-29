@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -105,6 +106,40 @@ public final class JsonlSessionStore implements SessionStore {
                 return entry;
             }
             LoadedSession loaded = readFull(file);
+            if (loaded.entries().containsKey(entry.id())) {
+                throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
+            }
+            String line = SessionJsonCodec.encodeJsonlLine(new JsonlLine.EntryLine(entry));
+            appendLine(file, line);
+            return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        Objects.requireNonNull(entryFactory, "entryFactory");
+        Path file = sessionPath(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            if (!Files.exists(file)) {
+                SessionEntry entry = Objects.requireNonNull(entryFactory.apply(null), "entryFactory returned null");
+                if (entry.parentId() != null) {
+                    throw new SessionException("appendToLeaf expected null parentId for new session " + sessionId
+                            + " but factory produced '" + entry.parentId() + "'");
+                }
+                writeFileAtomically(file, SessionHeader.defaults(sessionId), List.of(entry), null);
+                return entry;
+            }
+            LoadedSession loaded = readFull(file);
+            String currentLeaf = loaded.leafId();
+            SessionEntry entry = Objects.requireNonNull(entryFactory.apply(currentLeaf), "entryFactory returned null");
+            if (!Objects.equals(currentLeaf, entry.parentId())) {
+                throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
+                        + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
+            }
             if (loaded.entries().containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }

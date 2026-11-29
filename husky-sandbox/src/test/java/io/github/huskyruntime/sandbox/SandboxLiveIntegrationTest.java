@@ -96,7 +96,7 @@ class SandboxLiveIntegrationTest {
                             .build())
                     .tools(SandboxToolkit.tools(sandbox))
                     .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
-                    .approvalHandler(req -> {
+                    .approvalHandler((req, sig) -> {
                         approvedTools.add(req.toolName());
                         return ApprovalDecision.approveOnce();
                     })

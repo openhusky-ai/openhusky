@@ -2,6 +2,7 @@ package io.github.huskyruntime.session;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Storage SPI for append-only tree-structured sessions.
@@ -18,6 +19,13 @@ public interface SessionStore {
      * initializes it with {@link SessionHeader#defaults(String)}.
      */
     SessionEntry append(String sessionId, SessionEntry entry);
+
+    /**
+     * Atomically reads the current active leaf ID (or {@code null} when the session is empty),
+     * invokes {@code entryFactory} with that leaf ID, validates the resulting entry's parent linkage,
+     * persists it, and advances the active leaf. Prevents sibling forks under concurrent writes.
+     */
+    SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory);
 
     Optional<String> currentLeafId(String sessionId);
 

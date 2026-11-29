@@ -147,13 +147,13 @@ class ReliabilityInterceptorsTest {
         // 2 identical calls -> below nudgeThreshold=3
         addToolTurn(history, "{\"a\":1,\"b\":2}");
         addToolTurn(history, "{\"b\":2,\"a\":1}"); // different key order, same canonical JSON
-        guard.intercept(new StepInterceptor.Context("s", "r", 1, ChatRequest.builder(MODEL).messages(history).build()), terminal);
+        guard.intercept(new StepInterceptor.Context("s", "r", 1, ChatRequest.builder(MODEL).messages(history).build(), null), terminal);
         assertEquals(0, detected.size());
         assertEquals(1, providerCalls.get());
 
         // 3rd identical call -> triggers NUDGE
         addToolTurn(history, "{\"a\": 1, \"b\": 2}");
-        guard.intercept(new StepInterceptor.Context("s", "r", 2, ChatRequest.builder(MODEL).messages(history).build()), terminal);
+        guard.intercept(new StepInterceptor.Context("s", "r", 2, ChatRequest.builder(MODEL).messages(history).build(), null), terminal);
         assertEquals(1, detected.size());
         assertEquals("NUDGE", detected.get(0).action());
         assertEquals(3, detected.get(0).consecutiveCount());
@@ -163,7 +163,7 @@ class ReliabilityInterceptorsTest {
         addToolTurn(history, "{\"a\":1,\"b\":2}");
         addToolTurn(history, "{\"a\":1,\"b\":2}");
         ChatResponse halted = guard.intercept(
-                new StepInterceptor.Context("s", "r", 3, ChatRequest.builder(MODEL).messages(history).build()), terminal);
+                new StepInterceptor.Context("s", "r", 3, ChatRequest.builder(MODEL).messages(history).build(), null), terminal);
         assertEquals(StopReason.END_TURN, halted.stopReason());
         assertTrue(halted.message().plainText().contains("halted"));
         assertEquals(2, detected.size());

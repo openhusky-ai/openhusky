@@ -2,6 +2,9 @@ package io.github.huskyruntime.core.interceptor;
 
 import io.github.huskyruntime.ai.model.ChatRequest;
 import io.github.huskyruntime.ai.model.ChatResponse;
+import io.github.huskyruntime.core.event.AgentEvent;
+
+import java.util.function.Consumer;
 
 /**
  * Strongly-typed waterfall interceptor around each reasoning step (inspired by dsh's agent/pre-step & agent/request).
@@ -15,10 +18,17 @@ public interface StepInterceptor {
             String sessionId,
             String runId,
             int stepIndex,
-            ChatRequest request
+            ChatRequest request,
+            Consumer<AgentEvent> eventEmitter
     ) {
         public Context withRequest(ChatRequest updated) {
-            return new Context(sessionId, runId, stepIndex, updated);
+            return new Context(sessionId, runId, stepIndex, updated, eventEmitter);
+        }
+
+        public void emitEvent(AgentEvent event) {
+            if (eventEmitter != null && event != null) {
+                eventEmitter.accept(event);
+            }
         }
     }
 

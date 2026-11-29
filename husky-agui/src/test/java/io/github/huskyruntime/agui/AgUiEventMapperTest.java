@@ -4,6 +4,7 @@ import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.TokenUsage;
 import io.github.huskyruntime.core.event.AgentEvent;
+import io.github.huskyruntime.core.runtime.RunTerminationReason;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -100,7 +101,8 @@ class AgUiEventMapperTest {
         assertTrue(mapper.map(new AgentEvent.TurnFinished("thread-1", "run-42", 1, Message.AssistantMessage.text("It is 72F."), TokenUsage.ZERO, T0)).isEmpty());
 
         List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
-                "thread-1", "run-42", StopReason.END_TURN, new TokenUsage(10, 20, 2, 1), T0));
+                "thread-1", "run-42", StopReason.END_TURN, RunTerminationReason.COMPLETED,
+                new TokenUsage(10, 20, 2, 1), T0));
         assertEquals(List.of(
                 AgUiEventType.TEXT_MESSAGE_END,
                 AgUiEventType.STEP_FINISHED,
@@ -108,7 +110,8 @@ class AgUiEventMapperTest {
         ), types(finished));
         AgUiEvent.RunFinished rf = (AgUiEvent.RunFinished) finished.get(2);
         assertEquals("success", rf.outcome());
-        assertEquals(30, rf.usage().get("totalTokens"));
+        assertEquals(33, rf.usage().get("totalTokens"));
+        assertEquals("COMPLETED", rf.metadata().get("terminationReason"));
     }
 
     @Test
@@ -163,7 +166,7 @@ class AgUiEventMapperTest {
         assertEquals(IllegalStateException.class.getName(), err.code());
 
         List<AgUiEvent> abortedFinish = mapper.map(new AgentEvent.RunFinished(
-                "t1", "r1", StopReason.ABORTED, TokenUsage.ZERO, T0));
+                "t1", "r1", StopReason.ABORTED, RunTerminationReason.ABORTED, TokenUsage.ZERO, T0));
         assertEquals("aborted", ((AgUiEvent.RunFinished) abortedFinish.getFirst()).outcome());
 
         // Custom Husky events

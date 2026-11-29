@@ -46,7 +46,7 @@ public final class EcommerceGuideExample {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     public static void main(String[] args) {
-        RunResult result = runDemo(req -> {
+        RunResult result = runDemo((req, signal) -> {
             System.out.printf("[HITL APPROVAL] Confirm %s with args=%s -> APPROVED%n", req.toolName(), req.arguments());
             return ApprovalDecision.approveOnce();
         }, event -> {

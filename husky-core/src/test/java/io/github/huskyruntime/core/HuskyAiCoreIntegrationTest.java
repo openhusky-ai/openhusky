@@ -148,9 +148,13 @@ class HuskyAiCoreIntegrationTest {
             }
         };
 
-        ContextPipeline pipeline = new ContextPipeline(0.95, 4000, 2, (msgs, m, est) ->
-                new ContextPipeline.CompactionOutcome("Compacted",
-                        List.of(Message.UserMessage.of("Compacted Tokyo weather: Sunny 24C. Please answer."))));
+        ContextPipeline pipeline = ContextPipeline.builder()
+                .compactionThresholdRatio(0.95)
+                .maxOldToolResultChars(4000)
+                .protectedTailMessages(2)
+                .compactor(req -> new ContextPipeline.CompactionOutcome("Compacted",
+                        List.of(Message.UserMessage.of("Compacted Tokyo weather: Sunny 24C. Please answer."))))
+                .build();
 
         AgentRuntime runtime = AgentRuntime.builder()
                 .llmClient(llmClient)

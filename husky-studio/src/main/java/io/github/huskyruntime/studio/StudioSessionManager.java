@@ -276,8 +276,7 @@ public final class StudioSessionManager {
 
         store.fork(sourceSessionId, effectiveFrom, targetHeader);
         if (title != null && !title.isBlank()) {
-            String leaf = store.currentLeafId(newId).orElse(null);
-            store.append(newId, new SessionEntry.SessionInfoEntry(
+            store.appendToLeaf(newId, leaf -> new SessionEntry.SessionInfoEntry(
                     UUID.randomUUID().toString(),
                     leaf,
                     Instant.now(),
@@ -347,9 +346,8 @@ public final class StudioSessionManager {
             managed.modelId = targetModel.spec().id();
             managed.reasoningEffort = targetEffort;
             if (modelChanged) {
-                managed.agentSession.setModel(targetModel.spec(), targetModel.client());
-            }
-            if (effortChanged) {
+                managed.agentSession.setModel(targetModel.spec(), targetModel.client(), targetEffort);
+            } else if (effortChanged) {
                 managed.agentSession.setReasoningEffort(targetEffort);
             }
         } finally {
@@ -370,8 +368,7 @@ public final class StudioSessionManager {
         try {
             managed.permissionMode = mode;
             managed.agentSession.setPermissionPolicy(mode.policy(), mode.id());
-            String leaf = store.currentLeafId(sessionId).orElse(null);
-            store.append(sessionId, new SessionEntry.CustomEntry(
+            store.appendToLeaf(sessionId, leaf -> new SessionEntry.CustomEntry(
                     UUID.randomUUID().toString(),
                     leaf,
                     Instant.now(),
@@ -473,13 +470,9 @@ public final class StudioSessionManager {
                 permMode
         );
         if (persistInitialState) {
-            session.setModel(model.spec(), model.client());
-            if (effort != ReasoningEffort.NONE) {
-                session.setReasoningEffort(effort);
-            }
+            session.setModel(model.spec(), model.client(), effort);
             session.setPermissionPolicy(permMode.policy(), permMode.id());
-            String leaf = store.currentLeafId(header.id()).orElse(null);
-            store.append(header.id(), new SessionEntry.CustomEntry(
+            store.appendToLeaf(header.id(), leaf -> new SessionEntry.CustomEntry(
                     UUID.randomUUID().toString(),
                     leaf,
                     Instant.now(),
@@ -510,11 +503,8 @@ public final class StudioSessionManager {
         // from runtime default so reloading existing sessions doesn't spam ModelChangeEntry.
         if (!model.spec().id().equals(managed.agentSession.activeModel().id())
                 || effort != managed.agentSession.activeReasoningEffort()) {
-            // If different from runtime default, ensure the session uses the right model/client
-            managed.agentSession.setModel(model.spec(), model.client());
-            if (effort != ReasoningEffort.NONE) {
-                managed.agentSession.setReasoningEffort(effort);
-            }
+            // If different from runtime default, ensure the session uses the right model/client/effort atomically
+            managed.agentSession.setModel(model.spec(), model.client(), effort);
         }
     }
 
@@ -589,11 +579,11 @@ public final class StudioSessionManager {
             payload.put("maxRetries", mrs.maxRetries());
             payload.put("delayMs", Math.max(0L, mrs.delayMs()));
             payload.put("reason", mrs.reason() != null ? mrs.reason() : "");
-            String leaf = store.currentLeafId(sessionId).orElse(null);
-            store.append(sessionId, new SessionEntry.CustomEntry(
+            Instant ts = mrs.timestamp() != null ? mrs.timestamp() : Instant.now();
+            store.appendToLeaf(sessionId, leaf -> new SessionEntry.CustomEntry(
                     UUID.randomUUID().toString(),
                     leaf,
-                    mrs.timestamp() != null ? mrs.timestamp() : Instant.now(),
+                    ts,
                     CUSTOM_MODEL_RETRY_TYPE,
                     payload,
                     false
@@ -608,8 +598,7 @@ public final class StudioSessionManager {
             String message = (rawMessage != null && !rawMessage.isBlank())
                     ? rawMessage.trim()
                     : "Run failed";
-            String leaf = store.currentLeafId(sessionId).orElse(null);
-            store.append(sessionId, new SessionEntry.CustomEntry(
+            store.appendToLeaf(sessionId, leaf -> new SessionEntry.CustomEntry(
                     UUID.randomUUID().toString(),
                     leaf,
                     Instant.now(),
@@ -634,8 +623,7 @@ public final class StudioSessionManager {
             if (autoTitle == null || autoTitle.isBlank()) {
                 return;
             }
-            String leaf = store.currentLeafId(managed.id).orElse(null);
-            store.append(managed.id, new SessionEntry.SessionInfoEntry(
+            store.appendToLeaf(managed.id, leaf -> new SessionEntry.SessionInfoEntry(
                     UUID.randomUUID().toString(),
                     leaf,
                     Instant.now(),

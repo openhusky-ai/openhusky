@@ -173,7 +173,7 @@ class SandboxToolkitAndPermissionTest {
                             .build())
                     .tools(SandboxToolkit.tools(sandbox))
                     .permissionPolicy(PermissionPolicy.readOnly())
-                    .approvalHandler(req -> {
+                    .approvalHandler((req, sig) -> {
                         approvedTools.add(req.toolName());
                         return ApprovalDecision.approveOnce();
                     })

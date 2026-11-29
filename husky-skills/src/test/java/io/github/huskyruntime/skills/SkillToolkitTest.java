@@ -148,7 +148,7 @@ class SkillToolkitTest {
                 .tools(SkillToolkit.tools(registry))
                 .tool(issueRefund)
                 .permissionPolicy(PermissionPolicy.readOnly())
-                .approvalHandler(req -> {
+                .approvalHandler((req, sig) -> {
                     approvalCount.incrementAndGet();
                     return ApprovalDecision.approveOnce();
                 })

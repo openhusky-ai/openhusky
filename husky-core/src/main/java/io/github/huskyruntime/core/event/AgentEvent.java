@@ -3,11 +3,13 @@ package io.github.huskyruntime.core.event;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.StopReason;
 import io.github.huskyruntime.ai.model.TokenUsage;
+import io.github.huskyruntime.core.runtime.RunTerminationReason;
 
 import java.time.Instant;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Unified immutable event stream emitted by {@link io.github.huskyruntime.core.runtime.AgentSession}.
@@ -113,9 +115,17 @@ public sealed interface AgentEvent permits
             Instant timestamp
     ) implements AgentEvent {}
 
-    record TurnFinished(String sessionId, String runId, int turnIndex, Message.AssistantMessage finalMessage, TokenUsage usage, Instant timestamp) implements AgentEvent {}
+    /**
+     * Emitted at the end of a turn. {@code finalMessage} may be {@code null} if the turn stopped
+     * before any assistant step completed (e.g. budget exhausted before step 1).
+     */
+    record TurnFinished(String sessionId, String runId, int turnIndex, Message.AssistantMessage finalMessage, TokenUsage usage, Instant timestamp) implements AgentEvent {
+        public Optional<Message.AssistantMessage> finalMessageOptional() {
+            return Optional.ofNullable(finalMessage);
+        }
+    }
 
-    record RunFinished(String sessionId, String runId, StopReason stopReason, TokenUsage totalUsage, Instant timestamp) implements AgentEvent {}
+    record RunFinished(String sessionId, String runId, StopReason stopReason, RunTerminationReason terminationReason, TokenUsage totalUsage, Instant timestamp) implements AgentEvent {}
 
     record RunError(String sessionId, String runId, String message, Throwable cause, Instant timestamp) implements AgentEvent {}
 }

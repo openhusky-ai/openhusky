@@ -24,13 +24,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Function;
 
 /**
- * Immutable, thread-safe Agent Runtime configuration.
- * Create once per agent profile and open lightweight {@link AgentSession} instances per conversation.
+ * Immutable, thread-safe Agent Runtime configuration with managed tool-executor lifecycle.
+ * Create once per agent profile, open lightweight {@link AgentSession} instances per conversation,
+ * and call {@link #close()} when disposing the runtime to reclaim any owned background tool executor.
  */
-public final class AgentRuntime {
+public final class AgentRuntime implements AutoCloseable {
 
     public record SessionContext(
             String sessionId,
@@ -50,6 +53,7 @@ public final class AgentRuntime {
     private final CacheRetention cacheRetention;
     private final String cacheKey;
     private final Duration toolTimeout;
+    private final Duration approvalTimeout;
     private final int maxTotalTokensPerRun;
     private final Duration maxRunDuration;
     private final Map<String, AgentTool> tools;
@@ -59,6 +63,8 @@ public final class AgentRuntime {
     private final ContextPipeline contextPipeline;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
+    private final ExecutorService toolExecutor;
+    private final boolean ownsToolExecutor;
 
     private AgentRuntime(Builder builder) {
         this.llmClient = Objects.requireNonNull(builder.llmClient, "llmClient is required");
@@ -72,15 +78,25 @@ public final class AgentRuntime {
         this.cacheRetention = builder.cacheRetention != null ? builder.cacheRetention : CacheRetention.SHORT;
         this.cacheKey = builder.cacheKey;
         this.toolTimeout = builder.toolTimeout;
+        this.approvalTimeout = builder.approvalTimeout;
         this.maxTotalTokensPerRun = builder.maxTotalTokensPerRun;
         this.maxRunDuration = builder.maxRunDuration;
         this.tools = Map.copyOf(builder.tools);
         this.permissionPolicy = builder.permissionPolicy != null ? builder.permissionPolicy : PermissionPolicy.failClosed().build();
         this.approvalHandler = builder.approvalHandler;
         this.sessionStore = builder.sessionStore != null ? builder.sessionStore : new InMemorySessionStore();
-        this.contextPipeline = builder.contextPipeline != null ? builder.contextPipeline : ContextPipeline.defaults();
+        this.contextPipeline = builder.contextPipeline != null
+                ? builder.contextPipeline
+                : ContextPipeline.withDefaultCompactor();
         this.stepInterceptors = List.copyOf(builder.stepInterceptors);
         this.toolInterceptors = List.copyOf(builder.toolInterceptors);
+        if (builder.toolExecutor != null) {
+            this.toolExecutor = builder.toolExecutor;
+            this.ownsToolExecutor = false;
+        } else {
+            this.toolExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            this.ownsToolExecutor = true;
+        }
     }
 
     public static Builder builder() {
@@ -100,12 +116,16 @@ public final class AgentRuntime {
                 .cacheRetention(cacheRetention)
                 .cacheKey(cacheKey)
                 .toolTimeout(toolTimeout)
+                .approvalTimeout(approvalTimeout)
                 .maxTotalTokensPerRun(maxTotalTokensPerRun)
                 .maxRunDuration(maxRunDuration)
                 .permissionPolicy(permissionPolicy)
                 .approvalHandler(approvalHandler)
                 .sessionStore(sessionStore)
                 .contextPipeline(contextPipeline);
+        if (!ownsToolExecutor) {
+            builder.toolExecutor(toolExecutor);
+        }
         tools.values().forEach(builder::tool);
         stepInterceptors.forEach(builder::stepInterceptor);
         toolInterceptors.forEach(builder::toolInterceptor);
@@ -120,6 +140,13 @@ public final class AgentRuntime {
         return new AgentSession(this, sessionId, principal);
     }
 
+    @Override
+    public void close() {
+        if (ownsToolExecutor) {
+            toolExecutor.shutdownNow();
+        }
+    }
+
     public LlmClient llmClient() { return llmClient; }
     public ModelSpec modelSpec() { return modelSpec; }
     public String systemPrompt() { return systemPrompt; }
@@ -131,6 +158,7 @@ public final class AgentRuntime {
     public CacheRetention cacheRetention() { return cacheRetention; }
     public String cacheKey() { return cacheKey; }
     public Duration toolTimeout() { return toolTimeout; }
+    public Duration approvalTimeout() { return approvalTimeout; }
     public int maxTotalTokensPerRun() { return maxTotalTokensPerRun; }
     public Duration maxRunDuration() { return maxRunDuration; }
     public Map<String, AgentTool> tools() { return tools; }
@@ -140,6 +168,7 @@ public final class AgentRuntime {
     public ContextPipeline contextPipeline() { return contextPipeline; }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
+    public ExecutorService toolExecutor() { return toolExecutor; }
 
     public static final class Builder {
         private LlmClient llmClient;
@@ -153,6 +182,7 @@ public final class AgentRuntime {
         private CacheRetention cacheRetention = CacheRetention.SHORT;
         private String cacheKey;
         private Duration toolTimeout = Duration.ofMinutes(2);
+        private Duration approvalTimeout;
         private int maxTotalTokensPerRun = 0;
         private Duration maxRunDuration;
         private final Map<String, AgentTool> tools = new LinkedHashMap<>();
@@ -162,6 +192,7 @@ public final class AgentRuntime {
         private ContextPipeline contextPipeline;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
+        private ExecutorService toolExecutor;
 
         public Builder llmClient(LlmClient llmClient) {
             this.llmClient = llmClient;
@@ -223,6 +254,11 @@ public final class AgentRuntime {
 
         public Builder toolTimeout(Duration toolTimeout) {
             this.toolTimeout = toolTimeout;
+            return this;
+        }
+
+        public Builder approvalTimeout(Duration approvalTimeout) {
+            this.approvalTimeout = approvalTimeout;
             return this;
         }
 
@@ -309,6 +345,15 @@ public final class AgentRuntime {
 
         public Builder toolInterceptor(ToolInterceptor interceptor) {
             this.toolInterceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
+            return this;
+        }
+
+        /**
+         * Supplies an externally managed {@link ExecutorService} for tool execution and timeouts.
+         * Externally supplied executors are not shut down by {@link AgentRuntime#close()}.
+         */
+        public Builder toolExecutor(ExecutorService toolExecutor) {
+            this.toolExecutor = toolExecutor;
             return this;
         }
 

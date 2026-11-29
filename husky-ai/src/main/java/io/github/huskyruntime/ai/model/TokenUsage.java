@@ -11,8 +11,18 @@ public record TokenUsage(
 ) {
     public static final TokenUsage ZERO = new TokenUsage(0, 0, 0, 0);
 
+    /**
+     * Total prompt tokens processed by the model, including cache read and cache write tokens.
+     */
+    public int totalInputTokens() {
+        return inputTokens + cacheReadTokens + cacheWriteTokens;
+    }
+
+    /**
+     * Total tokens processed in this step/run, including uncached input, cache read, cache write, and output tokens.
+     */
     public int totalTokens() {
-        return inputTokens + outputTokens;
+        return totalInputTokens() + outputTokens;
     }
 
     public TokenUsage plus(TokenUsage other) {

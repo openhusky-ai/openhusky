@@ -106,17 +106,20 @@ class CompactionTest {
                 Message.AssistantMessage.text("Working on it")
         );
 
-        ContextPipeline.CompactionOutcome first = compactor.compact(msgs, MODEL, 500, null);
+        ContextPipeline.CompactionOutcome first = compactor.compact(
+                new ContextPipeline.CompactionRequest(msgs, MODEL, client, 500, null, AbortSignal.none()));
         assertTrue(first.summary().contains("## Goal"));
         assertTrue(lastPrompt.get().contains("Preserve file paths"));
 
-        ContextPipeline.CompactionOutcome second = compactor.compact(msgs, MODEL, 500, first.summary());
+        ContextPipeline.CompactionOutcome second = compactor.compact(
+                new ContextPipeline.CompactionRequest(msgs, MODEL, client, 500, first.summary(), AbortSignal.none()));
         assertTrue(lastPrompt.get().contains("<previous_summary>"));
         assertTrue(lastPrompt.get().contains("Build husky-core v1.0"));
         assertEquals("## Goal\nMerged Goal\n## Next Steps\nShip", second.summary());
 
         // Deterministic fallback on non-abort LLM exception
-        ContextPipeline.CompactionOutcome fallback = compactor.compact(msgs, MODEL, 500, "Prior goal");
+        ContextPipeline.CompactionOutcome fallback = compactor.compact(
+                new ContextPipeline.CompactionRequest(msgs, MODEL, client, 500, "Prior goal", AbortSignal.none()));
         assertTrue(fallback.summary().contains("## Goal"));
         assertTrue(fallback.summary().contains("Implement RFC-006"));
         assertTrue(fallback.summary().contains("Prior goal"));
@@ -127,7 +130,8 @@ class CompactionTest {
         });
         StructuredCompactor abortingCompactor = new StructuredCompactor(abortingClient, MODEL);
         assertThrows(AbortSignal.AbortedException.class, () ->
-                abortingCompactor.compact(msgs, MODEL, 500, null));
+                abortingCompactor.compact(new ContextPipeline.CompactionRequest(
+                        msgs, MODEL, abortingClient, 500, null, AbortSignal.none())));
     }
 
     @Test

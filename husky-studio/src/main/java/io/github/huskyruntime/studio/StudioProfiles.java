@@ -166,6 +166,7 @@ public final class StudioProfiles implements AutoCloseable {
     private final SubagentTool researchSubagent;
     private final InstructionLoader instructionLoader;
     private final List<McpServerConfig> fileMcpConfigs;
+    private final java.util.concurrent.ExecutorService sharedToolExecutor;
     private final ReentrantLock reloadLock = new ReentrantLock();
 
     private volatile McpToolkit mcpToolkit;
@@ -185,6 +186,7 @@ public final class StudioProfiles implements AutoCloseable {
             SubagentTool researchSubagent,
             InstructionLoader instructionLoader,
             List<McpServerConfig> fileMcpConfigs,
+            java.util.concurrent.ExecutorService sharedToolExecutor,
             McpToolkit mcpToolkit,
             DeepSeekWebTools deepSeekWebTools,
             Map<String, McpServerRuntimeStatus> mcpStatuses,
@@ -201,6 +203,7 @@ public final class StudioProfiles implements AutoCloseable {
         this.researchSubagent = researchSubagent;
         this.instructionLoader = instructionLoader;
         this.fileMcpConfigs = List.copyOf(fileMcpConfigs);
+        this.sharedToolExecutor = Objects.requireNonNull(sharedToolExecutor, "sharedToolExecutor");
         this.mcpToolkit = mcpToolkit;
         this.deepSeekWebTools = Objects.requireNonNull(deepSeekWebTools, "deepSeekWebTools");
         this.mcpStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(mcpStatuses));
@@ -249,11 +252,20 @@ public final class StudioProfiles implements AutoCloseable {
         SkillRegistry codingSkills = codingSkillsBuilder.build();
         codingSandbox.mountBundles(".skills", codingSkills.exportAllFiles());
 
+        java.util.concurrent.ExecutorService sharedToolExecutor =
+                java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        ContextPipeline sharedContextPipeline = ContextPipeline.builder()
+                .compactor(StructuredCompactor.usingActiveClient())
+                .protectedTailMessages(2)
+                .build();
+
         StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
         AgentRuntime researchChildRuntime = AgentRuntime.builder()
                 .llmClient(defaultModel.client())
                 .model(defaultModel.spec())
                 .sessionStore(sessionStore)
+                .contextPipeline(sharedContextPipeline)
+                .toolExecutor(sharedToolExecutor)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPrompt(StudioPromptComposer.researchSubagentPrompt())
                         .skillRegistry(codingSkills)
@@ -289,7 +301,7 @@ public final class StudioProfiles implements AutoCloseable {
         Map<String, ProfileDescriptor> map = buildProfilesMap(
                 config, modelRegistry, sessionStore, approvalBroker,
                 codingSandbox, codingSkills, businessSkills, researchSubagent,
-                instructionLoader, mcpToolkit, webTools);
+                instructionLoader, sharedToolExecutor, mcpToolkit, webTools);
 
         return new StudioProfiles(
                 config,
@@ -303,6 +315,7 @@ public final class StudioProfiles implements AutoCloseable {
                 researchSubagent,
                 instructionLoader,
                 fileMcpConfigs,
+                sharedToolExecutor,
                 mcpToolkit,
                 webTools,
                 initialStatuses,
@@ -353,7 +366,7 @@ public final class StudioProfiles implements AutoCloseable {
             Map<String, ProfileDescriptor> nextProfiles = buildProfilesMap(
                     config, modelRegistry, sessionStore, approvalBroker,
                     codingSandbox, codingSkills, businessSkills, researchSubagent,
-                    instructionLoader, nextToolkit, nextWebTools);
+                    instructionLoader, sharedToolExecutor, nextToolkit, nextWebTools);
 
             this.mcpToolkit = nextToolkit;
             this.deepSeekWebTools = nextWebTools;
@@ -438,6 +451,7 @@ public final class StudioProfiles implements AutoCloseable {
         if (tk != null) {
             tk.close();
         }
+        sharedToolExecutor.shutdownNow();
         codingSandbox.close();
     }
 
@@ -485,6 +499,7 @@ public final class StudioProfiles implements AutoCloseable {
             SkillRegistry businessSkills,
             SubagentTool researchSubagent,
             InstructionLoader instructionLoader,
+            java.util.concurrent.ExecutorService sharedToolExecutor,
             McpToolkit mcpToolkit,
             DeepSeekWebTools webTools
     ) {
@@ -504,7 +519,7 @@ public final class StudioProfiles implements AutoCloseable {
         codingTools.add(researchSubagent);
 
         ContextPipeline sharedContextPipeline = ContextPipeline.builder()
-                .compactor(new StructuredCompactor(defaultModel.client(), defaultModel.spec()))
+                .compactor(StructuredCompactor.usingActiveClient())
                 .protectedTailMessages(2)
                 .build();
 
@@ -513,6 +528,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .model(defaultModel.spec())
                 .sessionStore(sessionStore)
                 .contextPipeline(sharedContextPipeline)
+                .toolExecutor(sharedToolExecutor)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPromptSupplier(StudioPromptComposer.codingOpsPromptSupplier(codingTools, codingSandbox))
                         .instructionLoader(instructionLoader)
@@ -536,6 +552,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .model(defaultModel.spec())
                 .sessionStore(sessionStore)
                 .contextPipeline(sharedContextPipeline)
+                .toolExecutor(sharedToolExecutor)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPromptSupplier(StudioPromptComposer.businessSupportPromptSupplier())
                         .skillRegistry(businessSkills)

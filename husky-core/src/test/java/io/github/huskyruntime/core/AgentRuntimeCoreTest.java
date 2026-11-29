@@ -132,7 +132,7 @@ class AgentRuntimeCoreTest {
                 .model(TEST_MODEL)
                 .tool(createOrder)
                 .permissionPolicy(PermissionPolicy.failClosed().requireApproval("create_order").build())
-                .approvalHandler(req -> ApprovalDecision.reject("Price too high"))
+                .approvalHandler((req, sig) -> ApprovalDecision.reject("Price too high"))
                 .build();
 
         List<AgentEvent> events = new ArrayList<>();
@@ -180,9 +180,13 @@ class AgentRuntimeCoreTest {
                     StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
         };
 
-        ContextPipeline pipeline = new ContextPipeline(0.95, 1000, 2, (msgs, model, tokens) ->
-                new ContextPipeline.CompactionOutcome("Compacted summary",
-                        List.of(Message.UserMessage.of("Summary + latest"))));
+        ContextPipeline pipeline = ContextPipeline.builder()
+                .compactionThresholdRatio(0.95)
+                .maxOldToolResultChars(1000)
+                .protectedTailMessages(2)
+                .compactor(req -> new ContextPipeline.CompactionOutcome("Compacted summary",
+                        List.of(Message.UserMessage.of("Summary + latest"))))
+                .build();
 
         AgentRuntime runtime = AgentRuntime.builder()
                 .provider(overflowing)

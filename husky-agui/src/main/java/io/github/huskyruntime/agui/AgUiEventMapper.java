@@ -162,7 +162,10 @@ public final class AgUiEventMapper {
                     String effRunId = resolveRunId(rf.runId());
                     String outcome = mapOutcome(rf.stopReason());
                     Map<String, Object> usageMap = mapUsage(rf.totalUsage());
-                    out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, Map.of()));
+                    Map<String, Object> meta = rf.terminationReason() != null
+                            ? Map.of("terminationReason", rf.terminationReason().name())
+                            : Map.of();
+                    out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
                 }
                 case AgentEvent.ApprovalRequested ar -> {
                     Map<String, Object> v = new LinkedHashMap<>();

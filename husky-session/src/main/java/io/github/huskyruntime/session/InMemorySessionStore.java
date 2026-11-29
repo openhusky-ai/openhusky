@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
  * Thread-safe, virtual-thread-friendly in-memory tree {@link SessionStore}
@@ -64,6 +65,37 @@ public final class InMemorySessionStore implements SessionStore {
         lock.lock();
         try {
             SessionTree tree = sessions.computeIfAbsent(sessionId, id -> new SessionTree(SessionHeader.defaults(id)));
+            if (tree.entries.containsKey(entry.id())) {
+                throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
+            }
+            tree.entries.put(entry.id(), entry);
+            tree.leafId = entry.id();
+            if (entry.timestamp().isAfter(tree.updatedAt)) {
+                tree.updatedAt = entry.timestamp();
+            }
+            return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        Objects.requireNonNull(entryFactory, "entryFactory");
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            SessionTree existing = sessions.get(sessionId);
+            String currentLeaf = existing == null ? null : existing.leafId;
+            SessionEntry entry = Objects.requireNonNull(entryFactory.apply(currentLeaf), "entryFactory returned null");
+            if (!Objects.equals(currentLeaf, entry.parentId())) {
+                throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
+                        + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
+            }
+            SessionTree tree = existing != null
+                    ? existing
+                    : sessions.computeIfAbsent(sessionId, id -> new SessionTree(SessionHeader.defaults(id)));
             if (tree.entries.containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }

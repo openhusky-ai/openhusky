@@ -37,6 +37,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
  * SQLite + FTS5 {@link SessionStore} implementation.
@@ -140,41 +141,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                     insertSessionHeader(conn, SessionHeader.defaults(sessionId), entry.timestamp(), null, null, 0);
                 }
                 insertEntryAndFts(conn, sessionId, entry);
-
-                String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
-                if (newTitle != null) {
-                    try (PreparedStatement ps = conn.prepareStatement("""
-                            UPDATE sessions
-                            SET leaf_entry_id = ?,
-                                entry_count = entry_count + 1,
-                                updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
-                                title = ?
-                            WHERE id = ?
-                            """)) {
-                        String ts = formatTimestamp(entry.timestamp());
-                        ps.setString(1, entry.id());
-                        ps.setString(2, ts);
-                        ps.setString(3, ts);
-                        ps.setString(4, newTitle);
-                        ps.setString(5, sessionId);
-                        ps.executeUpdate();
-                    }
-                } else {
-                    try (PreparedStatement ps = conn.prepareStatement("""
-                            UPDATE sessions
-                            SET leaf_entry_id = ?,
-                                entry_count = entry_count + 1,
-                                updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-                            WHERE id = ?
-                            """)) {
-                        String ts = formatTimestamp(entry.timestamp());
-                        ps.setString(1, entry.id());
-                        ps.setString(2, ts);
-                        ps.setString(3, ts);
-                        ps.setString(4, sessionId);
-                        ps.executeUpdate();
-                    }
-                }
+                updateSessionAfterAppend(conn, sessionId, entry);
                 conn.commit();
                 return entry;
             } catch (Exception e) {
@@ -185,6 +152,87 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             throw new SessionException("SQLite error appending entry to session " + sessionId, e);
         } finally {
             writeLock.unlock();
+        }
+    }
+
+    @Override
+    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        ensureOpen();
+        SessionHeader.requireSafeSessionId(sessionId);
+        Objects.requireNonNull(entryFactory, "entryFactory");
+
+        writeLock.lock();
+        try (Connection conn = openConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                boolean exists = false;
+                String currentLeaf = null;
+                try (PreparedStatement ps = conn.prepareStatement("SELECT leaf_entry_id FROM sessions WHERE id = ?")) {
+                    ps.setString(1, sessionId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            exists = true;
+                            currentLeaf = rs.getString(1);
+                        }
+                    }
+                }
+                SessionEntry entry = Objects.requireNonNull(entryFactory.apply(currentLeaf), "entryFactory returned null");
+                if (!Objects.equals(currentLeaf, entry.parentId())) {
+                    throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
+                            + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
+                }
+                if (!exists) {
+                    insertSessionHeader(conn, SessionHeader.defaults(sessionId), entry.timestamp(), null, null, 0);
+                }
+                insertEntryAndFts(conn, sessionId, entry);
+                updateSessionAfterAppend(conn, sessionId, entry);
+                conn.commit();
+                return entry;
+            } catch (Exception e) {
+                rollbackQuietly(conn);
+                throw wrapException("Failed to append entry atomically to session " + sessionId, e);
+            }
+        } catch (SQLException e) {
+            throw new SessionException("SQLite error appending entry atomically to session " + sessionId, e);
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private static void updateSessionAfterAppend(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
+        String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
+        if (newTitle != null) {
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    UPDATE sessions
+                    SET leaf_entry_id = ?,
+                        entry_count = entry_count + 1,
+                        updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
+                        title = ?
+                    WHERE id = ?
+                    """)) {
+                String ts = formatTimestamp(entry.timestamp());
+                ps.setString(1, entry.id());
+                ps.setString(2, ts);
+                ps.setString(3, ts);
+                ps.setString(4, newTitle);
+                ps.setString(5, sessionId);
+                ps.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    UPDATE sessions
+                    SET leaf_entry_id = ?,
+                        entry_count = entry_count + 1,
+                        updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+                    WHERE id = ?
+                    """)) {
+                String ts = formatTimestamp(entry.timestamp());
+                ps.setString(1, entry.id());
+                ps.setString(2, ts);
+                ps.setString(3, ts);
+                ps.setString(4, sessionId);
+                ps.executeUpdate();
+            }
         }
     }
 

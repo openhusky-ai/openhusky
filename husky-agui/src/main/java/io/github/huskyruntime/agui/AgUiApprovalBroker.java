@@ -1,5 +1,6 @@
 package io.github.huskyruntime.agui;
 
+import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.core.policy.ApprovalDecision;
 
 import java.time.Duration;
@@ -12,7 +13,7 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * Lightweight HITL approval coordinator bridging synchronous tool execution on virtual threads
- * with asynchronous AG-UI approval callbacks ({@code POST /approve}).
+ * with asynchronous AG-UI approval callbacks ({@code POST /approve}) and cooperative {@link AbortSignal} cancellation.
  */
 public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
 
@@ -36,22 +37,45 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
     }
 
     @Override
-    public ApprovalDecision requestApproval(ApprovalDecision.Request request) {
+    public ApprovalDecision requestApproval(ApprovalDecision.Request request, AbortSignal signal) {
         Objects.requireNonNull(request, "request");
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+
         String approvalId = Objects.requireNonNull(request.approvalId(), "approvalId");
         CompletableFuture<ApprovalDecision> future = new CompletableFuture<>();
         PendingApproval entry = new PendingApproval(request.sessionId(), future);
         pending.put(approvalId, entry);
-        try {
-            return future.get(approvalTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        try (AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
+            pending.remove(approvalId, entry);
+            String reason = effectiveSignal.reason();
+            future.complete(ApprovalDecision.reject(
+                    (reason != null && !reason.isBlank()) ? reason : "Run aborted"));
+        })) {
+            if (effectiveSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(effectiveSignal.reason());
+            }
+            ApprovalDecision decision = future.get(approvalTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            effectiveSignal.throwIfAborted();
+            return decision;
+        } catch (AbortSignal.AbortedException aborted) {
+            throw aborted;
         } catch (TimeoutException e) {
             return ApprovalDecision.reject("Approval timed out");
         } catch (InterruptedException e) {
+            if (effectiveSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(effectiveSignal.reason());
+            }
             Thread.currentThread().interrupt();
             return ApprovalDecision.reject("Approval interrupted");
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             return ApprovalDecision.reject("Approval failed: " + (cause != null ? cause.getMessage() : e.getMessage()));
+        } catch (Exception e) {
+            if (effectiveSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(effectiveSignal.reason());
+            }
+            return ApprovalDecision.reject("Approval failed: " + e.getMessage());
         } finally {
             pending.remove(approvalId, entry);
         }
