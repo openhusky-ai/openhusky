@@ -1,6 +1,7 @@
 # OpenHusky
 
 [![CI](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg)](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=g:dev.openhusky)
 [![Java 21](https://img.shields.io/badge/Java-21%20LTS-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/Website-openhusky.dev-4176e6.svg)](https://openhusky.dev)
@@ -21,17 +22,17 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
 </dependency>
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
 </dependency>
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
 </dependency>
 ```
 
