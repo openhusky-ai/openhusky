@@ -127,6 +127,43 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes husky-shimmer-sweep {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.husky-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--label-tertiary) 0%,
+    var(--label-tertiary) 35%,
+    var(--label-primary) 50%,
+    var(--label-tertiary) 65%,
+    var(--label-tertiary) 100%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: husky-shimmer-sweep 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .husky-shimmer {
+    background-image: none;
+    background-clip: border-box;
+    -webkit-background-clip: border-box;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+}
+
 /* Hide scrollbars cleanly for horizontal control strips */
 .no-scrollbar {
   -ms-overflow-style: none;

@@ -11,6 +11,7 @@ import {
   History,
   Info,
   Layers,
+  Loader2,
   RefreshCw,
   User,
 } from 'lucide-react';
@@ -18,6 +19,8 @@ import type { TranslateFn } from '../lib/i18n';
 import type { ReadingWidth, TranscriptView } from '../lib/preferences';
 import {
   partitionToolCallsForCompactView,
+  summarizeThinkingPreview,
+  summarizeToolArgument,
   summarizeToolNames,
 } from '../lib/processGroups';
 import type { LiveAssistantTurn, LiveRetryEvent, LiveToolCall, TrajectoryItem } from '../lib/types';
@@ -346,7 +349,7 @@ const AssistantTurnView: React.FC<{
         <Bot className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-500" />
       </div>
       <div className="flex-1 min-w-0 max-w-full space-y-2.5">
-        {/* Thinking block: auto-scrolls while streaming, collapses cleanly on finish */}
+        {/* Thinking block: collapsed by default with live single-line preview; expands on click */}
         {turn.thinking && (
           <ThinkingBlock text={turn.thinking} streaming={turn.thinkingStreaming} t={t} />
         )}
@@ -452,10 +455,79 @@ const AssistantTurnView: React.FC<{
   );
 };
 
+const PROCESS_TITLE_MINIMUM_MS = 150;
+
+interface LiveProcessHeaderState {
+  primary: string;
+  detail: string;
+  stepCount: number;
+}
+
 const ProcessGroupBar: React.FC<{ tools: LiveToolCall[]; t: TranslateFn }> = ({ tools, t }) => {
   const [expanded, setExpanded] = useState(false);
+
+  const activeTools = useMemo(
+    () => tools.filter((tc) => tc.status === 'running' || tc.status === 'streaming'),
+    [tools],
+  );
+  const isActive = activeTools.length > 0;
+
+  const targetLive: LiveProcessHeaderState | null = useMemo(() => {
+    if (activeTools.length === 0) return null;
+    const latestActive = activeTools[activeTools.length - 1];
+    const primary =
+      activeTools.length > 1
+        ? t('process.runningParallel', { count: activeTools.length })
+        : t('process.runningTool', { name: latestActive.name });
+    return {
+      primary,
+      detail: summarizeToolArgument(latestActive),
+      stepCount: tools.length,
+    };
+  }, [activeTools, tools.length, t]);
+
+  const [displayedLive, setDisplayedLive] = useState<LiveProcessHeaderState | null>(targetLive);
+  const lastLiveUpdateAtRef = useRef<number>(targetLive ? Date.now() : 0);
+
+  useEffect(() => {
+    if (!targetLive) {
+      setDisplayedLive(null);
+      lastLiveUpdateAtRef.current = 0;
+      return;
+    }
+
+    if (!displayedLive) {
+      setDisplayedLive(targetLive);
+      lastLiveUpdateAtRef.current = Date.now();
+      return;
+    }
+
+    if (
+      displayedLive.primary === targetLive.primary &&
+      displayedLive.detail === targetLive.detail &&
+      displayedLive.stepCount === targetLive.stepCount
+    ) {
+      return;
+    }
+
+    const elapsed = Date.now() - lastLiveUpdateAtRef.current;
+    if (elapsed >= PROCESS_TITLE_MINIMUM_MS) {
+      setDisplayedLive(targetLive);
+      lastLiveUpdateAtRef.current = Date.now();
+      return;
+    }
+
+    const remaining = PROCESS_TITLE_MINIMUM_MS - elapsed;
+    const timer = window.setTimeout(() => {
+      setDisplayedLive(targetLive);
+      lastLiveUpdateAtRef.current = Date.now();
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [targetLive, displayedLive]);
+
+  const liveHeader = isActive ? (displayedLive ?? targetLive) : null;
   const summaryNames = summarizeToolNames(tools, 3);
-  const label =
+  const completedLabel =
     tools.length === 1
       ? t('process.summaryOne')
       : t('process.summary', { count: tools.length });
@@ -472,11 +544,37 @@ const ProcessGroupBar: React.FC<{ tools: LiveToolCall[]; t: TranslateFn }> = ({ 
         ) : (
           <ChevronRight className="w-3.5 h-3.5 text-[var(--label-caption)] shrink-0" />
         )}
-        <Layers className="w-3.5 h-3.5 text-[var(--label-tertiary)] shrink-0" />
-        <span className="font-medium shrink-0">{label}</span>
-        <span className="font-mono text-[11px] text-[var(--label-caption)] truncate min-w-0">
-          ({summaryNames})
-        </span>
+        {liveHeader ? (
+          <>
+            <Loader2 className="w-3.5 h-3.5 text-[var(--accent-primary)] animate-spin shrink-0" />
+            <span className="font-medium shrink-0 whitespace-nowrap husky-shimmer">
+              {liveHeader.primary}
+            </span>
+            {liveHeader.detail ? (
+              <>
+                <span className="text-[var(--label-caption)] shrink-0" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-[11px] leading-4 text-[var(--label-caption)] truncate min-w-0 flex-1">
+                  {liveHeader.detail}
+                </span>
+              </>
+            ) : (
+              <span className="flex-1 min-w-0" />
+            )}
+            <span className="text-[11px] leading-4 text-[var(--label-caption)] shrink-0 tabular-nums whitespace-nowrap">
+              {t('process.stepCounter', { count: liveHeader.stepCount })}
+            </span>
+          </>
+        ) : (
+          <>
+            <Layers className="w-3.5 h-3.5 text-[var(--label-tertiary)] shrink-0" />
+            <span className="font-medium shrink-0 whitespace-nowrap">{completedLabel}</span>
+            <span className="font-mono text-[11px] leading-4 text-[var(--label-caption)] truncate min-w-0 flex-1">
+              ({summaryNames})
+            </span>
+          </>
+        )}
       </button>
 
       {expanded && (
@@ -495,19 +593,8 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
   streaming,
   t,
 }) => {
-  const [open, setOpen] = useState(streaming);
-  const userToggledRef = useRef(false);
+  const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (userToggledRef.current) return;
-    if (streaming) {
-      setOpen(true);
-    } else {
-      // Smoothly collapse once thinking finishes so final persisted render has identical height (zero scroll jump)
-      setOpen(false);
-    }
-  }, [streaming]);
 
   useEffect(() => {
     if (streaming && open && contentRef.current) {
@@ -515,15 +602,17 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
     }
   }, [text, streaming, open]);
 
+  const preview = useMemo(
+    () => (!open ? summarizeThinkingPreview(text, streaming) : ''),
+    [open, text, streaming],
+  );
+
   return (
     <div className="rounded-xl border border-[var(--border-l2)] bg-[var(--bg-elevated)]/65 overflow-hidden min-w-0 max-w-full">
       <button
         type="button"
-        onClick={() => {
-          userToggledRef.current = true;
-          setOpen((prev) => !prev);
-        }}
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--label-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer"
+        onClick={() => setOpen((prev) => !prev)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--label-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--label-primary)] transition-colors cursor-pointer min-w-0"
       >
         {open ? (
           <ChevronDown className="w-3.5 h-3.5 text-[var(--label-caption)] shrink-0" />
@@ -535,9 +624,19 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
             streaming ? 'text-[var(--accent-primary)] animate-pulse' : 'text-[var(--label-tertiary)]'
           }`}
         />
-        <span className="font-medium truncate">
+        <span className={`font-medium shrink-0 whitespace-nowrap ${streaming ? 'husky-shimmer' : ''}`}>
           {streaming ? t('trajectory.thinking') : t('trajectory.thoughtProcess')}
         </span>
+        {!open && preview && (
+          <>
+            <span className="text-[var(--label-caption)] shrink-0" aria-hidden="true">
+              ·
+            </span>
+            <span className="truncate min-w-0 flex-1 text-[var(--label-caption)]">
+              <span className={streaming ? 'husky-shimmer' : undefined}>{preview}</span>
+            </span>
+          </>
+        )}
       </button>
       {open && (
         <div

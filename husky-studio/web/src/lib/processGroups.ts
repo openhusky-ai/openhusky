@@ -40,17 +40,17 @@ export function isToolReadOnly(tc: LiveToolCall, knownReadOnlyTools: ReadonlySet
 }
 
 /**
- * Determines whether a tool call can be folded into a compact ProcessGroup (aligned with DSH).
- * All completed, non-error tool calls (including shell_exec, file reads/edits, search, MCP)
- * fold into one unified chronological ProcessGroup. Only active/running, waiting-approval,
- * or errored tools remain prominently visible outside the collapsed group.
+ * Determines whether a tool call belongs inside a compact ProcessGroup (aligned with DSH:
+ * "Stable process container; display policy changes visibility, never member parents").
+ * Streaming, running, and completed non-error tools all stay inside the same ProcessGroup
+ * from start to finish; only tools requiring approval or surfacing an error render standalone.
  */
 export function isToolCollapsibleInCompactView(
   tc: LiveToolCall,
   _knownReadOnlyTools: ReadonlySet<string>,
 ): boolean {
-  if (tc.status !== 'completed') return false;
-  if (tc.isError) return false;
+  if (tc.status === 'waiting_approval') return false;
+  if (tc.status === 'error' || Boolean(tc.isError)) return false;
   return true;
 }
 
@@ -59,8 +59,10 @@ export type CompactProcessSegment =
   | { kind: 'tool'; id: string; tool: LiveToolCall };
 
 /**
- * Partitions an assistant turn's tool calls into unified ProcessGroups (>= 2 consecutive
- * completed non-error tools) and standalone tool cards (single steps, active, waiting, or error).
+ * Partitions an assistant turn's tool calls into unified ProcessGroups (>= 1 consecutive
+ * collapsible tools) and standalone tool cards (waiting-approval or error).
+ * Single-tool groups still use a ProcessGroup wrapper keyed by the first tool ID so
+ * multi-step turns never remount or jump when a 1-tool run grows to 2+ tools.
  */
 export function partitionToolCallsForCompactView(
   toolCalls: LiveToolCall[],
@@ -71,16 +73,11 @@ export function partitionToolCallsForCompactView(
 
   const flushGroup = () => {
     if (pendingGroup.length === 0) return;
-    if (pendingGroup.length === 1) {
-      const only = pendingGroup[0];
-      segments.push({ kind: 'tool', id: only.id, tool: only });
-    } else {
-      segments.push({
-        kind: 'group',
-        id: `grp-${pendingGroup[0].id}`,
-        tools: pendingGroup,
-      });
-    }
+    segments.push({
+      kind: 'group',
+      id: `grp-${pendingGroup[0].id}`,
+      tools: pendingGroup,
+    });
     pendingGroup = [];
   };
 
@@ -108,4 +105,130 @@ export function summarizeToolNames(tools: LiveToolCall[], maxUnique = 3): string
     return seen.join(', ');
   }
   return `${seen.slice(0, maxUnique).join(', ')} +${seen.length - maxUnique}`;
+}
+
+const PREFERRED_ARG_KEYS = [
+  'command',
+  'cmd',
+  'path',
+  'file_path',
+  'query',
+  'pattern',
+  'url',
+  'skill',
+] as const;
+
+function truncateSingleLine(value: string, maxLen = 64): string {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function unescapePartialJsonString(value: string): string {
+  return value
+    .replace(/\\n/g, ' ')
+    .replace(/\\r/g, ' ')
+    .replace(/\\t/g, ' ')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .replace(/\\\//g, '/');
+}
+
+/**
+ * Extracts a concise single-line argument preview (<= 64 chars) from a tool call's
+ * argumentsJson, supporting partial/incomplete JSON while arguments are still streaming.
+ */
+export function summarizeToolArgument(tc: LiveToolCall): string {
+  const raw = tc.argumentsJson?.trim();
+  if (!raw) return '';
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      for (const key of PREFERRED_ARG_KEYS) {
+        const val = record[key];
+        if (typeof val === 'string') {
+          const preview = truncateSingleLine(val);
+          if (preview) return preview;
+        }
+      }
+      for (const val of Object.values(record)) {
+        if (typeof val === 'string') {
+          const preview = truncateSingleLine(val);
+          if (preview) return preview;
+        } else if (typeof val === 'number' && Number.isFinite(val)) {
+          return String(val);
+        }
+      }
+      return '';
+    }
+    if (typeof parsed === 'string') {
+      return truncateSingleLine(parsed);
+    }
+  } catch {
+    // Fallback for partial/streaming JSON arguments.
+  }
+
+  for (const key of PREFERRED_ARG_KEYS) {
+    const completeMatch = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+    if (completeMatch?.[1]) {
+      const preview = truncateSingleLine(unescapePartialJsonString(completeMatch[1]));
+      if (preview) return preview;
+    }
+    const partialMatch = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)$`));
+    if (partialMatch?.[1]) {
+      const preview = truncateSingleLine(unescapePartialJsonString(partialMatch[1]));
+      if (preview) return preview;
+    }
+  }
+
+  return '';
+}
+
+function cleanThinkingLine(line: string): string {
+  return line.replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function firstNonEmptyThinkingLine(block: string): string {
+  for (const line of block.split(/\r?\n/)) {
+    const cleaned = cleanThinkingLine(line);
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
+function latestNonEmptyThinkingLine(block: string): string {
+  const lines = block.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const cleaned = cleanThinkingLine(lines[i]);
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
+/**
+ * Extracts a single-line preview summary from thinking text (aligned with DSH ReasoningRow):
+ * - While streaming: first non-empty line of the latest completed paragraph, falling back to
+ *   the latest non-empty line if no paragraph has completed yet.
+ * - When settled: first non-empty line.
+ */
+export function summarizeThinkingPreview(text: string, streaming: boolean): string {
+  const trimmed = text.trimStart();
+  if (!trimmed) return '';
+
+  if (!streaming) {
+    return firstNonEmptyThinkingLine(trimmed);
+  }
+
+  const paragraphs = trimmed.split(/\r?\n[ \t]*\r?\n+/);
+  if (paragraphs.length >= 2) {
+    for (let i = paragraphs.length - 2; i >= 0; i -= 1) {
+      const firstLine = firstNonEmptyThinkingLine(paragraphs[i]);
+      if (firstLine) return firstLine;
+    }
+  }
+
+  return latestNonEmptyThinkingLine(trimmed);
 }

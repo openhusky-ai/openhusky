@@ -182,6 +182,9 @@ const en = {
   'retry.delay': 'Retry delay:',
   'process.summary': 'Process · {count} steps',
   'process.summaryOne': 'Process · 1 step',
+  'process.runningTool': 'Running {name}',
+  'process.runningParallel': 'Running {count} tools',
+  'process.stepCounter': 'Step {count}',
   'process.thinkingAndSteps': 'Thought & {count} steps',
   'process.thoughtOnly': 'Thought Process',
 
@@ -557,6 +560,9 @@ const zh: Record<MessageKey, string> = {
   'retry.delay': '重试延迟：',
   'process.summary': '执行过程 · {count} 步',
   'process.summaryOne': '执行过程 · 1 步',
+  'process.runningTool': '正在执行 {name}',
+  'process.runningParallel': '正在并行执行 {count} 个工具',
+  'process.stepCounter': '第 {count} 步',
   'process.thinkingAndSteps': '思考与 {count} 步工具调用',
   'process.thoughtOnly': '思考过程',
 
