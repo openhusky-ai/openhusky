@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.github.huskyruntime.agui.AgUiSseCodec;
+import io.github.huskyruntime.ai.provider.AbortSignal;
 import io.github.huskyruntime.ai.transport.ProviderConfig;
 import io.github.huskyruntime.mcp.McpProtocol;
 import org.junit.jupiter.api.Test;
@@ -25,11 +27,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -453,6 +458,8 @@ class StudioSettingsAndOAuthIntegrationTest {
             assertEquals(403, putStatus(base.resolve("/api/settings/providers/x"), "{\"name\":\"x\",\"baseUrl\":\"http://127.0.0.1\"}"));
             assertEquals(403, delete(base.resolve("/api/settings/providers/x")).statusCode());
             assertEquals(403, postStatus(base.resolve("/api/settings/providers/test"), "{\"baseUrl\":\"http://127.0.0.1\"}"));
+            assertEquals(403, putStatus(base.resolve("/api/settings/agent"), "{\"maxStepsPerTurn\":64}"));
+            assertEquals(403, putStatus(base.resolve("/api/settings/env-providers"), "{\"id\":\"env-litellm\",\"enabled\":false}"));
             assertEquals(403, putStatus(base.resolve("/api/settings/web-search"), "{\"enabled\":true}"));
             assertEquals(403, postStatus(base.resolve("/api/settings/mcp"), "{\"name\":\"s\",\"url\":\"http://127.0.0.1\"}"));
             assertEquals(403, putStatus(base.resolve("/api/settings/mcp/s"), "{\"url\":\"http://127.0.0.1\"}"));
@@ -463,6 +470,247 @@ class StudioSettingsAndOAuthIntegrationTest {
             assertEquals(403, postStatus(base.resolve("/api/mcp/oauth/s/disconnect"), "{}"));
             assertEquals(403, http.send(HttpRequest.newBuilder(base.resolve("/api/mcp/oauth/callback?state=a&code=b")).GET().build(),
                     HttpResponse.BodyHandlers.ofString()).statusCode());
+        }
+    }
+
+    @Test
+    void maxStepsPerTurnDefaultsUpdatesPersistsAndValidates() throws Exception {
+        Path settingsPath = tempDir.resolve("agent-settings.json");
+        // Seed legacy studio-settings.json without maxStepsPerTurn or disabledEnvProviders
+        Files.writeString(settingsPath, "{\"providers\":[],\"mcpServers\":[]}", StandardCharsets.UTF_8);
+
+        StudioConfig cfg = StudioConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(tempDir.resolve("ws-agent-steps"))
+                .dbPath(tempDir.resolve("agent-steps.db"))
+                .settingsPath(settingsPath)
+                .build();
+
+        try (StudioServer server = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()))) {
+            URI base = URI.create(server.baseUrl());
+
+            JsonNode meta0 = getJson(base.resolve("/api/meta"));
+            assertEquals(128, meta0.get("maxStepsPerTurn").asInt());
+
+            JsonNode settings0 = getJson(base.resolve("/api/settings"));
+            assertEquals(128, settings0.get("maxStepsPerTurn").asInt());
+
+            // Reject invalid bounds (0 and 501)
+            assertEquals(400, putStatus(base.resolve("/api/settings/agent"), "{\"maxStepsPerTurn\":0}"));
+            assertEquals(400, putStatus(base.resolve("/api/settings/agent"), "{\"maxStepsPerTurn\":501}"));
+            assertEquals(400, putStatus(base.resolve("/api/settings/agent"), "{}"));
+
+            // Update to 64
+            JsonNode updated = putJson(base.resolve("/api/settings/agent"), "{\"maxStepsPerTurn\":64}", 200);
+            assertEquals(64, updated.get("maxStepsPerTurn").asInt());
+            assertEquals(64, getJson(base.resolve("/api/meta")).get("maxStepsPerTurn").asInt());
+        }
+
+        // Verify persisted across restart
+        try (StudioServer restarted = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()))) {
+            URI base = URI.create(restarted.baseUrl());
+            assertEquals(64, getJson(base.resolve("/api/meta")).get("maxStepsPerTurn").asInt());
+            assertEquals(64, getJson(base.resolve("/api/settings")).get("maxStepsPerTurn").asInt());
+        }
+    }
+
+    @Test
+    void maxStepsTerminationPersistsVisibleRunErrorNotice() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer loopingLlm = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        loopingLlm.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        loopingLlm.createContext("/v1/chat/completions", exchange -> {
+            int n = calls.incrementAndGet();
+            String sse = """
+                    data: {"id":"chat-%d","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_%d","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"README.md\\"}"}}]},"finish_reason":null}]}
+
+                    data: {"id":"chat-%d","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+                    data: [DONE]
+
+                    """.formatted(n, n, n);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+            byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+            exchange.close();
+        });
+        loopingLlm.start();
+
+        StudioConfig cfg = StudioConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(tempDir.resolve("ws-max-steps"))
+                .dbPath(tempDir.resolve("max-steps.db"))
+                .settingsPath(tempDir.resolve("max-steps-settings.json"))
+                .build();
+        String llmBase = "http://127.0.0.1:" + loopingLlm.getAddress().getPort();
+
+        try (StudioServer server = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()))) {
+            URI base = URI.create(server.baseUrl());
+
+            putJson(base.resolve("/api/settings/agent"), "{\"maxStepsPerTurn\":2}", 200);
+            postJson(base.resolve("/api/settings/providers"), """
+                    {
+                      "id": "loop-provider",
+                      "name": "Loop Provider",
+                      "protocol": "OPENAI_CHAT_COMPLETIONS",
+                      "baseUrl": "%s",
+                      "apiKey": "sk-loop-test",
+                      "enabled": true,
+                      "models": [{"id": "loop-model", "modelId": "loop-model", "displayName": "Loop Model", "enabled": true}]
+                    }
+                    """.formatted(llmBase), 201);
+
+            JsonNode sess = postJson(base.resolve("/api/sessions"),
+                    "{\"profileId\":\"coding-ops\",\"modelId\":\"loop-model\",\"permissionMode\":\"read-only\"}", 201);
+            String sessionId = sess.get("id").asText();
+
+            List<JsonNode> events = new ArrayList<>();
+            HttpResponse<InputStream> sseResp = http.send(
+                    HttpRequest.newBuilder(base.resolve("/ag-ui"))
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString("""
+                                    {"threadId":"%s","messages":[{"role":"user","content":"Keep reading README.md"}]}
+                                    """.formatted(sessionId)))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofInputStream());
+            assertEquals(200, sseResp.statusCode());
+            try (InputStream is = sseResp.body()) {
+                AgUiSseCodec.readSseStream(is, AbortSignal.none(), events::add);
+            }
+
+            JsonNode finished = events.stream()
+                    .filter(e -> "RUN_FINISHED".equals(e.path("type").asText()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("MAX_STEPS", finished.path("metadata").path("terminationReason").asText());
+
+            JsonNode detail = getJson(base.resolve("/api/sessions/" + sessionId));
+            boolean foundRunError = false;
+            for (JsonNode entry : detail.get("entries")) {
+                if ("custom".equals(entry.path("entryType").asText())
+                        && "studio:run_error".equals(entry.path("type").asText())) {
+                    String msg = entry.path("payload").path("message").asText();
+                    assertTrue(msg.contains("maximum steps per turn (2)"), "Unexpected message: " + msg);
+                    foundRunError = true;
+                }
+            }
+            assertTrue(foundRunError, "Expected persisted studio:run_error entry on MAX_STEPS");
+        } finally {
+            loopingLlm.stop(0);
+        }
+    }
+
+    @Test
+    void envProviderDisablePersistsAndModelInfoEnrichesContextLimits() throws Exception {
+        String apiKey = "sk-litellm-test-123456";
+        HttpServer mockLiteLlm = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        mockLiteLlm.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        mockLiteLlm.createContext("/v1/models", exchange -> sendJson(exchange, 200, """
+                {
+                  "data": [
+                    {"id": "mistral-large-4", "context_length": 100000},
+                    {"id": "deepseek-reasoner"}
+                  ]
+                }
+                """));
+        mockLiteLlm.createContext("/model/info", exchange -> sendJson(exchange, 200, """
+                {
+                  "data": [
+                    {
+                      "model_name": "deepseek-reasoner",
+                      "model_info": {
+                        "max_input_tokens": 131072,
+                        "max_output_tokens": 32768
+                      }
+                    }
+                  ]
+                }
+                """));
+        mockLiteLlm.start();
+
+        String litellmBase = "http://127.0.0.1:" + mockLiteLlm.getAddress().getPort();
+        Map<String, String> env = Map.of(
+                "LITELLM_BASE_URL", litellmBase,
+                "LITELLM_API_KEY", apiKey,
+                "LITELLM_MODELS", "env-only-model"
+        );
+
+        StudioConfig cfg = StudioConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(tempDir.resolve("ws-env-disable"))
+                .dbPath(tempDir.resolve("env-disable.db"))
+                .settingsPath(tempDir.resolve("env-disable-settings.json"))
+                .build();
+
+        try {
+            try (StudioServer server = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(env),
+                    DeepSeekWebTools.fromEnvironment(Map.of()))) {
+                URI base = URI.create(server.baseUrl());
+
+                // 1. Verify /v1/models + /model/info context/output enrichment
+                JsonNode testRes = postJson(base.resolve("/api/settings/providers/test"), """
+                        {
+                          "protocol": "LITELLM_PROXY",
+                          "baseUrl": "%s",
+                          "apiKey": "%s"
+                        }
+                        """.formatted(litellmBase, apiKey), 200);
+                assertTrue(testRes.get("ok").asBoolean());
+                JsonNode discovered = testRes.get("discoveredModels");
+                assertEquals(2, discovered.size());
+                assertEquals("mistral-large-4", discovered.get(0).get("id").asText());
+                assertEquals(100_000, discovered.get(0).get("contextWindow").asInt());
+                assertEquals("deepseek-reasoner", discovered.get(1).get("id").asText());
+                assertEquals(131_072, discovered.get(1).get("contextWindow").asInt());
+                assertEquals(32_768, discovered.get(1).get("maxOutputTokens").asInt());
+
+                // 2. Verify env-litellm initially active
+                JsonNode meta0 = getJson(base.resolve("/api/meta"));
+                assertEquals("env-only-model", meta0.get("defaultModelId").asText());
+                assertTrue(meta0.get("models").toString().contains("env-only-model"));
+
+                JsonNode settings0 = getJson(base.resolve("/api/settings"));
+                assertEquals("env-litellm", settings0.get("providers").get("env").get(0).get("id").asText());
+                assertTrue(settings0.get("providers").get("env").get(0).get("enabled").asBoolean());
+
+                // 3. Disable env-litellm
+                JsonNode afterDisable = putJson(base.resolve("/api/settings/env-providers"),
+                        "{\"id\":\"env-litellm\",\"enabled\":false}", 200);
+                assertFalse(afterDisable.get("providers").get("env").get(0).get("enabled").asBoolean());
+
+                JsonNode meta1 = getJson(base.resolve("/api/meta"));
+                assertEquals("demo-mock", meta1.get("defaultModelId").asText());
+                assertFalse(meta1.get("models").toString().contains("env-only-model"));
+            }
+
+            // 4. Restart server and verify disabled env provider stays disabled
+            try (StudioServer restarted = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(env),
+                    DeepSeekWebTools.fromEnvironment(Map.of()))) {
+                URI base = URI.create(restarted.baseUrl());
+                JsonNode metaAfterRestart = getJson(base.resolve("/api/meta"));
+                assertEquals("demo-mock", metaAfterRestart.get("defaultModelId").asText());
+                assertFalse(metaAfterRestart.get("models").toString().contains("env-only-model"));
+
+                // 5. Re-enable env-litellm
+                JsonNode afterEnable = putJson(base.resolve("/api/settings/env-providers"),
+                        "{\"id\":\"env-litellm\",\"enabled\":true}", 200);
+                assertTrue(afterEnable.get("providers").get("env").get(0).get("enabled").asBoolean());
+
+                JsonNode metaAfterEnable = getJson(base.resolve("/api/meta"));
+                assertEquals("env-only-model", metaAfterEnable.get("defaultModelId").asText());
+                assertTrue(metaAfterEnable.get("models").toString().contains("env-only-model"));
+            }
+        } finally {
+            mockLiteLlm.stop(0);
         }
     }
 

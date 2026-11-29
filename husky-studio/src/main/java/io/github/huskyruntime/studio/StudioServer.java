@@ -42,11 +42,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -128,14 +130,19 @@ public final class StudioServer implements AutoCloseable {
         StudioMcpOAuthManager oauthManager = new StudioMcpOAuthManager(
                 config.settingsPath().resolveSibling("studio-oauth-tokens.json"));
 
-        if (!initialSettings.providers().isEmpty()) {
-            modelRegistry.applyCustomProviders(initialSettings.providers());
-        }
+        modelRegistry.applyCustomProviders(initialSettings.providers(), initialSettings.disabledEnvProviders());
 
         DeepSeekWebTools effectiveWeb = resolveEffectiveWebTools(envWeb, initialSettings.webSearch());
         SqliteSessionStore sessionStore = SqliteSessionStore.open(config.dbPath());
         AgUiApprovalBroker approvalBroker = new AgUiApprovalBroker(Duration.ofMinutes(10));
-        StudioProfiles profiles = StudioProfiles.create(config, modelRegistry, sessionStore, approvalBroker, effectiveWeb);
+        StudioProfiles profiles = StudioProfiles.create(
+                config,
+                modelRegistry,
+                sessionStore,
+                approvalBroker,
+                effectiveWeb,
+                initialSettings.maxStepsPerTurn()
+        );
         StudioSessionManager sessionManager = new StudioSessionManager(sessionStore, profiles, modelRegistry);
 
         if (!initialSettings.mcpServers().isEmpty() || !profiles.fileMcpConfigs().isEmpty()) {
@@ -260,12 +267,13 @@ public final class StudioServer implements AutoCloseable {
                 uiMeta,
                 oauthManager,
                 httpCfg -> oauthManager.authProviderFor(httpCfg.name()),
+                settings.maxStepsPerTurn(),
                 sessionManager::invalidateIdleHandles
         );
     }
 
     private void reloadAllFromSettings(StudioSettingsStore.StudioSettings settings) {
-        modelRegistry.applyCustomProviders(settings.providers());
+        modelRegistry.applyCustomProviders(settings.providers(), settings.disabledEnvProviders());
         DeepSeekWebTools effectiveWeb = resolveEffectiveWebTools(envDefaultWebTools, settings.webSearch());
         reloadRuntimeConfig(profiles, sessionManager, oauthManager, effectiveWeb, settings);
     }
@@ -371,6 +379,7 @@ public final class StudioServer implements AutoCloseable {
             meta.put("osSandboxEnabled", config.osSandbox());
             meta.put("osSandboxCapability", profiles.osSandboxCapability().name());
             meta.put("webToolsEnabled", profiles.deepSeekWebTools().isConfigured());
+            meta.put("maxStepsPerTurn", profiles.maxStepsPerTurn());
             meta.put("defaultProfileId", StudioProfiles.CODING_OPS);
             meta.put("defaultModelId", modelRegistry.defaultModelId());
 
@@ -442,6 +451,56 @@ public final class StudioServer implements AutoCloseable {
         private void handleSettingsSubroute(HttpExchange exchange, String method, String tail) throws IOException {
             if (!"GET".equals(method) && config.configMode() == StudioConfigMode.READONLY) {
                 sendJson(exchange, 403, Map.of("error", READONLY_ERROR));
+                return;
+            }
+
+            if ("agent".equals(tail)) {
+                if (!"PUT".equals(method)) {
+                    sendMethodNotAllowed(exchange, "PUT, OPTIONS");
+                    return;
+                }
+                JsonNode body = readRequiredJsonBody(exchange);
+                if (body == null) {
+                    return;
+                }
+                handleUpdateAgentSettings(exchange, body);
+                return;
+            }
+
+            if ("env-providers".equals(tail)) {
+                if (!"PUT".equals(method)) {
+                    sendMethodNotAllowed(exchange, "PUT, OPTIONS");
+                    return;
+                }
+                JsonNode body = readRequiredJsonBody(exchange);
+                if (body == null) {
+                    return;
+                }
+                handleUpdateEnvProviders(exchange, body);
+                return;
+            }
+
+            if (tail.startsWith("env-providers/")) {
+                String sub = tail.substring("env-providers/".length());
+                if (sub.endsWith("/toggle")) {
+                    if (!"POST".equals(method)) {
+                        sendMethodNotAllowed(exchange, "POST, OPTIONS");
+                        return;
+                    }
+                    String id = urlDecode(sub.substring(0, sub.length() - "/toggle".length()));
+                    JsonNode body = readOptionalJsonBody(exchange);
+                    if (body == null) {
+                        return;
+                    }
+                    handleToggleEnvProvider(exchange, id, body);
+                    return;
+                }
+                if ("DELETE".equals(method)) {
+                    String id = urlDecode(sub);
+                    handleSetEnvProviderEnabled(exchange, id, false);
+                    return;
+                }
+                sendMethodNotAllowed(exchange, "POST, DELETE, OPTIONS");
                 return;
             }
 
@@ -568,6 +627,135 @@ public final class StudioServer implements AutoCloseable {
             sendJson(exchange, 404, Map.of("error", "Not Found: /api/settings/" + tail));
         }
 
+        private void handleUpdateAgentSettings(HttpExchange exchange, JsonNode body) throws IOException {
+            JsonNode maxStepsNode = body.get("maxStepsPerTurn");
+            if (maxStepsNode == null || maxStepsNode.isNull() || !maxStepsNode.isIntegralNumber() || !maxStepsNode.canConvertToInt()) {
+                throw new IllegalArgumentException(
+                        "Field 'maxStepsPerTurn' must be an integer between "
+                                + StudioSettingsStore.MIN_MAX_STEPS_PER_TURN
+                                + " and "
+                                + StudioSettingsStore.MAX_MAX_STEPS_PER_TURN);
+            }
+            int maxSteps = maxStepsNode.asInt();
+            if (maxSteps < StudioSettingsStore.MIN_MAX_STEPS_PER_TURN
+                    || maxSteps > StudioSettingsStore.MAX_MAX_STEPS_PER_TURN) {
+                throw new IllegalArgumentException(
+                        "Field 'maxStepsPerTurn' must be between "
+                                + StudioSettingsStore.MIN_MAX_STEPS_PER_TURN
+                                + " and "
+                                + StudioSettingsStore.MAX_MAX_STEPS_PER_TURN);
+            }
+            StudioSettingsStore.StudioSettings updated = settingsStore.update(cur ->
+                    new StudioSettingsStore.StudioSettings(
+                            cur.providers(),
+                            cur.webSearch(),
+                            cur.mcpServers(),
+                            maxSteps,
+                            cur.disabledEnvProviders()
+                    ));
+            reloadAllFromSettings(updated);
+            sendJson(exchange, 200, buildSettingsPayload(updated));
+        }
+
+        private void handleUpdateEnvProviders(HttpExchange exchange, JsonNode body) throws IOException {
+            if (body.has("disabledEnvProviders") && body.get("disabledEnvProviders").isArray()) {
+                List<String> nextDisabled = readStringList(body.get("disabledEnvProviders"));
+                StudioSettingsStore.StudioSettings updated = settingsStore.update(cur ->
+                        new StudioSettingsStore.StudioSettings(
+                                cur.providers(),
+                                cur.webSearch(),
+                                cur.mcpServers(),
+                                cur.maxStepsPerTurn(),
+                                nextDisabled
+                        ));
+                reloadAllFromSettings(updated);
+                sendJson(exchange, 200, buildSettingsPayload(updated));
+                return;
+            }
+            String id = nonBlank(textOrNull(body, "id"));
+            if (id == null || !body.has("enabled") || !body.get("enabled").isBoolean()) {
+                throw new IllegalArgumentException("Expected 'id' + boolean 'enabled', or 'disabledEnvProviders' array");
+            }
+            handleSetEnvProviderEnabled(exchange, id, body.get("enabled").asBoolean());
+        }
+
+        private void handleToggleEnvProvider(HttpExchange exchange, String id, JsonNode body) throws IOException {
+            String targetId = requireKnownEnvProviderId(id);
+            Boolean explicitEnabled = (body.has("enabled") && body.get("enabled").isBoolean())
+                    ? body.get("enabled").asBoolean()
+                    : null;
+            StudioSettingsStore.StudioSettings updated = settingsStore.update(cur -> {
+                Set<String> disabled = new LinkedHashSet<>(cur.disabledEnvProviders());
+                boolean currentlyDisabled = isEnvProviderKeyDisabled(targetId, disabled);
+                boolean nextEnabled = explicitEnabled != null ? explicitEnabled : currentlyDisabled;
+                updateDisabledSet(disabled, targetId, nextEnabled);
+                return new StudioSettingsStore.StudioSettings(
+                        cur.providers(),
+                        cur.webSearch(),
+                        cur.mcpServers(),
+                        cur.maxStepsPerTurn(),
+                        List.copyOf(disabled)
+                );
+            });
+            reloadAllFromSettings(updated);
+            sendJson(exchange, 200, buildSettingsPayload(updated));
+        }
+
+        private void handleSetEnvProviderEnabled(HttpExchange exchange, String id, boolean enabled) throws IOException {
+            String targetId = requireKnownEnvProviderId(id);
+            StudioSettingsStore.StudioSettings updated = settingsStore.update(cur -> {
+                Set<String> disabled = new LinkedHashSet<>(cur.disabledEnvProviders());
+                updateDisabledSet(disabled, targetId, enabled);
+                return new StudioSettingsStore.StudioSettings(
+                        cur.providers(),
+                        cur.webSearch(),
+                        cur.mcpServers(),
+                        cur.maxStepsPerTurn(),
+                        List.copyOf(disabled)
+                );
+            });
+            reloadAllFromSettings(updated);
+            sendJson(exchange, 200, buildSettingsPayload(updated));
+        }
+
+        private String requireKnownEnvProviderId(String rawId) {
+            String trimmed = nonBlank(rawId);
+            if (trimmed == null) {
+                throw new IllegalArgumentException("Environment provider id is required");
+            }
+            for (StudioModelRegistry.RegisteredModel rm : modelRegistry.envModels()) {
+                String envId = StudioModelRegistry.envProviderIdFor(rm);
+                if (trimmed.equals(envId) || trimmed.equals(rm.spec().provider()) || trimmed.equals(rm.source())) {
+                    return envId;
+                }
+            }
+            throw new IllegalArgumentException("Unknown environment provider: " + trimmed);
+        }
+
+        private void updateDisabledSet(Set<String> disabled, String envProviderId, boolean enabled) {
+            String rawProvider = envProviderId.startsWith("env-") ? envProviderId.substring(4) : envProviderId;
+            if (enabled) {
+                disabled.remove(envProviderId);
+                disabled.remove(rawProvider);
+                for (StudioModelRegistry.RegisteredModel rm : modelRegistry.envModels()) {
+                    if (envProviderId.equals(StudioModelRegistry.envProviderIdFor(rm))) {
+                        disabled.remove(rm.source());
+                    }
+                }
+            } else {
+                disabled.add(envProviderId);
+            }
+        }
+
+        private boolean isEnvProviderKeyDisabled(String envProviderId, Set<String> disabled) {
+            for (StudioModelRegistry.RegisteredModel rm : modelRegistry.envModels()) {
+                if (envProviderId.equals(StudioModelRegistry.envProviderIdFor(rm))) {
+                    return StudioModelRegistry.isEnvModelDisabled(rm, disabled);
+                }
+            }
+            return disabled.contains(envProviderId);
+        }
+
         private void handleCreateProvider(HttpExchange exchange, JsonNode body) throws IOException {
             StudioSettingsStore.ProviderEntry parsed = parseProviderEntry(body, null, null);
             validateProviderEntry(parsed);
@@ -579,7 +767,8 @@ public final class StudioServer implements AutoCloseable {
                 }
                 List<StudioSettingsStore.ProviderEntry> next = new ArrayList<>(cur.providers());
                 next.add(parsed);
-                return new StudioSettingsStore.StudioSettings(next, cur.webSearch(), cur.mcpServers());
+                return new StudioSettingsStore.StudioSettings(
+                        next, cur.webSearch(), cur.mcpServers(), cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 201, Map.of("provider", encodeProviderDto(parsed), "defaultModelId", modelRegistry.defaultModelId()));
@@ -607,7 +796,8 @@ public final class StudioServer implements AutoCloseable {
                 if (!replaced) {
                     throw new IllegalArgumentException("Provider not found: " + id);
                 }
-                return new StudioSettingsStore.StudioSettings(next, cur.webSearch(), cur.mcpServers());
+                return new StudioSettingsStore.StudioSettings(
+                        next, cur.webSearch(), cur.mcpServers(), cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 200, Map.of("provider", encodeProviderDto(parsed), "defaultModelId", modelRegistry.defaultModelId()));
@@ -621,7 +811,8 @@ public final class StudioServer implements AutoCloseable {
                 if (next.size() == cur.providers().size()) {
                     throw new IllegalArgumentException("Provider not found: " + id);
                 }
-                return new StudioSettingsStore.StudioSettings(next, cur.webSearch(), cur.mcpServers());
+                return new StudioSettingsStore.StudioSettings(
+                        next, cur.webSearch(), cur.mcpServers(), cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 200, Map.of("deleted", true, "id", id, "defaultModelId", modelRegistry.defaultModelId()));
@@ -656,7 +847,9 @@ public final class StudioServer implements AutoCloseable {
                 return new StudioSettingsStore.StudioSettings(
                         cur.providers(),
                         new StudioSettingsStore.WebSearchSettings(enabled, nextKey, nextBaseUrl),
-                        cur.mcpServers()
+                        cur.mcpServers(),
+                        cur.maxStepsPerTurn(),
+                        cur.disabledEnvProviders()
                 );
             });
             reloadAllFromSettings(updated);
@@ -677,7 +870,8 @@ public final class StudioServer implements AutoCloseable {
                 }
                 List<StudioSettingsStore.McpServerEntry> next = new ArrayList<>(cur.mcpServers());
                 next.add(entry);
-                return new StudioSettingsStore.StudioSettings(cur.providers(), cur.webSearch(), next);
+                return new StudioSettingsStore.StudioSettings(
+                        cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 201, Map.of(
@@ -706,7 +900,8 @@ public final class StudioServer implements AutoCloseable {
                 if (!replaced) {
                     throw new IllegalArgumentException("MCP server not found: " + name);
                 }
-                return new StudioSettingsStore.StudioSettings(cur.providers(), cur.webSearch(), next);
+                return new StudioSettingsStore.StudioSettings(
+                        cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 200, Map.of(
@@ -721,7 +916,8 @@ public final class StudioServer implements AutoCloseable {
                 if (next.size() == cur.mcpServers().size()) {
                     throw new IllegalArgumentException("MCP server not found: " + name);
                 }
-                return new StudioSettingsStore.StudioSettings(cur.providers(), cur.webSearch(), next);
+                return new StudioSettingsStore.StudioSettings(
+                        cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
             });
             oauthManager.disconnect(name);
             reloadAllFromSettings(updated);
@@ -797,7 +993,11 @@ public final class StudioServer implements AutoCloseable {
                     byName.put(imp.name(), imp);
                 }
                 return new StudioSettingsStore.StudioSettings(
-                        cur.providers(), cur.webSearch(), List.copyOf(byName.values()));
+                        cur.providers(),
+                        cur.webSearch(),
+                        List.copyOf(byName.values()),
+                        cur.maxStepsPerTurn(),
+                        cur.disabledEnvProviders());
             });
             reloadAllFromSettings(updated);
             sendJson(exchange, 200, Map.of(
@@ -984,9 +1184,10 @@ public final class StudioServer implements AutoCloseable {
         private Map<String, Object> buildSettingsPayload(StudioSettingsStore.StudioSettings settings) {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("configMode", config.configMode().id());
+            payload.put("maxStepsPerTurn", settings.maxStepsPerTurn());
 
             Map<String, Object> providersObj = new LinkedHashMap<>();
-            providersObj.put("env", encodeEnvProviders());
+            providersObj.put("env", encodeEnvProviders(settings));
             providersObj.put("ui", settings.providers().stream().map(this::encodeProviderDto).toList());
             payload.put("providers", providersObj);
 
@@ -995,20 +1196,30 @@ public final class StudioServer implements AutoCloseable {
             return payload;
         }
 
-        private List<Map<String, Object>> encodeEnvProviders() {
+        private List<Map<String, Object>> encodeEnvProviders(StudioSettingsStore.StudioSettings settings) {
+            Set<String> disabled = Set.copyOf(settings.disabledEnvProviders());
             Map<String, List<StudioModelRegistry.RegisteredModel>> grouped = new LinkedHashMap<>();
             for (StudioModelRegistry.RegisteredModel rm : modelRegistry.envModels()) {
-                grouped.computeIfAbsent(rm.spec().provider(), ignored -> new ArrayList<>()).add(rm);
+                grouped.computeIfAbsent(StudioModelRegistry.envProviderIdFor(rm), ignored -> new ArrayList<>()).add(rm);
             }
             List<Map<String, Object>> list = new ArrayList<>();
             for (Map.Entry<String, List<StudioModelRegistry.RegisteredModel>> e : grouped.entrySet()) {
                 StudioModelRegistry.RegisteredModel first = e.getValue().getFirst();
+                String providerKey = first.spec().provider();
+                String displayName = switch (providerKey) {
+                    case "litellm" -> "LiteLLM";
+                    case "openai" -> "OpenAI";
+                    case "anthropic" -> "Anthropic";
+                    case "google" -> "Google Gemini";
+                    default -> capitalize(providerKey);
+                };
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("id", e.getKey());
-                item.put("name", capitalize(e.getKey()));
+                item.put("name", displayName);
                 item.put("protocol", first.spec().protocol().name());
                 item.put("source", first.source());
                 item.put("readOnly", true);
+                item.put("enabled", !StudioModelRegistry.isEnvModelDisabled(first, disabled));
                 item.put("models", e.getValue().stream().map(m -> Map.of(
                         "id", m.spec().id(),
                         "displayName", m.displayName(),

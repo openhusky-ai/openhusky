@@ -853,11 +853,44 @@ export const App: React.FC = () => {
               timestamp: event.timestamp,
             });
             break;
-          case 'RUN_FINISHED':
+          case 'RUN_FINISHED': {
             markActiveRetriesDone();
             turn.thinkingStreaming = false;
             turn.textStreaming = false;
             turn.outcome = event.outcome;
+            const terminationReason =
+              typeof event.metadata?.terminationReason === 'string'
+                ? event.metadata.terminationReason
+                : null;
+            if (terminationReason === 'MAX_STEPS') {
+              turn.notices.push({
+                id: `term-${event.timestamp}`,
+                kind: 'error',
+                message: t('run.termination.maxSteps', { max: meta?.maxStepsPerTurn ?? 128 }),
+                timestamp: event.timestamp,
+              });
+            } else if (terminationReason === 'TOKEN_BUDGET_EXHAUSTED') {
+              turn.notices.push({
+                id: `term-${event.timestamp}`,
+                kind: 'error',
+                message: t('run.termination.tokenBudget'),
+                timestamp: event.timestamp,
+              });
+            } else if (terminationReason === 'DURATION_BUDGET_EXHAUSTED') {
+              turn.notices.push({
+                id: `term-${event.timestamp}`,
+                kind: 'error',
+                message: t('run.termination.durationBudget'),
+                timestamp: event.timestamp,
+              });
+            } else if (terminationReason === 'MODEL_MAX_TOKENS') {
+              turn.notices.push({
+                id: `term-${event.timestamp}`,
+                kind: 'error',
+                message: t('run.termination.modelMaxTokens'),
+                timestamp: event.timestamp,
+              });
+            }
             if (turn.firstTokenAt) {
               turn.generationMs = Math.max(1, Date.now() - turn.firstTokenAt);
             }
@@ -885,11 +918,12 @@ export const App: React.FC = () => {
               });
             }
             break;
+          }
         }
         return turn;
       });
     },
-    [refreshWorkspace, sessionDetail?.projectedState, sessionDetail?.usage],
+    [meta?.maxStepsPerTurn, refreshWorkspace, sessionDetail?.projectedState, sessionDetail?.usage, t],
   );
 
   const handleSend = async (promptText: string) => {

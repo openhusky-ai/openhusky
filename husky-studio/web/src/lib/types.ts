@@ -123,6 +123,7 @@ export interface StudioMeta {
   osSandboxEnabled: boolean;
   osSandboxCapability: string;
   webToolsEnabled?: boolean;
+  maxStepsPerTurn?: number;
   defaultProfileId: string;
   defaultModelId: string;
   models: ModelMeta[];
@@ -164,6 +165,7 @@ export interface EnvProviderSummaryDto {
   protocol: string;
   source: string;
   readOnly: boolean;
+  enabled: boolean;
   models: Array<{
     id: string;
     displayName: string;
@@ -188,7 +190,12 @@ export interface ProviderUpsertPayload {
 export interface ProviderTestResult {
   ok: boolean;
   latencyMs: number;
-  discoveredModels: Array<{ id: string; displayName: string }>;
+  discoveredModels: Array<{
+    id: string;
+    displayName: string;
+    contextWindow?: number | null;
+    maxOutputTokens?: number | null;
+  }>;
   error: string | null;
 }
 
@@ -264,6 +271,7 @@ export interface McpOAuthStartResult {
 
 export interface StudioSettingsResponse {
   configMode: ConfigMode;
+  maxStepsPerTurn: number;
   providers: {
     env: EnvProviderSummaryDto[];
     ui: ProviderConfigDto[];

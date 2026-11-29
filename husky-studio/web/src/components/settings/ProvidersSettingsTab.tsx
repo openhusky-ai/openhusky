@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   Loader2,
   Pencil,
   Plus,
+  Power,
   Sparkles,
   Trash2,
   X,
@@ -15,9 +17,10 @@ import {
   createProvider,
   deleteProvider,
   testProviderConnection,
+  updateEnvProviderEnabled,
   updateProvider,
 } from '../../lib/api';
-import type { TranslateFn } from '../../lib/i18n';
+import { formatCompactTokens, type TranslateFn } from '../../lib/i18n';
 import type {
   EnvProviderSummaryDto,
   ModelEntryDto,
@@ -50,6 +53,15 @@ const PROTOCOLS: Array<{ value: ProviderProtocol; label: string }> = [
   { value: 'ANTHROPIC_MESSAGES', label: 'Anthropic Messages (/v1/messages)' },
   { value: 'GOOGLE_GEMINI', label: 'Google Gemini (v1beta)' },
   { value: 'LITELLM_PROXY', label: 'LiteLLM / OpenAI-Compatible Proxy' },
+];
+
+const CONTEXT_WINDOW_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '32K', value: 32_768 },
+  { label: '64K', value: 65_536 },
+  { label: '100K', value: 100_000 },
+  { label: '128K', value: 128_000 },
+  { label: '200K', value: 200_000 },
+  { label: '1M', value: 1_048_576 },
 ];
 
 const defaultModelEntry = (
@@ -158,7 +170,7 @@ const PRESETS: ProviderPreset[] = [
     id: 'litellm-custom',
     protocol: 'LITELLM_PROXY',
     baseUrl: 'http://localhost:4000',
-    sampleModels: [defaultModelEntry('gpt-4o-mini', { displayName: 'Gateway Model', vision: true, reasoning: true })],
+    sampleModels: [],
   },
 ];
 
@@ -372,22 +384,96 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
     }
   };
 
-  const addDiscoveredModelToEditor = (id: string, displayName: string) => {
+  const addDiscoveredModelToEditor = (dm: {
+    id: string;
+    displayName: string;
+    contextWindow?: number | null;
+    maxOutputTokens?: number | null;
+  }) => {
     if (!editor) return;
     const cleanedModels = editor.models.filter((m) => m.id.trim().length > 0);
-    if (cleanedModels.some((m) => m.id === id || m.modelId === id)) return;
-    const isVision = /vision|4o|gemini|claude-3|claude-sonnet|claude-opus|vl/i.test(id);
-    const isReasoning = /reasoner|r1|o1|o3|o4|thinking|sonnet-4|opus-4|gemini-2\.5|gemini-4/i.test(id);
+    if (cleanedModels.some((m) => m.id === dm.id || m.modelId === dm.id)) return;
+    const isVision = /vision|4o|gemini|claude-3|claude-sonnet|claude-opus|vl/i.test(dm.id);
+    const isReasoning = /reasoner|r1|o1|o3|o4|thinking|sonnet-4|opus-4|gemini-2\.5|gemini-4/i.test(dm.id);
+    const ctxWin = typeof dm.contextWindow === 'number' && dm.contextWindow > 0 ? dm.contextWindow : 128000;
+    const maxOut = typeof dm.maxOutputTokens === 'number' && dm.maxOutputTokens > 0 ? dm.maxOutputTokens : 16384;
     setEditor({
       ...editor,
       models: [
         ...cleanedModels,
-        defaultModelEntry(id, {
-          displayName: displayName || id,
+        defaultModelEntry(dm.id, {
+          displayName: dm.displayName || dm.id,
+          contextWindow: ctxWin,
+          maxOutputTokens: maxOut,
           vision: isVision,
           reasoning: isReasoning,
         }),
       ],
+    });
+  };
+
+  const handleToggleEnvProvider = async (ep: EnvProviderSummaryDto) => {
+    if (readonlyMode) return;
+    setErrorMsg(null);
+    try {
+      await updateEnvProviderEnabled(ep.id, !ep.enabled);
+      await onChanged(t('toast.settingsSaved'));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update environment provider');
+    }
+  };
+
+  const cloneEnvToEditable = (ep: EnvProviderSummaryDto) => {
+    if (readonlyMode) return;
+    setErrorMsg(null);
+    setTestResult(null);
+    setShowKey(false);
+    const protocol: ProviderProtocol = PROTOCOLS.some((p) => p.value === ep.protocol)
+      ? (ep.protocol as ProviderProtocol)
+      : 'OPENAI_CHAT_COMPLETIONS';
+    const defaultBaseUrl =
+      protocol === 'LITELLM_PROXY'
+        ? 'http://localhost:4000'
+        : protocol === 'ANTHROPIC_MESSAGES'
+          ? 'https://api.anthropic.com'
+          : protocol === 'GOOGLE_GEMINI'
+            ? 'https://generativelanguage.googleapis.com'
+            : 'https://api.openai.com';
+    const existingIds = new Set(uiProviders.map((p) => p.id));
+    const baseSlug = `${ep.id.replace(/^env-/, '')}-custom`;
+    let candidateId = baseSlug;
+    if (existingIds.has(candidateId)) {
+      let n = 2;
+      while (existingIds.has(`${baseSlug}-${n}`)) n += 1;
+      candidateId = `${baseSlug}-${n}`;
+    }
+    setEditor({
+      mode: 'create',
+      id: candidateId,
+      name: `${ep.name} (Custom)`,
+      protocol,
+      baseUrl: defaultBaseUrl,
+      apiKey: '',
+      clearApiKey: false,
+      hasStoredKey: false,
+      maskedStoredKey: null,
+      headers: [],
+      enabled: true,
+      models:
+        ep.models.length > 0
+          ? ep.models.map((m) =>
+              defaultModelEntry(m.id, {
+                modelId: m.id,
+                displayName: m.displayName || m.id,
+                contextWindow: m.contextWindow > 0 ? m.contextWindow : 128000,
+                maxOutputTokens: m.maxOutputTokens > 0 ? m.maxOutputTokens : 16384,
+                vision: Boolean(m.capabilities?.vision),
+                reasoning: Boolean(m.capabilities?.thinking),
+                toolCalling: m.capabilities?.toolCalling ?? true,
+                promptCaching: Boolean(m.capabilities?.promptCaching),
+              }),
+            )
+          : [defaultModelEntry('')],
     });
   };
 
@@ -603,10 +689,13 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
                       <button
                         key={dm.id}
                         type="button"
-                        onClick={() => addDiscoveredModelToEditor(dm.id, dm.displayName)}
+                        onClick={() => addDiscoveredModelToEditor(dm)}
                         className="px-2 py-0.5 rounded-md font-mono text-[11px] bg-[var(--bg-surface)] text-[var(--label-primary)] border border-[var(--border-l2)] hover:border-[var(--accent-primary)] cursor-pointer"
                       >
                         + {dm.id}
+                        {typeof dm.contextWindow === 'number' && dm.contextWindow > 0
+                          ? ` (${formatCompactTokens(dm.contextWindow)})`
+                          : ''}
                       </button>
                     ))}
                   </div>
@@ -780,20 +869,43 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
                         );
                       })}
                     </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--label-tertiary)]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--label-tertiary)]">
                       <span>Ctx:</span>
                       <input
                         type="number"
                         min={1024}
-                        step={1024}
+                        step={1}
                         value={m.contextWindow}
                         onChange={(e) => {
                           const next = [...editor.models];
-                          next[idx] = { ...m, contextWindow: Number(e.target.value) || 128000 };
+                          next[idx] = { ...m, contextWindow: Math.max(1024, Number(e.target.value) || 128000) };
                           setEditor({ ...editor, models: next });
                         }}
                         className="w-20 h-6 px-1.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-l1)] font-mono text-[11px] text-[var(--label-primary)]"
                       />
+                      <div className="inline-flex flex-wrap items-center gap-1">
+                        {CONTEXT_WINDOW_PRESETS.map((preset) => {
+                          const active = m.contextWindow === preset.value;
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => {
+                                const next = [...editor.models];
+                                next[idx] = { ...m, contextWindow: preset.value };
+                                setEditor({ ...editor, models: next });
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                                  : 'border-[var(--border-l2)] text-[var(--label-tertiary)] hover:text-[var(--label-primary)]'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                       <span>Out:</span>
                       <input
                         type="number"
@@ -802,7 +914,7 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
                         value={m.maxOutputTokens}
                         onChange={(e) => {
                           const next = [...editor.models];
-                          next[idx] = { ...m, maxOutputTokens: Number(e.target.value) || 16384 };
+                          next[idx] = { ...m, maxOutputTokens: Math.max(256, Number(e.target.value) || 16384) };
                           setEditor({ ...editor, models: next });
                         }}
                         className="w-16 h-6 px-1.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-l1)] font-mono text-[11px] text-[var(--label-primary)]"
@@ -935,7 +1047,7 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
         </div>
       )}
 
-      {/* Read-only Environment Providers */}
+      {/* Environment Providers */}
       {envProviders.length > 0 && (
         <div className="pt-3 border-t border-[var(--border-l1)] space-y-2">
           <div className="text-xs font-medium text-[var(--label-secondary)]">
@@ -945,22 +1057,55 @@ export const ProvidersSettingsTab: React.FC<ProvidersSettingsTabProps> = ({
             {envProviders.map((ep) => (
               <div
                 key={ep.id}
-                className="p-3 rounded-xl border border-[var(--border-l1)] bg-[var(--bg-elevated)]/40 flex items-center justify-between gap-3"
+                className={`p-3 rounded-xl border border-[var(--border-l1)] bg-[var(--bg-elevated)]/40 flex flex-wrap items-center justify-between gap-3 ${
+                  !ep.enabled ? 'opacity-65' : ''
+                }`}
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold text-[var(--label-primary)]">{ep.name}</span>
                     <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-[var(--bg-active)] text-[var(--label-tertiary)]">
                       {ep.source}
                     </span>
+                    <span className="text-[10.5px] font-mono text-[var(--label-caption)]">
+                      {t('settings.providers.modelsCount', { count: ep.models.length })}
+                    </span>
+                    {!ep.enabled && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                        {t('settings.providers.envDisabled')}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] text-[var(--label-tertiary)] mt-0.5 truncate">
                     {ep.models.map((m) => m.id).join(', ')}
                   </div>
                 </div>
-                <span className="text-[10.5px] font-mono text-[var(--label-caption)] shrink-0">
-                  {t('settings.providers.modelsCount', { count: ep.models.length })}
-                </span>
+                {!readonlyMode && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => cloneEnvToEditable(ep)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-[var(--border-l2)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--label-primary)] cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{t('settings.providers.envClone')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleEnvProvider(ep)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                        ep.enabled
+                          ? 'border-[var(--border-l2)] bg-[var(--bg-surface)] hover:bg-rose-500/10 text-[var(--label-secondary)] hover:text-rose-500'
+                          : 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      {ep.enabled ? <EyeOff className="w-3 h-3" /> : <Power className="w-3 h-3" />}
+                      <span>
+                        {ep.enabled ? t('settings.providers.envDisable') : t('settings.providers.envEnable')}
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

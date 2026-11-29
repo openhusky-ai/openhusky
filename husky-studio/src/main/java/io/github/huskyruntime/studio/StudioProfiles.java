@@ -163,12 +163,13 @@ public final class StudioProfiles implements AutoCloseable {
     private final LocalOsSandbox.Capability osSandboxCapability;
     private final SkillRegistry codingSkills;
     private final SkillRegistry businessSkills;
-    private final SubagentTool researchSubagent;
     private final InstructionLoader instructionLoader;
     private final List<McpServerConfig> fileMcpConfigs;
     private final java.util.concurrent.ExecutorService sharedToolExecutor;
     private final ReentrantLock reloadLock = new ReentrantLock();
 
+    private volatile int maxStepsPerTurn;
+    private volatile SubagentTool researchSubagent;
     private volatile McpToolkit mcpToolkit;
     private volatile DeepSeekWebTools deepSeekWebTools;
     private volatile Map<String, McpServerRuntimeStatus> mcpStatuses = Map.of();
@@ -183,6 +184,7 @@ public final class StudioProfiles implements AutoCloseable {
             LocalOsSandbox.Capability osSandboxCapability,
             SkillRegistry codingSkills,
             SkillRegistry businessSkills,
+            int maxStepsPerTurn,
             SubagentTool researchSubagent,
             InstructionLoader instructionLoader,
             List<McpServerConfig> fileMcpConfigs,
@@ -200,6 +202,7 @@ public final class StudioProfiles implements AutoCloseable {
         this.osSandboxCapability = osSandboxCapability;
         this.codingSkills = codingSkills;
         this.businessSkills = businessSkills;
+        this.maxStepsPerTurn = StudioSettingsStore.normalizeMaxStepsPerTurn(maxStepsPerTurn);
         this.researchSubagent = researchSubagent;
         this.instructionLoader = instructionLoader;
         this.fileMcpConfigs = List.copyOf(fileMcpConfigs);
@@ -216,7 +219,14 @@ public final class StudioProfiles implements AutoCloseable {
             SessionStore sessionStore,
             AgUiApprovalBroker approvalBroker
     ) {
-        return create(config, modelRegistry, sessionStore, approvalBroker, DeepSeekWebTools.fromEnvironment());
+        return create(
+                config,
+                modelRegistry,
+                sessionStore,
+                approvalBroker,
+                DeepSeekWebTools.fromEnvironment(),
+                StudioSettingsStore.DEFAULT_MAX_STEPS_PER_TURN
+        );
     }
 
     public static StudioProfiles create(
@@ -226,11 +236,30 @@ public final class StudioProfiles implements AutoCloseable {
             AgUiApprovalBroker approvalBroker,
             DeepSeekWebTools deepSeekWebTools
     ) {
+        return create(
+                config,
+                modelRegistry,
+                sessionStore,
+                approvalBroker,
+                deepSeekWebTools,
+                StudioSettingsStore.DEFAULT_MAX_STEPS_PER_TURN
+        );
+    }
+
+    public static StudioProfiles create(
+            StudioConfig config,
+            StudioModelRegistry modelRegistry,
+            SessionStore sessionStore,
+            AgUiApprovalBroker approvalBroker,
+            DeepSeekWebTools deepSeekWebTools,
+            int maxStepsPerTurn
+    ) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(modelRegistry, "modelRegistry");
         Objects.requireNonNull(sessionStore, "sessionStore");
         Objects.requireNonNull(approvalBroker, "approvalBroker");
         DeepSeekWebTools webTools = deepSeekWebTools != null ? deepSeekWebTools : DeepSeekWebTools.fromEnvironment();
+        int effectiveMaxSteps = StudioSettingsStore.normalizeMaxStepsPerTurn(maxStepsPerTurn);
 
         LocalOsSandbox.Capability osCap = LocalOsSandbox.detectCapability();
         AgentSandbox codingSandbox = config.osSandbox()
@@ -254,35 +283,8 @@ public final class StudioProfiles implements AutoCloseable {
 
         java.util.concurrent.ExecutorService sharedToolExecutor =
                 java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
-        ContextPipeline sharedContextPipeline = ContextPipeline.builder()
-                .compactor(StructuredCompactor.usingActiveClient())
-                .protectedTailMessages(2)
-                .build();
-
-        StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
-        AgentRuntime researchChildRuntime = AgentRuntime.builder()
-                .llmClient(defaultModel.client())
-                .model(defaultModel.spec())
-                .sessionStore(sessionStore)
-                .contextPipeline(sharedContextPipeline)
-                .toolExecutor(sharedToolExecutor)
-                .systemPromptSupplier(SkillContextComposer.builder()
-                        .baseSystemPrompt(StudioPromptComposer.researchSubagentPrompt())
-                        .skillRegistry(codingSkills)
-                        .build())
-                .tools(io.github.huskyruntime.sandbox.SandboxToolkit.readOnlyTools(codingSandbox))
-                .tools(SkillToolkit.builder(codingSkills)
-                        .workspacePathResolver(meta -> ".skills/" + meta.name())
-                        .build())
-                .permissionPolicy(PermissionPolicy.readOnly())
-                .build();
-
-        SubagentTool researchSubagent = SubagentTool.builder(
-                        "research_subagent",
-                        "Delegate focused, read-only workspace or skill exploration to an isolated subagent context. Returns a synthesized finding rather than intermediate steps; pass session_id from a prior call to resume the same research thread.",
-                        researchChildRuntime)
-                .readOnly(true)
-                .build();
+        SubagentTool researchSubagent = buildResearchSubagent(
+                modelRegistry, sessionStore, codingSandbox, codingSkills, sharedToolExecutor, effectiveMaxSteps);
 
         InstructionLoader instructionLoader = InstructionLoader.builder()
                 .rootDir(config.workspaceDir())
@@ -301,7 +303,7 @@ public final class StudioProfiles implements AutoCloseable {
         Map<String, ProfileDescriptor> map = buildProfilesMap(
                 config, modelRegistry, sessionStore, approvalBroker,
                 codingSandbox, codingSkills, businessSkills, researchSubagent,
-                instructionLoader, sharedToolExecutor, mcpToolkit, webTools);
+                instructionLoader, sharedToolExecutor, mcpToolkit, webTools, effectiveMaxSteps);
 
         return new StudioProfiles(
                 config,
@@ -312,6 +314,7 @@ public final class StudioProfiles implements AutoCloseable {
                 osCap,
                 codingSkills,
                 businessSkills,
+                effectiveMaxSteps,
                 researchSubagent,
                 instructionLoader,
                 fileMcpConfigs,
@@ -331,10 +334,33 @@ public final class StudioProfiles implements AutoCloseable {
             Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory,
             Runnable onAfterReload
     ) {
+        reloadDynamicConfig(
+                updatedWebTools,
+                uiMcpConfigs,
+                uiMeta,
+                oauthManager,
+                authProviderFactory,
+                null,
+                onAfterReload
+        );
+    }
+
+    public void reloadDynamicConfig(
+            DeepSeekWebTools updatedWebTools,
+            List<McpServerConfig> uiMcpConfigs,
+            Map<String, StudioSettingsStore.McpServerEntry> uiMeta,
+            StudioMcpOAuthManager oauthManager,
+            Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory,
+            Integer updatedMaxStepsPerTurn,
+            Runnable onAfterReload
+    ) {
         reloadLock.lock();
         try {
             DeepSeekWebTools nextWebTools = updatedWebTools != null ? updatedWebTools : this.deepSeekWebTools;
             Map<String, StudioSettingsStore.McpServerEntry> safeUiMeta = uiMeta == null ? Map.of() : uiMeta;
+            int nextMaxSteps = updatedMaxStepsPerTurn != null
+                    ? StudioSettingsStore.normalizeMaxStepsPerTurn(updatedMaxStepsPerTurn)
+                    : this.maxStepsPerTurn;
 
             // Merge file-based MCP servers with UI-configured servers (UI overrides same name)
             Map<String, McpServerConfig> mergedConfigs = new LinkedHashMap<>();
@@ -363,11 +389,16 @@ public final class StudioProfiles implements AutoCloseable {
             Map<String, McpServerRuntimeStatus> nextStatuses = buildMcpStatuses(
                     activeConfigs, safeUiMeta, sourceByName, nextToolkit, oauthManager);
 
+            SubagentTool nextResearchSubagent = buildResearchSubagent(
+                    modelRegistry, sessionStore, codingSandbox, codingSkills, sharedToolExecutor, nextMaxSteps);
+
             Map<String, ProfileDescriptor> nextProfiles = buildProfilesMap(
                     config, modelRegistry, sessionStore, approvalBroker,
-                    codingSandbox, codingSkills, businessSkills, researchSubagent,
-                    instructionLoader, sharedToolExecutor, nextToolkit, nextWebTools);
+                    codingSandbox, codingSkills, businessSkills, nextResearchSubagent,
+                    instructionLoader, sharedToolExecutor, nextToolkit, nextWebTools, nextMaxSteps);
 
+            this.maxStepsPerTurn = nextMaxSteps;
+            this.researchSubagent = nextResearchSubagent;
             this.mcpToolkit = nextToolkit;
             this.deepSeekWebTools = nextWebTools;
             this.mcpStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(nextStatuses));
@@ -386,6 +417,10 @@ public final class StudioProfiles implements AutoCloseable {
         } finally {
             reloadLock.unlock();
         }
+    }
+
+    public int maxStepsPerTurn() {
+        return maxStepsPerTurn;
     }
 
     public List<McpServerConfig> fileMcpConfigs() {
@@ -489,6 +524,45 @@ public final class StudioProfiles implements AutoCloseable {
                 entry.name(), entry.url().trim(), entry.headers(), timeout, trustReadOnly, oauthCfg);
     }
 
+    private static SubagentTool buildResearchSubagent(
+            StudioModelRegistry modelRegistry,
+            SessionStore sessionStore,
+            AgentSandbox codingSandbox,
+            SkillRegistry codingSkills,
+            java.util.concurrent.ExecutorService sharedToolExecutor,
+            int effectiveMaxSteps
+    ) {
+        ContextPipeline sharedContextPipeline = ContextPipeline.builder()
+                .compactor(StructuredCompactor.usingActiveClient())
+                .protectedTailMessages(2)
+                .build();
+        StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
+        AgentRuntime researchChildRuntime = AgentRuntime.builder()
+                .llmClient(defaultModel.client())
+                .model(defaultModel.spec())
+                .sessionStore(sessionStore)
+                .contextPipeline(sharedContextPipeline)
+                .toolExecutor(sharedToolExecutor)
+                .maxStepsPerTurn(Math.max(16, Math.min(effectiveMaxSteps, 64)))
+                .systemPromptSupplier(SkillContextComposer.builder()
+                        .baseSystemPrompt(StudioPromptComposer.researchSubagentPrompt())
+                        .skillRegistry(codingSkills)
+                        .build())
+                .tools(io.github.huskyruntime.sandbox.SandboxToolkit.readOnlyTools(codingSandbox))
+                .tools(SkillToolkit.builder(codingSkills)
+                        .workspacePathResolver(meta -> ".skills/" + meta.name())
+                        .build())
+                .permissionPolicy(PermissionPolicy.readOnly())
+                .build();
+
+        return SubagentTool.builder(
+                        "research_subagent",
+                        "Delegate focused, read-only workspace or skill exploration to an isolated subagent context. Returns a synthesized finding rather than intermediate steps; pass session_id from a prior call to resume the same research thread.",
+                        researchChildRuntime)
+                .readOnly(true)
+                .build();
+    }
+
     private static Map<String, ProfileDescriptor> buildProfilesMap(
             StudioConfig config,
             StudioModelRegistry modelRegistry,
@@ -501,7 +575,8 @@ public final class StudioProfiles implements AutoCloseable {
             InstructionLoader instructionLoader,
             java.util.concurrent.ExecutorService sharedToolExecutor,
             McpToolkit mcpToolkit,
-            DeepSeekWebTools webTools
+            DeepSeekWebTools webTools,
+            int effectiveMaxSteps
     ) {
         StudioModelRegistry.RegisteredModel defaultModel = modelRegistry.defaultModel();
 
@@ -529,6 +604,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .sessionStore(sessionStore)
                 .contextPipeline(sharedContextPipeline)
                 .toolExecutor(sharedToolExecutor)
+                .maxStepsPerTurn(effectiveMaxSteps)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPromptSupplier(StudioPromptComposer.codingOpsPromptSupplier(codingTools, codingSandbox))
                         .instructionLoader(instructionLoader)
@@ -553,6 +629,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .sessionStore(sessionStore)
                 .contextPipeline(sharedContextPipeline)
                 .toolExecutor(sharedToolExecutor)
+                .maxStepsPerTurn(effectiveMaxSteps)
                 .systemPromptSupplier(SkillContextComposer.builder()
                         .baseSystemPromptSupplier(StudioPromptComposer.businessSupportPromptSupplier())
                         .skillRegistry(businessSkills)

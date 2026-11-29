@@ -9,6 +9,7 @@ import io.github.huskyruntime.ai.model.TokenUsage;
 import io.github.huskyruntime.core.context.ContextPipeline;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.runtime.AgentSession;
+import io.github.huskyruntime.core.runtime.RunTerminationReason;
 import io.github.huskyruntime.core.tool.Principal;
 import io.github.huskyruntime.session.SessionEntry;
 import io.github.huskyruntime.session.SessionHeader;
@@ -561,9 +562,32 @@ public final class StudioSessionManager {
                         }
                     }
                 }
-                case AgentEvent.RunFinished ignored -> {
+                case AgentEvent.RunFinished rf -> {
                     managed.pendingApprovals.clear();
                     autoTitleIfBlank(managed);
+                    RunTerminationReason reason = rf.terminationReason();
+                    if (reason != null) {
+                        switch (reason) {
+                            case MAX_STEPS -> recordRunError(
+                                    managed.id,
+                                    "Stopped: reached maximum steps per turn (" + profiles.maxStepsPerTurn()
+                                            + "). Send \"continue\" or raise Max Steps in Settings to keep going."
+                            );
+                            case TOKEN_BUDGET_EXHAUSTED -> recordRunError(
+                                    managed.id,
+                                    "Stopped: reached token budget limit for this run."
+                            );
+                            case DURATION_BUDGET_EXHAUSTED -> recordRunError(
+                                    managed.id,
+                                    "Stopped: reached maximum duration limit for this run."
+                            );
+                            case MODEL_MAX_TOKENS -> recordRunError(
+                                    managed.id,
+                                    "Response truncated: model reached its maximum output token limit."
+                            );
+                            default -> {}
+                        }
+                    }
                 }
                 case AgentEvent.ModelRetryScheduled mrs -> recordModelRetry(managed.id, mrs);
                 case AgentEvent.RunError re -> {

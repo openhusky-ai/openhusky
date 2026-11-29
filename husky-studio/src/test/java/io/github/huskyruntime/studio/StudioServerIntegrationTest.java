@@ -69,6 +69,8 @@ class StudioServerIntegrationTest {
                 "GOOGLE_AI_STUDIO_API_KEY", fakeSecret,
                 "LITELLM_BASE_URL", "http://127.0.0.1:4000",
                 "LITELLM_API_KEY", fakeSecret,
+                "LITELLM_MODELS", "deepseek-v4-1-flash-1017,zai-glm-5-3-flash",
+                "LITELLM_CONTEXT_WINDOW", "100000",
                 "OPENAI_API_KEY", fakeSecret,
                 "ANTHROPIC_API_KEY", fakeSecret
         ));
@@ -77,6 +79,7 @@ class StudioServerIntegrationTest {
         assertTrue(registry.find("gemini-3.8-flash").isPresent());
         assertTrue(registry.find("gemini-4-argon").isPresent());
         assertTrue(registry.find("deepseek-v4-1-flash-1017").isPresent());
+        assertEquals(100_000, registry.find("deepseek-v4-1-flash-1017").orElseThrow().spec().contextWindow());
         assertTrue(registry.find("gpt-4o-mini").isPresent());
         assertTrue(registry.find("claude-sonnet-4-5").isPresent());
         assertTrue(registry.find("demo-mock").isPresent());
@@ -85,6 +88,15 @@ class StudioServerIntegrationTest {
             assertFalse(rm.displayName().contains(fakeSecret));
             assertFalse(rm.source().contains(fakeSecret));
         }
+
+        // Blank LITELLM_MODELS must not register hardcoded private LiteLLM models
+        StudioModelRegistry litellmNoModels = StudioModelRegistry.fromEnvironment(Map.of(
+                "LITELLM_BASE_URL", "http://127.0.0.1:4000",
+                "LITELLM_API_KEY", fakeSecret
+        ));
+        assertEquals(StudioModelRegistry.DEMO_MODEL_ID, litellmNoModels.defaultModelId());
+        assertTrue(litellmNoModels.envModels().isEmpty());
+        assertFalse(litellmNoModels.find("deepseek-v4-1-flash-1017").isPresent());
     }
 
     @Test

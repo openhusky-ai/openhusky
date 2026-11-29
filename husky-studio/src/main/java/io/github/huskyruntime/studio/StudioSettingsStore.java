@@ -16,7 +16,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -35,6 +37,10 @@ public final class StudioSettingsStore {
             .copy()
             .enable(SerializationFeature.INDENT_OUTPUT);
     private static final Set<PosixFilePermission> OWNER_READ_WRITE = PosixFilePermissions.fromString("rw-------");
+
+    public static final int DEFAULT_MAX_STEPS_PER_TURN = 128;
+    public static final int MIN_MAX_STEPS_PER_TURN = 1;
+    public static final int MAX_MAX_STEPS_PER_TURN = 500;
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ModelEntry(
@@ -156,17 +162,56 @@ public final class StudioSettingsStore {
     public record StudioSettings(
             List<ProviderEntry> providers,
             WebSearchSettings webSearch,
-            List<McpServerEntry> mcpServers
+            List<McpServerEntry> mcpServers,
+            Integer maxStepsPerTurn,
+            List<String> disabledEnvProviders
     ) {
         public StudioSettings {
             providers = providers == null ? List.of() : List.copyOf(providers);
             webSearch = webSearch == null ? WebSearchSettings.empty() : webSearch;
             mcpServers = mcpServers == null ? List.of() : List.copyOf(mcpServers);
+            maxStepsPerTurn = normalizeMaxStepsPerTurn(maxStepsPerTurn);
+            disabledEnvProviders = normalizeStringList(disabledEnvProviders);
+        }
+
+        public StudioSettings(
+                List<ProviderEntry> providers,
+                WebSearchSettings webSearch,
+                List<McpServerEntry> mcpServers
+        ) {
+            this(providers, webSearch, mcpServers, DEFAULT_MAX_STEPS_PER_TURN, List.of());
         }
 
         public static StudioSettings empty() {
-            return new StudioSettings(List.of(), WebSearchSettings.empty(), List.of());
+            return new StudioSettings(
+                    List.of(),
+                    WebSearchSettings.empty(),
+                    List.of(),
+                    DEFAULT_MAX_STEPS_PER_TURN,
+                    List.of()
+            );
         }
+    }
+
+    public static int normalizeMaxStepsPerTurn(Integer value) {
+        if (value == null) {
+            return DEFAULT_MAX_STEPS_PER_TURN;
+        }
+        return Math.max(MIN_MAX_STEPS_PER_TURN, Math.min(MAX_MAX_STEPS_PER_TURN, value));
+    }
+
+    private static List<String> normalizeStringList(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<String> dedup = new LinkedHashSet<>();
+        for (String item : raw) {
+            String trimmed = nonBlank(item);
+            if (trimmed != null) {
+                dedup.add(trimmed);
+            }
+        }
+        return dedup.isEmpty() ? List.of() : List.copyOf(new ArrayList<>(dedup));
     }
 
     private final Path settingsPath;

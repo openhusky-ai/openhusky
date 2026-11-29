@@ -22,6 +22,7 @@ import {
 import {
   fetchDeepSeekBalance,
   fetchSettings,
+  updateAgentSettings,
   updateWebSearchSettings,
 } from '../lib/api';
 import type { MessageKey, TranslateFn } from '../lib/i18n';
@@ -105,6 +106,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
+  // Max steps per turn state
+  const [maxStepsInput, setMaxStepsInput] = useState('128');
+  const [maxStepsSaving, setMaxStepsSaving] = useState(false);
+  const [maxStepsError, setMaxStepsError] = useState<string | null>(null);
+
   // Web search form state
   const [wsEnabled, setWsEnabled] = useState(webToolsEnabled);
   const [wsApiKey, setWsApiKey] = useState('');
@@ -126,6 +132,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const data = await fetchSettings();
       setSettingsData(data);
+      setMaxStepsInput(String(data.maxStepsPerTurn ?? 128));
+      setMaxStepsError(null);
       setWsEnabled(data.webSearch.enabled);
       setWsBaseUrl(data.webSearch.deepseekBaseUrl || 'https://api.deepseek.com/v1/tools');
       setWsApiKey('');
@@ -187,6 +195,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleChanged = async (toast?: string) => {
     await onSettingsChanged(toast);
     await loadSettings();
+  };
+
+  const handleSaveMaxSteps = async () => {
+    if (readonlyMode) return;
+    const parsed = Number(maxStepsInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+      setMaxStepsError(t('settings.general.maxStepsInvalid'));
+      return;
+    }
+    setMaxStepsSaving(true);
+    setMaxStepsError(null);
+    try {
+      await updateAgentSettings({ maxStepsPerTurn: parsed });
+      await handleChanged(t('toast.settingsSaved'));
+    } catch (err) {
+      setMaxStepsError(err instanceof Error ? err.message : 'Failed to save max steps');
+    } finally {
+      setMaxStepsSaving(false);
+    }
   };
 
   const handleSaveWebSearch = async () => {
@@ -393,6 +420,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ]}
                 />
               </SettingRow>
+
+              <div className="pt-1 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-medium text-[var(--label-primary)]">
+                      {t('settings.general.maxSteps')}
+                    </div>
+                    <div className="text-xs text-[var(--label-tertiary)] mt-0.5 leading-snug">
+                      {t('settings.general.maxStepsDesc')}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-l1)]">
+                      {[32, 64, 128, 256].map((preset) => {
+                        const active = Number(maxStepsInput) === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={readonlyMode}
+                            onClick={() => {
+                              setMaxStepsInput(String(preset));
+                              setMaxStepsError(null);
+                            }}
+                            className={`px-2 py-1 rounded-lg font-mono text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                              active
+                                ? 'bg-[var(--bg-surface)] text-[var(--label-primary)] shadow-xs'
+                                : 'text-[var(--label-tertiary)] hover:text-[var(--label-primary)]'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      disabled={readonlyMode}
+                      aria-label={t('settings.general.maxSteps')}
+                      value={maxStepsInput}
+                      onChange={(e) => {
+                        setMaxStepsInput(e.target.value);
+                        setMaxStepsError(null);
+                      }}
+                      className="w-20 h-8 px-2.5 rounded-xl text-xs font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-l2)] text-[var(--label-primary)] disabled:opacity-50 focus:outline-none focus:border-[var(--accent-primary)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={readonlyMode || maxStepsSaving}
+                      onClick={() => void handleSaveMaxSteps()}
+                      className="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {maxStepsSaving ? t('common.saving') : t('common.save')}
+                    </button>
+                  </div>
+                </div>
+                {maxStepsError && (
+                  <div className="text-[11px] text-rose-600 dark:text-rose-300">{maxStepsError}</div>
+                )}
+              </div>
             </>
           )}
 

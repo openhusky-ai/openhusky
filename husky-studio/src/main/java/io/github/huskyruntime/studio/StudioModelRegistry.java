@@ -58,6 +58,7 @@ public final class StudioModelRegistry {
     private static final Logger log = LoggerFactory.getLogger(StudioModelRegistry.class);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration MODEL_INFO_TIMEOUT = Duration.ofSeconds(5);
 
     public record RegisteredModel(
             ModelSpec spec,
@@ -69,8 +70,14 @@ public final class StudioModelRegistry {
 
     public record DiscoveredModel(
             String id,
-            String displayName
-    ) {}
+            String displayName,
+            Integer contextWindow,
+            Integer maxOutputTokens
+    ) {
+        public DiscoveredModel(String id, String displayName) {
+            this(id, displayName, null, null);
+        }
+    }
 
     public record ProviderTestResult(
             boolean ok,
@@ -134,22 +141,27 @@ public final class StudioModelRegistry {
         String litellmBaseUrl = nonBlank(safeEnv.get("LITELLM_BASE_URL"));
         String litellmKey = nonBlank(safeEnv.get("LITELLM_API_KEY"));
         if (litellmBaseUrl != null && litellmKey != null) {
-            LlmClient client = LlmClient.of(Providers.litellm(litellmBaseUrl, litellmKey))
-                    .withInterceptor(studioRetryInterceptor())
-                    .withInterceptor(reasoningEffortFallbackInterceptor());
             String rawList = nonBlank(safeEnv.get("LITELLM_MODELS"));
-            List<String> modelIds = parseCsv(rawList, List.of("deepseek-v4-1-flash-1017", "zai-glm-5-3-flash"));
-            for (String modelId : modelIds) {
-                ModelSpec spec = new ModelSpec(
-                        modelId, "litellm", ModelSpec.Protocol.LITELLM_PROXY,
-                        128_000, 16_384, ModelSpec.Capabilities.full(), ModelSpec.Pricing.ZERO
-                );
-                register(models, new RegisteredModel(spec, modelId + " (LiteLLM)", "env:LITELLM_BASE_URL", client, true));
-                if (preferredDefault == null) {
-                    preferredDefault = modelId;
+            if (rawList != null) {
+                List<String> modelIds = parseCsv(rawList, List.of());
+                if (!modelIds.isEmpty()) {
+                    int contextWindow = parsePositiveInt(safeEnv.get("LITELLM_CONTEXT_WINDOW"), 128_000);
+                    LlmClient client = LlmClient.of(Providers.litellm(litellmBaseUrl, litellmKey))
+                            .withInterceptor(studioRetryInterceptor())
+                            .withInterceptor(reasoningEffortFallbackInterceptor());
+                    for (String modelId : modelIds) {
+                        ModelSpec spec = new ModelSpec(
+                                modelId, "litellm", ModelSpec.Protocol.LITELLM_PROXY,
+                                contextWindow, 16_384, ModelSpec.Capabilities.full(), ModelSpec.Pricing.ZERO
+                        );
+                        register(models, new RegisteredModel(spec, modelId + " (LiteLLM)", "env:LITELLM_BASE_URL", client, true));
+                        if (preferredDefault == null) {
+                            preferredDefault = modelId;
+                        }
+                    }
+                    log.info("Registered LiteLLM models ({}) for Husky Studio", modelIds.size());
                 }
             }
-            log.info("Registered LiteLLM models ({}) for Husky Studio", modelIds.size());
         }
 
         // 3. OpenAI (OPENAI_API_KEY)
@@ -216,10 +228,34 @@ public final class StudioModelRegistry {
     }
 
     public void applyCustomProviders(List<StudioSettingsStore.ProviderEntry> customProviders) {
+        applyCustomProviders(customProviders, List.of());
+    }
+
+    public void applyCustomProviders(
+            List<StudioSettingsStore.ProviderEntry> customProviders,
+            List<String> disabledEnvProviders
+    ) {
+        Set<String> disabledSet = new LinkedHashSet<>();
+        if (disabledEnvProviders != null) {
+            for (String item : disabledEnvProviders) {
+                String trimmed = nonBlank(item);
+                if (trimmed != null) {
+                    disabledSet.add(trimmed);
+                }
+            }
+        }
+
         Map<String, RegisteredModel> merged = new LinkedHashMap<>();
+        String firstRemainingEnvModelId = null;
         for (Map.Entry<String, RegisteredModel> entry : baseEnvModels.entrySet()) {
             if (!DEMO_MODEL_ID.equals(entry.getKey())) {
-                merged.put(entry.getKey(), entry.getValue());
+                RegisteredModel rm = entry.getValue();
+                if (!isEnvModelDisabled(rm, disabledSet)) {
+                    merged.put(entry.getKey(), rm);
+                    if (firstRemainingEnvModelId == null) {
+                        firstRemainingEnvModelId = entry.getKey();
+                    }
+                }
             }
         }
 
@@ -299,20 +335,38 @@ public final class StudioModelRegistry {
         }
 
         String prevDefault = snapshotRef.get().defaultModelId();
+        RegisteredModel prevRegistered = prevDefault != null ? merged.get(prevDefault) : null;
+        boolean prevIsCustom = prevRegistered != null
+                && !DEMO_MODEL_ID.equals(prevDefault)
+                && prevRegistered.source().startsWith("ui:");
+
         String nextDefault;
-        if (DEMO_MODEL_ID.equals(prevDefault)) {
-            nextDefault = firstCustomModelId != null ? firstCustomModelId : DEMO_MODEL_ID;
-        } else if (merged.containsKey(prevDefault)) {
+        if (prevIsCustom) {
             nextDefault = prevDefault;
         } else if (firstCustomModelId != null) {
             nextDefault = firstCustomModelId;
         } else if (basePreferredDefault != null && merged.containsKey(basePreferredDefault)) {
             nextDefault = basePreferredDefault;
+        } else if (firstRemainingEnvModelId != null) {
+            nextDefault = firstRemainingEnvModelId;
         } else {
             nextDefault = DEMO_MODEL_ID;
         }
 
         snapshotRef.set(new RegistrySnapshot(Collections.unmodifiableMap(new LinkedHashMap<>(merged)), nextDefault));
+    }
+
+    public static String envProviderIdFor(RegisteredModel rm) {
+        return "env-" + rm.spec().provider();
+    }
+
+    public static boolean isEnvModelDisabled(RegisteredModel rm, Set<String> disabledEnvProviders) {
+        if (rm == null || disabledEnvProviders == null || disabledEnvProviders.isEmpty()) {
+            return false;
+        }
+        return disabledEnvProviders.contains(envProviderIdFor(rm))
+                || disabledEnvProviders.contains(rm.spec().provider())
+                || disabledEnvProviders.contains(rm.source());
     }
 
     public List<RegisteredModel> envModels() {
@@ -356,29 +410,7 @@ public final class StudioModelRegistry {
                 .timeout(PROBE_TIMEOUT)
                 .header("Accept", "application/json")
                 .GET();
-
-        if (entry.defaultHeaders() != null) {
-            for (Map.Entry<String, String> h : entry.defaultHeaders().entrySet()) {
-                if (h.getKey() != null && !h.getKey().isBlank() && h.getValue() != null) {
-                    reqBuilder.header(h.getKey().trim(), h.getValue());
-                }
-            }
-        }
-
-        if (apiKey != null) {
-            switch (protocol) {
-                case ANTHROPIC_MESSAGES -> {
-                    reqBuilder.header("x-api-key", apiKey);
-                    reqBuilder.header("anthropic-version", "2023-06-01");
-                }
-                case GOOGLE_GEMINI -> {
-                    // Key already passed in ?key=... query parameter; also no auth header conflict
-                }
-                default -> reqBuilder.header("Authorization", "Bearer " + apiKey);
-            }
-        } else if (protocol == ModelSpec.Protocol.ANTHROPIC_MESSAGES) {
-            reqBuilder.header("anthropic-version", "2023-06-01");
-        }
+        applyProbeHeaders(reqBuilder, protocol, apiKey, entry.defaultHeaders());
 
         long startNanos = System.nanoTime();
         try {
@@ -394,6 +426,11 @@ public final class StudioModelRegistry {
                 return new ProviderTestResult(false, latencyMs, List.of(), redactSecret(msg, apiKey));
             }
             List<DiscoveredModel> discovered = parseDiscoveredModels(protocol, response.body());
+            if (!discovered.isEmpty() && (protocol == ModelSpec.Protocol.LITELLM_PROXY
+                    || protocol == ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS
+                    || protocol == ModelSpec.Protocol.OPENAI_RESPONSES)) {
+                discovered = enrichWithLiteLlmModelInfo(client, rawBase, protocol, apiKey, entry.defaultHeaders(), discovered);
+            }
             return new ProviderTestResult(true, latencyMs, discovered, null);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -403,6 +440,35 @@ public final class StudioModelRegistry {
             long latencyMs = Math.max(1L, (System.nanoTime() - startNanos) / 1_000_000L);
             String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             return new ProviderTestResult(false, latencyMs, List.of(), redactSecret("Connection failed: " + msg, apiKey));
+        }
+    }
+
+    private static void applyProbeHeaders(
+            HttpRequest.Builder reqBuilder,
+            ModelSpec.Protocol protocol,
+            String apiKey,
+            Map<String, String> defaultHeaders
+    ) {
+        if (defaultHeaders != null) {
+            for (Map.Entry<String, String> h : defaultHeaders.entrySet()) {
+                if (h.getKey() != null && !h.getKey().isBlank() && h.getValue() != null) {
+                    reqBuilder.header(h.getKey().trim(), h.getValue());
+                }
+            }
+        }
+        if (apiKey != null) {
+            switch (protocol) {
+                case ANTHROPIC_MESSAGES -> {
+                    reqBuilder.header("x-api-key", apiKey);
+                    reqBuilder.header("anthropic-version", "2023-06-01");
+                }
+                case GOOGLE_GEMINI -> {
+                    // Key already passed in ?key=... query parameter; also no auth header conflict
+                }
+                default -> reqBuilder.header("Authorization", "Bearer " + apiKey);
+            }
+        } else if (protocol == ModelSpec.Protocol.ANTHROPIC_MESSAGES) {
+            reqBuilder.header("anthropic-version", "2023-06-01");
         }
     }
 
@@ -475,7 +541,100 @@ public final class StudioModelRegistry {
         };
     }
 
-    private static List<DiscoveredModel> parseDiscoveredModels(ModelSpec.Protocol protocol, String body) {
+    private static List<DiscoveredModel> enrichWithLiteLlmModelInfo(
+            HttpClient client,
+            String rawBase,
+            ModelSpec.Protocol protocol,
+            String apiKey,
+            Map<String, String> defaultHeaders,
+            List<DiscoveredModel> discovered
+    ) {
+        try {
+            String infoBase = rawBase.endsWith("/v1")
+                    ? rawBase.substring(0, rawBase.length() - 3)
+                    : rawBase;
+            String infoUrl = infoBase + "/model/info";
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(infoUrl))
+                    .timeout(MODEL_INFO_TIMEOUT)
+                    .header("Accept", "application/json")
+                    .GET();
+            applyProbeHeaders(reqBuilder, protocol, apiKey, defaultHeaders);
+            HttpResponse<String> resp = client.send(
+                    reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null || resp.body().isBlank()) {
+                return discovered;
+            }
+            Map<String, ModelLimits> limitsByModel = parseModelInfoLimits(resp.body());
+            if (limitsByModel.isEmpty()) {
+                return discovered;
+            }
+            List<DiscoveredModel> enriched = new ArrayList<>(discovered.size());
+            for (DiscoveredModel dm : discovered) {
+                ModelLimits limits = limitsByModel.get(dm.id());
+                if (limits == null) {
+                    enriched.add(dm);
+                } else {
+                    Integer ctx = dm.contextWindow() != null ? dm.contextWindow() : limits.contextWindow();
+                    Integer maxOut = dm.maxOutputTokens() != null ? dm.maxOutputTokens() : limits.maxOutputTokens();
+                    enriched.add(new DiscoveredModel(dm.id(), dm.displayName(), ctx, maxOut));
+                }
+            }
+            return List.copyOf(enriched);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return discovered;
+        } catch (Exception ignored) {
+            return discovered;
+        }
+    }
+
+    private record ModelLimits(Integer contextWindow, Integer maxOutputTokens) {}
+
+    private static Map<String, ModelLimits> parseModelInfoLimits(String body) {
+        try {
+            JsonNode root = MAPPER.readTree(body);
+            if (root == null) {
+                return Map.of();
+            }
+            JsonNode arr = root.has("data") && root.get("data").isArray()
+                    ? root.get("data")
+                    : (root.has("models") && root.get("models").isArray()
+                    ? root.get("models")
+                    : (root.isArray() ? root : null));
+            if (arr == null) {
+                return Map.of();
+            }
+            Map<String, ModelLimits> out = new LinkedHashMap<>();
+            for (JsonNode item : arr) {
+                if (!item.isObject()) {
+                    continue;
+                }
+                String name = nonBlank(textOrNull(item, "model_name"));
+                if (name == null) {
+                    name = nonBlank(textOrNull(item, "id"));
+                }
+                if (name == null) {
+                    name = nonBlank(textOrNull(item, "model"));
+                }
+                if (name == null) {
+                    name = nonBlank(textOrNull(item, "name"));
+                }
+                if (name == null) {
+                    continue;
+                }
+                Integer ctx = extractContextWindow(item);
+                Integer maxOut = extractMaxOutputTokens(item);
+                if (ctx != null || maxOut != null) {
+                    out.putIfAbsent(name, new ModelLimits(ctx, maxOut));
+                }
+            }
+            return out;
+        } catch (Exception e) {
+            return Map.of();
+        }
+    }
+
+    static List<DiscoveredModel> parseDiscoveredModels(ModelSpec.Protocol protocol, String body) {
         if (body == null || body.isBlank()) {
             return List.of();
         }
@@ -493,7 +652,9 @@ public final class StudioModelRegistry {
                     }
                     String id = rawName.startsWith("models/") ? rawName.substring("models/".length()) : rawName;
                     String display = nonBlank(textOrNull(item, "displayName"));
-                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id));
+                    Integer ctx = extractContextWindow(item);
+                    Integer maxOut = extractMaxOutputTokens(item);
+                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id, ctx, maxOut));
                 }
                 return List.copyOf(seen.values());
             }
@@ -507,7 +668,7 @@ public final class StudioModelRegistry {
                     if (item.isTextual()) {
                         String id = nonBlank(item.asText());
                         if (id != null) {
-                            seen.putIfAbsent(id, new DiscoveredModel(id, id));
+                            seen.putIfAbsent(id, new DiscoveredModel(id, id, null, null));
                         }
                         continue;
                     }
@@ -528,12 +689,65 @@ public final class StudioModelRegistry {
                     if (display == null) {
                         display = nonBlank(textOrNull(item, "displayName"));
                     }
-                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id));
+                    Integer ctx = extractContextWindow(item);
+                    Integer maxOut = extractMaxOutputTokens(item);
+                    seen.putIfAbsent(id, new DiscoveredModel(id, display != null ? display : id, ctx, maxOut));
                 }
             }
             return List.copyOf(seen.values());
         } catch (Exception e) {
             return List.of();
+        }
+    }
+
+    private static Integer extractContextWindow(JsonNode item) {
+        Integer direct = firstPositiveInt(item,
+                "context_length", "context_window", "max_input_tokens", "inputTokenLimit", "max_model_len");
+        if (direct != null) {
+            return direct;
+        }
+        JsonNode modelInfo = item.get("model_info");
+        if (modelInfo != null && modelInfo.isObject()) {
+            return firstPositiveInt(modelInfo,
+                    "max_input_tokens", "max_tokens", "context_length", "context_window");
+        }
+        return null;
+    }
+
+    private static Integer extractMaxOutputTokens(JsonNode item) {
+        Integer direct = firstPositiveInt(item, "max_output_tokens", "outputTokenLimit");
+        if (direct != null) {
+            return direct;
+        }
+        JsonNode modelInfo = item.get("model_info");
+        if (modelInfo != null && modelInfo.isObject()) {
+            return firstPositiveInt(modelInfo, "max_output_tokens", "outputTokenLimit");
+        }
+        return null;
+    }
+
+    private static Integer firstPositiveInt(JsonNode node, String... fieldNames) {
+        for (String field : fieldNames) {
+            JsonNode child = node.get(field);
+            if (child != null && child.isNumber()) {
+                long v = child.asLong();
+                if (v > 0 && v <= Integer.MAX_VALUE) {
+                    return (int) v;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int parsePositiveInt(String raw, int fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return parsed > 0 ? parsed : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
         }
     }
 

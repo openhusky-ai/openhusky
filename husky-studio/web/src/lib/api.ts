@@ -57,6 +57,20 @@ export function fetchSettings(): Promise<StudioSettingsResponse> {
   return requestJson<StudioSettingsResponse>('/api/settings');
 }
 
+export function updateAgentSettings(payload: { maxStepsPerTurn: number }): Promise<StudioSettingsResponse> {
+  return requestJson<StudioSettingsResponse>('/api/settings/agent', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateEnvProviderEnabled(id: string, enabled: boolean): Promise<StudioSettingsResponse> {
+  return requestJson<StudioSettingsResponse>('/api/settings/env-providers', {
+    method: 'PUT',
+    body: JSON.stringify({ id, enabled }),
+  });
+}
+
 export function createProvider(
   payload: ProviderUpsertPayload,
 ): Promise<{ provider: ProviderConfigDto; defaultModelId: string }> {

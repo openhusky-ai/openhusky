@@ -105,7 +105,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 
   const lastItem = items[items.length - 1];
   const streamSignature = lastItem?.assistantTurn
-    ? `${lastItem.id}:${lastItem.assistantTurn.text.length}:${lastItem.assistantTurn.thinking.length}:${lastItem.assistantTurn.toolCalls.length}:${lastItem.assistantTurn.approvals.length}:${lastItem.assistantTurn.retries?.length ?? 0}`
+    ? `${lastItem.id}:${lastItem.assistantTurn.text.length}:${lastItem.assistantTurn.thinking.length}:${lastItem.assistantTurn.toolCalls.length}:${lastItem.assistantTurn.approvals.length}:${lastItem.assistantTurn.retries?.length ?? 0}:${lastItem.assistantTurn.notices.length}`
     : `${lastItem?.id ?? 'empty'}`;
 
   // Sticky-bottom pin: instant scrollTop update (zero smooth-animation rubber-banding),
