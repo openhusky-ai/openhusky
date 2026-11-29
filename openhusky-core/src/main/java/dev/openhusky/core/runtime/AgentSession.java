@@ -7,6 +7,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
@@ -27,6 +28,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -54,6 +56,8 @@ public final class AgentSession {
         }
     }
 
+    private record BindingState(ModelBinding binding, EventContext eventContext) {}
+
     /**
      * Monotonically versioned permission policy snapshot used to detect mid-approval policy switches.
      */
@@ -71,7 +75,7 @@ public final class AgentSession {
     private final Queue<String> followUpQueue = new ConcurrentLinkedQueue<>();
     private final List<Consumer<AgentEvent>> subscribers = new CopyOnWriteArrayList<>();
     private final AtomicReference<AbortSignal.Controller> activeAbort = new AtomicReference<>();
-    private final AtomicReference<ModelBinding> modelBinding;
+    private final AtomicReference<BindingState> bindingState;
     private final AtomicReference<PolicyState> policyState;
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
@@ -79,10 +83,14 @@ public final class AgentSession {
         this.sessionId = SessionHeader.requireSafeSessionId(sessionId);
         this.principal = principal == null ? Principal.anonymous() : principal;
         runtime.sessionStore().getHeader(this.sessionId).ifPresent(this::verifyAccess);
-        this.modelBinding = new AtomicReference<>(new ModelBinding(
+        ModelBinding initialBinding = new ModelBinding(
                 runtime.modelSpec(),
                 runtime.llmClient(),
                 runtime.reasoningEffort()
+        );
+        this.bindingState = new AtomicReference<>(new BindingState(
+                initialBinding,
+                new EventContext(this.sessionId, this.principal, runtime.modelSpec())
         ));
         this.policyState = new AtomicReference<>(new PolicyState(0L, runtime.permissionPolicy()));
         this.loop = new AgentLoop(runtime, sessionId, this.principal);
@@ -97,19 +105,19 @@ public final class AgentSession {
     }
 
     public ModelBinding modelBinding() {
-        return modelBinding.get();
+        return bindingState.get().binding();
     }
 
     public ModelSpec activeModel() {
-        return modelBinding.get().model();
+        return bindingState.get().binding().model();
     }
 
     public ReasoningEffort activeReasoningEffort() {
-        return modelBinding.get().reasoningEffort();
+        return bindingState.get().binding().reasoningEffort();
     }
 
     LlmClient activeLlmClient() {
-        return modelBinding.get().client();
+        return bindingState.get().binding().client();
     }
 
     /**
@@ -121,18 +129,22 @@ public final class AgentSession {
     public void setModel(ModelSpec model) {
         Objects.requireNonNull(model, "model");
         ensureSessionAuthorizedAndCreated();
-        ModelBinding updated = modelBinding.updateAndGet(current -> {
-            if (current.model().protocol() != model.protocol()
-                    || !Objects.equals(current.model().provider(), model.provider())) {
+        BindingState updated = bindingState.updateAndGet(current -> {
+            ModelBinding prev = current.binding();
+            if (prev.model().protocol() != model.protocol()
+                    || !Objects.equals(prev.model().provider(), model.provider())) {
                 throw new IllegalArgumentException(
-                        "Cannot switch model from provider '" + current.model().provider()
-                                + "' (" + current.model().protocol() + ") to provider '"
+                        "Cannot switch model from provider '" + prev.model().provider()
+                                + "' (" + prev.model().protocol() + ") to provider '"
                                 + model.provider() + "' (" + model.protocol()
                                 + ") without supplying a matching LlmClient via setModel(model, client) or setModel(model, client, effort)");
             }
-            return new ModelBinding(model, current.client(), current.reasoningEffort());
+            return new BindingState(
+                    new ModelBinding(model, prev.client(), prev.reasoningEffort()),
+                    new EventContext(sessionId, principal, model)
+            );
         });
-        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
     }
 
     /**
@@ -143,9 +155,11 @@ public final class AgentSession {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(client, "client");
         ensureSessionAuthorizedAndCreated();
-        ModelBinding updated = modelBinding.updateAndGet(
-                current -> new ModelBinding(model, client, current.reasoningEffort()));
-        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+        BindingState updated = bindingState.updateAndGet(current -> new BindingState(
+                new ModelBinding(model, client, current.binding().reasoningEffort()),
+                new EventContext(sessionId, principal, model)
+        ));
+        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
     }
 
     /**
@@ -158,16 +172,18 @@ public final class AgentSession {
         ensureSessionAuthorizedAndCreated();
         ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
         ModelBinding updated = new ModelBinding(model, client, effectiveEffort);
-        modelBinding.set(updated);
+        bindingState.set(new BindingState(updated, new EventContext(sessionId, principal, model)));
         persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
     }
 
     public void setReasoningEffort(ReasoningEffort effort) {
         ensureSessionAuthorizedAndCreated();
         ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
-        ModelBinding updated = modelBinding.updateAndGet(
-                current -> new ModelBinding(current.model(), current.client(), effectiveEffort));
-        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+        BindingState updated = bindingState.updateAndGet(current -> new BindingState(
+                new ModelBinding(current.binding().model(), current.binding().client(), effectiveEffort),
+                current.eventContext()
+        ));
+        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
     }
 
     public PermissionPolicy activePermissionPolicy() {
@@ -276,7 +292,7 @@ public final class AgentSession {
             verifyAccessIfExists();
             SessionStore store = runtime.sessionStore();
             List<SessionEntry> branch = store.getActiveBranch(sessionId);
-            ModelBinding binding = modelBinding.get();
+            ModelBinding binding = bindingState.get().binding();
             ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
                     .prepareBranch(branch, binding.model(), binding.client(),
                             ContextPipeline.CompactionMode.MANUAL, effectiveSignal);
@@ -414,6 +430,13 @@ public final class AgentSession {
         for (Consumer<AgentEvent> subscriber : subscribers) {
             notifyListener(subscriber, event);
         }
+        List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
+        if (!runtimeListeners.isEmpty()) {
+            EventContext context = bindingState.get().eventContext();
+            for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
+                notifyRuntimeListener(runtimeListeners.get(i), context, event);
+            }
+        }
     }
 
     private void notifyListener(Consumer<AgentEvent> listener, AgentEvent event) {
@@ -421,6 +444,17 @@ public final class AgentSession {
             listener.accept(event);
         } catch (RuntimeException ex) {
             LOG.warn("Event listener threw exception while handling {} for session '{}': {}",
+                    event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
+        }
+    }
+
+    private void notifyRuntimeListener(BiConsumer<EventContext, AgentEvent> listener,
+                                       EventContext context,
+                                       AgentEvent event) {
+        try {
+            listener.accept(context, event);
+        } catch (RuntimeException ex) {
+            LOG.warn("Runtime event listener threw exception while handling {} for session '{}': {}",
                     event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
         }
     }

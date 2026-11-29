@@ -70,4 +70,15 @@ class ArchitectureGuardrailTest {
                         "dev.openhusky.core..")
                 .check(classes);
     }
+
+    @Test
+    void coreAiAndSessionMustNeverDependOnOpenTelemetry() {
+        noClasses()
+                .that().resideInAnyPackage(
+                        "dev.openhusky.ai..",
+                        "dev.openhusky.session..",
+                        "dev.openhusky.core..")
+                .should().dependOnClassesThat().resideInAnyPackage("io.opentelemetry..")
+                .check(classes);
+    }
 }

@@ -6,6 +6,8 @@ import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -28,6 +30,8 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -66,6 +70,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ContextPipeline contextPipeline;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
+    private final List<BiConsumer<EventContext, AgentEvent>> eventListeners;
     private final ExecutorService toolExecutor;
     private final boolean ownsToolExecutor;
 
@@ -96,6 +101,7 @@ public final class AgentRuntime implements AutoCloseable {
                 : ContextPipeline.withDefaultCompactor();
         this.stepInterceptors = List.copyOf(builder.stepInterceptors);
         this.toolInterceptors = List.copyOf(builder.toolInterceptors);
+        this.eventListeners = List.copyOf(builder.eventListeners);
         if (builder.toolExecutor != null) {
             this.toolExecutor = builder.toolExecutor;
             this.ownsToolExecutor = false;
@@ -136,6 +142,7 @@ public final class AgentRuntime implements AutoCloseable {
         tools.values().forEach(builder::tool);
         stepInterceptors.forEach(builder::stepInterceptor);
         toolInterceptors.forEach(builder::toolInterceptor);
+        eventListeners.forEach(builder::eventListener);
         return builder;
     }
 
@@ -217,6 +224,7 @@ public final class AgentRuntime implements AutoCloseable {
     public ContextPipeline contextPipeline() { return contextPipeline; }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
+    public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return eventListeners; }
     public ExecutorService toolExecutor() { return toolExecutor; }
 
     public static final class Builder {
@@ -242,6 +250,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ContextPipeline contextPipeline;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
+        private final List<BiConsumer<EventContext, AgentEvent>> eventListeners = new ArrayList<>();
         private ExecutorService toolExecutor;
 
         public Builder llmClient(LlmClient llmClient) {
@@ -408,6 +417,17 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder toolInterceptor(ToolInterceptor interceptor) {
             this.toolInterceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
+            return this;
+        }
+
+        public Builder eventListener(Consumer<AgentEvent> listener) {
+            Objects.requireNonNull(listener, "listener");
+            this.eventListeners.add((ignoredCtx, event) -> listener.accept(event));
+            return this;
+        }
+
+        public Builder eventListener(BiConsumer<EventContext, AgentEvent> listener) {
+            this.eventListeners.add(Objects.requireNonNull(listener, "listener"));
             return this;
         }
 
