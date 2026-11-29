@@ -35,9 +35,36 @@ import java.util.UUID;
 public final class SubagentTool implements AgentTool {
 
     public static final String ATTR_DELEGATION_DEPTH = "delegationDepth";
+    public static final String META_SESSION_KIND = "sessionKind";
+    public static final String SESSION_KIND_SUBAGENT = "subagent";
+    public static final String META_SUBAGENT_TOOL = "subagentTool";
 
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final ObjectNode INPUT_SCHEMA = buildInputSchema();
+
+    /**
+     * Returns {@code true} if {@code header} represents an internal child session spawned by {@link SubagentTool}
+     * (either via explicit {@link #META_SESSION_KIND} metadata or the legacy {@code <parent>-sub-<id>} convention).
+     */
+    public static boolean isSubagentSession(SessionHeader header) {
+        if (header == null) {
+            return false;
+        }
+        if (SESSION_KIND_SUBAGENT.equals(header.metadata().get(META_SESSION_KIND))) {
+            return true;
+        }
+        return isLegacySubagentSessionId(header.id(), header.parentSessionId());
+    }
+
+    /**
+     * Fast check matching legacy subagent child session IDs ({@code <parentSessionId>-sub-<hex>}).
+     */
+    public static boolean isLegacySubagentSessionId(String sessionId, String parentSessionId) {
+        return sessionId != null
+                && parentSessionId != null
+                && !parentSessionId.isBlank()
+                && sessionId.startsWith(parentSessionId + "-sub-");
+    }
 
     private final ToolSpec spec;
     private final AgentRuntime childRuntime;
@@ -129,6 +156,10 @@ public final class SubagentTool implements AgentTool {
                     .tenantId(context.principal().tenantId())
                     .principalId(context.principal().id())
                     .parentSessionId(context.sessionId())
+                    .metadata(Map.of(
+                            META_SESSION_KIND, SESSION_KIND_SUBAGENT,
+                            META_SUBAGENT_TOOL, spec.name()
+                    ))
                     .build();
 
             if (inheritHistory && store.getHeader(context.sessionId()).isPresent()) {

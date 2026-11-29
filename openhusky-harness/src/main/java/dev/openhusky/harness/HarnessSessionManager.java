@@ -6,6 +6,7 @@ import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
+import dev.openhusky.core.subagent.SubagentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;
@@ -157,17 +158,45 @@ public final class HarnessSessionManager {
 
     public List<SessionSummaryDto> listSessions(String query, int limit) {
         int effectiveLimit = limit <= 0 ? SessionQuery.DEFAULT_LIMIT : Math.min(limit, 200);
-        SessionQuery sessionQuery = SessionQuery.builder()
-                .textQuery(query)
-                .includeForkedChildren(true)
-                .limit(effectiveLimit)
-                .build();
-        List<SessionSummary> summaries = store.list(sessionQuery);
-        List<SessionSummaryDto> out = new ArrayList<>(summaries.size());
-        for (SessionSummary summary : summaries) {
-            out.add(viewMapper.toSummaryDto(summary, activeHandles.get(summary.id())));
+        int pageSize = Math.min(Math.max(effectiveLimit * 2, 50), 200);
+        List<SessionSummaryDto> out = new ArrayList<>(effectiveLimit);
+        int offset = 0;
+        while (out.size() < effectiveLimit) {
+            SessionQuery sessionQuery = SessionQuery.builder()
+                    .textQuery(query)
+                    .includeForkedChildren(true)
+                    .limit(pageSize)
+                    .offset(offset)
+                    .build();
+            List<SessionSummary> batch = store.list(sessionQuery);
+            if (batch.isEmpty()) {
+                break;
+            }
+            for (SessionSummary summary : batch) {
+                if (isSubagentSession(summary)) {
+                    continue;
+                }
+                out.add(viewMapper.toSummaryDto(summary, activeHandles.get(summary.id())));
+                if (out.size() >= effectiveLimit) {
+                    break;
+                }
+            }
+            if (batch.size() < pageSize) {
+                break;
+            }
+            offset += batch.size();
         }
         return out;
+    }
+
+    private boolean isSubagentSession(SessionSummary summary) {
+        if (SubagentTool.isLegacySubagentSessionId(summary.id(), summary.parentSessionId())) {
+            return true;
+        }
+        if (summary.parentSessionId() == null) {
+            return false;
+        }
+        return store.getHeader(summary.id()).map(SubagentTool::isSubagentSession).orElse(false);
     }
 
     public SessionSummaryDto createSession(

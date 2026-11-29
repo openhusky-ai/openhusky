@@ -336,6 +336,57 @@ class HarnessServerIntegrationTest {
     }
 
     @Test
+    void subagentChildSessionsAreHiddenFromSidebarWhileUserForksRemainVisible() throws Exception {
+        Path workspace = tempDir.resolve("subagent-filter-ws");
+        Files.createDirectories(workspace.resolve(".openhusky"));
+        Path dbPath = workspace.resolve(".openhusky/studio.db");
+
+        String rootId = "root-session-001";
+        String forkId = "user-fork-001";
+        String legacySubId = rootId + "-sub-deadbeef";
+        String metaSubId = "custom-subagent-child-001";
+
+        try (SqliteSessionStore store = SqliteSessionStore.open(dbPath)) {
+            store.create(SessionHeader.builder(rootId).agentId("coding-ops").build());
+            store.create(SessionHeader.builder(forkId).agentId("coding-ops").parentSessionId(rootId).build());
+            store.create(SessionHeader.builder(legacySubId).parentSessionId(rootId).build());
+            store.create(SessionHeader.builder(metaSubId)
+                    .parentSessionId(rootId)
+                    .metadata(Map.of(
+                            dev.openhusky.core.subagent.SubagentTool.META_SESSION_KIND,
+                            dev.openhusky.core.subagent.SubagentTool.SESSION_KIND_SUBAGENT,
+                            dev.openhusky.core.subagent.SubagentTool.META_SUBAGENT_TOOL,
+                            "research_subagent"
+                    ))
+                    .build());
+        }
+
+        HarnessConfig cfg = HarnessConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(workspace)
+                .build();
+        server = HarnessServer.start(cfg, HarnessModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()));
+        URI base = URI.create(server.baseUrl());
+
+        JsonNode listResp = getJson(base.resolve("/api/sessions"));
+        List<String> ids = new java.util.ArrayList<>();
+        for (JsonNode s : listResp.get("sessions")) {
+            ids.add(s.get("id").asText());
+        }
+        assertTrue(ids.contains(rootId), "Root user session must remain visible");
+        assertTrue(ids.contains(forkId), "User-forked session must remain visible");
+        assertFalse(ids.contains(legacySubId), "Legacy -sub- subagent session must be hidden from sidebar");
+        assertFalse(ids.contains(metaSubId), "Metadata-tagged subagent session must be hidden from sidebar");
+        assertEquals(2, ids.size());
+
+        // Direct detail lookup by ID still succeeds for inspection/audit
+        JsonNode subDetail = getJson(base.resolve("/api/sessions/" + metaSubId));
+        assertEquals(metaSubId, subDetail.get("id").asText());
+    }
+
+    @Test
     void deepSeekWebToolsMetaBalanceAndMultimodalImagePersistenceWorkEndToEnd() throws Exception {
         String fakeKey = "sk-deepseek-secret-do-not-leak";
         com.sun.net.httpserver.HttpServer mockDeepSeek =
