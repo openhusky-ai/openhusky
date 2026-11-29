@@ -2,154 +2,182 @@
 
 [![CI](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg)](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=g:dev.openhusky)
-[![Java 21](https://img.shields.io/badge/Java-21%20LTS-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
+[![JDK 21+](https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/Website-openhusky.dev-4176e6.svg)](https://openhusky.dev)
 
-**OpenHusky — the durable, zero-framework agent runtime for Java 21.**
+**English** | [简体中文](README.zh-CN.md)
 
-**面向 Java 21 的零框架、持久化 Agent 运行时基座**：原生基于虚拟线程、只追加可分叉会话树、双队列实时介入（Steer / Follow-up）与纯 JDK 21 MCP / AG-UI / Sandbox 协议栈。
+**The durable, embeddable Agent Runtime foundation for Java.**
 
-> Built natively on **Java 21 Virtual Threads**, **sealed event/content types**, **append-only tree sessions**, **Steering & Follow-up queues**, **typed waterfall interceptors**, and **pure JDK 21 MCP + AG-UI v1.0 adapters** — designed so any Java team can embed a production-grade Agent Runtime in minutes without Spring, Project Reactor, Netty, or static state-graph boilerplate.
+OpenHusky provides the core runtime building blocks for production AI Agents in Java — streaming multi-provider LLM gateway, append-only tree sessions, steerable virtual-thread execution loop, fail-closed permissions & human-in-the-loop approvals, pluggable execution sandboxes, and open protocol adapters (MCP, Agent Skills, AG-UI).
+
+Instead of locking you into a single vertical agent or a heavy application stack, OpenHusky gives Java teams a clean, modular runtime foundation so you can build **any** agent — coding, operations, customer support, e-commerce, data analysis, or enterprise workflow automation — and focus solely on your domain tools, skills, policies, and product experience.
+
+---
+
+## Core Design Principles
+
+- **Pure Brain, Pluggable Hand (Separation of Concerns)**
+  - `openhusky-core` is a pure agent microkernel: loop orchestration, dual-queue live control, typed interceptors, fail-closed permissions, context compaction, and bounded subagents — with zero hardcoded I/O or domain assumptions.
+  - Concrete execution lives outside the core: file & shell primitives run through `openhusky-sandbox` (L0 in-memory, L1 host jail, L2 OS sandbox, L3 Docker), external tools connect via `openhusky-mcp`, domain instructions load progressively via `openhusky-skills`, and streaming clients connect via `openhusky-agui`.
+- **Durable, Steerable & Safe by Default**
+  - **Append-Only Tree Sessions**: Every run persists to an event-sourced session tree supporting `fork`, `rewind`, and non-destructive context compaction. Storage is an open `SessionStore` SPI (In-Memory, JSONL, optional SQLite + FTS5, or your own database).
+  - **Live Mid-Run Control**: Dual queues allow callers to interrupt and redirect a running agent (`steer`) or queue follow-up turns (`followUp`) without restarting sessions.
+  - **Fail-Closed Permissions & HITL**: Tool execution defaults to explicit allowlists and interactive approval decisions.
+  - **Three-Track Runtime**: Clear separation between the **Control Track** (`AgentSession`), **Extension Track** (`LlmInterceptor` / `StepInterceptor` / `ToolInterceptor`), and **Event & Persistence Track** (`AgentEvent` + `SessionStore`).
+- **Lightweight & Standard-Library-First**
+  - Built directly on standard JDK capabilities (Virtual Threads, `java.net.http.HttpClient`, `jdk.httpserver`, sealed types) with minimal dependencies and strict ArchUnit module boundaries, making it effortless to embed inside any existing Java service.
+- **Open Protocols, Multi-Provider Portability**
+  - Native streaming drivers for OpenAI (Chat Completions & Responses), Anthropic Messages, Google Gemini, and OpenAI-compatible gateways (DeepSeek, Qwen, Zhipu, Mistral, Ollama, LiteLLM) with mid-session model switching, thinking signature preservation, and prompt cache accounting.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Apps["Reference Applications (First-Party Consumers)"]
+        Studio["openhusky-studio<br/>Reference Web Workbench"]
+        Examples["openhusky-examples<br/>Lightweight Embedded Agents"]
+    end
+
+    subgraph Capabilities["Outer Ring — Pluggable Capabilities, Hand & Protocols"]
+        MCP["openhusky-mcp<br/>MCP Client & Tool Bridge"]
+        Skills["openhusky-skills<br/>Agent Skills & AGENTS.md"]
+        Sandbox["openhusky-sandbox<br/>Execution Plane (L0–L3) & File/Shell Tools"]
+        AGUI["openhusky-agui<br/>AG-UI v1.0 SSE & HITL Protocol"]
+    end
+
+    subgraph Kernel["Brain — Pure Agent Microkernel"]
+        Core["openhusky-core<br/>AgentLoop · Dual Queues · Permissions · Compaction · Subagents"]
+    end
+
+    subgraph Foundation["Foundation — Model Gateway & Event-Sourced Storage"]
+        AI["openhusky-ai<br/>Unified Streaming LLM Gateway"]
+        Session["openhusky-session<br/>Tree Session Model & SessionStore SPI (InMemory / JSONL)"]
+        SQLite["openhusky-session-sqlite<br/>Optional SQLite WAL + FTS5 Store"]
+    end
+
+    Studio --> MCP
+    Studio --> Skills
+    Studio --> Sandbox
+    Studio --> AGUI
+    Studio --> SQLite
+    Examples --> Core
+
+    MCP --> Core
+    Skills --> Core
+    Sandbox --> Core
+    AGUI --> Core
+
+    Core --> AI
+    Core --> Session
+    SQLite --> Session
+```
+
+> **`openhusky-studio` is a reference workbench built on top of OpenHusky, not the boundary of the framework.** Every module below it is independently consumable via Maven Central.
 
 ---
 
 ## Quickstart
 
-### 1. Add Maven Dependencies (`dev.openhusky`)
+### 1. Add Maven Dependencies
+
+Pick only the modules your agent needs (`dev.openhusky:0.1.0` on Maven Central, requires **JDK 21+**):
 
 ```xml
+<!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
     <version>0.1.0</version>
 </dependency>
+
+<!-- Optional: SQLite WAL + FTS5 persistence -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
     <version>0.1.0</version>
 </dependency>
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-agui</artifactId>
-    <version>0.1.0</version>
-</dependency>
+
+<!-- Optional: Add openhusky-sandbox, openhusky-mcp, openhusky-skills, or openhusky-agui as needed -->
 ```
 
-### 2. Embed an Agent Runtime in Pure Java 21
+### 2. Embed an Agent in Pure Java
 
 ```java
-// Declarative @Tool + MCP + SQLite persistence + AG-UI HTTP SSE — zero Spring/Reactor/Netty
 try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
      McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"));
      AgentRuntime runtime = AgentRuntime.builder()
-             .llmClient(LlmClient.of(Providers.gemini(System.getenv("GOOGLE_AI_STUDIO_API_KEY"))))
-             .model(ModelSpec.custom("gemini-2.5-pro", 1_048_576, 65_536))
-             .reasoningEffort(ReasoningEffort.LOW)
+             .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY"))))
+             .model(ModelSpec.custom("gpt-4.1", 1_047_576, 32_768))
              .sessionStore(store)
-             .toolsFrom(new OrderTools())
-             .tools(mcp.tools())
-             .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(Path.of("offload"), 32_768))
-             .stepInterceptor(DoomLoopGuardInterceptor.defaults())
+             .toolsFrom(new OrderTools())        // Your domain @Tool methods
+             .tools(mcp.tools())                 // External MCP tools
              .permissionPolicy(PermissionPolicy.failClosed()
                      .allow("lookup_order", "mcp__docs__*")
                      .requireApproval("create_order")
                      .build())
              .build()) {
 
-    // Serve over standard AG-UI v1.0 SSE using JDK 21's built-in HttpServer
-    AgUiRunner runner = AgUiRunner.builder(runtime).build();
-    HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
-    server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
-    server.createContext("/ag-ui", AgUiJdkHttpHandler.of(runner));
-    server.start();
+    // Run directly in-process
+    AgentSession session = runtime.openSession();
+    RunResult result = session.prompt("Check order #1042 and summarize its status.");
+    System.out.println(result.finalText());
 }
 ```
 
-### 3. Run Tests or Launch OpenHusky Studio Locally (Requires JDK 21 LTS)
+Need isolated file/command execution or a streaming HTTP endpoint? Compose them cleanly without touching your core logic:
+- **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
+- **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
+
+### 3. Build Locally or Try OpenHusky Studio
 
 ```bash
-# Full offline test suite across all 11 reactor modules (deterministic, zero Node required)
+# Run the full offline test suite across all modules (requires JDK 21+)
 ./mvnw -B -ntp verify
 
-# Launch OpenHusky Studio Web Workbench (auto-discovers API keys, or runs offline demo-mock)
+# Launch OpenHusky Studio reference workbench (auto-discovers API keys, or runs in offline demo mode)
 ./mvnw -B -ntp -pl openhusky-studio -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/studio.cp
 java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.studio.StudioMain --port 3080 --workspace ./workspace
 ```
 
 ---
 
-## Why OpenHusky
+## Modules
 
-1. **Zero-Framework Everywhere (Enforced by ArchUnit)**
-   - Zero Spring, zero Project Reactor, zero Netty, zero Servlet API, zero SnakeYAML, zero `docker-java`, zero LangGraph4j, zero `TransmittableThreadLocal` across the entire stack (`openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-studio`), and zero JDBC in core/adapter/sandbox modules.
-2. **Three-Track Runtime Separation**
-   - **Control Track (`AgentSession`)**: Imperative commands (`prompt`, `steer`, `followUp`, `abort`, `fork`, `rewindTo`, `setModel`, `setReasoningEffort`, `setPermissionPolicy`, `compactNow`).
-   - **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Strongly-typed synchronous waterfall chains on Java 21 Virtual Threads.
-   - **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: Immutable `sealed interface` event stream aligned with AG-UI v1.0 + append-only tree session log.
-3. **Production Concurrency & Protocol Portability**
-   - Cross-provider wire drivers (**OpenAI Chat Completions**, **OpenAI Responses**, **Anthropic Messages**, **Google Gemini**, **DeepSeek / Qwen / Mistral / Ollama / LiteLLM**) with mid-session switching, thinking signature preservation, multimodal inputs, prompt cache accounting, cut-point-safe compaction, and fail-closed HITL approvals.
-
----
-
-## Architecture & Module Map
-
-```mermaid
-flowchart TD
-    Studio["openhusky-studio<br/>Reference Web Workbench (JDK 21 + React 19)"]
-    MCP["openhusky-mcp<br/>Pure JDK 21 MCP Client"]
-    Skills["openhusky-skills<br/>agentskills.io + AGENTS.md"]
-    Sandbox["openhusky-sandbox<br/>L0–L3 Sandbox SPI & 6 Tools"]
-    AGUI["openhusky-agui<br/>AG-UI v1.0 SSE + Patch + HITL"]
-    Core["openhusky-core<br/>Virtual-Thread Loop · Permissions · Compaction · Subagents"]
-    AI["openhusky-ai<br/>OpenAI · Responses · Anthropic · Gemini · LiteLLM"]
-    Session["openhusky-session<br/>Append-Only Tree Log (InMemory + JSONL)"]
-    SQLite["openhusky-session-sqlite<br/>Optional SQLite WAL + FTS5"]
-
-    Studio --> MCP
-    Studio --> Skills
-    Studio --> Sandbox
-    Studio --> AGUI
-    MCP --> Core
-    Skills --> Core
-    Sandbox --> Core
-    Core --> AGUI
-    Core --> AI
-    Core --> Session
-    SQLite --> Session
-```
-
-### Modules Overview
-
-| Module | Role & Highlights | Docs |
-|---|---|---|
-| **`openhusky-ai`** | Pure JDK 21 wire drivers (`OpenAiChatCompletionsProvider`, `OpenAiResponsesProvider`, `AnthropicMessagesProvider`, `GoogleGeminiProvider`, `OpenAiCompat` for DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider `MessageTransformer`, `ModelCatalog`, `RetryInterceptor`, `FallbackProvider`, `CostTrackerInterceptor`, `AbortSignal.createLinked`, `SseReader`, `PartialJsonParser`, `UnicodeSanitizer`. | [README](openhusky-ai/README.md) · [AGENTS](openhusky-ai/AGENTS.md) |
-| **`openhusky-session`** | Zero-JDBC append-only tree session store (`SessionHeader`, 6 orthogonal `SessionEntry` variants, lossless Jackson MixIn `SessionJsonCodec`, single-pass `SessionProjector`, `InMemorySessionStore`, atomic single-file `JsonlSessionStore`). Supports `fork`, `setLeaf` (rewind), non-destructive `CompactionEntry`, and `StatePatchEntry` (`null` deletes key). | [README](openhusky-session/README.md) · [AGENTS](openhusky-session/AGENTS.md) |
-| **`openhusky-session-sqlite`** | Optional SQLite `SessionStore` with WAL journal mode, `unicode61` FTS5 Chinese/English full-text search, `PRAGMA user_version` fail-closed validation, and external `DataSource` integration. | [README](openhusky-session-sqlite/README.md) |
-| **`openhusky-core`** | Pure Java 21 Virtual-Thread `AgentRuntime`, `AgentSession`, and `AgentLoop`: dual-queue `steer`/`followUp`, live `setModel`/`setReasoningEffort`/`setPermissionPolicy`, multimodal `UserMessage`, per-tool dispatch-deadline timeouts + linked `AbortSignal`, tool-aware Fail-Closed `PermissionPolicy` + HITL `ApprovalDecision`, `@Tool(readOnly)`/`@ToolParam` scanner, cut-point-safe `StructuredCompactor`, `OutputOffloadToolInterceptor`, `DoomLoopGuardInterceptor`, and `SubagentTool` delegation. | [README](openhusky-core/README.md) · [AGENTS](openhusky-core/AGENTS.md) |
-| **`openhusky-mcp`** | Pure JDK 21 MCP Client (`2025-11-25`, zero Reactor/Spring/Netty): `StdioMcpTransport` + `StreamableHttpMcpTransport` (JSON + SSE + `Mcp-Session-Id` + HTTP 404 auto-reinit + `DELETE`), OAuth 2.1 PKCE, cursor pagination, `progressToken` → `AgentEvent.ToolCallProgress`, `AbortSignal` → `notifications/cancelled`, `mcp__<server>__<tool>` 64-char provider-safe naming, `mcp.json` loader, and `McpToolkit`. | [README](openhusky-mcp/README.md) · [AGENTS](openhusky-mcp/AGENTS.md) |
-| **`openhusky-agui`** | Pure JDK 21 AG-UI v1.0 protocol adapter (zero Spring/Servlet/Netty/Reactor): 21 sealed `AgUiEvent` records, stateful `AgUiEventMapper` (valid open/close bracketing for reasoning, text, tool calls, steps, RFC 6902 `STATE_DELTA`), `AgUiSseCodec`, `AgUiApprovalBroker`, container-agnostic `AgUiRunner`, and standalone `AgUiJdkHttpHandler` with configurable SSE heartbeats and `DisconnectPolicy`. | [README](openhusky-agui/README.md) · [AGENTS](openhusky-agui/AGENTS.md) |
-| **`openhusky-skills`** | Pure JDK 21 `agentskills.io` Progressive Disclosure & `AGENTS.md` instruction module (zero SnakeYAML/Spring/shell): `FrontmatterParser`, `DirectorySkillSource`/`InMemorySkillSource`/`ClasspathSkillSource` (Last-Wins precedence + `toRealPath()` symlink-escape defense), `SkillRegistry` (`reload()`, `exportFiles()`), `SkillToolkit`, `InstructionLoader`, and prompt-cache-friendly `SkillContextComposer`. | [README](openhusky-skills/README.md) · [AGENTS](openhusky-skills/AGENTS.md) |
-| **`openhusky-sandbox`** | Pure JDK 21 unified Execution Plane (zero `docker-java`/Netty/Spring): `AgentSandbox` SPI (`mountBundles` seam for `openhusky-skills`), L0 `InMemorySandbox`, L1 `LocalHostSandbox` (`toRealPath()` jail + `AbortSignal` process-tree kill), L2 `LocalOsSandbox` (Linux `bwrap` / macOS Seatbelt SBPL, Fail-Closed default), L3 `DockerSandbox` (pure `docker` CLI), and `SandboxToolkit` (6 core primitives: `read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`). | [README](openhusky-sandbox/README.md) · [AGENTS](openhusky-sandbox/AGENTS.md) |
-| **`openhusky-studio`** | Reference Web Workbench: pure JDK 21 HTTP daemon (`StudioServer` + `StudioMain`, zero Spring/Servlet/Netty) + React 19 / Vite / TypeScript / Tailwind UI (`openhusky-studio/web/`) showcasing dual Agent Profiles (`coding-ops` & `business-support`), live AG-UI SSE streaming, concurrent multi-session tabs, Thinking traces, colored Diff Viewer, interactive HITL approvals, mid-run Steer/Abort, SQLite FTS5 session tree with Fork/Rewind/Compact, live model/permission switching, Workspace browser, Skills/MCP inspector, and RFC 6902 `StateDelta` inspector. | [README](openhusky-studio/README.md) · [AGENTS](openhusky-studio/AGENTS.md) |
-| **`openhusky-examples`** | Runnable reference agents (e.g., E-Commerce Shopping Guide Agent demonstrating parallel tools, `StateDelta`, Fail-Closed HITL approval, and mid-run `steer`). | [README](openhusky-examples/README.md) |
+| Layer | Module | Responsibility | Docs |
+|---|---|---|---|
+| **Foundation** | **`openhusky-ai`** | Unified streaming LLM gateway (OpenAI Chat & Responses, Anthropic Messages, Google Gemini, DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider message transformation, retries, fallback, and cost/cache tracking. | [README](openhusky-ai/README.md) |
+| **Foundation** | **`openhusky-session`** | Append-only tree session model (`fork`, `rewind`, non-destructive compaction, state patches) and `SessionStore` SPI with built-in In-Memory and JSONL stores. | [README](openhusky-session/README.md) |
+| **Storage Plugin** | **`openhusky-session-sqlite`** | Optional `SessionStore` implementation backed by SQLite WAL + FTS5 full-text search. | [README](openhusky-session-sqlite/README.md) |
+| **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
+| **Hand (Execution)** | **`openhusky-sandbox`** | Unified `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
+| **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
+| **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
+| **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
+| **Reference App** | **`openhusky-studio`** | First-party reference web workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-studio/README.md) |
+| **Reference App** | **`openhusky-examples`** | Minimal runnable business-domain reference agents (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
 ---
 
 ## Architecture RFCs
 
+Detailed design specs live in [`docs/rfc/`](docs/rfc/):
+
 - [RFC-001: Architecture & Developer Experience](docs/rfc/001-architecture-and-dx.md)
 - [RFC-002: Internal Protocols, Events & Interceptors](docs/rfc/002-protocol-and-events.md)
-- [RFC-003: `openhusky-ai` v0.1 (`pi-ai` Parity + LiteLLM Gateway)](docs/rfc/003-openhusky-ai-spec.md)
-- [RFC-004: `openhusky-ai` v0.1.5 Parity Polish (`OpenAiCompat`, `GoogleGeminiProvider`, Utilities)](docs/rfc/004-openhusky-ai-parity-polish.md)
+- [RFC-003: `openhusky-ai` Model Gateway Specification](docs/rfc/003-openhusky-ai-spec.md)
+- [RFC-004: `openhusky-ai` Provider Parity & Utilities](docs/rfc/004-openhusky-ai-parity-polish.md)
 - [RFC-005: `openhusky-session` & `openhusky-session-sqlite`](docs/rfc/005-openhusky-session-spec.md)
-- [RFC-006: `openhusky-core` v1.0 Production Runtime](docs/rfc/006-openhusky-core-spec.md)
-- [RFC-007: `openhusky-mcp` Pure JDK 21 MCP Client & Tool Bridge](docs/rfc/007-openhusky-mcp-spec.md)
-- [RFC-008: `openhusky-agui` Pure JDK 21 AG-UI v1.0 Protocol Adapter](docs/rfc/008-openhusky-agui-spec.md)
-- [RFC-009: Universal Permission Modes & `openhusky-skills` (`agentskills.io` + `AGENTS.md`)](docs/rfc/009-openhusky-skills-spec.md)
-- [RFC-010: `openhusky-sandbox` Pure JDK 21 Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
-- [RFC-010.1: 1:1 `pi-coding-agent` Tool Parity Hardening & `SubagentTool` Upgrade](docs/rfc/010.1-pi-tools-parity-hardening.md)
-- [RFC-011: `openhusky-studio` Pure JDK 21 + React/Vite Web Workbench](docs/rfc/011-openhusky-studio-spec.md)
+- [RFC-006: `openhusky-core` Production Runtime](docs/rfc/006-openhusky-core-spec.md)
+- [RFC-007: `openhusky-mcp` Client & Tool Bridge](docs/rfc/007-openhusky-mcp-spec.md)
+- [RFC-008: `openhusky-agui` AG-UI v1.0 Protocol Adapter](docs/rfc/008-openhusky-agui-spec.md)
+- [RFC-009: Universal Permission Modes & `openhusky-skills`](docs/rfc/009-openhusky-skills-spec.md)
+- [RFC-010: `openhusky-sandbox` Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
+- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
+- [RFC-011: `openhusky-studio` Reference Web Workbench](docs/rfc/011-openhusky-studio-spec.md)
 
 ---
 

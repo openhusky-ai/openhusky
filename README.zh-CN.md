@@ -1,0 +1,186 @@
+# OpenHusky
+
+[![CI](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg)](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=g:dev.openhusky)
+[![JDK 21+](https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Website](https://img.shields.io/badge/Website-openhusky.dev-4176e6.svg)](https://openhusky.dev)
+
+[English](README.md) | **简体中文**
+
+**面向 Java 生态的持久化、可嵌入 AI Agent 运行时基座。**
+
+OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI 开放协议适配层。
+
+OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层应用架构。它的目标是成为 Java 团队构建**各类**生产级 Agent（研发助手、运维排查、智能客服、电商导购、数据分析、企业流程自动化等）的通用底座——让你无需反复重造运行时轮子，只需专注在自己的领域工具、Skills、权限规则与产品体验上。
+
+---
+
+## 核心设计理念
+
+- **手脑分离，外设按需插拔**
+  - `openhusky-core` 保持纯粹“大脑”形态：只负责 Agent 循环、双队列控制、类型化拦截器、Fail-Closed 权限策略、上下文压缩与有界子 Agent，不包含具体 I/O 或业务假设。
+  - 具体执行与外部接入全部解耦在核外：文件读写/编辑与命令行工具通过 `openhusky-sandbox`（L0 内存 / L1 宿主机边界 / L2 OS 沙箱 / L3 Docker）隔离执行；外部工具经 `openhusky-mcp` 桥接；领域知识经 `openhusky-skills` 渐进式披露；流式交互经 `openhusky-agui` 对外暴露。
+- **持久化、可实时介入、默认安全**
+  - **只追加可分叉会话树**：每次执行均以事件溯源形式落盘，原生支持分支分叉（`fork`）、回溯（`rewind`）与无损上下文压缩；底层存储通过 `SessionStore` SPI 开放扩展（内置内存、JSONL，可选 SQLite + FTS5，亦可接入任意自有数据库）。
+  - **运行中双队列控制**：任务执行过程中可随时通过 `steer` 实时纠偏，或通过 `followUp` 排队追问，无需中断重建会话。
+  - **Fail-Closed 权限与 HITL 审批**：工具执行默认受白名单与交互式人工审批策略保护。
+  - **三轨分离架构**：清晰划分**控制轨**（`AgentSession`）、**扩展轨**（`LlmInterceptor` / `StepInterceptor` / `ToolInterceptor` 同步瀑布拦截链）与**事件持久化轨**（`AgentEvent` + `SessionStore`）。
+- **轻量、原生标准库优先、易于嵌入**
+  - 基于 JDK 原生能力（虚拟线程、`HttpClient`、`HttpServer`、`sealed` 类型）构建，依赖极简且由 ArchUnit 守卫模块边界，可无侵入嵌入任意现有 Java 服务。
+- **开放协议与跨模型可移植性**
+  - 原生支持 OpenAI（Chat Completions & Responses）、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 等兼容网关，支持会话中途无损切换模型、思考签名保真与 Prompt Cache 记账。
+
+---
+
+## 整体架构
+
+```mermaid
+flowchart TD
+    subgraph Apps["上层参考应用（底座的第一方消费者）"]
+        Studio["openhusky-studio<br/>官方参考 Web 工作台"]
+        Examples["openhusky-examples<br/>轻量级嵌入式业务 Agent 样例"]
+    end
+
+    subgraph Capabilities["外圈能力 — 可插拔执行平面、外设与开放协议"]
+        MCP["openhusky-mcp<br/>MCP 客户端与工具桥接"]
+        Skills["openhusky-skills<br/>Agent Skills 与 AGENTS.md"]
+        Sandbox["openhusky-sandbox<br/>手：L0–L3 沙箱 SPI 与文件/命令行工具"]
+        AGUI["openhusky-agui<br/>对外交互：AG-UI v1.0 SSE 与 HITL 协议"]
+    end
+
+    subgraph Kernel["脑 — 纯净 Agent 微内核"]
+        Core["openhusky-core<br/>AgentLoop · 双队列 · 权限审批 · 压缩 · 子 Agent"]
+    end
+
+    subgraph Foundation["底层底座 — 大模型网关与事件溯源存储"]
+        AI["openhusky-ai<br/>统一流式大模型网关"]
+        Session["openhusky-session<br/>会话树模型与 SessionStore SPI（InMemory / JSONL）"]
+        SQLite["openhusky-session-sqlite<br/>可选 SQLite WAL + FTS5 存储插件"]
+    end
+
+    Studio --> MCP
+    Studio --> Skills
+    Studio --> Sandbox
+    Studio --> AGUI
+    Studio --> SQLite
+    Examples --> Core
+
+    MCP --> Core
+    Skills --> Core
+    Sandbox --> Core
+    AGUI --> Core
+
+    Core --> AI
+    Core --> Session
+    SQLite --> Session
+```
+
+> **`openhusky-studio` 是构建在 OpenHusky 底座之上的参考工作台样例，而不是框架本身的边界。** 其下的每一个底层模块均已独立发布至 Maven Central，可按需组合引入。
+
+---
+
+## 快速开始
+
+### 1. 引入 Maven 依赖
+
+按需引入所需模块（Maven Central `dev.openhusky:0.1.0`，运行环境要求 **JDK 21+**）：
+
+```xml
+<!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-core</artifactId>
+    <version>0.1.0</version>
+</dependency>
+
+<!-- 可选：SQLite WAL + FTS5 持久化插件 -->
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-session-sqlite</artifactId>
+    <version>0.1.0</version>
+</dependency>
+
+<!-- 按需追加：openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui -->
+```
+
+### 2. 在 Java 应用中嵌入 Agent 运行时
+
+```java
+try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
+     McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"));
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY"))))
+             .model(ModelSpec.custom("gpt-4.1", 1_047_576, 32_768))
+             .sessionStore(store)
+             .toolsFrom(new OrderTools())        // 注册你的业务 @Tool 方法
+             .tools(mcp.tools())                 // 接入外部 MCP 工具
+             .permissionPolicy(PermissionPolicy.failClosed()
+                     .allow("lookup_order", "mcp__docs__*")
+                     .requireApproval("create_order")
+                     .build())
+             .build()) {
+
+    // 直接在进程内运行
+    AgentSession session = runtime.openSession();
+    RunResult result = session.prompt("查询订单 #1042 并汇总当前状态。");
+    System.out.println(result.finalText());
+}
+```
+
+需要隔离的文件/命令行执行能力，或对外暴露流式 HTTP 接口？只需按需组合模块，无需改动核心逻辑：
+- **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
+- **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
+
+### 3. 本地构建测试或启动 OpenHusky Studio
+
+```bash
+# 运行全量离线测试套件（需要 JDK 21+）
+./mvnw -B -ntp verify
+
+# 启动 OpenHusky Studio 参考工作台（自动发现环境变量中的 API Key，无 Key 时可离线体验演示模式）
+./mvnw -B -ntp -pl openhusky-studio -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/studio.cp
+java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.studio.StudioMain --port 3080 --workspace ./workspace
+```
+
+---
+
+## 模块总览
+
+| 层级 | 模块 | 核心职责 | 文档 |
+|---|---|---|---|
+| **底层底座** | **`openhusky-ai`** | 统一流式大模型网关（OpenAI Chat & Responses、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 兼容网关），内置跨厂商消息转换、重试、降级与成本/缓存统计。 | [README](openhusky-ai/README.md) |
+| **底层底座** | **`openhusky-session`** | 只追加可分叉会话树模型（`fork`、`rewind`、无损压缩、状态 Patch）与 `SessionStore` SPI，内置内存与 JSONL 两种默认存储实现。 | [README](openhusky-session/README.md) |
+| **存储插件** | **`openhusky-session-sqlite`** | 可选的 `SessionStore` 插件实现，基于 SQLite WAL 模式与 FTS5 中英文全文检索。 | [README](openhusky-session-sqlite/README.md) |
+| **大脑内核** | **`openhusky-core`** | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](openhusky-core/README.md) |
+| **手（执行面）** | **`openhusky-sandbox`** | 统一 `AgentSandbox` 执行隔离平面（L0 内存、L1 宿主机路径边界、L2 OS 沙箱 `bwrap`/Seatbelt、L3 Docker）及 6 个沙箱工具（`read_file`、`write_file`、`edit_file`、`glob_files`、`grep_files`、`shell_exec`）。 | [README](openhusky-sandbox/README.md) |
+| **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
+| **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
+| **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
+| **参考应用** | **`openhusky-studio`** | 官方第一方参考 Web 工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-studio/README.md) |
+| **参考应用** | **`openhusky-examples`** | 轻量级可运行业务场景 Agent 样例（如电商导购 Agent，不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
+
+---
+
+## 架构设计文档（RFC）
+
+完整设计规范位于 [`docs/rfc/`](docs/rfc/)：
+
+- [RFC-001: Architecture & Developer Experience](docs/rfc/001-architecture-and-dx.md)
+- [RFC-002: Internal Protocols, Events & Interceptors](docs/rfc/002-protocol-and-events.md)
+- [RFC-003: `openhusky-ai` Model Gateway Specification](docs/rfc/003-openhusky-ai-spec.md)
+- [RFC-004: `openhusky-ai` Provider Parity & Utilities](docs/rfc/004-openhusky-ai-parity-polish.md)
+- [RFC-005: `openhusky-session` & `openhusky-session-sqlite`](docs/rfc/005-openhusky-session-spec.md)
+- [RFC-006: `openhusky-core` Production Runtime](docs/rfc/006-openhusky-core-spec.md)
+- [RFC-007: `openhusky-mcp` Client & Tool Bridge](docs/rfc/007-openhusky-mcp-spec.md)
+- [RFC-008: `openhusky-agui` AG-UI v1.0 Protocol Adapter](docs/rfc/008-openhusky-agui-spec.md)
+- [RFC-009: Universal Permission Modes & `openhusky-skills`](docs/rfc/009-openhusky-skills-spec.md)
+- [RFC-010: `openhusky-sandbox` Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
+- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
+- [RFC-011: `openhusky-studio` Reference Web Workbench](docs/rfc/011-openhusky-studio-spec.md)
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
