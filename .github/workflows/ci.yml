@@ -20,8 +20,8 @@ jobs:
       - name: Run full Maven reactor verify (unit + ArchUnit guardrails)
         run: ./mvnw -B -ntp verify
 
-  studio-web-check:
-    name: Studio Frontend Typecheck & Build
+  harness-web-check:
+    name: Harness Frontend Typecheck & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,10 +32,10 @@ jobs:
         with:
           node-version: '22'
           cache: pnpm
-          cache-dependency-path: openhusky-studio/web/pnpm-lock.yaml
+          cache-dependency-path: openhusky-harness/web/pnpm-lock.yaml
       - name: Install dependencies
-        working-directory: openhusky-studio/web
+        working-directory: openhusky-harness/web
         run: pnpm install --frozen-lockfile
       - name: Typecheck & build production bundle
-        working-directory: openhusky-studio/web
+        working-directory: openhusky-harness/web
         run: pnpm run build

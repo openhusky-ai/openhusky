@@ -39,7 +39,7 @@ OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层�
 %%{init: {'flowchart': {'htmlLabels': false}}}%%
 flowchart TD
     subgraph Apps["上层参考应用（第一方消费者）"]
-        Studio["openhusky-studio<br/>参考 Web 工作台"]
+        Harness["openhusky-harness<br/>编程智能体工作台"]
         Examples["openhusky-examples<br/>业务 Agent 样例"]
     end
 
@@ -61,7 +61,7 @@ flowchart TD
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
     end
 
-    Studio --> Capabilities
+    Harness --> Capabilities
     Examples --> Core
     MCP --> Core
     Skills --> Core
@@ -73,7 +73,7 @@ flowchart TD
     SQLite --> Session
 ```
 
-> **`openhusky-studio` 是构建在 OpenHusky 底座之上的参考工作台样例，而不是框架本身的边界。** 其下的每一个底层模块均已独立发布至 Maven Central，可按需组合引入。
+> **`openhusky-harness` 是构建在 OpenHusky 底座之上的编程智能体工作台，而不是框架本身的边界。** 其下的每一个底层模块均已独立发布至 Maven Central，可按需组合引入。
 
 ---
 
@@ -129,15 +129,15 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
 - **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
 
-### 3. 本地构建测试或启动 OpenHusky Studio
+### 3. 本地构建测试或启动 OpenHusky Harness
 
 ```bash
 # 运行全量离线测试套件（需要 JDK 21+）
 ./mvnw -B -ntp verify
 
-# 启动 OpenHusky Studio 参考工作台（自动发现环境变量中的 API Key，无 Key 时可离线体验演示模式）
-./mvnw -B -ntp -pl openhusky-studio -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/studio.cp
-java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.studio.StudioMain --port 3080 --workspace ./workspace
+# 启动 OpenHusky Harness 编程智能体工作台（自动发现环境变量中的 API Key，无 Key 时可离线体验演示模式）
+./mvnw -B -ntp -pl openhusky-harness -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/harness.cp
+java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky.harness.HarnessMain --port 3080 --workspace ./workspace
 ```
 
 ---
@@ -155,7 +155,7 @@ java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.s
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
 | **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
-| **参考应用** | **`openhusky-studio`** | 官方第一方参考 Web 工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-studio/README.md) |
+| **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
 | **参考应用** | **`openhusky-examples`** | 轻量级可运行业务场景 Agent 样例（如电商导购 Agent，不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
 ---

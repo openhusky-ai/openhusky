@@ -39,7 +39,7 @@ Instead of locking you into a single vertical agent or a heavy application stack
 %%{init: {'flowchart': {'htmlLabels': false}}}%%
 flowchart TD
     subgraph Apps["Reference Applications"]
-        Studio["openhusky-studio<br/>Web Workbench"]
+        Harness["openhusky-harness<br/>Coding Harness Workbench"]
         Examples["openhusky-examples<br/>Sample Agents"]
     end
 
@@ -61,7 +61,7 @@ flowchart TD
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
     end
 
-    Studio --> Capabilities
+    Harness --> Capabilities
     Examples --> Core
     MCP --> Core
     Skills --> Core
@@ -73,7 +73,7 @@ flowchart TD
     SQLite --> Session
 ```
 
-> **`openhusky-studio` is a reference workbench built on top of OpenHusky, not the boundary of the framework.** Every module below it is independently consumable via Maven Central.
+> **`openhusky-harness` is a coding agent harness workbench built on top of OpenHusky, not the boundary of the framework.** Every module below it is independently consumable via Maven Central.
 
 ---
 
@@ -129,15 +129,15 @@ Need isolated file/command execution or a streaming HTTP endpoint? Compose them 
 - **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 
-### 3. Build Locally or Try OpenHusky Studio
+### 3. Build Locally or Try OpenHusky Harness
 
 ```bash
 # Run the full offline test suite across all modules (requires JDK 21+)
 ./mvnw -B -ntp verify
 
-# Launch OpenHusky Studio reference workbench (auto-discovers API keys, or runs in offline demo mode)
-./mvnw -B -ntp -pl openhusky-studio -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/studio.cp
-java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.studio.StudioMain --port 3080 --workspace ./workspace
+# Launch OpenHusky Harness coding workbench (auto-discovers API keys, or runs in offline demo mode)
+./mvnw -B -ntp -pl openhusky-harness -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/harness.cp
+java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky.harness.HarnessMain --port 3080 --workspace ./workspace
 ```
 
 ---
@@ -155,7 +155,7 @@ java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.s
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
-| **Reference App** | **`openhusky-studio`** | First-party reference web workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-studio/README.md) |
+| **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Minimal runnable business-domain reference agents (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
 ---

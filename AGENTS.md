@@ -6,23 +6,23 @@ Authoritative working rules for all coding agents operating in this repository.
 
 ```text
                                 ┌──  openhusky-mcp       ◄──┐
-openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──  openhusky-agui   ◄──  openhusky-studio
+openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──  openhusky-agui   ◄──  openhusky-harness
                     ▲                  ▲       ◄──  openhusky-skills ◄──┘
          openhusky-session-sqlite    openhusky-examples◄──  openhusky-sandbox◄──┘
 ```
 
-Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, and `StudioArchitectureGuardrailTest`):
-1. **Zero-framework across all modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-studio` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
-2. **Zero JDBC in core layers**: `openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `openhusky-session-sqlite` (composed at the top layer in `openhusky-studio`).
-3. **Zero Servlet API in `openhusky-agui` and `openhusky-studio`**: `openhusky-agui` and `openhusky-studio` MUST use only JDK 21's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
+Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, and `HarnessArchitectureGuardrailTest`):
+1. **Zero-framework across all modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
+2. **Zero JDBC in core layers**: `openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `openhusky-session-sqlite` (composed at the top layer in `openhusky-harness`).
+3. **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: `openhusky-agui` and `openhusky-harness` MUST use only JDK 21's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
 4. **Zero SnakeYAML or process execution in `openhusky-skills`**: `openhusky-skills` MUST NEVER depend on `org.yaml.snakeyaml.*`, `ProcessBuilder`, or `Runtime.exec`. Execution belongs strictly to the Execution Plane (`openhusky-sandbox`).
 5. **Zero `docker-java` or `zt-exec` in `openhusky-sandbox`**: `openhusky-sandbox` uses pure JDK 21 `ProcessBuilder` / Virtual Threads / `docker` CLI — NEVER pull in heavy container SDKs.
 6. **Strict layer direction**:
-   - `openhusky-ai` MUST NOT depend on `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-studio`.
-   - `openhusky-session` and `openhusky-session-sqlite` MUST NOT depend on `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-studio`.
-   - `openhusky-core` MUST NOT depend on `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-studio`, or `openhusky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
-   - `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NOT depend on each other or `openhusky-studio` in main sources (`openhusky-sandbox` may reference `openhusky-skills` in `test` scope only for end-to-end mount verification).
-   - `openhusky-studio` is the top-level composition & Web Workbench module; nothing else may depend on `openhusky-studio`. Default `./mvnw test` MUST stay 100% offline pure JDK 21 (never invoking Node/pnpm during Maven build/test).
+   - `openhusky-ai` MUST NOT depend on `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
+   - `openhusky-session` and `openhusky-session-sqlite` MUST NOT depend on `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
+   - `openhusky-core` MUST NOT depend on `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`, or `openhusky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
+   - `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NOT depend on each other or `openhusky-harness` in main sources (`openhusky-sandbox` may reference `openhusky-skills` in `test` scope only for end-to-end mount verification).
+   - `openhusky-harness` is the top-level composition & Coding Agent Harness workbench module; nothing else may depend on `openhusky-harness`. Default `./mvnw test` MUST stay 100% offline pure JDK 21 (never invoking Node/pnpm during Maven build/test).
 7. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
    - [openhusky-ai/AGENTS.md](openhusky-ai/AGENTS.md)
    - [openhusky-session/AGENTS.md](openhusky-session/AGENTS.md)
@@ -31,7 +31,7 @@ Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchi
    - [openhusky-agui/AGENTS.md](openhusky-agui/AGENTS.md)
    - [openhusky-skills/AGENTS.md](openhusky-skills/AGENTS.md)
    - [openhusky-sandbox/AGENTS.md](openhusky-sandbox/AGENTS.md)
-   - [openhusky-studio/AGENTS.md](openhusky-studio/AGENTS.md)
+   - [openhusky-harness/AGENTS.md](openhusky-harness/AGENTS.md)
 
 ## 2. JDK 21 Minimalist & High-Performance Style
 

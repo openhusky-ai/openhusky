@@ -40,5 +40,5 @@ studio-oauth-tokens.json
 # Frontend
 node_modules/
 .vite/
-openhusky-studio/web/node_modules/
-openhusky-studio/web/.vite/
+openhusky-harness/web/node_modules/
+openhusky-harness/web/.vite/

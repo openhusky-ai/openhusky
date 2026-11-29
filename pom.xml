@@ -47,7 +47,7 @@
         <module>openhusky-agui</module>
         <module>openhusky-skills</module>
         <module>openhusky-sandbox</module>
-        <module>openhusky-studio</module>
+        <module>openhusky-harness</module>
         <module>openhusky-examples</module>
     </modules>
 
@@ -186,7 +186,7 @@
             </dependency>
             <dependency>
                 <groupId>dev.openhusky</groupId>
-                <artifactId>openhusky-studio</artifactId>
+                <artifactId>openhusky-harness</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
