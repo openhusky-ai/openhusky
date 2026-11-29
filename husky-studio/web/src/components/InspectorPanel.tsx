@@ -10,7 +10,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { TranslateFn } from '../lib/i18n';
+import { formatCompactTokens, type TranslateFn } from '../lib/i18n';
 import type {
   SkillDetail,
   SkillMeta,
@@ -37,6 +37,8 @@ interface InspectorPanelProps {
   onReloadSkills: () => Promise<void>;
   mcpTools: Array<{ name: string; description: string; readOnly: boolean }>;
   projectedState: Record<string, Record<string, unknown>>;
+  contextTokens: number;
+  contextWindow: number;
   usage: TokenUsage;
   t: TranslateFn;
 }
@@ -61,6 +63,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onReloadSkills,
   mcpTools,
   projectedState,
+  contextTokens,
+  contextWindow,
   usage,
   t,
 }) => {
@@ -346,7 +350,38 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
           {tab === 'state' && (
             <div className="space-y-3 min-w-0 max-w-full">
-              {/* Token Usage Metrics */}
+              {/* Current Context Window Occupancy */}
+              <div>
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--label-caption)] mb-2">
+                  {t('inspector.currentContext')}
+                </div>
+                {(() => {
+                  const safeWindow = contextWindow > 0 ? contextWindow : 128_000;
+                  const safeCtx = Math.max(0, contextTokens);
+                  const pct = Math.min(100, Math.max(0, Math.round((safeCtx / safeWindow) * 100)));
+                  const barClass =
+                    pct >= 85
+                      ? 'bg-rose-500'
+                      : pct >= 65
+                        ? 'bg-amber-500'
+                        : 'bg-[var(--accent-primary)]';
+                  return (
+                    <div className="p-2.5 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-surface)] space-y-1.5">
+                      <div className="flex items-baseline justify-between gap-2 text-xs font-mono tabular-nums">
+                        <span className="font-semibold text-[var(--label-primary)]">
+                          {safeCtx.toLocaleString()} / {formatCompactTokens(safeWindow)}
+                        </span>
+                        <span className="text-[11px] text-[var(--label-tertiary)]">{pct}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--border-l2)] overflow-hidden">
+                        <div className={`h-full rounded-full transition-all ${barClass}`} style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Cumulative Session Token Usage Metrics */}
               <div>
                 <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--label-caption)] mb-2">
                   {t('inspector.tokenUsage')}

@@ -17,6 +17,7 @@ import type { ModelMeta, SessionSummary, TokenUsage } from '../lib/types';
 interface ConversationHeaderProps {
   session: SessionSummary | null;
   activeModel: ModelMeta | undefined;
+  contextTokens: number;
   usage: TokenUsage;
   isRunning: boolean;
   compacting: boolean;
@@ -38,6 +39,7 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
   session,
   activeModel,
+  contextTokens,
   usage,
   isRunning,
   compacting,
@@ -53,8 +55,9 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
   onToggleInspector,
 }) => {
   const contextWindow = activeModel?.contextWindow && activeModel.contextWindow > 0 ? activeModel.contextWindow : 128_000;
-  const totalTokens = usage.totalTokens || usage.inputTokens + usage.outputTokens;
-  const percent = Math.min(100, Math.max(0, Math.round((totalTokens / contextWindow) * 100)));
+  const currentContext = Math.max(0, contextTokens);
+  const cumulativeTotal = usage.totalTokens || usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  const percent = Math.min(100, Math.max(0, Math.round((currentContext / contextWindow) * 100)));
   const canCompact = Boolean(session && session.messageCount > 0 && !isRunning && !compacting);
   const isCoding = session?.profileId === 'coding-ops';
 
@@ -67,11 +70,17 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
 
   const contextTooltip = canCompact
     ? t('header.context.title', {
-        total: totalTokens.toLocaleString(),
+        context: currentContext.toLocaleString(),
+        window: contextWindow.toLocaleString(),
+        percent: String(percent),
+        total: cumulativeTotal.toLocaleString(),
         cached: usage.cacheReadTokens.toLocaleString(),
       })
     : t('header.context.titleNoCompact', {
-        total: totalTokens.toLocaleString(),
+        context: currentContext.toLocaleString(),
+        window: contextWindow.toLocaleString(),
+        percent: String(percent),
+        total: cumulativeTotal.toLocaleString(),
         cached: usage.cacheReadTokens.toLocaleString(),
       });
 
@@ -165,11 +174,13 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
             </svg>
           )}
           <span className="font-mono text-[11.5px] font-medium">
-            {compacting ? t('header.context.compacting') : formatCompactTokens(totalTokens)}
+            {compacting
+              ? t('header.context.compacting')
+              : `${formatCompactTokens(currentContext)} / ${formatCompactTokens(contextWindow)}`}
           </span>
-          {!compacting && usage.cacheReadTokens > 0 && (
-            <span className="hidden md:inline text-[10.5px] text-emerald-600 dark:text-emerald-400">
-              · {t('header.context.cached', { count: formatCompactTokens(usage.cacheReadTokens) })}
+          {!compacting && currentContext > 0 && (
+            <span className="hidden md:inline font-mono text-[10.5px] text-[var(--label-tertiary)]">
+              {percent}%
             </span>
           )}
           {!compacting && canCompact && (

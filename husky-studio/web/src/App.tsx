@@ -86,6 +86,7 @@ export const App: React.FC = () => {
   const [liveTurn, setLiveTurn] = useState<LiveAssistantTurn | null>(null);
   const [liveState, setLiveState] = useState<Record<string, Record<string, unknown>> | null>(null);
   const [liveUsage, setLiveUsage] = useState<TokenUsage | null>(null);
+  const [liveContextTokens, setLiveContextTokens] = useState<number | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
 
   // Multimodal image attachments, drag-and-drop overlay, and lightbox state
@@ -316,6 +317,7 @@ export const App: React.FC = () => {
     setPendingAttachments([]);
     setLiveState(null);
     setLiveUsage(null);
+    setLiveContextTokens(null);
   }, []);
 
   // Initial bootstrap
@@ -457,6 +459,7 @@ export const App: React.FC = () => {
     try {
       const res = await compactSession(activeSessionId);
       setSessionDetail(res.session);
+      setLiveContextTokens(null);
       await refreshSessions();
       showToast(res.compacted ? t('toast.compacted') : t('toast.compactNotNeeded'));
     } catch (err) {
@@ -542,6 +545,7 @@ export const App: React.FC = () => {
         setSessionDetail(detail);
         setLiveState(null);
         setLiveUsage(null);
+        setLiveContextTokens(null);
         await refreshSessions();
         if (restoredPrompt != null) {
           setComposerDraft(restoredPrompt);
@@ -830,6 +834,13 @@ export const App: React.FC = () => {
             }
             break;
           }
+          case 'STEP_FINISHED': {
+            const ctxTokens = Number(event.metadata?.contextTokens ?? 0);
+            if (Number.isFinite(ctxTokens) && ctxTokens > 0) {
+              setLiveContextTokens(ctxTokens);
+            }
+            break;
+          }
           case 'RUN_ERROR':
             markActiveRetriesDone();
             turn.thinkingStreaming = false;
@@ -849,6 +860,9 @@ export const App: React.FC = () => {
             turn.outcome = event.outcome;
             if (turn.firstTokenAt) {
               turn.generationMs = Math.max(1, Date.now() - turn.firstTokenAt);
+            }
+            if (event.metadata && typeof event.metadata.contextTokens === 'number' && event.metadata.contextTokens > 0) {
+              setLiveContextTokens(event.metadata.contextTokens);
             }
             if (event.usage) {
               const u: TokenUsage = {
@@ -960,6 +974,7 @@ export const App: React.FC = () => {
         setSelectedProfileId(detail.profileId);
         setLiveState(null);
         setLiveUsage(null);
+        setLiveContextTokens(null);
         setLiveUserPrompt(null);
         setLiveUserImages(null);
         setLiveTurn(null);
@@ -1051,6 +1066,7 @@ export const App: React.FC = () => {
 
   const effectiveProjectedState = liveState ?? sessionDetail?.projectedState ?? {};
   const effectiveUsage = liveUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
+  const effectiveContextTokens = liveContextTokens ?? sessionDetail?.contextTokens ?? 0;
   const activeModelId = sessionDetail?.modelId ?? meta?.defaultModelId ?? 'demo-mock';
   const activeEffort = ((sessionDetail?.reasoningEffort as ReasoningEffort) ?? 'NONE') as ReasoningEffort;
   const activePermissionMode = sessionDetail?.permissionMode ?? 'approval-required';
@@ -1109,6 +1125,7 @@ export const App: React.FC = () => {
         <ConversationHeader
           session={sessionDetail}
           activeModel={activeModelMeta}
+          contextTokens={effectiveContextTokens}
           usage={effectiveUsage}
           isRunning={isRunning}
           compacting={compacting}
@@ -1225,6 +1242,8 @@ export const App: React.FC = () => {
         onReloadSkills={handleReloadSkills}
         mcpTools={meta?.mcpTools ?? []}
         projectedState={effectiveProjectedState}
+        contextTokens={effectiveContextTokens}
+        contextWindow={activeModelMeta?.contextWindow ?? 128_000}
         usage={effectiveUsage}
         t={t}
       />

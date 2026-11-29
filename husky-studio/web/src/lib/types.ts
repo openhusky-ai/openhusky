@@ -289,6 +289,7 @@ export interface SessionSummary {
   createdAt: string;
   updatedAt: string;
   usage: TokenUsage;
+  contextTokens?: number;
 }
 
 export interface SessionEntryBlock {

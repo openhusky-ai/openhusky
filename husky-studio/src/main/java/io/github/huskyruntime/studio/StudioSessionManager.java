@@ -6,6 +6,7 @@ import io.github.huskyruntime.ai.model.ContentBlock;
 import io.github.huskyruntime.ai.model.Message;
 import io.github.huskyruntime.ai.model.ReasoningEffort;
 import io.github.huskyruntime.ai.model.TokenUsage;
+import io.github.huskyruntime.core.context.ContextPipeline;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.runtime.AgentSession;
 import io.github.huskyruntime.core.tool.Principal;
@@ -77,7 +78,8 @@ public final class StudioSessionManager {
             String leafEntryId,
             String createdAt,
             String updatedAt,
-            UsageDto usage
+            UsageDto usage,
+            int contextTokens
     ) {}
 
     public record SessionDetailDto(
@@ -97,6 +99,7 @@ public final class StudioSessionManager {
             String createdAt,
             String updatedAt,
             UsageDto usage,
+            int contextTokens,
             List<Map<String, Object>> entries,
             Map<String, Map<String, Object>> projectedState
     ) {}
@@ -762,7 +765,8 @@ public final class StudioSessionManager {
                 leafEntryId,
                 createdAt != null ? createdAt.toString() : null,
                 updatedAt != null ? updatedAt.toString() : null,
-                UsageDto.from(stats.usage())
+                UsageDto.from(stats.usage()),
+                stats.contextTokens()
         );
     }
 
@@ -799,6 +803,7 @@ public final class StudioSessionManager {
                 header.createdAt().toString(),
                 updatedAt.toString(),
                 UsageDto.from(stats.usage()),
+                stats.contextTokens(),
                 encodedEntries,
                 projection.state()
         );
@@ -852,20 +857,54 @@ public final class StudioSessionManager {
         return resolved;
     }
 
-    private record BranchStats(int messageCount, TokenUsage usage) {}
+    private record BranchStats(int messageCount, TokenUsage usage, int contextTokens) {}
 
     private static BranchStats computeBranchStats(List<SessionEntry> branch) {
         int msgCount = 0;
         TokenUsage total = TokenUsage.ZERO;
-        for (SessionEntry entry : branch) {
-            if (entry instanceof SessionEntry.MessageEntry me) {
+        int lastCompactionIdx = -1;
+        for (int i = 0; i < branch.size(); i++) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.CompactionEntry) {
+                lastCompactionIdx = i;
+            } else if (entry instanceof SessionEntry.MessageEntry me) {
                 msgCount++;
                 if (me.message() instanceof Message.AssistantMessage am && am.usage() != null) {
                     total = total.plus(am.usage());
                 }
             }
         }
-        return new BranchStats(msgCount, total);
+
+        // Current context window occupancy: use the latest provider-reported AssistantMessage usage
+        // after the last CompactionEntry (+ estimated tokens of any subsequent trailing messages),
+        // or fall back to projected active-window estimate immediately after compaction.
+        int lastReportedIdx = -1;
+        int lastReportedTokens = 0;
+        for (int i = lastCompactionIdx + 1; i < branch.size(); i++) {
+            if (branch.get(i) instanceof SessionEntry.MessageEntry me
+                    && me.message() instanceof Message.AssistantMessage am
+                    && am.usage() != null
+                    && am.usage().totalTokens() > 0) {
+                lastReportedIdx = i;
+                lastReportedTokens = am.usage().totalTokens();
+            }
+        }
+
+        int contextTokens;
+        if (lastReportedIdx >= 0) {
+            List<Message> trailing = new ArrayList<>();
+            for (int i = lastReportedIdx + 1; i < branch.size(); i++) {
+                if (branch.get(i) instanceof SessionEntry.MessageEntry me) {
+                    trailing.add(me.message());
+                }
+            }
+            contextTokens = lastReportedTokens + ContextPipeline.estimateTokens(trailing);
+        } else {
+            List<Message> projected = SessionProjector.project(branch).messages();
+            contextTokens = ContextPipeline.estimateTokens(projected);
+        }
+
+        return new BranchStats(msgCount, total, contextTokens);
     }
 
     private static Map<String, Object> encodeEntryForUi(SessionEntry entry) {

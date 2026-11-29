@@ -19,6 +19,7 @@ public sealed interface AgentEvent permits
         AgentEvent.RunStarted,
         AgentEvent.TurnStarted,
         AgentEvent.StepStarted,
+        AgentEvent.StepFinished,
         AgentEvent.TextDelta,
         AgentEvent.ThinkingDelta,
         AgentEvent.ToolCallDelta,
@@ -47,6 +48,12 @@ public sealed interface AgentEvent permits
     record TurnStarted(String sessionId, String runId, int turnIndex, String userPrompt, Instant timestamp) implements AgentEvent {}
 
     record StepStarted(String sessionId, String runId, int stepIndex, Instant timestamp) implements AgentEvent {}
+
+    /**
+     * Emitted after each LLM step completes with that single step's provider-reported {@link TokenUsage}.
+     * {@code usage.totalTokens()} reflects the actual context occupancy at the end of this step.
+     */
+    record StepFinished(String sessionId, String runId, int stepIndex, TokenUsage usage, Instant timestamp) implements AgentEvent {}
 
     record TextDelta(String sessionId, String runId, String delta, Instant timestamp) implements AgentEvent {}
 

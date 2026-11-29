@@ -100,6 +100,9 @@ class AgUiEventMapperTest {
 
         assertTrue(mapper.map(new AgentEvent.TurnFinished("thread-1", "run-42", 1, Message.AssistantMessage.text("It is 72F."), TokenUsage.ZERO, T0)).isEmpty());
 
+        assertTrue(mapper.map(new AgentEvent.StepFinished(
+                "thread-1", "run-42", 2, new TokenUsage(10, 20, 2, 1), T0)).isEmpty());
+
         List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
                 "thread-1", "run-42", StopReason.END_TURN, RunTerminationReason.COMPLETED,
                 new TokenUsage(10, 20, 2, 1), T0));
@@ -108,10 +111,13 @@ class AgUiEventMapperTest {
                 AgUiEventType.STEP_FINISHED,
                 AgUiEventType.RUN_FINISHED
         ), types(finished));
+        AgUiEvent.StepFinished sf = (AgUiEvent.StepFinished) finished.get(1);
+        assertEquals(33, sf.metadata().get("contextTokens"));
         AgUiEvent.RunFinished rf = (AgUiEvent.RunFinished) finished.get(2);
         assertEquals("success", rf.outcome());
         assertEquals(33, rf.usage().get("totalTokens"));
         assertEquals("COMPLETED", rf.metadata().get("terminationReason"));
+        assertEquals(33, rf.metadata().get("contextTokens"));
     }
 
     @Test

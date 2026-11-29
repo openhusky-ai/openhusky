@@ -32,6 +32,8 @@ public final class AgUiEventMapper {
     private final Set<String> openToolCalls = new LinkedHashSet<>();
     private final Set<String> streamedToolCalls = new HashSet<>();
     private final Set<String> closedToolCalls = new HashSet<>();
+    private TokenUsage openStepUsage;
+    private int lastStepContextTokens;
 
     public AgUiEventMapper(String threadId, String runId) {
         this.threadId = Objects.requireNonNull(threadId, "threadId");
@@ -61,6 +63,15 @@ public final class AgUiEventMapper {
                     lastAssistantMessageId = null;
                     openStepName = "step-" + ss.stepIndex();
                     out.add(new AgUiEvent.StepStarted(openStepName, ts, Map.of()));
+                }
+                case AgentEvent.StepFinished sf -> {
+                    if (sf.usage() != null) {
+                        openStepUsage = sf.usage();
+                        int ctxTokens = sf.usage().totalTokens();
+                        if (ctxTokens > 0) {
+                            lastStepContextTokens = ctxTokens;
+                        }
+                    }
                 }
                 case AgentEvent.ThinkingDelta td -> {
                     if (td.delta() == null || td.delta().isEmpty()) {
@@ -162,9 +173,13 @@ public final class AgUiEventMapper {
                     String effRunId = resolveRunId(rf.runId());
                     String outcome = mapOutcome(rf.stopReason());
                     Map<String, Object> usageMap = mapUsage(rf.totalUsage());
-                    Map<String, Object> meta = rf.terminationReason() != null
-                            ? Map.of("terminationReason", rf.terminationReason().name())
-                            : Map.of();
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    if (rf.terminationReason() != null) {
+                        meta.put("terminationReason", rf.terminationReason().name());
+                    }
+                    if (lastStepContextTokens > 0) {
+                        meta.put("contextTokens", lastStepContextTokens);
+                    }
                     out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
                 }
                 case AgentEvent.ApprovalRequested ar -> {
@@ -284,8 +299,16 @@ public final class AgUiEventMapper {
 
     private void closeStep(List<AgUiEvent> out, long ts) {
         if (openStepName != null) {
-            out.add(new AgUiEvent.StepFinished(openStepName, ts, Map.of()));
+            Map<String, Object> meta = Map.of();
+            if (openStepUsage != null) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("contextTokens", openStepUsage.totalTokens());
+                m.put("usage", mapUsage(openStepUsage));
+                meta = m;
+            }
+            out.add(new AgUiEvent.StepFinished(openStepName, ts, meta));
             openStepName = null;
+            openStepUsage = null;
         }
     }
 

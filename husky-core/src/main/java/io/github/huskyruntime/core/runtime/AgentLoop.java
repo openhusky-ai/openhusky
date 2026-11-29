@@ -147,6 +147,8 @@ final class AgentLoop {
                             ? RunTerminationReason.MODEL_MAX_TOKENS
                             : RunTerminationReason.COMPLETED;
                     appendMessage(lastAssistant);
+                    emit(emitter, new AgentEvent.StepFinished(
+                            sessionId, runId, totalSteps, response.usage(), Instant.now()));
 
                     List<ContentBlock.ToolCallBlock> toolCalls = lastAssistant.toolCalls();
                     if (toolCalls.isEmpty()) {
