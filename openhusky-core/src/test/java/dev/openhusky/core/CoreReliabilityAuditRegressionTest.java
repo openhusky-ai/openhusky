@@ -1329,14 +1329,17 @@ class CoreReliabilityAuditRegressionTest {
                 return new ChatResponse(Message.AssistantMessage.text("recovered"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
             };
 
+            CountDownLatch releaseHung = new CountDownLatch(1);
             AgentTool hungTool = tool("hung_tool", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                while (!ctx.abortSignal().isAborted() && System.nanoTime() < deadline) {
+                while (System.nanoTime() < deadline) {
                     try {
-                        Thread.sleep(20);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
+                        if (releaseHung.await(50, TimeUnit.MILLISECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException ignored) {
+                        // Simulate a non-interruptible blocking I/O call holding the single worker thread
+                        // so queued_tool deterministically remains queued past its dispatch-time timeout.
                     }
                 }
                 return ToolResult.ok("should-timeout");
@@ -1370,6 +1373,8 @@ class CoreReliabilityAuditRegressionTest {
                 assertTrue(tm.toolResults().get(0).plainText().contains("timed out"));
                 assertTrue(tm.toolResults().get(1).isError());
                 assertTrue(tm.toolResults().get(1).plainText().contains("timed out"));
+            } finally {
+                releaseHung.countDown();
             }
         } finally {
             singleExec.shutdownNow();
