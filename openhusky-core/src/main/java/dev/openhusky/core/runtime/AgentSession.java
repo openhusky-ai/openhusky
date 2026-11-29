@@ -1,0 +1,370 @@
+package dev.openhusky.core.runtime;
+
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.provider.LlmClient;
+import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionProjector;
+import dev.openhusky.session.SessionStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Queue;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+/**
+ * Stateful session handle exposing the Control Track ({@code prompt}, {@code steer}, {@code followUp},
+ * {@code abort}, {@code fork}, {@code setModel}, {@code setReasoningEffort}, {@code compactNow})
+ * and subscribing to the unified {@link AgentEvent} stream.
+ */
+public final class AgentSession {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AgentSession.class);
+
+    /**
+     * Atomic snapshot coupling {@code (model, client, reasoningEffort)} so step execution
+     * never observes a torn pair during live model hot-switches.
+     */
+    public record ModelBinding(
+            ModelSpec model,
+            LlmClient client,
+            ReasoningEffort reasoningEffort
+    ) {
+        public ModelBinding {
+            Objects.requireNonNull(model, "model");
+            Objects.requireNonNull(client, "client");
+            reasoningEffort = reasoningEffort != null ? reasoningEffort : ReasoningEffort.NONE;
+        }
+    }
+
+    /**
+     * Monotonically versioned permission policy snapshot used to detect mid-approval policy switches.
+     */
+    record PolicyState(long generation, PermissionPolicy policy) {
+        PolicyState {
+            Objects.requireNonNull(policy, "policy");
+        }
+    }
+
+    private final AgentRuntime runtime;
+    private final String sessionId;
+    private final Principal principal;
+    private final AgentLoop loop;
+    private final Queue<String> steeringQueue = new ConcurrentLinkedQueue<>();
+    private final Queue<String> followUpQueue = new ConcurrentLinkedQueue<>();
+    private final List<Consumer<AgentEvent>> subscribers = new CopyOnWriteArrayList<>();
+    private final AtomicReference<AbortSignal.Controller> activeAbort = new AtomicReference<>();
+    private final AtomicReference<ModelBinding> modelBinding;
+    private final AtomicReference<PolicyState> policyState;
+
+    AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.sessionId = Objects.requireNonNull(sessionId, "sessionId");
+        this.principal = principal == null ? Principal.anonymous() : principal;
+        this.modelBinding = new AtomicReference<>(new ModelBinding(
+                runtime.modelSpec(),
+                runtime.llmClient(),
+                runtime.reasoningEffort()
+        ));
+        this.policyState = new AtomicReference<>(new PolicyState(0L, runtime.permissionPolicy()));
+        this.loop = new AgentLoop(runtime, sessionId, this.principal);
+    }
+
+    public String sessionId() {
+        return sessionId;
+    }
+
+    public Principal principal() {
+        return principal;
+    }
+
+    public ModelBinding modelBinding() {
+        return modelBinding.get();
+    }
+
+    public ModelSpec activeModel() {
+        return modelBinding.get().model();
+    }
+
+    public ReasoningEffort activeReasoningEffort() {
+        return modelBinding.get().reasoningEffort();
+    }
+
+    LlmClient activeLlmClient() {
+        return modelBinding.get().client();
+    }
+
+    /**
+     * Switches to another model on the SAME provider and wire protocol, retaining the current
+     * {@link LlmClient} and {@link ReasoningEffort}. Throws {@link IllegalArgumentException} if
+     * either the provider or wire protocol differs (use {@link #setModel(ModelSpec, LlmClient)}
+     * or {@link #setModel(ModelSpec, LlmClient, ReasoningEffort)} instead).
+     */
+    public void setModel(ModelSpec model) {
+        Objects.requireNonNull(model, "model");
+        ModelBinding updated = modelBinding.updateAndGet(current -> {
+            if (current.model().protocol() != model.protocol()
+                    || !Objects.equals(current.model().provider(), model.provider())) {
+                throw new IllegalArgumentException(
+                        "Cannot switch model from provider '" + current.model().provider()
+                                + "' (" + current.model().protocol() + ") to provider '"
+                                + model.provider() + "' (" + model.protocol()
+                                + ") without supplying a matching LlmClient via setModel(model, client) or setModel(model, client, effort)");
+            }
+            return new ModelBinding(model, current.client(), current.reasoningEffort());
+        });
+        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+    }
+
+    /**
+     * Atomically switches both {@link ModelSpec} and {@link LlmClient}, preserving the current
+     * {@link ReasoningEffort}.
+     */
+    public void setModel(ModelSpec model, LlmClient client) {
+        Objects.requireNonNull(model, "model");
+        Objects.requireNonNull(client, "client");
+        ModelBinding updated = modelBinding.updateAndGet(
+                current -> new ModelBinding(model, client, current.reasoningEffort()));
+        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+    }
+
+    /**
+     * Atomically switches {@link ModelSpec}, {@link LlmClient}, and {@link ReasoningEffort} together
+     * in a single update and persists a single {@link SessionEntry.ModelChangeEntry}.
+     */
+    public void setModel(ModelSpec model, LlmClient client, ReasoningEffort effort) {
+        Objects.requireNonNull(model, "model");
+        Objects.requireNonNull(client, "client");
+        ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
+        ModelBinding updated = new ModelBinding(model, client, effectiveEffort);
+        modelBinding.set(updated);
+        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+    }
+
+    public void setReasoningEffort(ReasoningEffort effort) {
+        ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
+        ModelBinding updated = modelBinding.updateAndGet(
+                current -> new ModelBinding(current.model(), current.client(), effectiveEffort));
+        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+    }
+
+    public PermissionPolicy activePermissionPolicy() {
+        return policyState.get().policy();
+    }
+
+    PolicyState currentPolicyState() {
+        return policyState.get();
+    }
+
+    public void setPermissionPolicy(PermissionPolicy policy) {
+        setPermissionPolicy(policy, "custom");
+    }
+
+    public void setPermissionPolicy(PermissionPolicy policy, String modeName) {
+        Objects.requireNonNull(policy, "policy");
+        String effectiveModeName = (modeName == null || modeName.isBlank()) ? "custom" : modeName.trim();
+        policyState.updateAndGet(prev -> new PolicyState(prev.generation() + 1L, policy));
+        this.loop.clearSessionApprovedTools();
+        AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
+                sessionId, null, effectiveModeName, Instant.now());
+        broadcastToSubscribers(event);
+    }
+
+    public AutoCloseable subscribe(Consumer<AgentEvent> listener) {
+        Objects.requireNonNull(listener, "listener");
+        subscribers.add(listener);
+        return () -> subscribers.remove(listener);
+    }
+
+    public RunResult prompt(String userPrompt) {
+        return prompt(userPrompt, null);
+    }
+
+    public RunResult prompt(String userPrompt, Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(userPrompt, "userPrompt");
+        return prompt(Message.UserMessage.of(userPrompt), perRunListener);
+    }
+
+    public RunResult prompt(Message.UserMessage userMessage) {
+        return prompt(userMessage, null);
+    }
+
+    public RunResult prompt(Message.UserMessage userMessage, Consumer<AgentEvent> perRunListener) {
+        return promptWithParentSignal(userMessage, AbortSignal.none(), Map.of(), perRunListener);
+    }
+
+    /**
+     * Hierarchical delegation entry point used by {@code SubagentTool}: links the session's
+     * active {@link AbortSignal} to {@code parentSignal} and propagates {@code inheritedAttributes}
+     * into child {@code ToolContext.attributes()}.
+     */
+    public RunResult promptWithParentSignal(Message.UserMessage userMessage,
+                                            AbortSignal parentSignal,
+                                            Map<String, Object> inheritedAttributes,
+                                            Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(userMessage, "userMessage");
+        try (SessionExecutionCoordinator.Lease ignoredLease =
+                     SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "prompt");
+             AbortSignal.Controller controller = AbortSignal.createLinked(parentSignal)) {
+            activeAbort.set(controller);
+            Consumer<AgentEvent> broadcast = event -> {
+                if (perRunListener != null) {
+                    notifyListener(perRunListener, event);
+                }
+                broadcastToSubscribers(event);
+            };
+            try {
+                return loop.run(
+                        userMessage,
+                        this::modelBinding,
+                        this::currentPolicyState,
+                        steeringQueue,
+                        followUpQueue,
+                        controller.signal(),
+                        inheritedAttributes,
+                        broadcast
+                );
+            } finally {
+                activeAbort.compareAndSet(controller, null);
+                steeringQueue.clear();
+                followUpQueue.clear();
+            }
+        }
+    }
+
+    /**
+     * Manually triggers context compaction on the active branch, persisting a non-destructive
+     * {@link SessionEntry.CompactionEntry} with its exact {@code firstKeptEntryId}.
+     *
+     * @return {@code true} if compaction ran and persisted a summary, {@code false} otherwise.
+     */
+    public boolean compactNow() {
+        return compactNow(AbortSignal.none());
+    }
+
+    /**
+     * Manually triggers context compaction on the active branch with cooperative cancellation.
+     */
+    public boolean compactNow(AbortSignal signal) {
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        try (SessionExecutionCoordinator.Lease ignoredLease =
+                     SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "compact")) {
+            SessionStore store = runtime.sessionStore();
+            List<SessionEntry> branch = store.getActiveBranch(sessionId);
+            ModelBinding binding = modelBinding.get();
+            ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
+                    .prepareBranch(branch, binding.model(), binding.client(),
+                            ContextPipeline.CompactionMode.MANUAL, effectiveSignal);
+            effectiveSignal.throwIfAborted();
+            if (!prepared.compacted()) {
+                return false;
+            }
+            store.appendToLeaf(sessionId, parentId -> new SessionEntry.CompactionEntry(
+                    UUID.randomUUID().toString(),
+                    parentId,
+                    Instant.now(),
+                    prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
+                    prepared.firstKeptEntryId(),
+                    prepared.messagesBefore(),
+                    Map.of("messagesAfter", prepared.messagesAfter())
+            ));
+            AgentEvent.CompactionApplied event = new AgentEvent.CompactionApplied(
+                    sessionId, null, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now());
+            broadcastToSubscribers(event);
+            return true;
+        }
+    }
+
+    /**
+     * Mid-run course correction (pi-agent-core style): drained immediately at the next tool boundary,
+     * skipping remaining queued tools cleanly without tearing down the session.
+     */
+    public void steer(String instruction) {
+        if (instruction != null && !instruction.isBlank()) {
+            steeringQueue.offer(instruction);
+        }
+    }
+
+    /**
+     * Queues a follow-up turn to execute automatically once the current turn finishes.
+     */
+    public void followUp(String nextPrompt) {
+        if (nextPrompt != null && !nextPrompt.isBlank()) {
+            followUpQueue.offer(nextPrompt);
+        }
+    }
+
+    /**
+     * Cooperatively cancels the currently active run via {@link AbortSignal}.
+     */
+    public void abort(String reason) {
+        AbortSignal.Controller controller = activeAbort.get();
+        if (controller != null) {
+            controller.abort(reason);
+        }
+    }
+
+    public List<SessionEntry> history() {
+        return runtime.sessionStore().getActiveBranch(sessionId);
+    }
+
+    public void rewindTo(String entryId) {
+        try (SessionExecutionCoordinator.Lease ignoredLease =
+                     SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "rewind")) {
+            runtime.sessionStore().setLeaf(sessionId, entryId);
+        }
+    }
+
+    public Map<String, Map<String, Object>> projectedState() {
+        return SessionProjector.project(history()).state();
+    }
+
+    public AgentSession fork(String fromEntryId, String newSessionId) {
+        String forkedId = runtime.sessionStore().fork(sessionId, fromEntryId, newSessionId);
+        return runtime.openSession(forkedId, principal);
+    }
+
+    private void persistAndEmitModelChange(ModelSpec model, ReasoningEffort effort) {
+        SessionStore store = runtime.sessionStore();
+        store.appendToLeaf(sessionId, parentId -> new SessionEntry.ModelChangeEntry(
+                UUID.randomUUID().toString(),
+                parentId,
+                Instant.now(),
+                model.provider(),
+                model.id(),
+                effort.name()
+        ));
+        AgentEvent.ModelChanged event = new AgentEvent.ModelChanged(
+                sessionId, null, model.provider(), model.id(), effort.name(), Instant.now());
+        broadcastToSubscribers(event);
+    }
+
+    private void broadcastToSubscribers(AgentEvent event) {
+        for (Consumer<AgentEvent> subscriber : subscribers) {
+            notifyListener(subscriber, event);
+        }
+    }
+
+    private void notifyListener(Consumer<AgentEvent> listener, AgentEvent event) {
+        try {
+            listener.accept(event);
+        } catch (RuntimeException ex) {
+            LOG.warn("Event listener threw exception while handling {} for session '{}': {}",
+                    event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
+        }
+    }
+}
