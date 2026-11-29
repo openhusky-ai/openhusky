@@ -835,6 +835,7 @@ export const App: React.FC = () => {
             break;
           }
           case 'STEP_FINISHED': {
+            turn.stepCount = (turn.stepCount ?? 0) + 1;
             const ctxTokens = Number(event.metadata?.contextTokens ?? 0);
             if (Number.isFinite(ctxTokens) && ctxTokens > 0) {
               setLiveContextTokens(ctxTokens);
@@ -1588,9 +1589,11 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
           retries: [],
           notices: [],
           usage: entry.usage,
+          stepCount: 1,
           generationMs: stepGenMs > 0 ? stepGenMs : undefined,
         };
       } else {
+        currentAssistantTurn.stepCount = (currentAssistantTurn.stepCount ?? 0) + 1;
         if (entry.usage) {
           const prev = currentAssistantTurn.usage ?? EMPTY_USAGE;
           currentAssistantTurn.usage = {

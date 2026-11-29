@@ -409,6 +409,7 @@ export interface LiveAssistantTurn {
   notices: LiveEventNotice[];
   outcome?: string;
   usage?: TokenUsage;
+  stepCount?: number;
   generationMs?: number;
   firstTokenAt?: number;
 }

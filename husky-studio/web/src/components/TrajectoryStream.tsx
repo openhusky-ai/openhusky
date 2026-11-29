@@ -25,6 +25,7 @@ import { ApprovalCard } from './ApprovalCard';
 import { EmptyHero } from './EmptyHero';
 import { MarkdownView } from './MarkdownView';
 import { ToolCallCard } from './ToolCallCard';
+import { TurnUsagePopover } from './TurnUsagePopover';
 
 export interface MessageActionTarget {
   entryId: string;
@@ -425,22 +426,13 @@ const AssistantTurnView: React.FC<{
 
         {/* Footer metadata + Copy / Fork / Rewind actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          {turn.usage && (turn.usage.inputTokens > 0 || turn.usage.outputTokens > 0) ? (
-            <span className="text-[11px] font-mono tabular-nums text-[var(--label-caption)]">
-              {t('trajectory.usage', {
-                in: turn.usage.inputTokens.toLocaleString(),
-                out: turn.usage.outputTokens.toLocaleString(),
-              })}
-              {turn.usage.cacheReadTokens > 0
-                ? t('trajectory.usageCached', {
-                    cached: turn.usage.cacheReadTokens.toLocaleString(),
-                  })
-                : ''}
-              {(() => {
-                const tps = formatTokensPerSecond(turn.usage.outputTokens, turn.generationMs);
-                return tps ? t('trajectory.usageSpeed', { tps }) : '';
-              })()}
-            </span>
+          {turn.usage ? (
+            <TurnUsagePopover
+              usage={turn.usage}
+              stepCount={turn.stepCount}
+              tps={formatTokensPerSecond(turn.usage.outputTokens, turn.generationMs)}
+              t={t}
+            />
           ) : (
             <span />
           )}

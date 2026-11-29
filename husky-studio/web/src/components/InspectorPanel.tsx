@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCompactTokens, type TranslateFn } from '../lib/i18n';
+import { billedInputTokens, formatCacheHitPercent, totalUsageTokens } from '../lib/tokenFormat';
 import type {
   SkillDetail,
   SkillMeta,
@@ -386,16 +387,48 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--label-caption)] mb-2">
                   {t('inspector.tokenUsage')}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <MetricTile label={t('inspector.metric.input')} value={usage.inputTokens} />
-                  <MetricTile label={t('inspector.metric.output')} value={usage.outputTokens} />
-                  <MetricTile
-                    label={t('inspector.metric.cacheRead')}
-                    value={usage.cacheReadTokens}
-                    accent="emerald"
-                  />
-                  <MetricTile label={t('inspector.metric.cacheWrite')} value={usage.cacheWriteTokens} />
-                </div>
+                {(() => {
+                  const total = totalUsageTokens(usage);
+                  const cacheHit = formatCacheHitPercent(
+                    usage.cacheReadTokens,
+                    billedInputTokens(usage),
+                    1,
+                  );
+                  return (
+                    <div className="space-y-2">
+                      <div className="p-2.5 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-surface)] flex items-baseline justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[10.5px] text-[var(--label-caption)] truncate">
+                            {t('inspector.metric.total')}
+                          </div>
+                          <div className="text-sm font-mono font-semibold tabular-nums mt-0.5 text-[var(--label-primary)]">
+                            {total.toLocaleString()}
+                          </div>
+                        </div>
+                        {cacheHit !== null && (
+                          <div className="text-right shrink-0">
+                            <div className="text-[10.5px] text-[var(--label-caption)]">
+                              {t('inspector.metric.cacheHit')}
+                            </div>
+                            <div className="text-sm font-mono font-semibold tabular-nums mt-0.5 text-emerald-600 dark:text-emerald-400">
+                              {cacheHit}%
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <MetricTile label={t('inspector.metric.input')} value={usage.inputTokens} />
+                        <MetricTile label={t('inspector.metric.output')} value={usage.outputTokens} />
+                        <MetricTile
+                          label={t('inspector.metric.cacheRead')}
+                          value={usage.cacheReadTokens}
+                          accent="emerald"
+                        />
+                        <MetricTile label={t('inspector.metric.cacheWrite')} value={usage.cacheWriteTokens} />
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Projected Shared State (RFC 6902) */}
