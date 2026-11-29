@@ -11,6 +11,20 @@
 
     <name>OpenHusky</name>
     <description>Modern Java 21 Agent Runtime — Virtual-Thread microkernel, event-sourced tree sessions, Steering/Follow-up, MCP &amp; AG-UI ready.</description>
+    <url>https://openhusky.dev</url>
+
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+        </license>
+    </licenses>
+
+    <scm>
+        <url>https://github.com/openhusky-ai/openhusky</url>
+        <connection>scm:git:https://github.com/openhusky-ai/openhusky.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/openhusky-ai/openhusky.git</developerConnection>
+    </scm>
 
     <modules>
         <module>openhusky-ai</module>
