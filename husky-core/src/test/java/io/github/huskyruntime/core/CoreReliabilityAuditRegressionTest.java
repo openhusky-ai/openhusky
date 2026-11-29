@@ -1311,6 +1311,235 @@ class CoreReliabilityAuditRegressionTest {
         }
     }
 
+    // T27-1: Dispatch-time timeout watchdog prevents queued PARALLEL_SAFE tool from hanging behind hung tool on 1-thread pool
+    @Test
+    void t27_dispatchTimeTimeoutPreventsQueuedParallelToolHangOnSingleThreadPool() {
+        ExecutorService singleExec = Executors.newSingleThreadExecutor();
+        try {
+            AtomicInteger step = new AtomicInteger();
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(List.of(
+                                    new ContentBlock.ToolCallBlock("ta", "hung_tool", "{}"),
+                                    new ContentBlock.ToolCallBlock("tb", "queued_tool", "{}")
+                            ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("recovered"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+
+            AgentTool hungTool = tool("hung_tool", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!ctx.abortSignal().isAborted() && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                return ToolResult.ok("should-timeout");
+            });
+            AgentTool queuedTool = tool("queued_tool", ToolExecutionMode.PARALLEL_SAFE, true,
+                    (ctx, args) -> ToolResult.ok("should-also-timeout-in-queue"));
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tools(hungTool, queuedTool)
+                    .toolExecutor(singleExec)
+                    .toolTimeout(Duration.ofMillis(150))
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build()) {
+                AgentSession session = runtime.openSession("s-t27-queue-timeout", Principal.of("u1"));
+                long startNanos = System.nanoTime();
+                RunResult result = session.prompt("run both");
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+                assertEquals("recovered", result.finalText());
+                assertTrue(elapsedMs < 2_000, "Both hung and queued tools must time out promptly; took " + elapsedMs + "ms");
+
+                Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(2, tm.toolResults().size());
+                assertTrue(tm.toolResults().get(0).isError());
+                assertTrue(tm.toolResults().get(0).plainText().contains("timed out"));
+                assertTrue(tm.toolResults().get(1).isError());
+                assertTrue(tm.toolResults().get(1).plainText().contains("timed out"));
+            }
+        } finally {
+            singleExec.shutdownNow();
+        }
+    }
+
+    // T27-2: Shut-down / rejecting ExecutorService records error results, closes ledger, and persists matching ToolMessage
+    @Test
+    void t27_rejectedExecutionPersistsErrorToolMessageAndClosesLedgerCleanly() {
+        ExecutorService shutdownExec = Executors.newSingleThreadExecutor();
+        shutdownExec.shutdownNow();
+
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, ev) -> {
+            if (step.incrementAndGet() == 1) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(List.of(
+                                new ContentBlock.ToolCallBlock("r1", "fast_a", "{}"),
+                                new ContentBlock.ToolCallBlock("r2", "fast_b", "{}")
+                        ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("handled-rejection"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        AgentTool fastA = tool("fast_a", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> ToolResult.ok("a"));
+        AgentTool fastB = tool("fast_b", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> ToolResult.ok("b"));
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .tools(fastA, fastB)
+                .toolExecutor(shutdownExec)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build()) {
+            AgentSession session = runtime.openSession("s-t27-rejected", Principal.of("u1"));
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+            RunResult result = session.prompt("run on closed executor", events::add);
+
+            assertEquals("handled-rejection", result.finalText());
+            assertEquals(RunTerminationReason.COMPLETED, result.terminationReason());
+
+            Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                    .filter(Message.ToolMessage.class::isInstance)
+                    .map(Message.ToolMessage.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(2, tm.toolResults().size());
+            assertTrue(tm.toolResults().stream().allMatch(r -> r.isError() && r.plainText().contains("rejected by executor")));
+
+            int runFinishedIdx = -1;
+            for (int i = 0; i < events.size(); i++) {
+                if (events.get(i) instanceof AgentEvent.RunFinished) {
+                    runFinishedIdx = i;
+                    break;
+                }
+            }
+            assertTrue(runFinishedIdx > 0);
+            assertEquals(events.size() - 1, runFinishedIdx, "No events may leak after RunFinished");
+        }
+    }
+
+    // T28: Slow subscriber blocking Tool A's ToolCallFinished never blocks Tool B from committing and emitting ToolCallFinished
+    @Test
+    void t28_slowSubscriberOnToolADoesNotBlockToolBFromEmitting() throws Exception {
+        CountDownLatch toolASubscriberEntered = new CountDownLatch(1);
+        CountDownLatch toolBFinishedObserved = new CountDownLatch(1);
+        CountDownLatch releaseToolASubscriber = new CountDownLatch(1);
+
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, ev) -> {
+            if (step.incrementAndGet() == 1) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(List.of(
+                                new ContentBlock.ToolCallBlock("c-a", "tool_a", "{}"),
+                                new ContentBlock.ToolCallBlock("c-b", "tool_b", "{}")
+                        ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("both-ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AgentTool toolA = tool("tool_a", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> ToolResult.ok("res-a"));
+        AgentTool toolB = tool("tool_b", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+            try {
+                assertTrue(toolASubscriberEntered.await(3, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return ToolResult.ok("res-b");
+        });
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .tools(toolA, toolB)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            AgentSession session = runtime.openSession("s-t28-emit-lock", Principal.of("u1"));
+            session.subscribe(event -> {
+                if (event instanceof AgentEvent.ToolCallFinished tcf) {
+                    if ("c-a".equals(tcf.toolCallId())) {
+                        toolASubscriberEntered.countDown();
+                        try {
+                            assertTrue(releaseToolASubscriber.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } else if ("c-b".equals(tcf.toolCallId())) {
+                        toolBFinishedObserved.countDown();
+                    }
+                }
+            });
+
+            Future<RunResult> future = exec.submit(() -> session.prompt("run parallel"));
+            assertTrue(toolASubscriberEntered.await(3, TimeUnit.SECONDS));
+            assertTrue(toolBFinishedObserved.await(3, TimeUnit.SECONDS),
+                    "Tool B must commit and deliver ToolCallFinished while Tool A's subscriber is still blocked");
+
+            releaseToolASubscriber.countDown();
+            RunResult result = future.get(3, TimeUnit.SECONDS);
+            assertEquals("both-ok", result.finalText());
+            assertEquals(RunTerminationReason.COMPLETED, result.terminationReason());
+
+            Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                    .filter(Message.ToolMessage.class::isInstance)
+                    .map(Message.ToolMessage.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(2, tm.toolResults().size());
+            assertEquals("res-a", tm.toolResults().get(0).plainText());
+            assertEquals("res-b", tm.toolResults().get(1).plainText());
+        }
+    }
+
+    // T29a: Single-arg AgentSession.setModel(ModelSpec) rejects cross-provider switches even on the same protocol
+    @Test
+    void t29a_singleArgSetModelValidatesProviderAndProtocol() {
+        ModelSpec deepseekChat = new ModelSpec(
+                "deepseek-chat", "deepseek", ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                64_000, 8_192, ModelSpec.Capabilities.standard(), ModelSpec.Pricing.ZERO);
+        ModelSpec deepseekReasoner = new ModelSpec(
+                "deepseek-reasoner", "deepseek", ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                64_000, 8_192, ModelSpec.Capabilities.full(), ModelSpec.Pricing.ZERO);
+        ModelSpec openaiGpt4o = new ModelSpec(
+                "gpt-4o", "openai", ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                128_000, 16_384, ModelSpec.Capabilities.standard(), ModelSpec.Pricing.ZERO);
+
+        LlmProvider provider = (req, sig, ev) ->
+                new ChatResponse(Message.AssistantMessage.text("ok"), StopReason.END_TURN, TokenUsage.ZERO, req.model().id());
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(deepseekChat)
+                .build()) {
+            AgentSession session = runtime.openSession("s-t29a", Principal.of("u1"));
+
+            // Cross-provider switch on same protocol must fail closed.
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> session.setModel(openaiGpt4o));
+            assertTrue(ex.getMessage().contains("deepseek"));
+            assertTrue(ex.getMessage().contains("openai"));
+            assertEquals("deepseek-chat", session.activeModel().id());
+
+            // Same-provider + same-protocol switch succeeds.
+            session.setModel(deepseekReasoner);
+            assertEquals("deepseek-reasoner", session.activeModel().id());
+        }
+    }
+
     private static AgentTool tool(String name,
                                   ToolExecutionMode mode,
                                   boolean readOnly,

@@ -12,11 +12,17 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -30,14 +36,36 @@ import java.util.function.Consumer;
  */
 public final class AgUiJdkHttpHandler implements HttpHandler {
 
+    /**
+     * Policy controlling how the SSE handler reacts when writing to the client stream fails
+     * due to a client disconnect.
+     */
+    public enum DisconnectPolicy {
+        /** Stop writing to the broken SSE stream while letting the durable run finish and persist. */
+        DETACH,
+        /** Abort the active run when writing to the SSE stream fails due to client disconnect. */
+        ABORT
+    }
+
     private static final Logger log = LoggerFactory.getLogger(AgUiJdkHttpHandler.class);
+    private static final byte[] HEARTBEAT_FRAME = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
+    private static final ScheduledExecutorService HEARTBEAT_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "husky-agui-sse-heartbeat");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     private final AgUiRunner runner;
     private final String corsAllowOrigin;
+    private final Duration heartbeatInterval;
+    private final DisconnectPolicy disconnectPolicy;
 
     private AgUiJdkHttpHandler(Builder builder) {
         this.runner = Objects.requireNonNull(builder.runner, "runner");
         this.corsAllowOrigin = builder.corsAllowOrigin;
+        this.heartbeatInterval = builder.heartbeatInterval;
+        this.disconnectPolicy = builder.disconnectPolicy;
     }
 
     public static AgUiJdkHttpHandler of(AgUiRunner runner) {
@@ -105,8 +133,28 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         ReentrantLock writeLock = new ReentrantLock();
         AtomicBoolean runErrorEmitted = new AtomicBoolean(false);
         AtomicBoolean streamBroken = new AtomicBoolean(false);
+        AtomicBoolean runCompleted = new AtomicBoolean(false);
+        AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
 
         try (AbortSignal.Controller controller = AbortSignal.create()) {
+            Runnable cancelHeartbeat = () -> {
+                ScheduledFuture<?> future = heartbeatFutureRef.getAndSet(null);
+                if (future != null) {
+                    future.cancel(false);
+                }
+            };
+
+            Consumer<IOException> handleWriteFailure = ioe -> {
+                streamBroken.set(true);
+                cancelHeartbeat.run();
+                if (disconnectPolicy == DisconnectPolicy.ABORT) {
+                    controller.abort("Client disconnected: " + ioe.getMessage());
+                } else {
+                    log.debug("Client disconnected for threadId={}; detaching SSE stream while run continues",
+                            input.threadId());
+                }
+            };
+
             Consumer<AgUiEvent> sink = event -> {
                 if (streamBroken.get()) {
                     return;
@@ -117,15 +165,50 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 byte[] bytes = AgUiSseCodec.encodeSseFrame(event).getBytes(StandardCharsets.UTF_8);
                 writeLock.lock();
                 try {
+                    if (streamBroken.get()) {
+                        return;
+                    }
                     out.write(bytes);
                     out.flush();
                 } catch (IOException ioe) {
-                    streamBroken.set(true);
-                    controller.abort("Client disconnected: " + ioe.getMessage());
+                    handleWriteFailure.accept(ioe);
                 } finally {
                     writeLock.unlock();
                 }
             };
+
+            boolean hasHeartbeat = heartbeatInterval != null
+                    && !heartbeatInterval.isZero()
+                    && !heartbeatInterval.isNegative();
+            if (hasHeartbeat) {
+                long intervalNanos = heartbeatInterval.toNanos();
+                ScheduledFuture<?> future = HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
+                    if (streamBroken.get() || runCompleted.get()) {
+                        cancelHeartbeat.run();
+                        return;
+                    }
+                    if (!writeLock.tryLock()) {
+                        // Stream is actively writing an event right now, so connection is already alive.
+                        return;
+                    }
+                    try {
+                        if (streamBroken.get() || runCompleted.get()) {
+                            cancelHeartbeat.run();
+                            return;
+                        }
+                        out.write(HEARTBEAT_FRAME);
+                        out.flush();
+                    } catch (IOException ioe) {
+                        handleWriteFailure.accept(ioe);
+                    } finally {
+                        writeLock.unlock();
+                    }
+                }, intervalNanos, intervalNanos, TimeUnit.NANOSECONDS);
+                heartbeatFutureRef.set(future);
+                if (streamBroken.get() || runCompleted.get()) {
+                    cancelHeartbeat.run();
+                }
+            }
 
             try {
                 runner.run(input, controller.signal(), sink);
@@ -138,6 +221,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                             System.currentTimeMillis(),
                             Map.of()
                     ));
+                }
+            } finally {
+                writeLock.lock();
+                try {
+                    runCompleted.set(true);
+                    cancelHeartbeat.run();
+                } finally {
+                    writeLock.unlock();
                 }
             }
         } finally {
@@ -277,6 +368,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     public static final class Builder {
         private final AgUiRunner runner;
         private String corsAllowOrigin = "*";
+        private Duration heartbeatInterval = Duration.ofSeconds(15);
+        private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
 
         private Builder(AgUiRunner runner) {
             this.runner = Objects.requireNonNull(runner, "runner");
@@ -284,6 +377,24 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
 
         public Builder corsAllowOrigin(String corsAllowOrigin) {
             this.corsAllowOrigin = corsAllowOrigin;
+            return this;
+        }
+
+        /**
+         * Sets the periodic SSE keepalive comment interval. Defaults to 15 seconds; passing
+         * {@code null}, {@link Duration#ZERO}, or a negative duration disables heartbeats.
+         */
+        public Builder heartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+            return this;
+        }
+
+        /**
+         * Configures how the handler reacts when writing to the SSE stream fails due to a
+         * client disconnect. Defaults to {@link DisconnectPolicy#DETACH}.
+         */
+        public Builder disconnectPolicy(DisconnectPolicy disconnectPolicy) {
+            this.disconnectPolicy = Objects.requireNonNull(disconnectPolicy, "disconnectPolicy");
             return this;
         }
 

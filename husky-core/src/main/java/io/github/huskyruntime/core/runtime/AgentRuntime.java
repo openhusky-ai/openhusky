@@ -257,6 +257,12 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Configures the maximum time to wait for a pending HITL approval handler decision.
+         * Defaults to {@code null}, which waits indefinitely until the handler resolves or the
+         * run is aborted; host applications may configure a finite timeout suitable for their UX
+         * or transport.
+         */
         public Builder approvalTimeout(Duration approvalTimeout) {
             this.approvalTimeout = approvalTimeout;
             return this;

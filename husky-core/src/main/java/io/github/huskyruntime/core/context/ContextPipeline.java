@@ -73,36 +73,13 @@ public final class ContextPipeline {
     public int keepRecentTokens() { return keepRecentTokens; }
     public Compactor compactor() { return compactor; }
 
-    public PreparedContext prepare(List<Message> rawMessages,
-                                   ModelSpec modelSpec,
-                                   LlmClient activeClient,
-                                   boolean forceCompact,
-                                   AbortSignal signal) {
-        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-        effectiveSignal.throwIfAborted();
-
-        List<Message> sanitized = ToolPairSanitizer.sanitize(rawMessages);
-        List<Message> pruned = microPruneOldToolResults(sanitized);
-
-        int estimatedTokens = estimateTokens(pruned);
-        int threshold = computeThreshold(modelSpec);
-
-        if ((forceCompact || estimatedTokens >= threshold) && compactor != null && pruned.size() > protectedTailMessages) {
-            CompactionOutcome outcome = compactor.compact(
-                    new CompactionRequest(pruned, modelSpec, activeClient, estimatedTokens, null, effectiveSignal));
-            effectiveSignal.throwIfAborted();
-            if (outcome != null && outcome.compactedMessages() != null && !outcome.compactedMessages().isEmpty()) {
-                List<Message> finalMessages = ToolPairSanitizer.sanitize(outcome.compactedMessages());
-                return new PreparedContext(finalMessages, true, outcome.summary(), null, pruned.size(), finalMessages.size());
-            }
-        }
-        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
-    }
-
     public enum CompactionMode {
         /** Triggered only when estimated tokens exceed the configured threshold. */
         PROACTIVE,
-        /** Triggered explicitly by {@code AgentSession#compactNow()}; respects {@code protectedTailMessages}. */
+        /**
+         * Triggered explicitly by {@code AgentSession#compactNow()}; respects {@code protectedTailMessages}
+         * while under threshold, and may relax down to 1 tail message when already at or over threshold.
+         */
         MANUAL,
         /** Triggered after {@code ContextOverflowException}; relaxes down to 1 protected tail message to recover. */
         EMERGENCY

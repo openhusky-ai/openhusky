@@ -411,7 +411,8 @@ export interface LiveAssistantTurn {
   usage?: TokenUsage;
   stepCount?: number;
   generationMs?: number;
-  firstTokenAt?: number;
+  stepFirstTokenAt?: number;
+  hasStepUsage?: boolean;
 }
 
 export interface UserMessageImage {

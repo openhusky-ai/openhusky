@@ -746,7 +746,7 @@ export const App: React.FC = () => {
             break;
           case 'REASONING_MESSAGE_CONTENT':
             markActiveRetriesDone();
-            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
+            if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = Date.now();
             turn.thinkingStreaming = true;
             turn.thinking += event.delta ?? '';
             break;
@@ -760,7 +760,7 @@ export const App: React.FC = () => {
             break;
           case 'TEXT_MESSAGE_CONTENT':
             markActiveRetriesDone();
-            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
+            if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = Date.now();
             turn.thinkingStreaming = false;
             turn.textStreaming = true;
             turn.text += event.delta ?? '';
@@ -770,7 +770,7 @@ export const App: React.FC = () => {
             break;
           case 'TOOL_CALL_START': {
             markActiveRetriesDone();
-            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
+            if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = Date.now();
             turn.thinkingStreaming = false;
             const callId = event.toolCallId ?? `tc-${turn.toolCalls.length}`;
             const existing = turn.toolCalls.find((tc) => tc.id === callId);
@@ -877,7 +877,7 @@ export const App: React.FC = () => {
               const delayMs = Math.max(0, Number(val.delayMs ?? 0));
               const reason = typeof val.reason === 'string' ? val.reason : '';
               markActiveRetriesDone();
-              turn.firstTokenAt = undefined;
+              turn.stepFirstTokenAt = undefined;
               turn.retries = turn.retries ?? [];
               turn.retries.push({
                 id: `retry-${attempt}-${event.timestamp}`,
@@ -894,9 +894,41 @@ export const App: React.FC = () => {
           }
           case 'STEP_FINISHED': {
             turn.stepCount = (turn.stepCount ?? 0) + 1;
+            if (turn.stepFirstTokenAt) {
+              turn.generationMs = (turn.generationMs ?? 0) + Math.max(1, Date.now() - turn.stepFirstTokenAt);
+              turn.stepFirstTokenAt = undefined;
+            }
             const ctxTokens = Number(event.metadata?.contextTokens ?? 0);
             if (Number.isFinite(ctxTokens) && ctxTokens > 0) {
               nextContextTokens = ctxTokens;
+            }
+            const rawStepUsage = event.metadata?.usage;
+            if (rawStepUsage && typeof rawStepUsage === 'object') {
+              const suObj = rawStepUsage as Record<string, unknown>;
+              const stepUsage: TokenUsage = {
+                inputTokens: Number(suObj.inputTokens ?? 0) || 0,
+                outputTokens: Number(suObj.outputTokens ?? 0) || 0,
+                cacheReadTokens: Number(suObj.cacheReadTokens ?? 0) || 0,
+                cacheWriteTokens: Number(suObj.cacheWriteTokens ?? 0) || 0,
+                totalTokens: Number(suObj.totalTokens ?? 0) || 0,
+              };
+              const prevTurnUsage = turn.usage ?? EMPTY_USAGE;
+              turn.usage = {
+                inputTokens: prevTurnUsage.inputTokens + stepUsage.inputTokens,
+                outputTokens: prevTurnUsage.outputTokens + stepUsage.outputTokens,
+                cacheReadTokens: prevTurnUsage.cacheReadTokens + stepUsage.cacheReadTokens,
+                cacheWriteTokens: prevTurnUsage.cacheWriteTokens + stepUsage.cacheWriteTokens,
+                totalTokens: prevTurnUsage.totalTokens + stepUsage.totalTokens,
+              };
+              const base = nextUsage ?? existingRun.baseUsage;
+              nextUsage = {
+                inputTokens: base.inputTokens + stepUsage.inputTokens,
+                outputTokens: base.outputTokens + stepUsage.outputTokens,
+                cacheReadTokens: base.cacheReadTokens + stepUsage.cacheReadTokens,
+                cacheWriteTokens: base.cacheWriteTokens + stepUsage.cacheWriteTokens,
+                totalTokens: base.totalTokens + stepUsage.totalTokens,
+              };
+              turn.hasStepUsage = true;
             }
             break;
           }
@@ -952,13 +984,14 @@ export const App: React.FC = () => {
                 timestamp: event.timestamp,
               });
             }
-            if (turn.firstTokenAt) {
-              turn.generationMs = Math.max(1, Date.now() - turn.firstTokenAt);
+            if (turn.stepFirstTokenAt) {
+              turn.generationMs = (turn.generationMs ?? 0) + Math.max(1, Date.now() - turn.stepFirstTokenAt);
+              turn.stepFirstTokenAt = undefined;
             }
             if (event.metadata && typeof event.metadata.contextTokens === 'number' && event.metadata.contextTokens > 0) {
               nextContextTokens = event.metadata.contextTokens;
             }
-            if (event.usage) {
+            if (!turn.hasStepUsage && event.usage) {
               const u: TokenUsage = {
                 inputTokens: Number(event.usage.inputTokens ?? 0),
                 outputTokens: Number(event.usage.outputTokens ?? 0),

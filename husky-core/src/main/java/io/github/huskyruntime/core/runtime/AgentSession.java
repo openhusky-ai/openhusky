@@ -109,18 +109,21 @@ public final class AgentSession {
     }
 
     /**
-     * Switches to another model on the SAME wire protocol, retaining the current {@link LlmClient}
-     * and {@link ReasoningEffort}. Throws {@link IllegalArgumentException} if the new model uses
-     * a different protocol (use {@link #setModel(ModelSpec, LlmClient, ReasoningEffort)} instead).
+     * Switches to another model on the SAME provider and wire protocol, retaining the current
+     * {@link LlmClient} and {@link ReasoningEffort}. Throws {@link IllegalArgumentException} if
+     * either the provider or wire protocol differs (use {@link #setModel(ModelSpec, LlmClient)}
+     * or {@link #setModel(ModelSpec, LlmClient, ReasoningEffort)} instead).
      */
     public void setModel(ModelSpec model) {
         Objects.requireNonNull(model, "model");
         ModelBinding updated = modelBinding.updateAndGet(current -> {
-            if (current.model().protocol() != model.protocol()) {
+            if (current.model().protocol() != model.protocol()
+                    || !Objects.equals(current.model().provider(), model.provider())) {
                 throw new IllegalArgumentException(
-                        "Cannot switch model protocol from " + current.model().protocol()
-                                + " to " + model.protocol()
-                                + " without supplying a matching LlmClient via setModel(model, client)");
+                        "Cannot switch model from provider '" + current.model().provider()
+                                + "' (" + current.model().protocol() + ") to provider '"
+                                + model.provider() + "' (" + model.protocol()
+                                + ") without supplying a matching LlmClient via setModel(model, client) or setModel(model, client, effort)");
             }
             return new ModelBinding(model, current.client(), current.reasoningEffort());
         });
