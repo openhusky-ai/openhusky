@@ -106,11 +106,10 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
         {sidebarCollapsed && (
           <button
             type="button"
-            disabled={isRunning}
             onClick={onCreateSession}
             aria-label={t('common.newSession')}
             title={t('common.newSession')}
-            className="hidden lg:inline-flex shrink-0 w-8 h-8 items-center justify-center rounded-lg text-[var(--label-secondary)] hover:text-[var(--label-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+            className="hidden lg:inline-flex shrink-0 w-8 h-8 items-center justify-center rounded-lg text-[var(--label-secondary)] hover:text-[var(--label-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
           </button>

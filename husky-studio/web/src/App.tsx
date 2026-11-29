@@ -71,6 +71,19 @@ const EMPTY_USAGE: TokenUsage = {
   totalTokens: 0,
 };
 
+interface LiveSessionRun {
+  isRunning: boolean;
+  snapshotEntries: SessionEntry[];
+  userPrompt: string | null;
+  userImages: UserMessageImage[] | null;
+  turn: LiveAssistantTurn | null;
+  baseProjectedState: Record<string, Record<string, unknown>>;
+  projectedState: Record<string, Record<string, unknown>> | null;
+  baseUsage: TokenUsage;
+  usage: TokenUsage | null;
+  contextTokens: number | null;
+}
+
 export const App: React.FC = () => {
   const [meta, setMeta] = useState<StudioMeta | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -79,15 +92,21 @@ export const App: React.FC = () => {
   const [selectedProfileId, setSelectedProfileId] = useState<string>('coding-ops');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Live streaming state
-  const [isRunning, setIsRunning] = useState(false);
-  const [liveUserPrompt, setLiveUserPrompt] = useState<string | null>(null);
-  const [liveUserImages, setLiveUserImages] = useState<UserMessageImage[] | null>(null);
-  const [liveTurn, setLiveTurn] = useState<LiveAssistantTurn | null>(null);
-  const [liveState, setLiveState] = useState<Record<string, Record<string, unknown>> | null>(null);
-  const [liveUsage, setLiveUsage] = useState<TokenUsage | null>(null);
-  const [liveContextTokens, setLiveContextTokens] = useState<number | null>(null);
-  const runAbortRef = useRef<AbortController | null>(null);
+  // Per-session live streaming state so users can freely switch tabs or run concurrent sessions
+  const [liveRuns, setLiveRuns] = useState<Record<string, LiveSessionRun>>({});
+  const runAbortRefs = useRef<Map<string, AbortController>>(new Map());
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
+  const loadSeqRef = useRef(0);
+
+  const activeRun = activeSessionId ? liveRuns[activeSessionId] : undefined;
+  const isRunning = Boolean(activeRun?.isRunning);
+  const liveUserPrompt = activeRun?.userPrompt ?? null;
+  const liveUserImages = activeRun?.userImages ?? null;
+  const liveTurn = activeRun?.turn ?? null;
+  const liveState = activeRun?.projectedState ?? null;
+  const liveUsage = activeRun?.usage ?? null;
+  const liveContextTokens = activeRun?.contextTokens ?? null;
 
   // Multimodal image attachments, drag-and-drop overlay, and lightbox state
   const [pendingAttachments, setPendingAttachments] = useState<PendingImageAttachment[]>([]);
@@ -310,14 +329,14 @@ export const App: React.FC = () => {
   );
 
   const loadSession = useCallback(async (id: string) => {
+    const seq = ++loadSeqRef.current;
+    setErrorBanner(null);
     const detail = await fetchSessionDetail(id);
+    if (seq !== loadSeqRef.current) return;
     setActiveSessionId(detail.id);
     setSessionDetail(detail);
     setSelectedProfileId(detail.profileId);
     setPendingAttachments([]);
-    setLiveState(null);
-    setLiveUsage(null);
-    setLiveContextTokens(null);
   }, []);
 
   // Initial bootstrap
@@ -368,30 +387,34 @@ export const App: React.FC = () => {
   const handleSelectProfile = async (profileId: string) => {
     setSelectedProfileId(profileId);
     setSelectedSkill(null);
-    if (sessionDetail && sessionDetail.messageCount === 0 && !isRunning) {
-      const created = await createSession({
-        profileId,
-        modelId: sessionDetail.modelId,
-      });
-      await refreshSessions();
-      await loadSession(created.id);
-    } else if (!isRunning) {
-      const matching = sessions.find((s) => s.profileId === profileId);
-      if (matching) {
-        await loadSession(matching.id);
-      } else {
+    try {
+      if (sessionDetail && sessionDetail.messageCount === 0 && !isRunning) {
         const created = await createSession({
           profileId,
-          modelId: meta?.defaultModelId,
+          modelId: sessionDetail.modelId,
         });
         await refreshSessions();
         await loadSession(created.id);
+      } else {
+        const matching = sessions.find((s) => s.profileId === profileId && s.id !== activeSessionId)
+          ?? sessions.find((s) => s.profileId === profileId);
+        if (matching) {
+          await loadSession(matching.id);
+        } else {
+          const created = await createSession({
+            profileId,
+            modelId: meta?.defaultModelId,
+          });
+          await refreshSessions();
+          await loadSession(created.id);
+        }
       }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to switch profile');
     }
   };
 
   const handleCreateSession = async (profileId = selectedProfileId) => {
-    if (isRunning) return;
     try {
       const created = await createSession({
         profileId,
@@ -406,6 +429,18 @@ export const App: React.FC = () => {
 
   const handleDeleteSession = async (id: string) => {
     try {
+      const abortCtrl = runAbortRefs.current.get(id);
+      if (abortCtrl) {
+        abortCtrl.abort();
+        runAbortRefs.current.delete(id);
+        void abortRun(id, 'Session deleted').catch(() => {});
+      }
+      setLiveRuns((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       await deleteSession(id);
       const updated = await refreshSessions();
       if (id === activeSessionId) {
@@ -459,7 +494,6 @@ export const App: React.FC = () => {
     try {
       const res = await compactSession(activeSessionId);
       setSessionDetail(res.session);
-      setLiveContextTokens(null);
       await refreshSessions();
       showToast(res.compacted ? t('toast.compacted') : t('toast.compactNotNeeded'));
     } catch (err) {
@@ -543,9 +577,6 @@ export const App: React.FC = () => {
         const restoredPrompt = pendingDialog.restorePromptText;
         setPendingDialog(null);
         setSessionDetail(detail);
-        setLiveState(null);
-        setLiveUsage(null);
-        setLiveContextTokens(null);
         await refreshSessions();
         if (restoredPrompt != null) {
           setComposerDraft(restoredPrompt);
@@ -634,27 +665,51 @@ export const App: React.FC = () => {
             next[k] = v as Record<string, unknown>;
           }
         }
-        setLiveState(next);
+        setLiveRuns((prev) => {
+          const existing = prev[activeThreadId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [activeThreadId]: { ...existing, projectedState: next },
+          };
+        });
         return;
       }
 
       if (event.type === 'STATE_DELTA' && Array.isArray(event.deltaOps)) {
         const ops = event.deltaOps;
-        setLiveState((prev) => applyJsonPatch(prev ?? sessionDetail?.projectedState ?? {}, ops));
+        setLiveRuns((prev) => {
+          const existing = prev[activeThreadId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [activeThreadId]: {
+              ...existing,
+              projectedState: applyJsonPatch(
+                existing.projectedState ?? existing.baseProjectedState,
+                ops,
+              ),
+            },
+          };
+        });
         return;
       }
 
-      setLiveTurn((prev) => {
-        const turn: LiveAssistantTurn = prev
+      setLiveRuns((prev) => {
+        const existingRun = prev[activeThreadId];
+        if (!existingRun) return prev;
+
+        const prevTurn = existingRun.turn;
+        const turn: LiveAssistantTurn = prevTurn
           ? {
-              ...prev,
-              toolCalls: prev.toolCalls.map((tc) => ({
+              ...prevTurn,
+              toolCalls: prevTurn.toolCalls.map((tc) => ({
                 ...tc,
                 progressMessages: [...tc.progressMessages],
               })),
-              approvals: prev.approvals.map((a) => ({ ...a })),
-              retries: (prev.retries ?? []).map((r) => ({ ...r })),
-              notices: [...prev.notices],
+              approvals: prevTurn.approvals.map((a) => ({ ...a })),
+              retries: (prevTurn.retries ?? []).map((r) => ({ ...r })),
+              notices: [...prevTurn.notices],
             }
           : {
               runId: event.runId ?? 'live-run',
@@ -667,6 +722,9 @@ export const App: React.FC = () => {
               retries: [],
               notices: [],
             };
+
+        let nextContextTokens = existingRun.contextTokens;
+        let nextUsage = existingRun.usage;
 
         const markActiveRetriesDone = () => {
           if (turn.retries && turn.retries.length > 0) {
@@ -838,7 +896,7 @@ export const App: React.FC = () => {
             turn.stepCount = (turn.stepCount ?? 0) + 1;
             const ctxTokens = Number(event.metadata?.contextTokens ?? 0);
             if (Number.isFinite(ctxTokens) && ctxTokens > 0) {
-              setLiveContextTokens(ctxTokens);
+              nextContextTokens = ctxTokens;
             }
             break;
           }
@@ -846,7 +904,9 @@ export const App: React.FC = () => {
             markActiveRetriesDone();
             turn.thinkingStreaming = false;
             turn.textStreaming = false;
-            setErrorBanner(event.message ?? 'Run failed');
+            if (activeSessionIdRef.current === activeThreadId) {
+              setErrorBanner(event.message ?? 'Run failed');
+            }
             turn.notices.push({
               id: `err-${event.timestamp}`,
               kind: 'error',
@@ -896,7 +956,7 @@ export const App: React.FC = () => {
               turn.generationMs = Math.max(1, Date.now() - turn.firstTokenAt);
             }
             if (event.metadata && typeof event.metadata.contextTokens === 'number' && event.metadata.contextTokens > 0) {
-              setLiveContextTokens(event.metadata.contextTokens);
+              nextContextTokens = event.metadata.contextTokens;
             }
             if (event.usage) {
               const u: TokenUsage = {
@@ -907,24 +967,30 @@ export const App: React.FC = () => {
                 totalTokens: Number(event.usage.totalTokens ?? 0),
               };
               turn.usage = u;
-              setLiveUsage((prevUsage) => {
-                const base = prevUsage ?? sessionDetail?.usage ?? EMPTY_USAGE;
-                return {
-                  inputTokens: base.inputTokens + u.inputTokens,
-                  outputTokens: base.outputTokens + u.outputTokens,
-                  cacheReadTokens: base.cacheReadTokens + u.cacheReadTokens,
-                  cacheWriteTokens: base.cacheWriteTokens + u.cacheWriteTokens,
-                  totalTokens: base.totalTokens + u.totalTokens,
-                };
-              });
+              const base = existingRun.usage ?? existingRun.baseUsage;
+              nextUsage = {
+                inputTokens: base.inputTokens + u.inputTokens,
+                outputTokens: base.outputTokens + u.outputTokens,
+                cacheReadTokens: base.cacheReadTokens + u.cacheReadTokens,
+                cacheWriteTokens: base.cacheWriteTokens + u.cacheWriteTokens,
+                totalTokens: base.totalTokens + u.totalTokens,
+              };
             }
             break;
           }
         }
-        return turn;
+        return {
+          ...prev,
+          [activeThreadId]: {
+            ...existingRun,
+            turn,
+            contextTokens: nextContextTokens,
+            usage: nextUsage,
+          },
+        };
       });
     },
-    [meta?.maxStepsPerTurn, refreshWorkspace, sessionDetail?.projectedState, sessionDetail?.usage, t],
+    [meta?.maxStepsPerTurn, refreshWorkspace, t],
   );
 
   const handleSend = async (promptText: string) => {
@@ -935,38 +1001,64 @@ export const App: React.FC = () => {
     setErrorBanner(null);
     setPendingAttachments([]);
     let targetSessionId = activeSessionId;
+    let targetProfileId = selectedProfileId;
+    let snapshotEntries: SessionEntry[] =
+      sessionDetail && sessionDetail.id === targetSessionId ? sessionDetail.entries : [];
+    let baseProjectedState: Record<string, Record<string, unknown>> =
+      sessionDetail && sessionDetail.id === targetSessionId ? sessionDetail.projectedState : {};
+    let baseUsage: TokenUsage =
+      sessionDetail && sessionDetail.id === targetSessionId ? sessionDetail.usage : EMPTY_USAGE;
+
     if (!targetSessionId) {
       const created = await createSession({
         profileId: selectedProfileId,
         modelId: meta?.defaultModelId,
       });
       targetSessionId = created.id;
+      targetProfileId = created.profileId;
+      snapshotEntries = [];
+      baseProjectedState = {};
+      baseUsage = EMPTY_USAGE;
       setActiveSessionId(created.id);
+      activeSessionIdRef.current = created.id;
     }
 
     const controller = new AbortController();
-    runAbortRef.current = controller;
-    setIsRunning(true);
-    setLiveUserPrompt(promptText);
-    setLiveUserImages(
+    runAbortRefs.current.set(targetSessionId, controller);
+
+    const liveImages =
       imagesToSend.length > 0
         ? imagesToSend.map((img) => ({
             url: img.dataUrl,
             mediaType: img.mimeType,
             name: img.name,
           }))
-        : null,
-    );
-    setLiveTurn({
-      runId: 'pending',
-      thinking: '',
-      thinkingStreaming: false,
-      text: '',
-      textStreaming: false,
-      toolCalls: [],
-      approvals: [],
-      notices: [],
-    });
+        : null;
+
+    setLiveRuns((prev) => ({
+      ...prev,
+      [targetSessionId]: {
+        isRunning: true,
+        snapshotEntries,
+        userPrompt: promptText,
+        userImages: liveImages,
+        turn: {
+          runId: 'pending',
+          thinking: '',
+          thinkingStreaming: false,
+          text: '',
+          textStreaming: false,
+          toolCalls: [],
+          approvals: [],
+          notices: [],
+        },
+        baseProjectedState,
+        projectedState: null,
+        baseUsage,
+        usage: null,
+        contextTokens: null,
+      },
+    }));
     setSessions((list) =>
       list.map((s) => (s.id === targetSessionId ? { ...s, status: 'RUNNING' } : s)),
     );
@@ -990,35 +1082,38 @@ export const App: React.FC = () => {
         {
           threadId: targetSessionId,
           messages: [{ role: 'user', content: messageContent }],
-          forwardedProps: { profileId: selectedProfileId },
+          forwardedProps: { profileId: targetProfileId },
         },
         (ev) => applyAgUiEvent(ev, targetSessionId),
         controller.signal,
       );
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        setErrorBanner(err instanceof Error ? err.message : 'AG-UI stream error');
+        if (activeSessionIdRef.current === targetSessionId) {
+          setErrorBanner(err instanceof Error ? err.message : 'AG-UI stream error');
+        }
       }
     } finally {
-      runAbortRef.current = null;
+      runAbortRefs.current.delete(targetSessionId);
+      const clearLiveRun = () => {
+        setLiveRuns((prev) => {
+          if (!(targetSessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetSessionId];
+          return next;
+        });
+      };
       try {
         const detail = await fetchSessionDetail(targetSessionId);
-        // Atomic React 19 state batch: swap live turn -> persisted entries in one render (zero flicker/scroll jump)
-        setActiveSessionId(detail.id);
-        setSessionDetail(detail);
-        setSelectedProfileId(detail.profileId);
-        setLiveState(null);
-        setLiveUsage(null);
-        setLiveContextTokens(null);
-        setLiveUserPrompt(null);
-        setLiveUserImages(null);
-        setLiveTurn(null);
-        setIsRunning(false);
+        // Only swap sessionDetail if the user is still viewing this session; otherwise let background finish silently.
+        if (activeSessionIdRef.current === targetSessionId) {
+          setActiveSessionId(detail.id);
+          setSessionDetail(detail);
+          setSelectedProfileId(detail.profileId);
+        }
+        clearLiveRun();
       } catch {
-        setIsRunning(false);
-        setLiveUserPrompt(null);
-        setLiveUserImages(null);
-        setLiveTurn(null);
+        clearLiveRun();
       }
       void refreshSessions();
       void refreshWorkspace();
@@ -1042,9 +1137,12 @@ export const App: React.FC = () => {
     await approveToolCall(approvalId, decision);
   };
 
-  // Build trajectory items from persisted entries + active live turn
+  // Build trajectory items from persisted entries (or pre-run snapshot while running to prevent duplicate entries when switching tabs back and forth)
   const trajectoryItems = useMemo(() => {
-    const items = buildTrajectoryFromEntries(sessionDetail?.entries ?? []);
+    const baseEntries = activeRun?.isRunning
+      ? activeRun.snapshotEntries
+      : (sessionDetail?.entries ?? []);
+    const items = buildTrajectoryFromEntries(baseEntries);
     if ((liveUserPrompt && liveUserPrompt.length > 0) || (liveUserImages && liveUserImages.length > 0)) {
       items.push({
         id: 'live-user',
@@ -1061,7 +1159,20 @@ export const App: React.FC = () => {
       });
     }
     return items;
-  }, [sessionDetail?.entries, liveUserPrompt, liveUserImages, liveTurn]);
+  }, [activeRun?.isRunning, activeRun?.snapshotEntries, sessionDetail?.entries, liveUserPrompt, liveUserImages, liveTurn]);
+
+  // Overlay live background run statuses onto sidebar session summaries so every running/waiting tab shows live feedback
+  const effectiveSessions = useMemo(
+    () =>
+      sessions.map((s) => {
+        const run = liveRuns[s.id];
+        if (!run?.isRunning) return s;
+        const waiting = (run.turn?.approvals ?? []).some((a) => a.status === 'pending');
+        const nextStatus: SessionSummary['status'] = waiting ? 'WAITING_APPROVAL' : 'RUNNING';
+        return s.status === nextStatus ? s : { ...s, status: nextStatus };
+      }),
+    [sessions, liveRuns],
+  );
 
   const activeProfileMeta = useMemo(
     () => meta?.profiles.find((p) => p.id === selectedProfileId) ?? meta?.profiles[0],
@@ -1130,7 +1241,7 @@ export const App: React.FC = () => {
           setMobileSidebarOpen(false);
           void handleSelectProfile(id);
         }}
-        sessions={sessions}
+        sessions={effectiveSessions}
         activeSessionId={activeSessionId}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
@@ -1140,7 +1251,9 @@ export const App: React.FC = () => {
         }}
         onSelectSession={(id) => {
           setMobileSidebarOpen(false);
-          if (!isRunning) void loadSession(id);
+          if (id !== activeSessionId) {
+            void loadSession(id);
+          }
         }}
         onDeleteSession={(id) => void handleDeleteSession(id)}
         desktopCollapsed={prefs.sidebarCollapsed}
@@ -1152,7 +1265,6 @@ export const App: React.FC = () => {
           setSettingsInitialTab('general');
           setSettingsOpen(true);
         }}
-        isRunning={isRunning}
         t={t}
       />
 

@@ -29,7 +29,6 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenSettings: () => void;
-  isRunning: boolean;
   t: TranslateFn;
 }
 
@@ -57,7 +56,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
   onOpenSettings,
-  isRunning,
   t,
 }) => {
   const groupedSessions = useMemo(() => groupSessionsByDate(sessions), [sessions]);
@@ -124,9 +122,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="px-3 pb-2.5 shrink-0">
             <button
               type="button"
-              disabled={isRunning}
               onClick={() => onCreateSession(activeProfileId)}
-              className="w-full h-9 px-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-surface)] hover:bg-[var(--bg-active)] text-[var(--label-primary)] text-[13px] font-medium flex items-center justify-center gap-1.5 shadow-2xs disabled:opacity-45 transition-colors cursor-pointer"
+              className="w-full h-9 px-3 rounded-xl border border-[var(--border-l2)] bg-[var(--bg-surface)] hover:bg-[var(--bg-active)] text-[var(--label-primary)] text-[13px] font-medium flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4 text-[var(--accent-brand)]" />
               <span>{t('common.newSession')}</span>
