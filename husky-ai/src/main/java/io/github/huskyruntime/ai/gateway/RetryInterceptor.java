@@ -101,6 +101,8 @@ public final class RetryInterceptor implements LlmInterceptor {
                 if (retryOnEmptyResponse && isEmptyResponse(response) && !emittedOutput.get() && attempt < maxRetries) {
                     Duration delay = computeBackoff(attempt, null);
                     attempt++;
+                    sink.accept(new StreamEvent.RetryScheduled(
+                            attempt, maxRetries, Math.max(0L, delay.toMillis()), "Empty response from model"));
                     sleepOrAbort(delay, effectiveSignal);
                     continue;
                 }
@@ -119,6 +121,11 @@ public final class RetryInterceptor implements LlmInterceptor {
                 Duration retryAfter = ex instanceof RateLimitException rle ? rle.retryAfter().orElse(null) : null;
                 Duration delay = computeBackoff(attempt, retryAfter);
                 attempt++;
+                String reason = (ex.getMessage() != null && !ex.getMessage().isBlank())
+                        ? ex.getMessage().trim()
+                        : ex.getClass().getSimpleName();
+                sink.accept(new StreamEvent.RetryScheduled(
+                        attempt, maxRetries, Math.max(0L, delay.toMillis()), reason));
                 sleepOrAbort(delay, effectiveSignal);
             }
         }

@@ -256,20 +256,31 @@ final class AgentLoop {
                                          AbortSignal signal,
                                          Consumer<AgentEvent> emitter) {
         Map<String, String> activeToolNames = new ConcurrentHashMap<>();
+        java.util.concurrent.atomic.AtomicLong attemptStartNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+        java.util.concurrent.atomic.AtomicLong firstOutputNanos = new java.util.concurrent.atomic.AtomicLong(0L);
         StepInterceptor.Chain terminal = ctx -> llmClient.stream(ctx.request(), signal, streamEvent -> {
             if (streamEvent instanceof StreamEvent.TextDelta td) {
+                firstOutputNanos.compareAndSet(0L, System.nanoTime());
                 emit(emitter, new AgentEvent.TextDelta(sessionId, runId, td.delta(), Instant.now()));
             } else if (streamEvent instanceof StreamEvent.ThinkingDelta th) {
+                firstOutputNanos.compareAndSet(0L, System.nanoTime());
                 emit(emitter, new AgentEvent.ThinkingDelta(sessionId, runId, th.delta(), Instant.now()));
             } else if (streamEvent instanceof StreamEvent.ToolCallStart tcs) {
+                firstOutputNanos.compareAndSet(0L, System.nanoTime());
                 activeToolNames.put(tcs.id(), tcs.name());
                 emit(emitter, new AgentEvent.ToolCallDelta(
                         sessionId, runId, tcs.id(), tcs.name(), "", Instant.now()));
             } else if (streamEvent instanceof StreamEvent.ToolCallDelta tcd) {
+                firstOutputNanos.compareAndSet(0L, System.nanoTime());
                 String toolName = activeToolNames.getOrDefault(tcd.id(), "");
                 String delta = tcd.argumentsDelta() != null ? tcd.argumentsDelta() : "";
                 emit(emitter, new AgentEvent.ToolCallDelta(
                         sessionId, runId, tcd.id(), toolName, delta, Instant.now()));
+            } else if (streamEvent instanceof StreamEvent.RetryScheduled rs) {
+                firstOutputNanos.set(0L);
+                attemptStartNanos.set(System.nanoTime());
+                emit(emitter, new AgentEvent.ModelRetryScheduled(
+                        sessionId, runId, rs.attempt(), rs.maxRetries(), rs.delayMs(), rs.reason(), Instant.now()));
             }
         });
 
@@ -280,7 +291,27 @@ final class AgentLoop {
             StepInterceptor.Chain next = chain;
             chain = ctx -> interceptor.intercept(ctx, next);
         }
-        return chain.proceed(new StepInterceptor.Context(sessionId, runId, stepIndex, request));
+        ChatResponse response = chain.proceed(new StepInterceptor.Context(sessionId, runId, stepIndex, request));
+        long endNanos = System.nanoTime();
+        long firstNanos = firstOutputNanos.get();
+        long startNanos = attemptStartNanos.get();
+        long generationMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                endNanos - (firstNanos > 0L ? firstNanos : startNanos)));
+        long totalMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos));
+        return withTimingMetadata(response, generationMs, totalMs);
+    }
+
+    private static ChatResponse withTimingMetadata(ChatResponse response, long generationMs, long durationMs) {
+        if (response == null || response.message() == null) {
+            return response;
+        }
+        Message.AssistantMessage orig = response.message();
+        Map<String, Object> merged = new LinkedHashMap<>(orig.metadata());
+        merged.put("generationMs", generationMs);
+        merged.put("durationMs", durationMs);
+        Message.AssistantMessage enriched = new Message.AssistantMessage(
+                orig.content(), orig.stopReason(), orig.usage(), merged);
+        return new ChatResponse(enriched, response.stopReason(), response.usage(), response.modelId());
     }
 
     private ToolBatchOutcome executeToolBatch(String runId,

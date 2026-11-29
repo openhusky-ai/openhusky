@@ -10,6 +10,7 @@ public sealed interface StreamEvent permits
         StreamEvent.ToolCallDelta,
         StreamEvent.ToolCallEnd,
         StreamEvent.UsageDelta,
+        StreamEvent.RetryScheduled,
         StreamEvent.Done,
         StreamEvent.Error {
 
@@ -24,6 +25,8 @@ public sealed interface StreamEvent permits
     record ToolCallEnd(int index, ContentBlock.ToolCallBlock toolCall) implements StreamEvent {}
 
     record UsageDelta(TokenUsage usage) implements StreamEvent {}
+
+    record RetryScheduled(int attempt, int maxRetries, long delayMs, String reason) implements StreamEvent {}
 
     record Done(ChatResponse response) implements StreamEvent {}
 

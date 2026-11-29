@@ -370,6 +370,17 @@ export interface LiveApproval {
   resolutionReason?: string;
 }
 
+export interface LiveRetryEvent {
+  id: string;
+  attempt: number;
+  maxRetries: number;
+  delayMs: number;
+  nextRetryAt: number;
+  reason: string;
+  status: 'waiting' | 'retrying' | 'completed';
+  timestamp: number;
+}
+
 export interface LiveEventNotice {
   id: string;
   kind: 'steering' | 'compaction' | 'model' | 'permission' | 'doom_loop' | 'error';
@@ -385,9 +396,12 @@ export interface LiveAssistantTurn {
   textStreaming: boolean;
   toolCalls: LiveToolCall[];
   approvals: LiveApproval[];
+  retries?: LiveRetryEvent[];
   notices: LiveEventNotice[];
   outcome?: string;
   usage?: TokenUsage;
+  generationMs?: number;
+  firstTokenAt?: number;
 }
 
 export interface UserMessageImage {

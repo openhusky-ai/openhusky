@@ -31,6 +31,7 @@ public sealed interface AgentEvent permits
         AgentEvent.ModelChanged,
         AgentEvent.PermissionPolicyChanged,
         AgentEvent.DoomLoopDetected,
+        AgentEvent.ModelRetryScheduled,
         AgentEvent.TurnFinished,
         AgentEvent.RunFinished,
         AgentEvent.RunError {
@@ -101,6 +102,16 @@ public sealed interface AgentEvent permits
     record PermissionPolicyChanged(String sessionId, String runId, String modeName, Instant timestamp) implements AgentEvent {}
 
     record DoomLoopDetected(String sessionId, String runId, String toolName, int consecutiveCount, String action, Instant timestamp) implements AgentEvent {}
+
+    record ModelRetryScheduled(
+            String sessionId,
+            String runId,
+            int attempt,
+            int maxRetries,
+            long delayMs,
+            String reason,
+            Instant timestamp
+    ) implements AgentEvent {}
 
     record TurnFinished(String sessionId, String runId, int turnIndex, Message.AssistantMessage finalMessage, TokenUsage usage, Instant timestamp) implements AgentEvent {}
 

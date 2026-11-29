@@ -67,12 +67,25 @@ class GatewayMiddlewareTest {
                 .sleeper((d, s) -> recordedSleeps.add(d))
                 .build();
 
+        List<StreamEvent> capturedEvents = new ArrayList<>();
         ChatResponse resp = LlmClient.of(flaky).withInterceptor(retry)
                 .stream(ChatRequest.builder(MODEL_A).messages(List.of(Message.UserMessage.of("hi"))).build(),
-                        AbortSignal.none(), e -> {});
+                        AbortSignal.none(), capturedEvents::add);
         assertEquals("ok", resp.message().plainText());
         assertEquals(3, attempts.get());
         assertEquals(List.of(Duration.ofSeconds(3), Duration.ofMillis(400)), recordedSleeps);
+        List<StreamEvent.RetryScheduled> retryEvents = capturedEvents.stream()
+                .filter(StreamEvent.RetryScheduled.class::isInstance)
+                .map(StreamEvent.RetryScheduled.class::cast)
+                .toList();
+        assertEquals(2, retryEvents.size());
+        assertEquals(1, retryEvents.get(0).attempt());
+        assertEquals(3, retryEvents.get(0).maxRetries());
+        assertEquals(3000L, retryEvents.get(0).delayMs());
+        assertEquals("rate limit", retryEvents.get(0).reason());
+        assertEquals(2, retryEvents.get(1).attempt());
+        assertEquals(400L, retryEvents.get(1).delayMs());
+        assertEquals("503", retryEvents.get(1).reason());
 
         // Zero retries on AuthException and ContextOverflowException
         AtomicInteger authCalls = new AtomicInteger();

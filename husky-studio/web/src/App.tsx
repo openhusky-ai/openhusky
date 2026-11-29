@@ -649,6 +649,7 @@ export const App: React.FC = () => {
                 progressMessages: [...tc.progressMessages],
               })),
               approvals: prev.approvals.map((a) => ({ ...a })),
+              retries: (prev.retries ?? []).map((r) => ({ ...r })),
               notices: [...prev.notices],
             }
           : {
@@ -659,8 +660,19 @@ export const App: React.FC = () => {
               textStreaming: false,
               toolCalls: [],
               approvals: [],
+              retries: [],
               notices: [],
             };
+
+        const markActiveRetriesDone = () => {
+          if (turn.retries && turn.retries.length > 0) {
+            for (const r of turn.retries) {
+              if (r.status !== 'completed') {
+                r.status = 'completed';
+              }
+            }
+          }
+        };
 
         switch (event.type) {
           case 'RUN_STARTED':
@@ -671,6 +683,8 @@ export const App: React.FC = () => {
             turn.thinkingStreaming = true;
             break;
           case 'REASONING_MESSAGE_CONTENT':
+            markActiveRetriesDone();
+            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
             turn.thinkingStreaming = true;
             turn.thinking += event.delta ?? '';
             break;
@@ -683,6 +697,8 @@ export const App: React.FC = () => {
             turn.textStreaming = true;
             break;
           case 'TEXT_MESSAGE_CONTENT':
+            markActiveRetriesDone();
+            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
             turn.thinkingStreaming = false;
             turn.textStreaming = true;
             turn.text += event.delta ?? '';
@@ -691,6 +707,8 @@ export const App: React.FC = () => {
             turn.textStreaming = false;
             break;
           case 'TOOL_CALL_START': {
+            markActiveRetriesDone();
+            if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
             turn.thinkingStreaming = false;
             const callId = event.toolCallId ?? `tc-${turn.toolCalls.length}`;
             const existing = turn.toolCalls.find((tc) => tc.id === callId);
@@ -791,10 +809,29 @@ export const App: React.FC = () => {
                 message: `Doom loop guard (${String(val.action ?? '')}): ${String(val.toolName ?? '')} x${String(val.consecutiveCount ?? '')}`,
                 timestamp: event.timestamp,
               });
+            } else if (name === 'husky:model_retry') {
+              const attempt = Number(val.attempt ?? 1);
+              const maxRetries = Number(val.maxRetries ?? 2);
+              const delayMs = Math.max(0, Number(val.delayMs ?? 0));
+              const reason = typeof val.reason === 'string' ? val.reason : '';
+              markActiveRetriesDone();
+              turn.firstTokenAt = undefined;
+              turn.retries = turn.retries ?? [];
+              turn.retries.push({
+                id: `retry-${attempt}-${event.timestamp}`,
+                attempt,
+                maxRetries,
+                delayMs,
+                nextRetryAt: Date.now() + delayMs,
+                reason,
+                status: delayMs > 0 ? 'waiting' : 'retrying',
+                timestamp: event.timestamp,
+              });
             }
             break;
           }
           case 'RUN_ERROR':
+            markActiveRetriesDone();
             turn.thinkingStreaming = false;
             turn.textStreaming = false;
             setErrorBanner(event.message ?? 'Run failed');
@@ -806,9 +843,13 @@ export const App: React.FC = () => {
             });
             break;
           case 'RUN_FINISHED':
+            markActiveRetriesDone();
             turn.thinkingStreaming = false;
             turn.textStreaming = false;
             turn.outcome = event.outcome;
+            if (turn.firstTokenAt) {
+              turn.generationMs = Math.max(1, Date.now() - turn.firstTokenAt);
+            }
             if (event.usage) {
               const u: TokenUsage = {
                 inputTokens: Number(event.usage.inputTokens ?? 0),
@@ -1387,6 +1428,39 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
       continue;
     }
 
+    if (entry.entryType === 'custom' && entry.type === 'studio:model_retry') {
+      const attempt = Number(entry.payload?.attempt ?? 1);
+      const maxRetries = Number(entry.payload?.maxRetries ?? 2);
+      const delayMs = Math.max(0, Number(entry.payload?.delayMs ?? 0));
+      const reason = typeof entry.payload?.reason === 'string' ? entry.payload.reason : '';
+      if (!currentAssistantTurn) {
+        currentAssistantTurn = {
+          runId: entry.id,
+          thinking: '',
+          thinkingStreaming: false,
+          text: '',
+          textStreaming: false,
+          toolCalls: [],
+          approvals: [],
+          retries: [],
+          notices: [],
+        };
+        currentAssistantEntryId = entry.id;
+      }
+      currentAssistantTurn.retries = currentAssistantTurn.retries ?? [];
+      currentAssistantTurn.retries.push({
+        id: entry.id,
+        attempt,
+        maxRetries,
+        delayMs,
+        nextRetryAt: 0,
+        reason,
+        status: 'completed',
+        timestamp: Date.parse(entry.timestamp) || Date.now(),
+      });
+      continue;
+    }
+
     if (entry.entryType === 'custom' && entry.type === 'studio:run_error') {
       const message =
         typeof entry.payload?.message === 'string' && entry.payload.message.trim()
@@ -1443,6 +1517,12 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
     }
 
     if (entry.role === 'assistant') {
+      const stepGenMs =
+        typeof entry.metadata?.generationMs === 'number' && entry.metadata.generationMs > 0
+          ? entry.metadata.generationMs
+          : typeof entry.metadata?.durationMs === 'number' && entry.metadata.durationMs > 0
+            ? entry.metadata.durationMs
+            : 0;
       if (!currentAssistantTurn) {
         currentAssistantTurn = {
           runId: entry.id,
@@ -1452,18 +1532,25 @@ function buildTrajectoryFromEntries(entries: SessionEntry[]): TrajectoryItem[] {
           textStreaming: false,
           toolCalls: [],
           approvals: [],
+          retries: [],
           notices: [],
           usage: entry.usage,
+          generationMs: stepGenMs > 0 ? stepGenMs : undefined,
         };
-      } else if (entry.usage) {
-        const prev = currentAssistantTurn.usage ?? EMPTY_USAGE;
-        currentAssistantTurn.usage = {
-          inputTokens: prev.inputTokens + entry.usage.inputTokens,
-          outputTokens: prev.outputTokens + entry.usage.outputTokens,
-          cacheReadTokens: prev.cacheReadTokens + entry.usage.cacheReadTokens,
-          cacheWriteTokens: prev.cacheWriteTokens + entry.usage.cacheWriteTokens,
-          totalTokens: prev.totalTokens + entry.usage.totalTokens,
-        };
+      } else {
+        if (entry.usage) {
+          const prev = currentAssistantTurn.usage ?? EMPTY_USAGE;
+          currentAssistantTurn.usage = {
+            inputTokens: prev.inputTokens + entry.usage.inputTokens,
+            outputTokens: prev.outputTokens + entry.usage.outputTokens,
+            cacheReadTokens: prev.cacheReadTokens + entry.usage.cacheReadTokens,
+            cacheWriteTokens: prev.cacheWriteTokens + entry.usage.cacheWriteTokens,
+            totalTokens: prev.totalTokens + entry.usage.totalTokens,
+          };
+        }
+        if (stepGenMs > 0) {
+          currentAssistantTurn.generationMs = (currentAssistantTurn.generationMs ?? 0) + stepGenMs;
+        }
       }
       currentAssistantEntryId = entry.id;
 

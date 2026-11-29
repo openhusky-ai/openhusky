@@ -7,7 +7,9 @@ const DEFAULT_READ_ONLY_TOOLS = new Set([
   'search_files',
   'find_files',
   'grep',
+  'grep_files',
   'glob',
+  'glob_files',
   'load_skill',
   'read_skill_resource',
   'get_order',
@@ -38,18 +40,18 @@ export function isToolReadOnly(tc: LiveToolCall, knownReadOnlyTools: ReadonlySet
 }
 
 /**
- * Determines whether a tool call can be folded into a compact ProcessGroup.
- * Active/running tools, waiting-approval tools, errored tools, or tools with a colored diff
- * are ALWAYS kept immediately visible outside the collapsed group.
+ * Determines whether a tool call can be folded into a compact ProcessGroup (aligned with DSH).
+ * All completed, non-error tool calls (including shell_exec, file reads/edits, search, MCP)
+ * fold into one unified chronological ProcessGroup. Only active/running, waiting-approval,
+ * or errored tools remain prominently visible outside the collapsed group.
  */
 export function isToolCollapsibleInCompactView(
   tc: LiveToolCall,
-  knownReadOnlyTools: ReadonlySet<string>,
+  _knownReadOnlyTools: ReadonlySet<string>,
 ): boolean {
   if (tc.status !== 'completed') return false;
   if (tc.isError) return false;
-  if (hasInlineDiff(tc)) return false;
-  return isToolReadOnly(tc, knownReadOnlyTools);
+  return true;
 }
 
 export type CompactProcessSegment =
@@ -57,8 +59,8 @@ export type CompactProcessSegment =
   | { kind: 'tool'; id: string; tool: LiveToolCall };
 
 /**
- * Partitions an assistant turn's tool calls into contiguous collapsible read-only chains
- * and prominently visible standalone tool cards (active, error, write/diff).
+ * Partitions an assistant turn's tool calls into unified ProcessGroups (>= 2 consecutive
+ * completed non-error tools) and standalone tool cards (single steps, active, waiting, or error).
  */
 export function partitionToolCallsForCompactView(
   toolCalls: LiveToolCall[],
@@ -69,11 +71,16 @@ export function partitionToolCallsForCompactView(
 
   const flushGroup = () => {
     if (pendingGroup.length === 0) return;
-    segments.push({
-      kind: 'group',
-      id: `grp-${pendingGroup[0].id}`,
-      tools: pendingGroup,
-    });
+    if (pendingGroup.length === 1) {
+      const only = pendingGroup[0];
+      segments.push({ kind: 'tool', id: only.id, tool: only });
+    } else {
+      segments.push({
+        kind: 'group',
+        id: `grp-${pendingGroup[0].id}`,
+        tools: pendingGroup,
+      });
+    }
     pendingGroup = [];
   };
 

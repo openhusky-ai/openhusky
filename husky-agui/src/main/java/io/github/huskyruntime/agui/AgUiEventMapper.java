@@ -219,6 +219,15 @@ public final class AgUiEventMapper {
                     v.put("action", dld.action());
                     out.add(new AgUiEvent.Custom("husky:doom_loop_detected", v, ts, Map.of()));
                 }
+                case AgentEvent.ModelRetryScheduled mrs -> {
+                    Map<String, Object> v = new LinkedHashMap<>();
+                    v.put("attempt", mrs.attempt());
+                    v.put("maxRetries", mrs.maxRetries());
+                    v.put("delayMs", mrs.delayMs());
+                    v.put("nextRetryAt", ts + Math.max(0L, mrs.delayMs()));
+                    v.put("reason", mrs.reason() != null ? mrs.reason() : "");
+                    out.add(new AgUiEvent.Custom("husky:model_retry", v, ts, Map.of()));
+                }
                 case AgentEvent.TurnStarted ignored -> {
                     // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
                 }

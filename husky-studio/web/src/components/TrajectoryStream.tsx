@@ -11,6 +11,7 @@ import {
   History,
   Info,
   Layers,
+  RefreshCw,
   User,
 } from 'lucide-react';
 import type { TranslateFn } from '../lib/i18n';
@@ -19,7 +20,7 @@ import {
   partitionToolCallsForCompactView,
   summarizeToolNames,
 } from '../lib/processGroups';
-import type { LiveAssistantTurn, LiveToolCall, TrajectoryItem } from '../lib/types';
+import type { LiveAssistantTurn, LiveRetryEvent, LiveToolCall, TrajectoryItem } from '../lib/types';
 import { ApprovalCard } from './ApprovalCard';
 import { EmptyHero } from './EmptyHero';
 import { MarkdownView } from './MarkdownView';
@@ -104,7 +105,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
 
   const lastItem = items[items.length - 1];
   const streamSignature = lastItem?.assistantTurn
-    ? `${lastItem.id}:${lastItem.assistantTurn.text.length}:${lastItem.assistantTurn.thinking.length}:${lastItem.assistantTurn.toolCalls.length}:${lastItem.assistantTurn.approvals.length}`
+    ? `${lastItem.id}:${lastItem.assistantTurn.text.length}:${lastItem.assistantTurn.thinking.length}:${lastItem.assistantTurn.toolCalls.length}:${lastItem.assistantTurn.approvals.length}:${lastItem.assistantTurn.retries?.length ?? 0}`
     : `${lastItem?.id ?? 'empty'}`;
 
   // Sticky-bottom pin: instant scrollTop update (zero smooth-animation rubber-banding),
@@ -378,6 +379,14 @@ const AssistantTurnView: React.FC<{
           </div>
         )}
 
+        {turn.retries && turn.retries.length > 0 && (
+          <div className="space-y-1.5 min-w-0 max-w-full">
+            {turn.retries.map((retry) => (
+              <RetryNoticeCard key={retry.id} retry={retry} t={t} />
+            ))}
+          </div>
+        )}
+
         {turn.notices.length > 0 && (
           <div className="space-y-1 min-w-0 max-w-full">
             {turn.notices.map((n) => (
@@ -404,11 +413,15 @@ const AssistantTurnView: React.FC<{
           </div>
         )}
 
-        {!turn.text && !turn.thinking && turn.toolCalls.length === 0 && turn.notices.length === 0 && (
-          <div className="text-xs text-[var(--label-caption)] italic py-1">
-            {t('trajectory.thinking')}
-          </div>
-        )}
+        {!turn.text &&
+          !turn.thinking &&
+          turn.toolCalls.length === 0 &&
+          turn.notices.length === 0 &&
+          (!turn.retries || turn.retries.length === 0) && (
+            <div className="text-xs text-[var(--label-caption)] italic py-1">
+              {t('trajectory.thinking')}
+            </div>
+          )}
 
         {/* Footer metadata + Copy / Fork / Rewind actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -423,6 +436,10 @@ const AssistantTurnView: React.FC<{
                     cached: turn.usage.cacheReadTokens.toLocaleString(),
                   })
                 : ''}
+              {(() => {
+                const tps = formatTokensPerSecond(turn.usage.outputTokens, turn.generationMs);
+                return tps ? t('trajectory.usageSpeed', { tps }) : '';
+              })()}
             </span>
           ) : (
             <span />
@@ -610,6 +627,103 @@ const MessageActions: React.FC<{
             </button>
           )}
         </>
+      )}
+    </div>
+  );
+};
+
+function formatTokensPerSecond(outputTokens: number, generationMs?: number): string | null {
+  if (!outputTokens || outputTokens <= 0 || !generationMs || generationMs < 50) {
+    return null;
+  }
+  const tps = (outputTokens * 1000) / generationMs;
+  if (!Number.isFinite(tps) || tps <= 0) {
+    return null;
+  }
+  return tps >= 100 ? Math.round(tps).toString() : tps.toFixed(1);
+}
+
+const RetryNoticeCard: React.FC<{ retry: LiveRetryEvent; t: TranslateFn }> = ({ retry, t }) => {
+  const isCompleted = retry.status === 'completed';
+  const [expanded, setExpanded] = useState(!isCompleted);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (isCompleted) {
+      setExpanded(false);
+      return;
+    }
+    setExpanded(true);
+    const id = window.setInterval(() => {
+      setNow(Date.now());
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isCompleted, retry.nextRetryAt]);
+
+  const remainingMs = isCompleted ? 0 : Math.max(0, retry.nextRetryAt - now);
+  const isWaiting = !isCompleted && remainingMs > 0;
+  const label = isCompleted
+    ? t('retry.completed')
+    : isWaiting
+      ? t('retry.waiting')
+      : t('retry.active');
+  const headline = isWaiting
+    ? t('retry.statusWaiting', {
+        label,
+        attempt: retry.attempt,
+        max: retry.maxRetries,
+        seconds: (remainingMs / 1000).toFixed(1),
+      })
+    : t('retry.statusCount', {
+        label,
+        attempt: retry.attempt,
+        max: retry.maxRetries,
+      });
+
+  const delaySeconds = (Math.max(0, retry.delayMs) / 1000).toFixed(1);
+
+  return (
+    <div
+      className={`rounded-xl border overflow-hidden min-w-0 max-w-full text-xs ${
+        isCompleted
+          ? 'border-[var(--border-l2)] bg-[var(--bg-elevated)]/60 text-[var(--label-secondary)]'
+          : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((e) => !e)}
+        className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+      >
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
+        )}
+        <RefreshCw
+          className={`w-3.5 h-3.5 shrink-0 ${
+            isCompleted ? 'opacity-70' : isWaiting ? 'text-amber-500' : 'text-amber-500 animate-spin'
+          }`}
+        />
+        <span className="font-medium tabular-nums truncate">{headline}</span>
+      </button>
+      {expanded && (
+        <div
+          className={`px-3 py-2 border-t space-y-1 text-[11.5px] leading-relaxed break-words ${
+            isCompleted
+              ? 'border-[var(--border-l1)] text-[var(--label-tertiary)]'
+              : 'border-amber-500/20 text-amber-900/90 dark:text-amber-100/90'
+          }`}
+        >
+          {retry.reason && (
+            <div>
+              <span className="font-medium">{t('retry.failure')}</span> {retry.reason}
+            </div>
+          )}
+          <div className="font-mono tabular-nums opacity-85">
+            <span className="font-sans font-medium">{t('retry.delay')}</span> {delaySeconds}s
+          </div>
+        </div>
       )}
     </div>
   );
