@@ -2,7 +2,7 @@
 
 ## 1. Three-Track Runtime Model
 
-HuskyRuntimeAgent strictly separates three concerns that are often conflated:
+OpenHusky strictly separates three concerns that are often conflated:
 
 1. **Command Track (Inbound Control)**
    - `session.prompt(input)` — Start or continue a run.
@@ -22,7 +22,7 @@ HuskyRuntimeAgent strictly separates three concerns that are often conflated:
 
 ## 2. Protocol Alignment Strategy
 
-- **Agent ↔ UI**: Align `AgentEvent` directly with **AG-UI** so `husky-agui` is a thin 1:1 serializer to SSE/WebSocket.
+- **Agent ↔ UI**: Align `AgentEvent` directly with **AG-UI** so `openhusky-agui` is a thin 1:1 serializer to SSE/WebSocket.
 - **Agent ↔ Tools**: Native `AgentTool` SPI + 1:1 bridge to **MCP (Model Context Protocol)**.
 - **Agent ↔ Agent**: In-process `SubAgent` reuses `AgentSession` directly; cross-service delegation maps cleanly to **A2A**.
-- **Agent ↔ LLMs**: Pure Java `LlmProvider` (`husky-ai`) modeled after `pi-ai`, with **LiteLLM Proxy** supported as a first-class upstream gateway provider.
+- **Agent ↔ LLMs**: Pure Java `LlmProvider` (`openhusky-ai`) modeled after `pi-ai`, with **LiteLLM Proxy** supported as a first-class upstream gateway provider.

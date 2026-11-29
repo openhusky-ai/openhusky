@@ -4,25 +4,39 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>io.github.huskyruntime</groupId>
-    <artifactId>husky-runtime-parent</artifactId>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-parent</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
-    <name>HuskyRuntimeAgent</name>
+    <name>OpenHusky</name>
     <description>Modern Java 21 Agent Runtime — Virtual-Thread microkernel, event-sourced tree sessions, Steering/Follow-up, MCP &amp; AG-UI ready.</description>
+    <url>https://openhusky.dev</url>
+
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+        </license>
+    </licenses>
+
+    <scm>
+        <url>https://github.com/openhusky-ai/openhusky</url>
+        <connection>scm:git:https://github.com/openhusky-ai/openhusky.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/openhusky-ai/openhusky.git</developerConnection>
+    </scm>
 
     <modules>
-        <module>husky-ai</module>
-        <module>husky-session</module>
-        <module>husky-session-sqlite</module>
-        <module>husky-core</module>
-        <module>husky-mcp</module>
-        <module>husky-agui</module>
-        <module>husky-skills</module>
-        <module>husky-sandbox</module>
-        <module>husky-studio</module>
-        <module>husky-examples</module>
+        <module>openhusky-ai</module>
+        <module>openhusky-session</module>
+        <module>openhusky-session-sqlite</module>
+        <module>openhusky-core</module>
+        <module>openhusky-mcp</module>
+        <module>openhusky-agui</module>
+        <module>openhusky-skills</module>
+        <module>openhusky-sandbox</module>
+        <module>openhusky-studio</module>
+        <module>openhusky-examples</module>
     </modules>
 
     <properties>
@@ -54,48 +68,48 @@
         <dependencies>
             <!-- Internal modules -->
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-ai</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-ai</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-session</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-session</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-session-sqlite</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-session-sqlite</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-core</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-core</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-mcp</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-mcp</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-agui</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-agui</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-skills</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-skills</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-sandbox</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-sandbox</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.github.huskyruntime</groupId>
-                <artifactId>husky-studio</artifactId>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-studio</artifactId>
                 <version>${project.version}</version>
             </dependency>
 

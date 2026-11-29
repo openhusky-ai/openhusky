@@ -26,10 +26,19 @@ Thumbs.db
 *.log
 .env
 .env.local
+.env.*
 *.db
 *.db-wal
 *.db-shm
 
-# Frontend (husky-studio/web)
-husky-studio/web/node_modules/
-husky-studio/web/.vite/
+# OpenHusky runtime data & credentials
+.openhusky/
+.husky/
+studio-settings.json
+studio-oauth-tokens.json
+
+# Frontend
+node_modules/
+.vite/
+openhusky-studio/web/node_modules/
+openhusky-studio/web/.vite/
