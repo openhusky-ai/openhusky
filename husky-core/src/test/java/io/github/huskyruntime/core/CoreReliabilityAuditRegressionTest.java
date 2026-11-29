@@ -20,6 +20,7 @@ import io.github.huskyruntime.core.context.StructuredCompactor;
 import io.github.huskyruntime.core.context.ToolPairSanitizer;
 import io.github.huskyruntime.core.event.AgentEvent;
 import io.github.huskyruntime.core.interceptor.DoomLoopGuardInterceptor;
+import io.github.huskyruntime.core.interceptor.ToolInterceptor;
 import io.github.huskyruntime.core.policy.ApprovalDecision;
 import io.github.huskyruntime.core.policy.PermissionPolicy;
 import io.github.huskyruntime.core.runtime.AgentRuntime;
@@ -32,10 +33,13 @@ import io.github.huskyruntime.core.tool.ToolContext;
 import io.github.huskyruntime.core.tool.ToolExecutionMode;
 import io.github.huskyruntime.core.tool.ToolResult;
 import io.github.huskyruntime.session.InMemorySessionStore;
+import io.github.huskyruntime.session.JsonlSessionStore;
 import io.github.huskyruntime.session.SessionEntry;
 import io.github.huskyruntime.session.SessionProjector;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -712,6 +716,598 @@ class CoreReliabilityAuditRegressionTest {
                     "DoomLoopGuardInterceptor.defaults() must emit NUDGE to AgentSession subscribers");
             assertTrue(doomEvents.stream().anyMatch(e -> "BREAK".equals(e.action())),
                     "DoomLoopGuardInterceptor.defaults() must emit BREAK to AgentSession subscribers");
+        }
+    }
+
+    // Finding 1 (P1): Abort synchronously inside ToolCallFinished subscriber must preserve completed result & state patch
+    // and never leak late StatePatchEntry / StateDelta / ToolCallFinished after RunFinished.
+    @Test
+    void audit2_finding1_abortInsideToolCallFinishedPreservesRealResultAndBlocksPostRunFinishedLeaks() throws Exception {
+        InMemorySessionStore store = new InMemorySessionStore();
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch allowSlowReturn = new CountDownLatch(1);
+        CountDownLatch slowReturned = new CountDownLatch(1);
+
+        LlmProvider provider = (req, sig, ev) -> new ChatResponse(
+                new Message.AssistantMessage(List.of(
+                        new ContentBlock.ToolCallBlock("tc-fast", "fast_state_tool", "{}"),
+                        new ContentBlock.ToolCallBlock("tc-slow", "slow_ignoring_tool", "{}")
+                ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+
+        AgentTool fastTool = tool("fast_state_tool", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+            try {
+                assertTrue(slowEntered.await(2, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return ToolResult.okWithState("FAST-REAL-OUTCOME", "audit", Map.of("fast_key", "saved"));
+        });
+        // Simulates a late worker that ignores interrupts and finishes after RunFinished
+        AgentTool slowIgnoringTool = tool("slow_ignoring_tool", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+            slowEntered.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (allowSlowReturn.getCount() > 0 && System.nanoTime() < deadline) {
+                try {
+                    allowSlowReturn.await(50, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    // Intentionally ignore interrupt to prove BatchResultLedger suppresses post-close writes/events
+                }
+            }
+            try {
+                return ToolResult.okWithState("LATE-SHOULD-NOT-LEAK", "audit", Map.of("late_key", "leaked"));
+            } finally {
+                slowReturned.countDown();
+            }
+        });
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .tools(fastTool, slowIgnoringTool)
+                .toolTimeout(Duration.ofSeconds(30))
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build()) {
+            AgentSession session = runtime.openSession("s-f1-callback-abort", Principal.of("u1"));
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+            AtomicBoolean runFinishedSeen = new AtomicBoolean(false);
+            List<AgentEvent> postFinishEvents = new CopyOnWriteArrayList<>();
+
+            session.subscribe(event -> {
+                events.add(event);
+                if (runFinishedSeen.get()) {
+                    postFinishEvents.add(event);
+                }
+                if (event instanceof AgentEvent.ToolCallFinished tcf && "tc-fast".equals(tcf.toolCallId())) {
+                    // Synchronously abort inside ToolCallFinished callback!
+                    session.abort("stop in callback");
+                } else if (event instanceof AgentEvent.RunFinished) {
+                    runFinishedSeen.set(true);
+                }
+            });
+
+            RunResult result = session.prompt("run parallel");
+            assertEquals(StopReason.ABORTED, result.stopReason());
+            assertEquals(RunTerminationReason.ABORTED, result.terminationReason());
+
+            // Now let the late slow worker return and give it time to attempt ledger commit
+            allowSlowReturn.countDown();
+            assertTrue(slowReturned.await(3, TimeUnit.SECONDS));
+            Thread.sleep(60);
+
+            assertTrue(postFinishEvents.isEmpty(),
+                    "No StateDelta or ToolCallFinished may leak after RunFinished, saw: " + postFinishEvents);
+
+            List<SessionEntry> branch = store.getActiveBranch("s-f1-callback-abort");
+            List<Message> projected = SessionProjector.deriveMessages(branch);
+            Message.ToolMessage toolMsg = projected.stream()
+                    .filter(Message.ToolMessage.class::isInstance)
+                    .map(Message.ToolMessage.class::cast)
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("Expected persisted ToolMessage"));
+
+            assertEquals(2, toolMsg.toolResults().size());
+            ContentBlock.ToolResultBlock rFast = toolMsg.toolResults().get(0);
+            ContentBlock.ToolResultBlock rSlow = toolMsg.toolResults().get(1);
+            assertEquals("tc-fast", rFast.toolCallId());
+            assertFalse(rFast.isError(), "Fast completed tool result must NOT be overwritten as aborted");
+            assertEquals("FAST-REAL-OUTCOME", rFast.plainText());
+            assertEquals("tc-slow", rSlow.toolCallId());
+            assertTrue(rSlow.isError(), "Uncompleted slow tool must be marked aborted");
+
+            Map<String, Object> auditState = session.projectedState().get("audit");
+            assertNotNull(auditState);
+            assertEquals("saved", auditState.get("fast_key"));
+            assertNull(auditState.get("late_key"), "Late worker StatePatchEntry must NEVER be written after batch close");
+            assertTrue(events.stream().anyMatch(e -> e instanceof AgentEvent.ToolCallFinished tcf && "tc-fast".equals(tcf.toolCallId())));
+        }
+    }
+
+    // Finding 2 (P1): Bounded 1-thread & 2-thread toolExecutor with parallel tools + positive toolTimeout & approvalTimeout
+    @Test
+    void audit2_finding2_boundedToolExecutorsNeverDeadlockOrSpuriouslyTimeoutAndIsolateApproval() {
+        // Case A: Single-thread toolExecutor with 2 PARALLEL_SAFE calls + positive toolTimeout (previously deadlocked!)
+        ExecutorService singleExec = Executors.newSingleThreadExecutor();
+        try {
+            AtomicInteger step = new AtomicInteger();
+            AtomicInteger executions = new AtomicInteger();
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(List.of(
+                                    new ContentBlock.ToolCallBlock("s1", "par_work", "{\"id\":1}"),
+                                    new ContentBlock.ToolCallBlock("s2", "par_work", "{\"id\":2}")
+                            ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("single-pool-ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+            AgentTool parWork = tool("par_work", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+                executions.incrementAndGet();
+                try {
+                    Thread.sleep(60);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AbortSignal.AbortedException("interrupted");
+                }
+                return ToolResult.ok("done-" + args.get("id"));
+            });
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(parWork)
+                    .toolExecutor(singleExec)
+                    .toolTimeout(Duration.ofSeconds(2))
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build()) {
+                RunResult res = runtime.openSession("s-bounded-1", Principal.of("u1")).prompt("run 2 on 1-thread");
+                assertEquals("single-pool-ok", res.finalText());
+                assertEquals(2, executions.get(), "Both parallel tools must execute cleanly on a 1-thread executor");
+            }
+        } finally {
+            singleExec.shutdownNow();
+        }
+
+        // Case B: 2-thread fixed pool with 4 PARALLEL_SAFE calls + positive toolTimeout
+        ExecutorService twoThreadExec = Executors.newFixedThreadPool(2);
+        try {
+            AtomicInteger step = new AtomicInteger();
+            AtomicInteger executions = new AtomicInteger();
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(List.of(
+                                    new ContentBlock.ToolCallBlock("p1", "par_work", "{\"id\":1}"),
+                                    new ContentBlock.ToolCallBlock("p2", "par_work", "{\"id\":2}"),
+                                    new ContentBlock.ToolCallBlock("p3", "par_work", "{\"id\":3}"),
+                                    new ContentBlock.ToolCallBlock("p4", "par_work", "{\"id\":4}")
+                            ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("two-pool-ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+            AgentTool parWork = tool("par_work", ToolExecutionMode.PARALLEL_SAFE, true, (ctx, args) -> {
+                executions.incrementAndGet();
+                try {
+                    Thread.sleep(80);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AbortSignal.AbortedException("interrupted");
+                }
+                return ToolResult.ok("done-" + args.get("id"));
+            });
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(parWork)
+                    .toolExecutor(twoThreadExec)
+                    .toolTimeout(Duration.ofSeconds(2))
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build()) {
+                AgentSession session = runtime.openSession("s-bounded-2", Principal.of("u1"));
+                RunResult res = session.prompt("run 4 on 2-thread");
+                assertEquals("two-pool-ok", res.finalText());
+                assertEquals(4, executions.get(), "All 4 parallel tools must execute cleanly on a 2-thread executor");
+                Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(4, tm.toolResults().size());
+                assertTrue(tm.toolResults().stream().noneMatch(ContentBlock.ToolResultBlock::isError),
+                        "No parallel tool should spuriously time out");
+            }
+        } finally {
+            twoThreadExec.shutdownNow();
+        }
+
+        // Case C: approvalTimeout works on a 1-thread toolExecutor without consuming/deadlocking the pool
+        ExecutorService singleApprovalExec = Executors.newSingleThreadExecutor();
+        try {
+            AtomicInteger step = new AtomicInteger();
+            AtomicBoolean approvalRanOnVirtualThread = new AtomicBoolean(false);
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(
+                                    List.of(new ContentBlock.ToolCallBlock("w1", "write_op", "{}")),
+                                    StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("approval-ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+            AtomicInteger writeExecs = new AtomicInteger();
+            AgentTool writeOp = tool("write_op", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> {
+                writeExecs.incrementAndGet();
+                return ToolResult.ok("written");
+            });
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(writeOp)
+                    .toolExecutor(singleApprovalExec)
+                    .toolTimeout(Duration.ofSeconds(2))
+                    .approvalTimeout(Duration.ofSeconds(2))
+                    .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                    .approvalHandler((req, sig) -> {
+                        approvalRanOnVirtualThread.set(Thread.currentThread().isVirtual());
+                        return ApprovalDecision.approveOnce();
+                    })
+                    .build()) {
+                RunResult res = runtime.openSession("s-bounded-approval", Principal.of("u1")).prompt("approve write");
+                assertEquals("approval-ok", res.finalText());
+                assertEquals(1, writeExecs.get());
+                assertTrue(approvalRanOnVirtualThread.get(), "Timed approval must run on an isolated virtual thread, not toolExecutor");
+            }
+        } finally {
+            singleApprovalExec.shutdownNow();
+        }
+    }
+
+    // Finding 3 (Conditional P1): Policy downgrade right before tool.execute() fails closed (both after ApprovalResolved & inside ToolInterceptor)
+    @Test
+    void audit2_finding3_policyDowngradeBeforeToolExecuteFailsClosed() {
+        // Subcase A: Policy switches to readOnly inside ApprovalResolved subscriber (after approval granted, before tool.execute)
+        {
+            AtomicInteger step = new AtomicInteger();
+            AtomicInteger writeExecutions = new AtomicInteger();
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(
+                                    List.of(new ContentBlock.ToolCallBlock("w-a", "write_file", "{}")),
+                                    StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("blocked-a"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+            AgentTool writeTool = tool("write_file", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> {
+                writeExecutions.incrementAndGet();
+                return ToolResult.ok("MUST-NOT-RUN");
+            });
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(writeTool)
+                    .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                    .approvalHandler((req, sig) -> ApprovalDecision.approveOnce())
+                    .build()) {
+                AgentSession session = runtime.openSession("s-f3-approval-sub", Principal.of("u1"));
+                session.subscribe(event -> {
+                    if (event instanceof AgentEvent.ApprovalResolved ar && ar.approved()) {
+                        session.setPermissionPolicy(PermissionPolicy.readOnly(), "read_only");
+                    }
+                });
+
+                RunResult res = session.prompt("write now");
+                assertEquals("blocked-a", res.finalText());
+                assertEquals(0, writeExecutions.get(), "Write tool must NOT execute after policy switched inside ApprovalResolved");
+
+                Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+                ContentBlock.ToolResultBlock rb = tm.toolResults().getFirst();
+                assertTrue(rb.isError());
+                assertTrue(rb.plainText().contains("Permission policy changed before tool execution"),
+                        "Expected policy-changed error, got: " + rb.plainText());
+            }
+        }
+
+        // Subcase B: Policy switches to readOnly inside a ToolInterceptor right before next.proceed(inv)
+        {
+            AtomicInteger step = new AtomicInteger();
+            AtomicInteger writeExecutions = new AtomicInteger();
+            AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+            LlmProvider provider = (req, sig, ev) -> {
+                if (step.incrementAndGet() == 1) {
+                    return new ChatResponse(
+                            new Message.AssistantMessage(
+                                    List.of(new ContentBlock.ToolCallBlock("w-b", "write_file", "{}")),
+                                    StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+                }
+                return new ChatResponse(Message.AssistantMessage.text("blocked-b"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+            AgentTool writeTool = tool("write_file", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> {
+                writeExecutions.incrementAndGet();
+                return ToolResult.ok("MUST-NOT-RUN");
+            });
+            ToolInterceptor downgradingInterceptor = (inv, next) -> {
+                sessionRef.get().setPermissionPolicy(PermissionPolicy.readOnly(), "read_only");
+                return next.proceed(inv);
+            };
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(writeTool)
+                    .toolInterceptor(downgradingInterceptor)
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build()) {
+                AgentSession session = runtime.openSession("s-f3-interceptor", Principal.of("u1"));
+                sessionRef.set(session);
+
+                RunResult res = session.prompt("write via interceptor");
+                assertEquals("blocked-b", res.finalText());
+                assertEquals(0, writeExecutions.get(), "Write tool must NOT execute after policy switched inside ToolInterceptor");
+
+                Message.ToolMessage tm = SessionProjector.deriveMessages(session.history()).stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+                ContentBlock.ToolResultBlock rb = tm.toolResults().getFirst();
+                assertTrue(rb.isError());
+                assertTrue(rb.plainText().contains("Permission policy changed before tool execution"),
+                        "Expected policy-changed error, got: " + rb.plainText());
+            }
+        }
+    }
+
+    // Bonus 1 (P1): Abort during untimed approval & untimed tool on real JsonlSessionStore clears Thread.interrupted()
+    @Test
+    void audit2_bonus1_abortDuringUntimedApprovalAndToolWithJsonlStoreDoesNotThrowClosedByInterrupt(@TempDir Path tempDir) throws Exception {
+        // Case A: Untimed approval (approvalTimeout == null) with real JsonlSessionStore
+        {
+            JsonlSessionStore store = JsonlSessionStore.open(tempDir.resolve("approval-abort"));
+            CountDownLatch inApproval = new CountDownLatch(1);
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+
+            LlmProvider provider = (req, sig, ev) -> new ChatResponse(
+                    new Message.AssistantMessage(List.of(
+                            new ContentBlock.ToolCallBlock("c1", "read_step", "{}"),
+                            new ContentBlock.ToolCallBlock("c2", "write_step", "{}")
+                    ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+
+            AgentTool readStep = tool("read_step", ToolExecutionMode.SEQUENTIAL, true,
+                    (ctx, args) -> ToolResult.ok("TOOL1-REAL-RESULT"));
+            AgentTool writeStep = tool("write_step", ToolExecutionMode.SEQUENTIAL, false,
+                    (ctx, args) -> ToolResult.ok("SHOULD-NOT-RUN"));
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .sessionStore(store)
+                    .tools(readStep, writeStep)
+                    .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                    .approvalTimeout(null) // untimed approval path!
+                    .approvalHandler((req, sig) -> {
+                        inApproval.countDown();
+                        try {
+                            Thread.sleep(10_000);
+                        } catch (InterruptedException e) {
+                            // Standard Java idiom that re-sets Thread.currentThread().interrupt()!
+                            Thread.currentThread().interrupt();
+                            throw new AbortSignal.AbortedException("interrupted during approval");
+                        }
+                        return ApprovalDecision.approveOnce();
+                    })
+                    .build();
+                 ExecutorService aborter = Executors.newVirtualThreadPerTaskExecutor()) {
+                AgentSession session = runtime.openSession("s-jsonl-approval-abort", Principal.of("u1"));
+                Future<?> abortTask = aborter.submit(() -> {
+                    try {
+                        assertTrue(inApproval.await(2, TimeUnit.SECONDS));
+                        session.abort("cancel untimed approval");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                RunResult res = session.prompt("run read then write", events::add);
+                assertFalse(Thread.currentThread().isInterrupted(),
+                        "Self-inflicted abort interrupt flag must be cleared before returning from session.prompt");
+                abortTask.get(2, TimeUnit.SECONDS);
+
+                assertEquals(StopReason.ABORTED, res.stopReason());
+                assertEquals(RunTerminationReason.ABORTED, res.terminationReason());
+                assertTrue(events.stream().noneMatch(AgentEvent.RunError.class::isInstance),
+                        "Must NOT emit RunError / ClosedByInterruptException on disk store");
+
+                List<Message> persisted = SessionProjector.deriveMessages(store.getActiveBranch("s-jsonl-approval-abort"));
+                Message.ToolMessage tm = persisted.stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("Expected persisted ToolMessage on disk"));
+                assertEquals(2, tm.toolResults().size());
+                assertFalse(tm.toolResults().get(0).isError());
+                assertEquals("TOOL1-REAL-RESULT", tm.toolResults().get(0).plainText());
+                assertTrue(tm.toolResults().get(1).isError());
+            }
+        }
+
+        // Case B: Untimed tool (toolTimeout == null) with real JsonlSessionStore
+        {
+            JsonlSessionStore store = JsonlSessionStore.open(tempDir.resolve("tool-abort"));
+            CountDownLatch inTool2 = new CountDownLatch(1);
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+
+            LlmProvider provider = (req, sig, ev) -> new ChatResponse(
+                    new Message.AssistantMessage(List.of(
+                            new ContentBlock.ToolCallBlock("u1", "tool_one", "{}"),
+                            new ContentBlock.ToolCallBlock("u2", "tool_two", "{}")
+                    ), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+
+            AgentTool toolOne = tool("tool_one", ToolExecutionMode.SEQUENTIAL, true,
+                    (ctx, args) -> ToolResult.ok("TOOL1-DISK-OK"));
+            AgentTool toolTwo = tool("tool_two", ToolExecutionMode.SEQUENTIAL, true, (ctx, args) -> {
+                inTool2.countDown();
+                try {
+                    Thread.sleep(10_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AbortSignal.AbortedException("interrupted during tool");
+                }
+                return ToolResult.ok("SHOULD-NOT-FINISH");
+            });
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .sessionStore(store)
+                    .tools(toolOne, toolTwo)
+                    .toolTimeout(null) // untimed tool path!
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build();
+                 ExecutorService aborter = Executors.newVirtualThreadPerTaskExecutor()) {
+                AgentSession session = runtime.openSession("s-jsonl-tool-abort", Principal.of("u1"));
+                Future<?> abortTask = aborter.submit(() -> {
+                    try {
+                        assertTrue(inTool2.await(2, TimeUnit.SECONDS));
+                        session.abort("cancel untimed tool");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                RunResult res = session.prompt("run two untimed tools", events::add);
+                assertFalse(Thread.currentThread().isInterrupted(),
+                        "Self-inflicted abort interrupt flag must be cleared before returning from session.prompt");
+                abortTask.get(2, TimeUnit.SECONDS);
+
+                assertEquals(StopReason.ABORTED, res.stopReason());
+                assertEquals(RunTerminationReason.ABORTED, res.terminationReason());
+                assertTrue(events.stream().noneMatch(AgentEvent.RunError.class::isInstance),
+                        "Must NOT emit RunError / ClosedByInterruptException on disk store");
+
+                List<Message> persisted = SessionProjector.deriveMessages(store.getActiveBranch("s-jsonl-tool-abort"));
+                Message.ToolMessage tm = persisted.stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("Expected persisted ToolMessage on disk"));
+                assertEquals(2, tm.toolResults().size());
+                assertFalse(tm.toolResults().get(0).isError());
+                assertEquals("TOOL1-DISK-OK", tm.toolResults().get(0).plainText());
+                assertTrue(tm.toolResults().get(1).isError());
+            }
+        }
+    }
+
+    // Bonus 3 (P2): Post-abort steering is NOT appended & emergency compaction refreshes active branch after proactive compaction
+    @Test
+    void audit2_bonus3_postAbortSteeringNotAppendedAndEmergencyCompactionRefreshesBranch() {
+        // Case A: Abort right after batch must NOT emit SteeringApplied or append steering UserMessage
+        {
+            LlmProvider provider = (req, sig, ev) -> new ChatResponse(
+                    new Message.AssistantMessage(
+                            List.of(new ContentBlock.ToolCallBlock("c1", "echo_tool", "{}")),
+                            StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            AgentTool echoTool = tool("echo_tool", ToolExecutionMode.SEQUENTIAL, true,
+                    (ctx, args) -> ToolResult.ok("ECHO-DONE"));
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .tool(echoTool)
+                    .permissionPolicy(PermissionPolicy.allowAll())
+                    .build()) {
+                AgentSession session = runtime.openSession("s-bonus3-steer", Principal.of("u1"));
+                List<AgentEvent> events = new CopyOnWriteArrayList<>();
+                session.subscribe(event -> {
+                    events.add(event);
+                    if (event instanceof AgentEvent.ToolCallFinished) {
+                        session.steer("SHOULD-NOT-BE-APPENDED");
+                        session.abort("stop right after tool");
+                    }
+                });
+
+                RunResult res = session.prompt("run tool");
+                assertEquals(StopReason.ABORTED, res.stopReason());
+                assertTrue(events.stream().noneMatch(AgentEvent.SteeringApplied.class::isInstance),
+                        "SteeringApplied must NOT be emitted after abort");
+
+                List<Message> messages = SessionProjector.deriveMessages(session.history());
+                assertTrue(messages.stream().noneMatch(m -> m.plainText().contains("SHOULD-NOT-BE-APPENDED")),
+                        "Steering UserMessage must NOT be appended after abort");
+                Message.ToolMessage tm = messages.stream()
+                        .filter(Message.ToolMessage.class::isInstance)
+                        .map(Message.ToolMessage.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+                assertFalse(tm.toolResults().getFirst().isError());
+                assertEquals("ECHO-DONE", tm.toolResults().getFirst().plainText());
+            }
+        }
+
+        // Case B: Proactive compaction followed by ContextOverflowException refreshes active branch for EMERGENCY compaction
+        {
+            InMemorySessionStore store = new InMemorySessionStore();
+            AtomicBoolean overflowOnce = new AtomicBoolean(false);
+            AtomicInteger compactCalls = new AtomicInteger();
+            AtomicReference<String> secondCompactionPrevSummary = new AtomicReference<>();
+
+            ContextPipeline pipeline = ContextPipeline.builder()
+                    .compactionThresholdRatio(0.01) // force proactive compaction on tiny history
+                    .protectedTailMessages(2)
+                    .keepRecentTokens(1)
+                    .compactor(req -> {
+                        int n = compactCalls.incrementAndGet();
+                        if (n == 2) {
+                            secondCompactionPrevSummary.set(req.previousSummary());
+                        }
+                        return new ContextPipeline.CompactionOutcome("SUMMARY-V" + n, List.of());
+                    })
+                    .build();
+
+            LlmProvider provider = (req, sig, ev) -> {
+                if (overflowOnce.compareAndSet(true, false)) {
+                    throw new ContextOverflowException("still too long after proactive");
+                }
+                return new ChatResponse(Message.AssistantMessage.text("ok-" + "y".repeat(200)),
+                        StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            };
+
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .provider(provider)
+                    .model(MODEL)
+                    .sessionStore(store)
+                    .contextPipeline(pipeline)
+                    .build()) {
+                AgentSession session = runtime.openSession("s-bonus3-emergency", Principal.of("u1"));
+                session.prompt("turn 1 " + "a".repeat(200));
+                session.prompt("turn 2 " + "b".repeat(200));
+                // Reset call counter and force both proactive + emergency compaction on turn 3
+                compactCalls.set(0);
+                overflowOnce.set(true);
+
+                RunResult res = session.prompt("turn 3 " + "c".repeat(200));
+                assertEquals(RunTerminationReason.COMPLETED, res.terminationReason());
+                assertEquals(2, compactCalls.get(), "Expected proactive compaction followed by emergency compaction");
+                assertEquals("SUMMARY-V1", secondCompactionPrevSummary.get(),
+                        "Emergency compaction must read the refreshed active branch including proactive CompactionEntry");
+            }
         }
     }
 
