@@ -1,0 +1,528 @@
+package dev.openhusky.core.runtime;
+
+import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.interceptor.ToolInterceptor;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolContext;
+import dev.openhusky.core.tool.ToolExecutionMode;
+import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.SessionProjector;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * Orchestrates tool-call batches: partitions {@code PARALLEL_SAFE} vs {@code SEQUENTIAL} tools,
+ * dispatches parallel batches onto {@code runtime.toolExecutor()}, drains mid-turn steering queues,
+ * and closes {@link BatchResultLedger} atomically on completion or abort.
+ */
+final class ToolBatchExecutor {
+
+    private final AgentRuntime runtime;
+    private final String sessionId;
+    private final Principal principal;
+    private final ToolInvocationRunner toolRunner;
+    private final Consumer<Message> messageAppender;
+    private final BiConsumer<String, Map<String, Object>> statePatchAppender;
+
+    ToolBatchExecutor(AgentRuntime runtime,
+                      String sessionId,
+                      Principal principal,
+                      ToolInvocationRunner toolRunner,
+                      Consumer<Message> messageAppender,
+                      BiConsumer<String, Map<String, Object>> statePatchAppender) {
+        this.runtime = runtime;
+        this.sessionId = sessionId;
+        this.principal = principal;
+        this.toolRunner = toolRunner;
+        this.messageAppender = messageAppender;
+        this.statePatchAppender = statePatchAppender;
+    }
+
+    ToolBatchOutcome executeToolBatch(String runId,
+                                      List<ContentBlock.ToolCallBlock> calls,
+                                      Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                      Queue<String> steeringQueue,
+                                      AbortSignal signal,
+                                      Map<String, Object> inheritedAttributes,
+                                      Consumer<AgentEvent> emitter) {
+        BatchResultLedger ledger = new BatchResultLedger(sessionId, messageAppender, statePatchAppender);
+
+        PermissionPolicy batchPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy();
+        List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
+        List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
+        for (ContentBlock.ToolCallBlock call : calls) {
+            AgentTool tool = runtime.tools().get(call.name());
+            PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
+            if (tool != null
+                    && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
+                    && perm == PermissionPolicy.Decision.ALLOW) {
+                parallelSafe.add(call);
+            } else {
+                sequential.add(call);
+            }
+        }
+
+        // Single-call fast path: execute directly on the sequential path with zero outer parallel wrapper.
+        if (parallelSafe.size() == 1) {
+            sequential.addFirst(parallelSafe.removeFirst());
+        }
+
+        try {
+            if (parallelSafe.size() > 1) {
+                List<PreparedParallelCall> runnableParallel = new ArrayList<>(parallelSafe.size());
+                List<ContentBlock.ToolCallBlock> movedToSequential = new ArrayList<>();
+
+                for (ContentBlock.ToolCallBlock call : parallelSafe) {
+                    signal.throwIfAborted();
+                    String toolName = call.name();
+                    AgentTool tool = runtime.tools().get(toolName);
+                    AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
+                    PermissionPolicy.Decision decision = tool != null
+                            ? beforePolicy.policy().evaluate(tool)
+                            : PermissionPolicy.Decision.DENY;
+
+                    if (tool != null && decision == PermissionPolicy.Decision.REQUIRE_APPROVAL) {
+                        // Policy changed between classification and pre-flight; run HITL approval sequentially.
+                        movedToSequential.add(call);
+                        continue;
+                    }
+
+                    long startNanos = System.nanoTime();
+                    AgentLoop.emit(emitter, new AgentEvent.ToolCallStarted(
+                            sessionId, runId, call.id(), toolName, call.argumentsJson(), Instant.now()));
+                    signal.throwIfAborted();
+
+                    if (tool == null) {
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter);
+                        signal.throwIfAborted();
+                        continue;
+                    }
+                    if (decision == PermissionPolicy.Decision.DENY) {
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter);
+                        signal.throwIfAborted();
+                        continue;
+                    }
+
+                    final Map<String, Object> parsedArgs;
+                    try {
+                        parsedArgs = ToolInvocationRunner.parseArgsStrict(call.argumentsJson());
+                    } catch (Exception ex) {
+                        ledger.commitAndEmit(runId, call,
+                                ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
+                                startNanos, emitter);
+                        signal.throwIfAborted();
+                        continue;
+                    }
+
+                    runnableParallel.add(new PreparedParallelCall(call, tool, beforePolicy, parsedArgs, startNanos));
+                }
+
+                if (!movedToSequential.isEmpty()) {
+                    sequential.addAll(0, movedToSequential);
+                }
+
+                if (!runnableParallel.isEmpty()) {
+                    signal.throwIfAborted();
+                    Map<String, Map<String, Object>> projectedState =
+                            SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
+                    dispatchParallelCalls(
+                            runId, runnableParallel, projectedState, policyStateSupplier,
+                            signal, inheritedAttributes, emitter, ledger);
+                    signal.throwIfAborted();
+                }
+            }
+
+            signal.throwIfAborted();
+            String steering = AgentLoop.drainQueueMerged(steeringQueue);
+            int skipped = 0;
+            if (steering != null && !sequential.isEmpty()) {
+                for (ContentBlock.ToolCallBlock call : sequential) {
+                    ledger.recordSkipped(call);
+                    skipped++;
+                }
+                return new ToolBatchOutcome(ledger.snapshotOrdered(calls), steering, skipped);
+            }
+
+            for (int i = 0; i < sequential.size(); i++) {
+                signal.throwIfAborted();
+                if (i > 0) {
+                    String midSteering = AgentLoop.drainQueueMerged(steeringQueue);
+                    if (midSteering != null) {
+                        for (int j = i; j < sequential.size(); j++) {
+                            ledger.recordSkipped(sequential.get(j));
+                            skipped++;
+                        }
+                        return new ToolBatchOutcome(ledger.snapshotOrdered(calls), midSteering, skipped);
+                    }
+                }
+                ContentBlock.ToolCallBlock call = sequential.get(i);
+                toolRunner.executeSingleTool(runId, call, policyStateSupplier, signal, inheritedAttributes, emitter, ledger);
+                signal.throwIfAborted();
+            }
+
+            signal.throwIfAborted();
+            if (steering == null) {
+                steering = AgentLoop.drainQueueMerged(steeringQueue);
+            }
+            return new ToolBatchOutcome(ledger.snapshotOrdered(calls), steering, skipped);
+        } catch (AbortSignal.AbortedException aborted) {
+            // Atomically close ledger and persist real results for already-completed tools so late workers
+            // can never overwrite results or leak post-RunFinished writes/events.
+            ledger.closeAndPersistAborted(calls);
+            throw aborted;
+        } catch (Throwable ex) {
+            // Ensure no unexpected exception can leave the ledger open or leave persisted ToolCallBlocks
+            // without a matching ToolMessage.
+            ledger.closeAndPersistAborted(calls);
+            throw ex;
+        }
+    }
+
+    private void dispatchParallelCalls(String runId,
+                                       List<PreparedParallelCall> runnableParallel,
+                                       Map<String, Map<String, Object>> projectedState,
+                                       Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                       AbortSignal signal,
+                                       Map<String, Object> inheritedAttributes,
+                                       Consumer<AgentEvent> emitter,
+                                       BatchResultLedger ledger) {
+        List<Future<?>> workerFutures = new CopyOnWriteArrayList<>();
+        List<CompletableFuture<ContentBlock.ToolResultBlock>> completions = new CopyOnWriteArrayList<>();
+        List<PendingParallelCall> pendingCalls = new ArrayList<>(runnableParallel.size());
+        List<AbortSignal.Controller> toolAborts = new CopyOnWriteArrayList<>();
+
+        try (AutoCloseable batchAbortReg = signal.onAbort(() ->
+                cancelParallelTasks(toolAborts, workerFutures, completions, signal))) {
+            for (PreparedParallelCall prep : runnableParallel) {
+                if (signal.isAborted()) {
+                    cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                    throw new AbortSignal.AbortedException(signal.reason());
+                }
+
+                // Finding 3 Check #1: verify policy right before dispatch (after SessionProjector I/O).
+                String preDispatchPolicyErr = toolRunner.verifyPolicyBeforeExecution(
+                        prep.tool(), prep.beforePolicy(), false, policyStateSupplier);
+                if (preDispatchPolicyErr != null) {
+                    ledger.commitAndEmit(runId, prep.call(), ToolResult.error(preDispatchPolicyErr), prep.startNanos(), emitter);
+                    signal.throwIfAborted();
+                    continue;
+                }
+
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
+                    attrs.putAll(inheritedAttributes);
+                }
+                attrs.put("projectedState", projectedState);
+
+                ContentBlock.ToolCallBlock call = prep.call();
+                AgentTool tool = prep.tool();
+                String toolName = tool.spec().name();
+                Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runtime.toolTimeout();
+                boolean hasPositiveTimeout = effectiveTimeout != null
+                        && !effectiveTimeout.isZero()
+                        && !effectiveTimeout.isNegative();
+
+                AbortSignal.Controller toolAbort = AbortSignal.createLinked(signal);
+                toolAborts.add(toolAbort);
+                ToolContext toolContext = new ToolContext(
+                        sessionId,
+                        runId,
+                        call.id(),
+                        principal,
+                        toolAbort.signal(),
+                        msg -> AgentLoop.emit(emitter, new AgentEvent.ToolCallProgress(
+                                sessionId, runId, call.id(), toolName, msg, Instant.now())),
+                        attrs
+                );
+
+                CompletableFuture<ContentBlock.ToolResultBlock> completion = new CompletableFuture<>();
+                completions.add(completion);
+                AtomicBoolean done = new AtomicBoolean(false);
+                AtomicReference<Future<?>> workerFutureRef = new AtomicReference<>();
+
+                long deadlineNanos = 0L;
+                if (hasPositiveTimeout) {
+                    long timeoutNanos = effectiveTimeout.toNanos();
+                    deadlineNanos = System.nanoTime() + timeoutNanos;
+                    // Register per-call timeout watchdog at DISPATCH time so even tasks stuck queued
+                    // behind a hung tool on a bounded pool time out promptly.
+                    Executor delayed = CompletableFuture.delayedExecutor(timeoutNanos, TimeUnit.NANOSECONDS);
+                    delayed.execute(() -> {
+                        if (!done.get() && done.compareAndSet(false, true)) {
+                            if (signal.isAborted()) {
+                                toolAbort.abort(signal.reason());
+                                Future<?> wf = workerFutureRef.get();
+                                if (wf != null) {
+                                    wf.cancel(true);
+                                }
+                                completion.completeExceptionally(new AbortSignal.AbortedException(signal.reason()));
+                                return;
+                            }
+                            String timeoutMsg = "Tool '" + toolName + "' timed out after " + effectiveTimeout;
+                            toolAbort.abort(timeoutMsg);
+                            Future<?> wf = workerFutureRef.get();
+                            if (wf != null) {
+                                wf.cancel(true);
+                            }
+                            ContentBlock.ToolResultBlock timeoutBlock = ledger.commitAndEmit(
+                                    runId, call, ToolResult.error(timeoutMsg), prep.startNanos(), emitter);
+                            completion.complete(timeoutBlock);
+                        }
+                    });
+                }
+
+                pendingCalls.add(new PendingParallelCall(
+                        completion, call, toolName, effectiveTimeout, prep.startNanos(),
+                        hasPositiveTimeout, deadlineNanos, done, toolAbort, workerFutureRef));
+
+                // Single-layer submission onto runtime.toolExecutor() — never nests another submit!
+                final Future<?> submitted;
+                try {
+                    submitted = runtime.toolExecutor().submit(() -> {
+                        try {
+                            if (done.get()) {
+                                return;
+                            }
+                            if (signal.isAborted()) {
+                                if (done.compareAndSet(false, true)) {
+                                    completion.completeExceptionally(new AbortSignal.AbortedException(signal.reason()));
+                                }
+                                return;
+                            }
+
+                            ToolResult result = toolRunner.invokeToolChain(
+                                    new ToolInterceptor.Invocation(tool, toolContext, prep.parsedArgs()),
+                                    prep.beforePolicy(),
+                                    false,
+                                    policyStateSupplier);
+                            // Do NOT discard a completed tool's normal ToolResult on concurrent abort.
+                            if (signal.isAborted() || toolAbort.signal().isAborted()) {
+                                Thread.interrupted();
+                            }
+                            if (done.compareAndSet(false, true)) {
+                                ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(
+                                        runId, call, result, prep.startNanos(), emitter);
+                                completion.complete(committed);
+                            }
+                        } catch (AbortSignal.AbortedException aborted) {
+                            if (signal.isAborted() || toolAbort.signal().isAborted()) {
+                                Thread.interrupted();
+                            }
+                            if (done.compareAndSet(false, true)) {
+                                if (signal.isAborted()) {
+                                    completion.completeExceptionally(aborted);
+                                } else {
+                                    ContentBlock.ToolResultBlock abortedBlock = ledger.commitAndEmit(
+                                            runId, call,
+                                            ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
+                                            prep.startNanos(), emitter);
+                                    completion.complete(abortedBlock);
+                                }
+                            }
+                        } catch (Throwable ex) {
+                            if (signal.isAborted() || toolAbort.signal().isAborted()) {
+                                Thread.interrupted();
+                            }
+                            if (done.compareAndSet(false, true)) {
+                                if (signal.isAborted()) {
+                                    completion.completeExceptionally(new AbortSignal.AbortedException(signal.reason()));
+                                } else if (ex instanceof Error err) {
+                                    completion.completeExceptionally(err);
+                                } else {
+                                    ContentBlock.ToolResultBlock errBlock = ledger.commitAndEmit(
+                                            runId, call,
+                                            ToolResult.error("Tool execution failed: " + ex.getMessage()),
+                                            prep.startNanos(), emitter);
+                                    completion.complete(errBlock);
+                                }
+                            }
+                        } finally {
+                            if (signal.isAborted() || toolAbort.signal().isAborted()) {
+                                Thread.interrupted();
+                            }
+                            toolAbort.close();
+                        }
+                    });
+                } catch (RejectedExecutionException rejected) {
+                    if (done.compareAndSet(false, true)) {
+                        if (signal.isAborted()) {
+                            completion.completeExceptionally(new AbortSignal.AbortedException(signal.reason()));
+                        } else {
+                            ContentBlock.ToolResultBlock errBlock = ledger.commitAndEmit(
+                                    runId, call,
+                                    ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage()),
+                                    prep.startNanos(), emitter);
+                            completion.complete(errBlock);
+                        }
+                    }
+                    toolAbort.close();
+                    continue;
+                }
+                workerFutureRef.set(submitted);
+                workerFutures.add(submitted);
+                if (done.get() || signal.isAborted()) {
+                    submitted.cancel(true);
+                }
+            }
+
+            if (signal.isAborted()) {
+                cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                throw new AbortSignal.AbortedException(signal.reason());
+            }
+
+            long graceNanos = TimeUnit.SECONDS.toNanos(2);
+            for (PendingParallelCall pending : pendingCalls) {
+                CompletableFuture<ContentBlock.ToolResultBlock> cf = pending.completion();
+                try {
+                    if (!pending.hasPositiveTimeout()) {
+                        cf.get();
+                    } else {
+                        long remainingNanos = Math.max(1L, (pending.deadlineNanos() + graceNanos) - System.nanoTime());
+                        try {
+                            cf.get(remainingNanos, TimeUnit.NANOSECONDS);
+                        } catch (TimeoutException te) {
+                            if (pending.done().compareAndSet(false, true)) {
+                                if (signal.isAborted()) {
+                                    pending.toolAbort().abort(signal.reason());
+                                    Future<?> wf = pending.workerFutureRef().get();
+                                    if (wf != null) {
+                                        wf.cancel(true);
+                                    }
+                                    throw new AbortSignal.AbortedException(signal.reason());
+                                }
+                                String timeoutMsg = "Tool '" + pending.toolName() + "' timed out after " + pending.effectiveTimeout();
+                                pending.toolAbort().abort(timeoutMsg);
+                                Future<?> wf = pending.workerFutureRef().get();
+                                if (wf != null) {
+                                    wf.cancel(true);
+                                }
+                                ContentBlock.ToolResultBlock timeoutBlock = ledger.commitAndEmit(
+                                        runId, pending.call(), ToolResult.error(timeoutMsg), pending.startNanos(), emitter);
+                                cf.complete(timeoutBlock);
+                            } else {
+                                cf.get(graceNanos, TimeUnit.NANOSECONDS);
+                            }
+                        }
+                    }
+                } catch (TimeoutException te) {
+                    if (signal.isAborted()) {
+                        cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                        throw new AbortSignal.AbortedException(signal.reason());
+                    }
+                    String timeoutMsg = "Tool '" + pending.toolName() + "' timed out after " + pending.effectiveTimeout();
+                    pending.toolAbort().abort(timeoutMsg);
+                    Future<?> wf = pending.workerFutureRef().get();
+                    if (wf != null) {
+                        wf.cancel(true);
+                    }
+                    ledger.commitAndEmit(runId, pending.call(), ToolResult.error(timeoutMsg), pending.startNanos(), emitter);
+                } catch (CancellationException ce) {
+                    cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                    if (signal.isAborted()) {
+                        throw new AbortSignal.AbortedException(signal.reason());
+                    }
+                    throw ce;
+                } catch (InterruptedException ie) {
+                    cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                    if (signal.isAborted()) {
+                        throw new AbortSignal.AbortedException(signal.reason());
+                    }
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Interrupted while awaiting parallel tool execution", ie);
+                } catch (ExecutionException ee) {
+                    Throwable cause = ee.getCause();
+                    if (cause instanceof AbortSignal.AbortedException ae) {
+                        cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                        throw ae;
+                    }
+                    if (signal.isAborted()) {
+                        cancelParallelTasks(toolAborts, workerFutures, completions, signal);
+                        throw new AbortSignal.AbortedException(signal.reason());
+                    }
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    if (cause instanceof Error err) {
+                        throw err;
+                    }
+                    throw new RuntimeException(cause);
+                }
+            }
+        } catch (AbortSignal.AbortedException ae) {
+            throw ae;
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception ex) {
+            throw new RuntimeException(ex);
+        } finally {
+            for (AbortSignal.Controller tc : toolAborts) {
+                tc.close();
+            }
+        }
+    }
+
+    private static void cancelParallelTasks(List<AbortSignal.Controller> toolAborts,
+                                            List<Future<?>> workerFutures,
+                                            List<CompletableFuture<ContentBlock.ToolResultBlock>> completions,
+                                            AbortSignal signal) {
+        String reason = signal.reason();
+        AbortSignal.AbortedException ae = new AbortSignal.AbortedException(reason != null ? reason : "Aborted");
+        for (AbortSignal.Controller tc : toolAborts) {
+            tc.abort(reason);
+        }
+        for (Future<?> f : workerFutures) {
+            f.cancel(true);
+        }
+        for (CompletableFuture<ContentBlock.ToolResultBlock> cf : completions) {
+            cf.completeExceptionally(ae);
+        }
+    }
+
+    record ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results, String steeringText, int skippedCount) {}
+
+    private record PendingParallelCall(
+            CompletableFuture<ContentBlock.ToolResultBlock> completion,
+            ContentBlock.ToolCallBlock call,
+            String toolName,
+            Duration effectiveTimeout,
+            long startNanos,
+            boolean hasPositiveTimeout,
+            long deadlineNanos,
+            AtomicBoolean done,
+            AbortSignal.Controller toolAbort,
+            AtomicReference<Future<?>> workerFutureRef
+    ) {}
+
+    private record PreparedParallelCall(
+            ContentBlock.ToolCallBlock call,
+            AgentTool tool,
+            AgentSession.PolicyState beforePolicy,
+            Map<String, Object> parsedArgs,
+            long startNanos
+    ) {}
+}

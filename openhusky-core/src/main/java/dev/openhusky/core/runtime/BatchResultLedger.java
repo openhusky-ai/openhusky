@@ -1,0 +1,170 @@
+package dev.openhusky.core.runtime;
+
+import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.tool.ToolResult;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+
+/**
+ * Thread-safe batch result accumulator and abort barrier for a single assistant tool-call turn.
+ */
+final class BatchResultLedger {
+
+    private final String sessionId;
+    private final Consumer<Message> messageAppender;
+    private final BiConsumer<String, Map<String, Object>> statePatchAppender;
+    private final ReentrantLock stateLock = new ReentrantLock();
+    private final ReentrantReadWriteLock emitGate = new ReentrantReadWriteLock();
+    private final Map<String, ContentBlock.ToolResultBlock> byCallId = new ConcurrentHashMap<>();
+    private boolean closed;
+
+    BatchResultLedger(String sessionId,
+                      Consumer<Message> messageAppender,
+                      BiConsumer<String, Map<String, Object>> statePatchAppender) {
+        this.sessionId = sessionId;
+        this.messageAppender = messageAppender;
+        this.statePatchAppender = statePatchAppender;
+    }
+
+    ContentBlock.ToolResultBlock commitAndEmit(String runId,
+                                               ContentBlock.ToolCallBlock call,
+                                               ToolResult rawResult,
+                                               long startNanos,
+                                               Consumer<AgentEvent> emitter) {
+        ToolResult result = rawResult != null ? rawResult : ToolResult.ok("");
+        ContentBlock.ToolResultBlock resultBlock = new ContentBlock.ToolResultBlock(
+                call.id(), call.name(), result.content(), result.isError());
+        emitGate.readLock().lock();
+        try {
+            AgentEvent.StateDelta stateDeltaEvent = null;
+            AgentEvent.ToolCallFinished finishedEvent;
+            stateLock.lock();
+            try {
+                if (closed) {
+                    return null;
+                }
+                if (byCallId.putIfAbsent(call.id(), resultBlock) != null) {
+                    return byCallId.get(call.id());
+                }
+                if (result.hasStateDelta()) {
+                    String ns = result.stateNamespace() != null ? result.stateNamespace() : "default";
+                    statePatchAppender.accept(ns, result.stateDelta());
+                    stateDeltaEvent = new AgentEvent.StateDelta(
+                            sessionId, runId, ns, result.stateDelta(), Instant.now());
+                }
+                long durationMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+                String preview = truncate(result.plainText(), 240);
+                finishedEvent = new AgentEvent.ToolCallFinished(
+                        sessionId, runId, call.id(), call.name(), preview, result.isError(),
+                        durationMs, result.details(), Instant.now());
+            } finally {
+                stateLock.unlock();
+            }
+
+            // Emit outside stateLock so slow subscribers never block other parallel tool workers,
+            // while emitGate.readLock() prevents closeAndPersistAborted from returning until done.
+            if (stateDeltaEvent != null) {
+                AgentLoop.emit(emitter, stateDeltaEvent);
+            }
+            AgentLoop.emit(emitter, finishedEvent);
+            return resultBlock;
+        } finally {
+            emitGate.readLock().unlock();
+        }
+    }
+
+    void recordSkipped(ContentBlock.ToolCallBlock call) {
+        stateLock.lock();
+        try {
+            if (!closed) {
+                byCallId.putIfAbsent(call.id(), skippedResult(call));
+            }
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    void closeAndPersistAborted(List<ContentBlock.ToolCallBlock> calls) {
+        stateLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            persistPartialAbortedBatch(calls, byCallId);
+        } finally {
+            stateLock.unlock();
+        }
+        if (emitGate.getReadHoldCount() == 0) {
+            emitGate.writeLock().lock();
+            emitGate.writeLock().unlock();
+        }
+    }
+
+    List<ContentBlock.ToolResultBlock> snapshotOrdered(List<ContentBlock.ToolCallBlock> calls) {
+        stateLock.lock();
+        try {
+            closed = true;
+            return orderResults(calls, byCallId);
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private void persistPartialAbortedBatch(List<ContentBlock.ToolCallBlock> calls,
+                                            Map<String, ContentBlock.ToolResultBlock> completedByCallId) {
+        List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(calls.size());
+        for (ContentBlock.ToolCallBlock call : calls) {
+            ContentBlock.ToolResultBlock real = completedByCallId.get(call.id());
+            if (real != null) {
+                ordered.add(real);
+            } else {
+                ordered.add(ContentBlock.ToolResultBlock.text(
+                        call.id(),
+                        call.name(),
+                        "Tool execution was aborted before completion.",
+                        true
+                ));
+            }
+        }
+        messageAppender.accept(Message.ToolMessage.of(ordered));
+    }
+
+    private static List<ContentBlock.ToolResultBlock> orderResults(List<ContentBlock.ToolCallBlock> calls,
+                                                                   Map<String, ContentBlock.ToolResultBlock> byId) {
+        List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(calls.size());
+        for (ContentBlock.ToolCallBlock call : calls) {
+            ContentBlock.ToolResultBlock res = byId.get(call.id());
+            if (res != null) {
+                ordered.add(res);
+            }
+        }
+        return List.copyOf(ordered);
+    }
+
+    private static ContentBlock.ToolResultBlock skippedResult(ContentBlock.ToolCallBlock call) {
+        return ContentBlock.ToolResultBlock.text(
+                call.id(),
+                call.name(),
+                "Skipped because user sent a steering instruction mid-turn.",
+                true
+        );
+    }
+
+    private static String truncate(String s, int max) {
+        if (s == null || s.length() <= max) {
+            return s == null ? "" : s;
+        }
+        return s.substring(0, max) + "...";
+    }
+}
