@@ -1,16 +1,16 @@
-# RFC-011: `husky-studio` — DeepSeek-Harness-Aligned Web Workbench (Pure JDK 21 Daemon + React/Vite/TS Frontend)
+# RFC-011: `openhusky-studio` — DeepSeek-Harness-Aligned Web Workbench (Pure JDK 21 Daemon + React/Vite/TS Frontend)
 
 - **Status**: Approved for Implementation
 - **Target Modules**:
-  - `husky-agui` (tiny backward-compatible `AgUiRunner.Builder#sessionResolver` extension so stateful multi-profile/session hosts supply live `AgentSession` handles)
-  - `husky-studio` (**NEW** reference application module: Pure JDK 21 HTTP/AG-UI Daemon + `husky-studio/web/` React 19 + Vite + TypeScript + Tailwind CSS frontend compiled into `husky-studio/src/main/resources/static/`)
+  - `openhusky-agui` (tiny backward-compatible `AgUiRunner.Builder#sessionResolver` extension so stateful multi-profile/session hosts supply live `AgentSession` handles)
+  - `openhusky-studio` (**NEW** reference application module: Pure JDK 21 HTTP/AG-UI Daemon + `openhusky-studio/web/` React 19 + Vite + TypeScript + Tailwind CSS frontend compiled into `openhusky-studio/src/main/resources/static/`)
 - **Architectural Constraints**:
-  - Backend: Pure Java 21 LTS (`com.sun.net.httpserver.HttpServer` + Virtual Threads + `ReentrantLock` + `husky-ai`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, `husky-skills`, `husky-sandbox`, `husky-agui`). **ZERO Spring Boot, Tomcat, Jetty, Servlet API, Netty, or Project Reactor** (enforced via `StudioArchitectureGuardrailTest`).
-  - Frontend: Standard Node/pnpm React + Vite + TypeScript + Tailwind workspace in `husky-studio/web/`, building static assets into `husky-studio/src/main/resources/static/`. Default `./mvnw test` MUST stay 100% pure JDK 21 offline (zero Node execution during Maven test).
+  - Backend: Pure Java 21 LTS (`com.sun.net.httpserver.HttpServer` + Virtual Threads + `ReentrantLock` + `openhusky-ai`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-agui`). **ZERO Spring Boot, Tomcat, Jetty, Servlet API, Netty, or Project Reactor** (enforced via `StudioArchitectureGuardrailTest`).
+  - Frontend: Standard Node/pnpm React + Vite + TypeScript + Tailwind workspace in `openhusky-studio/web/`, building static assets into `openhusky-studio/src/main/resources/static/`. Default `./mvnw test` MUST stay 100% pure JDK 21 offline (zero Node execution during Maven test).
 
 ---
 
-## 1. Small Core Seam (`husky-agui`)
+## 1. Small Core Seam (`openhusky-agui`)
 
 ### `AgUiRunner.Builder#sessionResolver`
 Add an optional resolver on `AgUiRunner.Builder`:
@@ -18,17 +18,17 @@ Add an optional resolver on `AgUiRunner.Builder`:
 public Builder sessionResolver(BiFunction<AgUiRunInput, Principal, AgentSession> sessionResolver)
 ```
 - Default behavior when omitted: `(input, principal) -> runtime.openSession(input.effectiveThreadId(), principal)` (100% backward compatible).
-- When supplied (e.g., by `husky-studio`), `AgUiRunner.run(...)` calls `sessionResolver.apply(input, principal)` so each thread retains its active Profile (`coding-ops` vs `business-support`), live hot-switched `ModelSpec` / `ReasoningEffort`, and live hot-switched `PermissionPolicy` across turns and even mid-run!
+- When supplied (e.g., by `openhusky-studio`), `AgUiRunner.run(...)` calls `sessionResolver.apply(input, principal)` so each thread retains its active Profile (`coding-ops` vs `business-support`), live hot-switched `ModelSpec` / `ReasoningEffort`, and live hot-switched `PermissionPolicy` across turns and even mid-run!
 - Also expose `public boolean isRunning(String threadId)` on `AgUiRunner` for live UI status indicators.
 
 ---
 
-## 2. Backend Design (`husky-studio`, package `io.github.huskyruntime.studio`)
+## 2. Backend Design (`openhusky-studio`, package `dev.openhusky.studio`)
 
 ### 2.1 Maven Wiring
-- Register `<module>husky-studio</module>` in root `pom.xml` after `husky-sandbox` and before `husky-examples`, and add `io.github.huskyruntime:husky-studio` to `<dependencyManagement>`.
-- `husky-studio/pom.xml` compile dependencies:
-  - `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, `husky-agui`, `husky-skills`, `husky-sandbox`, `jackson-databind`, `slf4j-api`, `logback-classic` (runtime/compile for standalone CLI daemon).
+- Register `<module>openhusky-studio</module>` in root `pom.xml` after `openhusky-sandbox` and before `openhusky-examples`, and add `dev.openhusky:openhusky-studio` to `<dependencyManagement>`.
+- `openhusky-studio/pom.xml` compile dependencies:
+  - `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `jackson-databind`, `slf4j-api`, `logback-classic` (runtime/compile for standalone CLI daemon).
 - Test dependencies: `junit-jupiter`, `archunit-junit5`.
 
 ### 2.2 Built-in Demo & Real LLM Provider Registry (`StudioModelRegistry`)
@@ -36,7 +36,7 @@ Auto-discovers available providers from environment variables (or explicit `Stud
 - **Google Gemini** (`GOOGLE_AI_STUDIO_API_KEY`): registers `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-4-argon`.
 - **LiteLLM / OpenAI-Compatible** (`LITELLM_BASE_URL` + `LITELLM_API_KEY`, or `OPENAI_API_KEY`): registers configured models (defaulting to `gpt-4o-mini` for OpenAI, or `LITELLM_MODELS` comma-separated / `deepseek-v4-1-flash-1017`, `zai-glm-5-3-flash` for LiteLLM).
 - **Anthropic** (`ANTHROPIC_API_KEY`): registers `claude-sonnet-4-5`.
-- **Built-in Deterministic Demo Provider (`demo-mock`)**: ALWAYS registered as fallback (and selectable in UI or tests!) so `husky-studio` can be launched, clicked through, and tested offline with ZERO API keys — streams realistic thinking deltas, invokes real tools (`load_skill`, `write_file`, `edit_file`, `shell_exec`, or `add_to_cart`) to demonstrate HITL approvals, colored diffs, workspace file updates, and `STATE_DELTA`!
+- **Built-in Deterministic Demo Provider (`demo-mock`)**: ALWAYS registered as fallback (and selectable in UI or tests!) so `openhusky-studio` can be launched, clicked through, and tested offline with ZERO API keys — streams realistic thinking deltas, invokes real tools (`load_skill`, `write_file`, `edit_file`, `shell_exec`, or `add_to_cart`) to demonstrate HITL approvals, colored diffs, workspace file updates, and `STATE_DELTA`!
 - Default model selection: prefers real provider (`gemini-4-hydrogen` -> LiteLLM -> OpenAI -> Anthropic) when env keys are present, otherwise `demo-mock`.
 
 ### 2.3 Two Orthogonal Profiles (`StudioProfile`)
@@ -97,11 +97,11 @@ Pure JDK 21 `HttpServer` with `Executors.newVirtualThreadPerTaskExecutor()`, def
 - **Static Frontend Hosting (`GET /*`)**:
   - Serves static assets from optional `--web-dir` (filesystem) or `classpath:/static/` (packaged Vite build) with proper MIME types (`text/html`, `application/javascript`, `text/css`, `image/svg+xml`, `application/json`, `image/png`) and SPA fallback to `index.html`.
 - **`StudioMain` CLI Entrypoint**:
-  - Flags / env vars: `--port` (default `3080`), `--host` (default `127.0.0.1`), `--workspace` (default temp workspace or cwd), `--db` (SQLite path, default `<workspace>/.husky/studio.db`), `--skills-dir`, `--mcp-config`, `--web-dir`.
+  - Flags / env vars: `--port` (default `3080`), `--host` (default `127.0.0.1`), `--workspace` (default temp workspace or cwd), `--db` (SQLite path, default `<workspace>/.openhusky/studio.db`), `--skills-dir`, `--mcp-config`, `--web-dir`.
 
 ---
 
-## 3. Frontend Design (`husky-studio/web/`, React 19 + Vite + TypeScript + Tailwind CSS)
+## 3. Frontend Design (`openhusky-studio/web/`, React 19 + Vite + TypeScript + Tailwind CSS)
 
 Aesthetic & UX benchmarked directly against **DeepSeek Harness (`dsh`)** & modern IDE workbenches (Linear / Vercel / T3 Code):
 
@@ -111,17 +111,17 @@ Aesthetic & UX benchmarked directly against **DeepSeek Harness (`dsh`)** & moder
   - Clean 3-column responsive layout (Left Sidebar `272px` | Center Chat & Trajectory `flex-1` | Right Collapsible Inspector `340px`).
 - **Standard AG-UI v1.0 SSE Client (`src/lib/agui.ts`)**:
   - Consumes standard `POST /ag-ui` SSE stream via `fetch` + `ReadableStream` decoder.
-  - Handles all AG-UI event types (`RUN_STARTED`, `STEP_STARTED/FINISHED`, `REASONING_START/MESSAGE_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_START/ARGS/END/RESULT`, `STATE_SNAPSHOT`, `STATE_DELTA` applying RFC 6902 patches live, `CUSTOM` for `husky:approval_requested`, `husky:approval_resolved`, `husky:tool_progress`, `husky:steering_applied`, `husky:compaction_applied`, `husky:model_changed`, `husky:permission_policy_changed`, `husky:doom_loop_detected`, `RUN_FINISHED`, `RUN_ERROR`).
+  - Handles all AG-UI event types (`RUN_STARTED`, `STEP_STARTED/FINISHED`, `REASONING_START/MESSAGE_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_START/ARGS/END/RESULT`, `STATE_SNAPSHOT`, `STATE_DELTA` applying RFC 6902 patches live, `CUSTOM` for `openhusky:approval_requested`, `openhusky:approval_resolved`, `openhusky:tool_progress`, `openhusky:steering_applied`, `openhusky:compaction_applied`, `openhusky:model_changed`, `openhusky:permission_policy_changed`, `openhusky:doom_loop_detected`, `RUN_FINISHED`, `RUN_ERROR`).
 - **Key Interactive Components**:
   1. **Left Sidebar**: Profile badge & switcher (`Coding & Ops` / `Business Support`), New Session button, live FTS5 search input, Session Tree list with real-time status dots (`Running` pulse / `Approval Needed` amber badge / `Idle`), parent branch indicator for forked sessions, and delete button.
   2. **Top Control Bar**: Session title, live **Model selector**, **ReasoningEffort selector** (`NONE`/`LOW`/`MEDIUM`/`HIGH`), **Permission Mode segmented pill** (`Read-Only` / `Approval` / `Auto-Edits` / `Full Access`), **Compact Now** button, Light/Dark toggle, and Inspector toggle.
   3. **Trajectory Stream**:
      - User messages + Assistant turns with collapsible **Thinking / Reasoning** accordion (streaming live!), clean formatted Markdown text (code blocks with copy button, tables, lists), and collapsible **Tool Call Cards**:
        - Streaming arguments preview
-       - Live `husky:tool_progress` status line
+       - Live `openhusky:tool_progress` status line
        - Color-coded **Line-Number Diff Viewer** whenever `details.diff` is present (`+` emerald lines, `-` rose lines, muted context lines!)
        - Duration badge (`142ms`) & error badge
-     - Prominent **HITL Approval Card** inline when `husky:approval_requested` arrives: shows tool name, formatted JSON args, reason, and 3 crisp buttons (**Approve Once**, **Approve Session**, **Reject**).
+     - Prominent **HITL Approval Card** inline when `openhusky:approval_requested` arrives: shows tool name, formatted JSON args, reason, and 3 crisp buttons (**Approve Once**, **Approve Session**, **Reject**).
      - Subtle **Fork / Rewind** action buttons on message turns so tree-branching & time-travel work in 1 click!
   4. **Composer Bar**:
      - Idle: Multiline textarea (`Enter` sends, `Shift+Enter` newline), quick starter prompt chips for empty sessions (tailored to active Profile!).
@@ -135,9 +135,9 @@ Aesthetic & UX benchmarked directly against **DeepSeek Harness (`dsh`)** & moder
 
 ## 4. Verification Criteria
 
-1. **Backend Offline Tests (`husky-studio`)**:
+1. **Backend Offline Tests (`openhusky-studio`)**:
    - `StudioServerIntegrationTest`: spins up `StudioServer` on ephemeral port `0` with temporary SQLite DB + workspace, verifies `/api/meta`, session CRUD + FTS5 search, `coding-ops` & `business-support` AG-UI SSE runs with HITL approval (`POST /ag-ui/approve`), live permission mode switching (`POST /api/sessions/{id}/permission`), model switching, `fork` & `rewind`, `/api/workspace/files` + traversal rejection, `/api/skills/reload`, and static index serving.
-   - `StudioArchitectureGuardrailTest`: ArchUnit forbidding Spring, Reactor, Netty, Servlet API, LangGraph4j, TTL in `io.github.huskyruntime.studio`.
+   - `StudioArchitectureGuardrailTest`: ArchUnit forbidding Spring, Reactor, Netty, Servlet API, LangGraph4j, TTL in `dev.openhusky.studio`.
 2. **Full Offline Maven Suite**: `./mvnw -B -ntp test` passes 100% across all 11 reactor projects.
-3. **Frontend Build**: `cd husky-studio/web && pnpm install && pnpm run typecheck && pnpm run build` passes cleanly and emits static bundle into `husky-studio/src/main/resources/static/`.
+3. **Frontend Build**: `cd openhusky-studio/web && pnpm install && pnpm run typecheck && pnpm run build` passes cleanly and emits static bundle into `openhusky-studio/src/main/resources/static/`.
 4. **Live Browser Verification**: Start real `StudioServer` with real Gemini 4 Hydrogen, open via preview browser, execute full user journey (send task -> observe streaming Thinking & tool calls -> click Approve on HITL card -> verify red/green Diff & Workspace file tree -> switch permission mode -> inspect screenshot).

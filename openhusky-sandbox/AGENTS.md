@@ -1,12 +1,12 @@
-# AGENTS.md — `husky-sandbox`
+# AGENTS.md — `openhusky-sandbox`
 
-Module-specific invariants for the pure JDK 21 Unified Execution Plane (`io.github.huskyruntime.sandbox`).
+Module-specific invariants for the pure JDK 21 Unified Execution Plane (`dev.openhusky.sandbox`).
 
 ## 1. Zero-Framework & Module Isolation Guardrails (Enforced by `SandboxArchitectureGuardrailTest`)
 
-- `husky-sandbox` MUST depend ONLY on `husky-core` (and transitively `husky-session` / `husky-ai`), `jackson-databind`, and `slf4j-api` at compile scope.
+- `openhusky-sandbox` MUST depend ONLY on `openhusky-core` (and transitively `openhusky-session` / `openhusky-ai`), `jackson-databind`, and `slf4j-api` at compile scope.
 - NEVER add Spring, Project Reactor, Netty, Jakarta/Javax Servlet API, JDBC/SQLite, `docker-java`, `zt-exec`, LangGraph4j, or `TransmittableThreadLocal`.
-- **Zero compile-time coupling with sibling extensions**: `husky-sandbox` main sources MUST NEVER import `io.github.huskyruntime.skills..`, `io.github.huskyruntime.mcp..`, or `io.github.huskyruntime.agui..`. `AgentSandbox#mountBundles` accepts pure JDK `Map<String, Map<String, byte[]>>` compatible with `SkillRegistry#exportAllFiles()` (`husky-skills` is `test` scope only).
+- **Zero compile-time coupling with sibling extensions**: `openhusky-sandbox` main sources MUST NEVER import `dev.openhusky.skills..`, `dev.openhusky.mcp..`, or `dev.openhusky.agui..`. `AgentSandbox#mountBundles` accepts pure JDK `Map<String, Map<String, byte[]>>` compatible with `SkillRegistry#exportAllFiles()` (`openhusky-skills` is `test` scope only).
 
 ## 2. Security & Execution Plane Invariants
 

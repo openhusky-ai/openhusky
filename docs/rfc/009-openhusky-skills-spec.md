@@ -1,47 +1,47 @@
-# RFC-009: Universal Permission Modes & `husky-skills` (`agentskills.io` + `AGENTS.md`)
+# RFC-009: Universal Permission Modes & `openhusky-skills` (`agentskills.io` + `AGENTS.md`)
 
 - **Status**: Approved for Implementation
 - **Target Modules**:
-  - `husky-core` (universal permission mode mechanism)
-  - `husky-mcp` (fail-closed `trustReadOnlyHint` opt-in wiring)
-  - `husky-agui` (`PermissionPolicyChanged` event mapping)
-  - `husky-skills` (**NEW** pure JDK 21 module)
+  - `openhusky-core` (universal permission mode mechanism)
+  - `openhusky-mcp` (fail-closed `trustReadOnlyHint` opt-in wiring)
+  - `openhusky-agui` (`PermissionPolicyChanged` event mapping)
+  - `openhusky-skills` (**NEW** pure JDK 21 module)
 - **Architectural Constraints**:
   - Pure Java 21 LTS (`record`, `sealed interface`, `AtomicReference`, `Path.toRealPath()`)
-  - **Zero** Spring, Project Reactor, Netty, Servlet API, JDBC, SnakeYAML, LangGraph4j, or process execution (`ProcessBuilder` / `Runtime.exec`) in `husky-skills`
-  - Control Plane / Execution Plane separation: `husky-skills` owns skill discovery, progressive disclosure, instruction loading, and mountable bundle export (`exportFiles`); actual script/shell execution belongs to the upcoming Execution Plane module (`husky-sandbox`, RFC-010)
+  - **Zero** Spring, Project Reactor, Netty, Servlet API, JDBC, SnakeYAML, LangGraph4j, or process execution (`ProcessBuilder` / `Runtime.exec`) in `openhusky-skills`
+  - Control Plane / Execution Plane separation: `openhusky-skills` owns skill discovery, progressive disclosure, instruction loading, and mountable bundle export (`exportFiles`); actual script/shell execution belongs to the upcoming Execution Plane module (`openhusky-sandbox`, RFC-010)
 
 ---
 
 ## 1. Motivation & Design Principles
 
-1. **Universal Permission Modes in `husky-core`**:
+1. **Universal Permission Modes in `openhusky-core`**:
    - Both Business Agents (e-commerce shopping guide, customer support) and Coding Agents need standard runtime permission modes (`read-only`, `require-approval-for-writes`, `allow-all`) and live mid-session mode switching.
-   - `husky-core` owns the universal **mechanism** (`AgentTool.readOnly()`, `PermissionPolicy` presets & tool-aware evaluation, `AgentSession.setPermissionPolicy(...)`), while upper layers remain free to build domain-specific policies.
-2. **Open-Standard Agent Skills (`agentskills.io`) + `AGENTS.md` Instructions (`husky-skills`)**:
+   - `openhusky-core` owns the universal **mechanism** (`AgentTool.readOnly()`, `PermissionPolicy` presets & tool-aware evaluation, `AgentSession.setPermissionPolicy(...)`), while upper layers remain free to build domain-specific policies.
+2. **Open-Standard Agent Skills (`agentskills.io`) + `AGENTS.md` Instructions (`openhusky-skills`)**:
    - Implement the Linux Foundation / AAIF `agentskills.io` `SKILL.md` specification with 3-stage Progressive Disclosure (`<available_skills>` metadata catalog -> `load_skill` -> `read_skill_resource`).
    - Support filesystem directories (`DirectorySkillSource`), in-memory/DB/config-center skills (`InMemorySkillSource`), and packaged JAR skills (`ClasspathSkillSource`) with Last-Wins override precedence.
-   - Provide a clean seam (`exportFiles()` + `workspacePathResolver`) so any Execution Plane sandbox (local OS sandbox, Docker, K8s Pod, E2B) can mount skill directories (including `scripts/`) without duplicating skill logic or adding shell execution to `husky-skills`.
+   - Provide a clean seam (`exportFiles()` + `workspacePathResolver`) so any Execution Plane sandbox (local OS sandbox, Docker, K8s Pod, E2B) can mount skill directories (including `scripts/`) without duplicating skill logic or adding shell execution to `openhusky-skills`.
 
 ---
 
-## 2. Part A — Universal Permission Modes (`husky-core`, `husky-mcp`, `husky-agui`)
+## 2. Part A — Universal Permission Modes (`openhusky-core`, `openhusky-mcp`, `openhusky-agui`)
 
-### 2.1 `AgentTool` & `@Tool` (`husky-core`)
+### 2.1 `AgentTool` & `@Tool` (`openhusky-core`)
 
-- `io.github.huskyruntime.core.tool.AgentTool`:
+- `dev.openhusky.core.tool.AgentTool`:
   - Add conservative default method:
     ```java
     default boolean readOnly() {
         return false;
     }
     ```
-- `io.github.huskyruntime.core.tool.Tool`:
+- `dev.openhusky.core.tool.Tool`:
   - Add `boolean readOnly() default false;`.
-- `io.github.huskyruntime.core.tool.AnnotatedToolScanner`:
+- `dev.openhusky.core.tool.AnnotatedToolScanner`:
   - Wire `annotation.readOnly()` into the generated `AgentTool#readOnly()`.
 
-### 2.2 Fail-Closed MCP `readOnlyHint` Wiring (`husky-mcp`)
+### 2.2 Fail-Closed MCP `readOnlyHint` Wiring (`openhusky-mcp`)
 
 Per MCP specification, server-supplied `ToolAnnotations` (`readOnlyHint`) are untrusted hints unless the host explicitly trusts the server.
 
@@ -66,7 +66,7 @@ Per MCP specification, server-supplied `ToolAnnotations` (`readOnlyHint`) are un
     }
     ```
 
-### 2.3 Tool-Aware `PermissionPolicy` (`husky-core`)
+### 2.3 Tool-Aware `PermissionPolicy` (`openhusky-core`)
 
 Keep 100% compatibility with existing `failClosed()`, `allowAll()`, `evaluate(String)`, and `Builder` methods, while adding tool-attribute-aware defaults:
 
@@ -95,12 +95,12 @@ Keep 100% compatibility with existing `failClosed()`, `allowAll()`, `evaluate(St
 
 ### 2.4 Live Session Permission Switching (`AgentSession`, `AgentLoop`, `AgentEvent`, `AgUiEventMapper`)
 
-- `AgentEvent` (`husky-core`):
+- `AgentEvent` (`openhusky-core`):
   - Add permitted record:
     ```java
     record PermissionPolicyChanged(String sessionId, String runId, String modeName, Instant timestamp) implements AgentEvent {}
     ```
-- `AgentSession` (`husky-core`):
+- `AgentSession` (`openhusky-core`):
   - Add `private volatile PermissionPolicy activePermissionPolicy;` initialized to `runtime.permissionPolicy()`.
   - Add `public PermissionPolicy activePermissionPolicy()`.
   - Add:
@@ -112,26 +112,26 @@ Keep 100% compatibility with existing `failClosed()`, `allowAll()`, `evaluate(St
     - Updates `activePermissionPolicy`.
     - Calls `loop.clearSessionApprovedTools()` so prior `APPROVE_SESSION` grants cannot outlive a policy change.
     - Broadcasts `AgentEvent.PermissionPolicyChanged(sessionId, null, effectiveModeName, Instant.now())` to subscribers (`effectiveModeName` defaults to `"custom"` if null/blank).
-- `AgentLoop` (`husky-core`):
+- `AgentLoop` (`openhusky-core`):
   - Add package-private `void clearSessionApprovedTools()`.
   - Accept `Supplier<PermissionPolicy> permissionPolicySupplier` in `run(...)`.
   - Use `permissionPolicySupplier.get()` dynamically in:
     - `buildChatRequest(...)`: `policy.evaluate(tool) != PermissionPolicy.Decision.DENY`
     - `executeToolBatch(...)`: `tool != null ? policy.evaluate(tool) : policy.evaluate(call.name())`
     - `executeSingleTool(...)`: `policy.evaluate(tool)`
-- `AgUiEventMapper` (`husky-agui`):
+- `AgUiEventMapper` (`openhusky-agui`):
   - Handle `AgentEvent.PermissionPolicyChanged ppc` in the exhaustive `switch`, emitting:
-    `new AgUiEvent.Custom("husky:permission_policy_changed", Map.of("modeName", ppc.modeName()), ts, Map.of())` (using `LinkedHashMap` for consistency).
+    `new AgUiEvent.Custom("openhusky:permission_policy_changed", Map.of("modeName", ppc.modeName()), ts, Map.of())` (using `LinkedHashMap` for consistency).
 
 ---
 
-## 3. Part B — New Module `husky-skills` (`io.github.huskyruntime.skills`)
+## 3. Part B — New Module `openhusky-skills` (`dev.openhusky.skills`)
 
 ### 3.1 Maven Wiring
 
-- Register `<module>husky-skills</module>` in root `pom.xml` between `husky-agui` and `husky-examples`, and add `io.github.huskyruntime:husky-skills:${project.version}` in `<dependencyManagement>`.
-- `husky-skills/pom.xml` dependencies:
-  - Compile: `husky-core`, `jackson-databind`, `slf4j-api`
+- Register `<module>openhusky-skills</module>` in root `pom.xml` between `openhusky-agui` and `openhusky-examples`, and add `dev.openhusky:openhusky-skills:${project.version}` in `<dependencyManagement>`.
+- `openhusky-skills/pom.xml` dependencies:
+  - Compile: `openhusky-core`, `jackson-databind`, `slf4j-api`
   - Test: `junit-jupiter`, `logback-classic`, `archunit-junit5`
   - **Zero** SnakeYAML or framework dependencies.
 
@@ -238,7 +238,7 @@ Each source loads skills (reporting invalid entries cleanly in lenient mode or t
 ### 3.7 Hierarchical Instruction Loader (`InstructionLoader`)
 
 - Walks from `rootDir` down to `workingDir` (outer -> inner, general -> specific) collecting instruction files (default filenames: `List.of("AGENTS.md")`).
-- Optional global instruction files prepended before workspace files (e.g. user-level `~/.husky/AGENTS.md`).
+- Optional global instruction files prepended before workspace files (e.g. user-level `~/.openhusky/AGENTS.md`).
 - Deduplicates files by `toRealPath()`.
 - Enforces configurable `maxFileBytes` (default 32 KiB) and `maxTotalBytes` (default 64 KiB) with clear truncation notice.
 - If `workingDir` is not under `rootDir`, loads only `workingDir` cleanly without failing.
@@ -267,10 +267,10 @@ Each source loads skills (reporting invalid entries cleanly in lenient mode or t
 ## 4. Verification & Acceptance Criteria
 
 1. **Unit & Architecture Tests**:
-   - `husky-core`: `AgentTool.readOnly()`, `@Tool(readOnly = true)`, `PermissionPolicy` presets (`readOnly()`, `requireApprovalForWrites()`, `allowAll()`, `failClosed()`) + rule precedence overrides, `AgentSession.setPermissionPolicy(...)` live switching (hiding `DENY` tools, clearing `sessionApprovedTools`, emitting `PermissionPolicyChanged`).
-   - `husky-mcp`: `McpToolAdapter` `trustReadOnlyHint` default `false` vs opt-in `true`, `McpServerConfig.parseMcpJson` `trustReadOnlyHint` parsing & backward-compatible constructors.
-   - `husky-agui`: `PermissionPolicyChanged` -> `CUSTOM("husky:permission_policy_changed")`.
-   - `husky-skills`:
+   - `openhusky-core`: `AgentTool.readOnly()`, `@Tool(readOnly = true)`, `PermissionPolicy` presets (`readOnly()`, `requireApprovalForWrites()`, `allowAll()`, `failClosed()`) + rule precedence overrides, `AgentSession.setPermissionPolicy(...)` live switching (hiding `DENY` tools, clearing `sessionApprovedTools`, emitting `PermissionPolicyChanged`).
+   - `openhusky-mcp`: `McpToolAdapter` `trustReadOnlyHint` default `false` vs opt-in `true`, `McpServerConfig.parseMcpJson` `trustReadOnlyHint` parsing & backward-compatible constructors.
+   - `openhusky-agui`: `PermissionPolicyChanged` -> `CUSTOM("openhusky:permission_policy_changed")`.
+   - `openhusky-skills`:
      - `FrontmatterParserTest` (valid minimal/full, quotes, comments, `|`/`>`/`|-`/`>-` multiline blocks, nested `metadata`, `allowed-tools` space/list, UTF-8 BOM + CRLF, invalid `name` patterns / `--` / uppercase / >64 chars, missing or >1024 `description`, >500 `compatibility`).
      - `SkillRegistryTest` (multi-directory Last-Wins override, `InMemorySkillSource`, `ClasspathSkillSource`, lenient `loadErrors()` vs `strict(true)`, `reload()`, `exportFiles()` / `exportAllFiles()`, **path traversal (`../`, absolute path, `\0`) & symlink escape blocked**, binary file blocked, max size enforced).
      - `SkillToolkitTest` (`load_skill` & `read_skill_resource` both `readOnly() == true` & `PARALLEL_SAFE`, default mode omits host path, `workspacePathResolver` emits `<skill_location>`, end-to-end mock `AgentRuntime` loop with `PermissionPolicy.readOnly()`).

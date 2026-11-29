@@ -1,7 +1,7 @@
-# RFC-007: `husky-mcp` — Pure JDK 21 MCP Client & `husky-core` Tool Bridge
+# RFC-007: `openhusky-mcp` — Pure JDK 21 MCP Client & `openhusky-core` Tool Bridge
 
 - **Status**: Approved for Implementation
-- **Module**: `husky-mcp` (new Maven module depending ONLY on `husky-core`, `jackson-databind`, `slf4j-api`)
+- **Module**: `openhusky-mcp` (new Maven module depending ONLY on `openhusky-core`, `jackson-databind`, `slf4j-api`)
 - **Spec Alignment**: Model Context Protocol (`2025-11-25` primary, backward-compatible with `2025-06-18` / `2025-03-26` / `2024-11-05`)
 - **Non-Negotiable Constraints**: Pure JDK 21 LTS (Virtual Threads, `java.net.http.HttpClient`, `ProcessBuilder`, `record`, `sealed interface`), zero Spring, zero Project Reactor, zero Netty, zero JDBC, zero `io.modelcontextprotocol.sdk`.
 
@@ -9,16 +9,16 @@
 
 ## 1. Module & Maven Layout
 
-1. Register `<module>husky-mcp</module>` in root `pom.xml` (after `husky-core`, before `husky-examples`) and add `io.github.huskyruntime:husky-mcp:${project.version}` in `<dependencyManagement>`.
-2. `husky-mcp/pom.xml`:
+1. Register `<module>openhusky-mcp</module>` in root `pom.xml` (after `openhusky-core`, before `openhusky-examples`) and add `dev.openhusky:openhusky-mcp:${project.version}` in `<dependencyManagement>`.
+2. `openhusky-mcp/pom.xml`:
    - Dependencies:
-     - `io.github.huskyruntime:husky-core` (compile)
+     - `dev.openhusky:openhusky-core` (compile)
      - `com.fasterxml.jackson.core:jackson-databind` (compile)
      - `org.slf4j:slf4j-api` (compile)
      - `org.junit.jupiter:junit-jupiter` (test)
      - `ch.qos.logback:logback-classic` (test)
      - `com.tngtech.archunit:archunit-junit5` (test — for `McpArchitectureGuardrailTest` enforcing zero Spring / Reactor / Netty / JDBC / LangGraph4j!)
-3. Package: `io.github.huskyruntime.mcp`
+3. Package: `dev.openhusky.mcp`
 
 ---
 
@@ -142,7 +142,7 @@ public interface McpTransport extends AutoCloseable {
   - `.connectTimeout(Duration)` (default `15s`)
   - `.requestTimeout(Duration)` (default `60s`)
   - `.proxySelector(ProxySelector)` (defaults to `EnvProxySelector.fromSystemEnv()`)
-- Implementation (pure JDK 21 `java.net.http.HttpClient` + `io.github.huskyruntime.ai.transport.SseReader`):
+- Implementation (pure JDK 21 `java.net.http.HttpClient` + `dev.openhusky.ai.transport.SseReader`):
   - Maintains `volatile String sessionId` and `volatile String protocolVersion` (initially `McpProtocol.LATEST_PROTOCOL_VERSION`).
   - `sendRequest(...)`:
     - Sends HTTP `POST` to `endpointUrl` with:
@@ -172,7 +172,7 @@ public interface McpTransport extends AutoCloseable {
   - `McpClient.streamableHttp(String serverName, String endpointUrl)`
   - `McpClient.streamableHttp(String serverName, String endpointUrl, Map<String, String> headers)`
   - `McpClient.builder(String serverName, McpTransport transport)`
-    - `.clientInfo(String name, String version)` (default `"husky-runtime"`, `"0.1.0"`)
+    - `.clientInfo(String name, String version)` (default `"openhusky-runtime"`, `"0.1.0"`)
     - `.defaultTimeout(Duration)` (default `60s`)
     - `.onToolsChanged(Runnable)`
     - `.build()`
@@ -237,27 +237,27 @@ public interface McpTransport extends AutoCloseable {
     - `McpToolkit.fromJsonFile(Path mcpJsonPath)`
     - `McpToolkit.fromJson(String json)`
   - Accessors:
-    - `List<AgentTool> tools()` (flat list ready for `AgentRuntime.Builder.tools(mcp.tools().toArray(AgentTool[]::new))` — ALSO add `AgentRuntime.Builder.tools(Collection<? extends AgentTool>)` convenience overload in `husky-core`!)
+    - `List<AgentTool> tools()` (flat list ready for `AgentRuntime.Builder.tools(mcp.tools().toArray(AgentTool[]::new))` — ALSO add `AgentRuntime.Builder.tools(Collection<? extends AgentTool>)` convenience overload in `openhusky-core`!)
     - `Optional<McpClient> client(String serverName)`
     - `Map<String, Throwable> startupErrors()`
     - `void refreshAllTools()`
     - `void close()` (closes all clients, suppressing individual close errors so every server cleans up).
 
-### 2.10 Small Ergonomic Addition in `husky-core`
+### 2.10 Small Ergonomic Addition in `openhusky-core`
 - Add `public Builder tools(Collection<? extends AgentTool> tools)` to `AgentRuntime.Builder` so users can write `.tools(mcp.tools())` cleanly in one expression!
 
 ---
 
 ## 3. Documentation, Guardrails & Verification Plan
 
-1. Add `husky-mcp/README.md` and `husky-mcp/AGENTS.md` (documenting zero Reactor/Spring/Netty invariant, 64-char tool naming, Fail-Closed security with untrusted MCP annotations, and virtual-thread stdio/HTTP lifecycles).
-2. Add `McpArchitectureGuardrailTest` (ArchUnit) inside `husky-mcp` enforcing zero Spring, Reactor, Netty, LangGraph4j, or JDBC/SQLite imports in `husky-mcp`.
+1. Add `openhusky-mcp/README.md` and `openhusky-mcp/AGENTS.md` (documenting zero Reactor/Spring/Netty invariant, 64-char tool naming, Fail-Closed security with untrusted MCP annotations, and virtual-thread stdio/HTTP lifecycles).
+2. Add `McpArchitectureGuardrailTest` (ArchUnit) inside `openhusky-mcp` enforcing zero Spring, Reactor, Netty, LangGraph4j, or JDBC/SQLite imports in `openhusky-mcp`.
 3. Unit & Integration Tests (100% offline, zero external binaries/network required):
    - `StdioMcpTransportTest`: spawns a pure-Java mock MCP server child process (invoking a test main class via `ProcessHandle.current().info().command()` + `java.class.path`), testing `initialize`, `ping`, paginated `tools/list` (`nextCursor`), concurrent out-of-order `tools/call`, `notifications/progress`, `notifications/cancelled` via `AbortSignal`, `notifications/tools/list_changed`, `resources/list` + `resources/read`, `prompts/list` + `prompts/get`, stderr capture on crash, and clean `close()` termination.
    - `StreamableHttpMcpTransportTest`: local JDK `HttpServer` testing direct `application/json` response, request-scoped `text/event-stream` SSE response with mid-call `notifications/progress`, `Mcp-Session-Id` + `MCP-Protocol-Version` headers, HTTP `404` stale-session auto-reinitialization + retry, `DELETE` on `close()` (including `405` tolerance), and `AbortSignal` mid-SSE cancellation.
    - `McpToolkitAndCoreIntegrationTest`: tests `McpToolNaming` (sanitization + >64 char deterministic hash), `McpServerConfig.parseMcpJson` (`${VAR}` + `${VAR:-default}` + `disabled: true`), `resilientStartup(true)`, `McpToolAdapter` multimodal (`TextItem` + `ImageItem` + `structuredContent` + `isError`), `readOnlyHint -> PARALLEL_SAFE`, and full `AgentRuntime` + `PermissionPolicy` wildcard (`mcp__mock__*`) E2E execution!
 4. Full Maven build on JDK 21:
    ```bash
-   cd /home/handlecoding/githubWork/HuskyRuntimeAgent && JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test
+   cd /home/handlecoding/githubWork/OpenHusky && JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test
    ```
-   All 7 reactor modules (`parent` + `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, `husky-examples`) MUST compile and pass 100%.
+   All 7 reactor modules (`parent` + `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-examples`) MUST compile and pass 100%.

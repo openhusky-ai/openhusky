@@ -1,6 +1,6 @@
-# `husky-sandbox`
+# `openhusky-sandbox`
 
-Pure JDK 21 Unified Execution Plane (`io.github.huskyruntime.sandbox`) decoupling the Agent Execution Plane from the Control Plane (`husky-core` + `husky-skills`).
+Pure JDK 21 Unified Execution Plane (`dev.openhusky.sandbox`) decoupling the Agent Execution Plane from the Control Plane (`openhusky-core` + `openhusky-skills`).
 
 ## Isolation Tiers (L0 – L4)
 
@@ -46,5 +46,5 @@ try (AgentSandbox sandbox = LocalOsSandbox.ephemeral()) {
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-sandbox
+./mvnw -B -ntp test -pl openhusky-sandbox
 ```

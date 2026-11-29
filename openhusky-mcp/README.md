@@ -1,6 +1,6 @@
-# `husky-mcp`
+# `openhusky-mcp`
 
-Pure JDK 21 Model Context Protocol (MCP `2025-11-25`) client and `husky-core` `AgentTool` bridge — zero Spring, zero Project Reactor, zero Netty, zero external MCP SDKs.
+Pure JDK 21 Model Context Protocol (MCP `2025-11-25`) client and `openhusky-core` `AgentTool` bridge — zero Spring, zero Project Reactor, zero Netty, zero external MCP SDKs.
 
 ## Features
 
@@ -32,5 +32,5 @@ try (McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-mcp
+./mvnw -B -ntp test -pl openhusky-mcp
 ```

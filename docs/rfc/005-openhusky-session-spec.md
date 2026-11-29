@@ -1,4 +1,4 @@
-# RFC-005: `husky-session` 与 `husky-session-sqlite` 详细设计方案与契约（精简定稿版）
+# RFC-005: `openhusky-session` 与 `openhusky-session-sqlite` 详细设计方案与契约（精简定稿版）
 
 > **定位**：单一核心隐喻 —— **只追加消息树（`pi` / Claude SDK）+ 共享状态折叠（Google ADK / AG-UI `STATE_DELTA`）+ 企业多租户隔离**。不混入 token 级事件流噪声，保持通用、极简、零框架依赖。
 
@@ -7,19 +7,19 @@
 ## 1. 模块拆分与依赖边界
 
 ```text
-husky-ai  ◄──  husky-session (纯 Java 21 + Jackson, 零 JDBC / 零 Spring, 内置 InMemory + Jsonl)
+openhusky-ai  ◄──  openhusky-session (纯 Java 21 + Jackson, 零 JDBC / 零 Spring, 内置 InMemory + Jsonl)
                     ▲
-                    ├── husky-session-sqlite (可选模块: 仅依赖 husky-session + sqlite-jdbc, 零 Spring)
-                    └── husky-core
+                    ├── openhusky-session-sqlite (可选模块: 仅依赖 openhusky-session + sqlite-jdbc, 零 Spring)
+                    └── openhusky-core
 ```
 
 **ArchUnit 硬约束（同步更新 `ArchitectureGuardrailTest`）**：
-- `husky-session` 严禁依赖 `java.sql` / `org.sqlite` / `org.springframework` / `husky-core`。
-- `husky-session-sqlite` 严禁依赖 `org.springframework` / `husky-core`。
+- `openhusky-session` 严禁依赖 `java.sql` / `org.sqlite` / `org.springframework` / `openhusky-core`。
+- `openhusky-session-sqlite` 严禁依赖 `org.springframework` / `openhusky-core`。
 
 ---
 
-## 2. 核心领域模型（`io.github.huskyruntime.session`）
+## 2. 核心领域模型（`dev.openhusky.session`）
 
 保持扁平 `record` + `sealed interface`，**全模块只保留 `SessionStore` 一个多态接口**。
 
@@ -41,7 +41,7 @@ public record SessionHeader(
 
 ### 2.2 `SessionEntry`（只追加、不可变树节点，6 种正交变体）
 所有节点均携带 `id`、`parentId`、`timestamp`：
-1. **`MessageEntry(id, parentId, timestamp, Message message)`**：无损保存 `husky-ai` 的 `Message`（含 `ThinkingBlock(signature, redacted)`、`ImageBlock`、`ToolCallBlock(thoughtSignature)`、`ToolResultBlock`、`TokenUsage`、`StopReason`）。
+1. **`MessageEntry(id, parentId, timestamp, Message message)`**：无损保存 `openhusky-ai` 的 `Message`（含 `ThinkingBlock(signature, redacted)`、`ImageBlock`、`ToolCallBlock(thoughtSignature)`、`ToolResultBlock`、`TokenUsage`、`StopReason`）。
 2. **`CompactionEntry(id, parentId, timestamp, String summary, String firstKeptEntryId, int tokensBefore, Map<String, Object> metadata)`**：非破坏性压缩锚点；原文永久保留用于审计与压缩前分叉。
 3. **`StatePatchEntry(id, parentId, timestamp, String namespace, Map<String, Object> patch)`**：持久化共享业务/UI 状态增量（对齐 AG-UI `STATE_DELTA`，如电商购物车、Todo 列表）。
 4. **`ModelChangeEntry(id, parentId, timestamp, String providerId, String modelId, String reasoningEffort)`**：记录会话中模型或思考强度切换，重启后可还原活跃模型。
@@ -69,7 +69,7 @@ public record SessionHeader(
 
 ## 3. `SessionStore` SPI 契约（唯一多态扩展点）
 
-在现有方法基础上平滑扩展，**100% 向后兼容 `husky-core` 既有调用**：
+在现有方法基础上平滑扩展，**100% 向后兼容 `openhusky-core` 既有调用**：
 
 ```java
 public interface SessionStore {
@@ -108,7 +108,7 @@ public interface SessionStore {
 }
 ```
 
-在 `husky-core` 的 `AgentSession` 上顺手暴露两个薄封装方法（不破坏现有 API）：
+在 `openhusky-core` 的 `AgentSession` 上顺手暴露两个薄封装方法（不破坏现有 API）：
 - `session.rewindTo(String entryId)` → `store.setLeaf(sessionId, entryId)`
 - `session.projectedState()` → `SessionProjector.project(history()).state()`
 
@@ -116,15 +116,15 @@ public interface SessionStore {
 
 ## 4. 三套内置存储与编解码实现
 
-### 4.1 `SessionJsonCodec`（`husky-session`，`final` 工具类）
-- 使用 **Jackson MixIn**（完全不侵入 `husky-ai` 领域类）实现 `SessionHeader`、`SessionEntry`、`Message`、`ContentBlock`（含 `ThinkingBlock(signature, redacted)`、`ImageBlock`、`ToolCallBlock(thoughtSignature)`、`ToolResultBlock`）、`TokenUsage`、`StopReason` 的 **100% 无损 JSON 往返序列化**。
+### 4.1 `SessionJsonCodec`（`openhusky-session`，`final` 工具类）
+- 使用 **Jackson MixIn**（完全不侵入 `openhusky-ai` 领域类）实现 `SessionHeader`、`SessionEntry`、`Message`、`ContentBlock`（含 `ThinkingBlock(signature, redacted)`、`ImageBlock`、`ToolCallBlock(thoughtSignature)`、`ToolResultBlock`）、`TokenUsage`、`StopReason` 的 **100% 无损 JSON 往返序列化**。
 - 复用进程级静态 `ObjectMapper`（禁用 `WRITE_DATES_AS_TIMESTAMPS`，启用 `JavaTimeModule`）。
 
-### 4.2 `InMemorySessionStore`（`husky-session`）
+### 4.2 `InMemorySessionStore`（`openhusky-session`）
 - 按会话使用 `ReentrantLock`（虚拟线程友好，不锁住跨会话操作）。
 - 完整实现 `create` / `getHeader` / `append` / `setLeaf`（校验目标 `leafEntryId` 存在）/ `getBranch` / `getAllEntries` / `fork` / `list(SessionQuery)` / `delete`。
 
-### 4.3 `JsonlSessionStore`（`husky-session`，纯 `java.nio.file`，零额外依赖）
+### 4.3 `JsonlSessionStore`（`openhusky-session`，纯 `java.nio.file`，零额外依赖）
 - **单文件自包含布局**：`<baseDir>/<safeSessionId>.jsonl`（严格校验 `sessionId` 禁止 `/`、`\`、`..` 及控制字符，防路径穿越）。
 - **每行一个 JSON 记录**（`recordType`: `"header"` | `"entry"` | `"leaf"`）：
   - 第 1 行固定为 `header`（`version: 1`）
@@ -135,7 +135,7 @@ public interface SessionStore {
   - 读取第 1 行先验 `version`：`version > 1` 抛 `SessionFormatException`；
   - 支持 `lenientTrailingLine` 选项（默认 `false` 严格抛 `SessionCorruptionException`；开启时容忍进程异常断电导致的尾部半截残行）。
 
-### 4.4 `SqliteSessionStore`（新可选模块 `husky-session-sqlite`，仅依赖 `husky-session` + `sqlite-jdbc`，零 Spring）
+### 4.4 `SqliteSessionStore`（新可选模块 `openhusky-session-sqlite`，仅依赖 `openhusky-session` + `sqlite-jdbc`，零 Spring）
 - 工厂：`SqliteSessionStore.open(Path dbPath)`（WAL + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON`）与 `SqliteSessionStore.fromDataSource(DataSource dataSource)`（供 Spring/HikariCP 用户复用连接池）；实现 `AutoCloseable`。
 - `PRAGMA user_version = 1` 版本检查：`> 1` 抛 `SessionFormatException`。
 - 三表结构：
@@ -143,7 +143,7 @@ public interface SessionStore {
   - `session_entries`（`seq PK AUTOINCREMENT`, `session_id`, `entry_id`, `parent_id`, `entry_type`, `timestamp`, `payload_json`, `UNIQUE(session_id, entry_id)`, `ON DELETE CASCADE`）
   - `session_entries_fts`（FTS5 虚拟表 `unicode61`，事务同步维护，支撑 `SessionQuery.textQuery()` 高速中英文检索）。
 - `append` / `setLeaf` / `fork` / `delete` 全部单事务原子提交。
-- 同步新增 `husky-session/AGENTS.md`（记录只追加树、无损 MixIn、版本拒绝、零 JDBC 等模块铁律）与 `husky-session-sqlite/README.md`。
+- 同步新增 `openhusky-session/AGENTS.md`（记录只追加树、无损 MixIn、版本拒绝、零 JDBC 等模块铁律）与 `openhusky-session-sqlite/README.md`。
 
 ---
 
@@ -165,5 +165,5 @@ JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvn
    - `delete` 级联清理
 4. **`JsonlSessionStoreTest`**：重开文件恢复（含 `setLeaf` 指针）、`version=99` 抛 `SessionFormatException`、严格模式损坏抛 `SessionCorruptionException`、宽容模式忽略尾部残行、路径穿越 `../evil` 拦截、虚拟线程并发多会话写入。
 5. **`SqliteSessionStoreTest`**：跑通共享契约、重开 DB 持久化恢复 + WAL、FTS5 中英文检索、`user_version=99` 抛 `SessionFormatException`、外部 `DataSource` 接入。
-6. **`ArchitectureGuardrailTest`**（扩展）：强制 `husky-session` 零 `java.sql`/`org.sqlite`/Spring/`husky-core` 依赖；`husky-session-sqlite` 零 Spring/`husky-core` 依赖。
-7. **既有回归**：`husky-ai`（42）、`husky-core`（8+）、`husky-examples`（1）全部 100% 绿灯。
+6. **`ArchitectureGuardrailTest`**（扩展）：强制 `openhusky-session` 零 `java.sql`/`org.sqlite`/Spring/`openhusky-core` 依赖；`openhusky-session-sqlite` 零 Spring/`openhusky-core` 依赖。
+7. **既有回归**：`openhusky-ai`（42）、`openhusky-core`（8+）、`openhusky-examples`（1）全部 100% 绿灯。

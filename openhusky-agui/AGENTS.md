@@ -1,12 +1,12 @@
-# AGENTS.md — `husky-agui`
+# AGENTS.md — `openhusky-agui`
 
-Module-specific invariants for the pure JDK 21 AG-UI v1.0 protocol adapter (`io.github.huskyruntime.agui`).
+Module-specific invariants for the pure JDK 21 AG-UI v1.0 protocol adapter (`dev.openhusky.agui`).
 
 ## 1. Zero-Framework & Dependency Guardrails (Enforced by `AgUiArchitectureGuardrailTest`)
 
-- `husky-agui` MUST depend ONLY on `husky-core` (and transitively `husky-session` / `husky-ai`), `jackson-databind`, and `slf4j-api` at compile scope.
+- `openhusky-agui` MUST depend ONLY on `openhusky-core` (and transitively `openhusky-session` / `openhusky-ai`), `jackson-databind`, and `slf4j-api` at compile scope.
 - NEVER add Spring, Jakarta/Javax Servlet API, Project Reactor, Netty, LangGraph4j, `TransmittableThreadLocal`, or JDBC/SQLite dependencies.
-- Reuse `ProviderConfig.sharedObjectMapper()`, `SseReader`, and `AbortSignal` from `husky-ai`; `AgUiSseCodec` MUST use a `.copy()` of `ProviderConfig.sharedObjectMapper()` rather than mutating the shared mapper.
+- Reuse `ProviderConfig.sharedObjectMapper()`, `SseReader`, and `AbortSignal` from `openhusky-ai`; `AgUiSseCodec` MUST use a `.copy()` of `ProviderConfig.sharedObjectMapper()` rather than mutating the shared mapper.
 
 ## 2. Virtual-Thread & Protocol Invariants
 

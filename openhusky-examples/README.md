@@ -1,6 +1,6 @@
-# `husky-examples`
+# `openhusky-examples`
 
-Runnable reference agents built on `husky-core`, `husky-session`, and `husky-ai` to validate end-to-end developer experience.
+Runnable reference agents built on `openhusky-core`, `openhusky-session`, and `openhusky-ai` to validate end-to-end developer experience.
 
 ## Included Examples
 
@@ -14,5 +14,5 @@ Runnable reference agents built on `husky-core`, `husky-session`, and `husky-ai`
 ## Run Tests
 
 ```bash
-./mvnw -B -ntp test -pl husky-examples
+./mvnw -B -ntp test -pl openhusky-examples
 ```

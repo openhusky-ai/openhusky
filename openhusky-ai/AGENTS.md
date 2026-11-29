@@ -1,6 +1,6 @@
-# AGENTS.md — `husky-ai`
+# AGENTS.md — `openhusky-ai`
 
-Module-specific invariants for the pure Java 21 LLM transport & gateway layer (`io.github.huskyruntime.ai`).
+Module-specific invariants for the pure Java 21 LLM transport & gateway layer (`dev.openhusky.ai`).
 
 ## 1. Non-Negotiable Wire & Accounting Invariants
 

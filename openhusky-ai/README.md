@@ -1,4 +1,4 @@
-# `husky-ai`
+# `openhusky-ai`
 
 Pure Java 21 unified LLM protocol & lightweight gateway library — zero Spring, zero Reactor, zero third-party HTTP SDKs. Inspired by **`pi-ai`** + **`LiteLLM`** gateway patterns.
 
@@ -56,8 +56,8 @@ ChatResponse resp = client.stream(req, AbortSignal.none(), event -> {
 
 ```bash
 # Offline unit & JDK HttpServer wire tests
-./mvnw -B -ntp test -pl husky-ai
+./mvnw -B -ntp test -pl openhusky-ai
 
 # Live LiteLLM gateway tests (requires LITELLM_BASE_URL & LITELLM_API_KEY)
-./mvnw -B -ntp test -pl husky-ai -Plive-tests -Dtest=LiteLLMGatewayLiveTest
+./mvnw -B -ntp test -pl openhusky-ai -Plive-tests -Dtest=LiteLLMGatewayLiveTest
 ```

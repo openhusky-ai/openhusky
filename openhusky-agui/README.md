@@ -1,11 +1,11 @@
-# `husky-agui`
+# `openhusky-agui`
 
-Pure JDK 21 **AG-UI v1.0** (`docs.ag-ui.com`) protocol adapter for `husky-core` — zero Spring, zero Jakarta/Javax Servlet API, zero Netty, zero Project Reactor, zero JDBC.
+Pure JDK 21 **AG-UI v1.0** (`docs.ag-ui.com`) protocol adapter for `openhusky-core` — zero Spring, zero Jakarta/Javax Servlet API, zero Netty, zero Project Reactor, zero JDBC.
 
 ## Features
 
 - **Full AG-UI v1.0 Event Model (`AgUiEvent`, `AgUiEventType`, `JsonPatchOp`)**: Sealed interface covering all 21 AG-UI v1.0 events (`RUN_*`, `STEP_*`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`, `STATE_SNAPSHOT`, `STATE_DELTA` with RFC 6902 + RFC 6901 `~0`/`~1` escaping, `MESSAGES_SNAPSHOT`, and `CUSTOM`).
-- **Stateful Bracketing Mapper (`AgUiEventMapper`)**: Translates `husky-core` `AgentEvent`s while strictly enforcing AG-UI open/close lifecycle invariants across reasoning, text messages, streaming vs non-streaming tool calls, steps, errors, and `husky:*` custom events.
+- **Stateful Bracketing Mapper (`AgUiEventMapper`)**: Translates `openhusky-core` `AgentEvent`s while strictly enforcing AG-UI open/close lifecycle invariants across reasoning, text messages, streaming vs non-streaming tool calls, steps, errors, and `husky:*` custom events.
 - **SSE & JSON Codec (`AgUiSseCodec`, `AgUiRunInput`)**: Dedicated `NON_NULL` `ObjectMapper` copy, linear streaming SSE parser reusing `SseReader`, and multimodal `RunAgentInput` decoding (`TextBlock` + `ImageBlock`).
 - **Container-Agnostic Execution & HITL (`AgUiRunner`, `AgUiApprovalBroker`)**: Thread-keyed session tracking for mid-run `steer()`, `abort()`, and virtual-thread-friendly `CompletableFuture` approval resolution, plus initial `STATE_SNAPSHOT` emission on resumed threads.
 - **Built-in JDK HTTP Adapter (`AgUiJdkHttpHandler`)**: Zero-dependency `com.sun.net.httpserver.HttpHandler` serving `POST` SSE `/run` (or `/` / `""`), `/steer`, `/abort`, `/approve`, CORS `OPTIONS`, `ReentrantLock` frame writes, and client-disconnect `AbortSignal` propagation.
@@ -33,5 +33,5 @@ server.start();
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-agui
+./mvnw -B -ntp test -pl openhusky-agui
 ```

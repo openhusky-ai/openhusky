@@ -1,6 +1,6 @@
-# AGENTS.md — `husky-studio`
+# AGENTS.md — `openhusky-studio`
 
-Module-specific invariants for `husky-studio` (`io.github.huskyruntime.studio`).
+Module-specific invariants for `openhusky-studio` (`dev.openhusky.studio`).
 
 ## 1. Zero-Framework & Architectural Guardrails (Enforced by `StudioArchitectureGuardrailTest`)
 

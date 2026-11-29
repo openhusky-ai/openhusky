@@ -1,17 +1,17 @@
-# RFC-010: `husky-sandbox` — Pure JDK 21 Unified Execution Plane
+# RFC-010: `openhusky-sandbox` — Pure JDK 21 Unified Execution Plane
 
 - **Status**: Approved for Implementation
-- **Target Module**: `husky-sandbox` (**NEW** pure JDK 21 module, package `io.github.huskyruntime.sandbox`)
+- **Target Module**: `openhusky-sandbox` (**NEW** pure JDK 21 module, package `dev.openhusky.sandbox`)
 - **Architectural Constraints**:
   - Pure Java 21 LTS (`record`, `sealed interface`, Virtual Threads, `ReentrantLock`, `ProcessBuilder`, `ProcessHandle`, `Path.toRealPath()`)
   - **Zero** Spring, Project Reactor, Netty, Servlet API, JDBC, `docker-java`, `zt-exec`, LangGraph4j, or `TransmittableThreadLocal` (enforced via `SandboxArchitectureGuardrailTest`)
-  - **Zero compile-time coupling** with `husky-skills`, `husky-mcp`, or `husky-agui`: `AgentSandbox#mountBundles(String, Map<String, Map<String, byte[]>>)` interoperates directly with `SkillRegistry#exportAllFiles()` using pure JDK types (`husky-skills` may be referenced in `test` scope only for end-to-end integration tests)
+  - **Zero compile-time coupling** with `openhusky-skills`, `openhusky-mcp`, or `openhusky-agui`: `AgentSandbox#mountBundles(String, Map<String, Map<String, byte[]>>)` interoperates directly with `SkillRegistry#exportAllFiles()` using pure JDK types (`openhusky-skills` may be referenced in `test` scope only for end-to-end integration tests)
 
 ---
 
 ## 1. Motivation & Unified Execution Plane Paradigm
 
-Modern agent runtimes (Anthropic Agent Skills + Sandbox Runtime, OpenAI Agents SDK `SandboxAgent`, LangChain DeepAgents, Pi) decouple the **Control Plane** (`husky-core` + `husky-skills`) from the **Execution Plane** (`husky-sandbox`).
+Modern agent runtimes (Anthropic Agent Skills + Sandbox Runtime, OpenAI Agents SDK `SandboxAgent`, LangChain DeepAgents, Pi) decouple the **Control Plane** (`openhusky-core` + `openhusky-skills`) from the **Execution Plane** (`openhusky-sandbox`).
 
 Customer support agents (ephemeral per-user container running pricing/PDF scripts), data analysis agents, and local/cloud coding agents all use the **exact same `AgentSandbox` SPI and 6 core tool primitives** — differing only in which isolation backend (L0–L4) and `PermissionPolicy` are attached:
 
@@ -25,7 +25,7 @@ Customer support agents (ephemeral per-user container running pricing/PDF script
 
 ---
 
-## 2. Core SPI & Domain Models (`io.github.huskyruntime.sandbox`)
+## 2. Core SPI & Domain Models (`dev.openhusky.sandbox`)
 
 ### 2.1 Exceptions & Value Records
 
@@ -130,7 +130,7 @@ Shared pure JDK 21 subprocess engine for `LocalHostSandbox`, `LocalOsSandbox`, a
 
 - Factories:
   - `LocalHostSandbox.of(Path workspaceRoot)` (binds existing directory; `close()` does NOT delete user's directory)
-  - `LocalHostSandbox.ephemeral()` (creates a temp directory via `Files.createTempDirectory("husky-sandbox-")` and recursively deletes it on `close()`)
+  - `LocalHostSandbox.ephemeral()` (creates a temp directory via `Files.createTempDirectory("openhusky-sandbox-")` and recursively deletes it on `close()`)
   - `LocalHostSandbox.builder(Path workspaceRoot)` (optional `deleteOnClose(boolean)`, `defaultEnv(Map<String, String>)`, `shellCommandPrefix(List<String>)`).
 - `backendType() = "local-host"`, `supportsExec() = true`.
 - Strict `toRealPath()` jail on `readBytes`, `writeBytes`, `exists`, `delete`, `list` (skipping escaping symlinks), and `exec` working directory.
@@ -237,17 +237,17 @@ Exposed as `List<AgentTool>` for `AgentRuntime.Builder#tools(...)`:
 
 ## 6. Maven Wiring & Verification Plan
 
-1. Root `pom.xml`: register `<module>husky-sandbox</module>` between `husky-skills` and `husky-examples`, and add `io.github.huskyruntime:husky-sandbox` to `<dependencyManagement>`.
-2. `husky-sandbox/pom.xml`:
-   - Compile: `husky-core`, `jackson-databind`, `slf4j-api`.
-   - Test: `junit-jupiter`, `logback-classic`, `archunit-junit5`, `husky-skills` (`<scope>test</scope>`).
-3. Docs: `husky-sandbox/README.md`, `husky-sandbox/AGENTS.md`, `husky-sandbox/src/test/resources/logback-test.xml`.
+1. Root `pom.xml`: register `<module>openhusky-sandbox</module>` between `openhusky-skills` and `openhusky-examples`, and add `dev.openhusky:openhusky-sandbox` to `<dependencyManagement>`.
+2. `openhusky-sandbox/pom.xml`:
+   - Compile: `openhusky-core`, `jackson-databind`, `slf4j-api`.
+   - Test: `junit-jupiter`, `logback-classic`, `archunit-junit5`, `openhusky-skills` (`<scope>test</scope>`).
+3. Docs: `openhusky-sandbox/README.md`, `openhusky-sandbox/AGENTS.md`, `openhusky-sandbox/src/test/resources/logback-test.xml`.
 4. Tests:
    - `InMemorySandboxTest`
    - `LocalHostSandboxTest` (path traversal, symlink escape, `edit_file` ambiguity/replace_all, `read_file` pagination/binary, real subprocess exec + timeout + `AbortSignal` process-tree cancellation + truncation + `ephemeral()` cleanup)
    - `LocalOsSandboxTest` (Linux `bwrap` command construction, macOS Seatbelt SBPL generation & escaping, `FAIL_CLOSED` vs `ALLOW_HOST_FALLBACK`, conditional real `bwrap`/`sandbox-exec` smoke test if supported by host kernel)
    - `DockerSandboxTest` (full offline command & lifecycle verification via injected `CommandExecutor` seam)
    - `SandboxToolkitAndPermissionTest` (6 tools `readOnly()` flags, `PermissionPolicy.readOnly()` / `requireApprovalForWrites()` / `autoAcceptEdits`, end-to-end `SkillRegistry.exportAllFiles()` -> `sandbox.mountBundles(".skills", ...)` -> mock `AgentRuntime` executing a mounted skill script!)
-   - `SandboxArchitectureGuardrailTest` (ArchUnit forbidding Spring, Reactor, Netty, Servlet, JDBC, `docker-java`, `zt-exec`, LangGraph4j, TTL, and verifying `husky-sandbox` main sources do NOT depend on `husky-skills` / `husky-mcp` / `husky-agui`).
+   - `SandboxArchitectureGuardrailTest` (ArchUnit forbidding Spring, Reactor, Netty, Servlet, JDBC, `docker-java`, `zt-exec`, LangGraph4j, TTL, and verifying `openhusky-sandbox` main sources do NOT depend on `openhusky-skills` / `openhusky-mcp` / `openhusky-agui`).
 5. Post-review Live Integration Test (`@Tag("live")`, added & run during acceptance):
    - Real Gemini 4 Hydrogen activates an in-memory `quote-calculator` skill mounted into an ephemeral sandbox via `sandbox.mountBundles(".skills", skills.exportAllFiles())`, runs `.skills/quote-calculator/scripts/calc_quote.sh` via `shell_exec`, writes a quote summary via `write_file`, and edits it via `edit_file` under `PermissionPolicy`!

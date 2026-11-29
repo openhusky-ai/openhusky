@@ -1,6 +1,6 @@
-# AGENTS.md — `husky-core`
+# AGENTS.md — `openhusky-core`
 
-Module-specific invariants for the Java 21 Virtual-Thread Agent Runtime microkernel (`io.github.huskyruntime.core`).
+Module-specific invariants for the Java 21 Virtual-Thread Agent Runtime microkernel (`dev.openhusky.core`).
 
 ## 1. Three-Track Runtime Separation (Do Not Conflate)
 
@@ -19,5 +19,5 @@ Module-specific invariants for the Java 21 Virtual-Thread Agent Runtime microker
 
 ## 3. Architecture Guardrails
 
-- `ArchitectureGuardrailTest` MUST stay green: zero Spring, Reactor, LangGraph4j, TTL, or concrete DB driver imports in `husky-core`.
+- `ArchitectureGuardrailTest` MUST stay green: zero Spring, Reactor, LangGraph4j, TTL, or concrete DB driver imports in `openhusky-core`.
 - Keep `AgentLoop` virtual-thread friendly (use `Executors.newVirtualThreadPerTaskExecutor()` for `PARALLEL_SAFE` tools and tool timeouts; no `synchronized` blocks wrapping LLM or tool I/O).

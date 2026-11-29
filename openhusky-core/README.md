@@ -1,6 +1,6 @@
-# `husky-core`
+# `openhusky-core`
 
-Zero-framework Java 21 Virtual-Thread Agent Runtime microkernel (depends only on `husky-ai` and `husky-session`).
+Zero-framework Java 21 Virtual-Thread Agent Runtime microkernel (depends only on `openhusky-ai` and `openhusky-session`).
 
 ## Core Capabilities
 
@@ -50,7 +50,7 @@ RunResult result = session.prompt("Find running shoes under $80", event -> {
 
 ```bash
 # Offline unit, integration & ArchUnit guardrail tests
-./mvnw -B -ntp test -pl husky-core
+./mvnw -B -ntp test -pl openhusky-core
 
 # Full reactor suite
 ./mvnw -B -ntp test

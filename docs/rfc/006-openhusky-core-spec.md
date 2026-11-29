@@ -1,26 +1,26 @@
-# RFC-006: `husky-core` v1.0 Production Runtime Specification
+# RFC-006: `openhusky-core` v1.0 Production Runtime Specification
 
 - **Status**: Approved for Implementation
-- **Modules**: `husky-ai` (minor `AbortSignal.createLinked` addition), `husky-core`
+- **Modules**: `openhusky-ai` (minor `AbortSignal.createLinked` addition), `openhusky-core`
 - **Benchmarks**: `pi-agent-core` (`@mariozechner/pi-mono`), `dsh` (`deepseek-harness`), `OpenAI Agents SDK` / `Anthropic Agent SDK`, `Spring AI` / `Google ADK` Java ergonomics
-- **Non-Negotiable Constraints**: Pure Java 21 LTS (Virtual Threads, `record`, `sealed interface`), zero Spring, zero Project Reactor, zero LangGraph4j, zero `TransmittableThreadLocal`, zero JDBC/SQLite in `husky-core`, all ArchUnit rules in `ArchitectureGuardrailTest` green.
+- **Non-Negotiable Constraints**: Pure Java 21 LTS (Virtual Threads, `record`, `sealed interface`), zero Spring, zero Project Reactor, zero LangGraph4j, zero `TransmittableThreadLocal`, zero JDBC/SQLite in `openhusky-core`, all ArchUnit rules in `ArchitectureGuardrailTest` green.
 
 ---
 
 ## 1. Goals & Architectural Boundaries
 
-Upgrade `husky-core` from its v0.1 skeleton into a production-ready, zero-framework Java 21 Agent microkernel while keeping the design flat, minimal, and strictly aligned with the Three-Track Architecture (`Control Track`, `Extension Track`, `Event & Persistence Track`).
+Upgrade `openhusky-core` from its v0.1 skeleton into a production-ready, zero-framework Java 21 Agent microkernel while keeping the design flat, minimal, and strictly aligned with the Three-Track Architecture (`Control Track`, `Extension Track`, `Event & Persistence Track`).
 
 ### Explicitly In Scope
 1. **Fix 2 v0.1 bugs**:
    - Persist exact `CompactionEntry.firstKeptEntryId` (instead of `null`) so `SessionProjector` retains the protected recent tail across reloads.
-   - Allow `null` values in `ToolResult.stateDelta` (key deletion semantics matching `husky-session`'s `StatePatchEntry`), plus add UI-only `ToolResult.details` and multimodal `ToolResult.ok(List<ContentBlock>)`.
+   - Allow `null` values in `ToolResult.stateDelta` (key deletion semantics matching `openhusky-session`'s `StatePatchEntry`), plus add UI-only `ToolResult.details` and multimodal `ToolResult.ok(List<ContentBlock>)`.
 2. **Control Track Parity (`pi-agent-core`)**:
    - `AgentRuntime.Builder`: `reasoningEffort`, `cacheRetention`, `cacheKey`, `systemPromptSupplier`, `toolTimeout`, `maxTotalTokensPerRun`, `maxRunDuration`, `toolsFrom(Object...)`, and `AgentRuntime.toBuilder()`.
    - `AgentSession`: multimodal `prompt(Message.UserMessage, ...)`, live `setModel(...)` / `setReasoningEffort(...)` (persisting `ModelChangeEntry` + emitting `AgentEvent.ModelChanged`), `compactNow()`, and single-active-run concurrency guard.
    - `AgentEvent`: add `ToolCallDelta`, `ModelChanged`, `DoomLoopDetected`, and `details` on `ToolCallFinished` (preserving backward-compatible constructors).
 3. **Loop & Tool Execution Hardening (`dsh` / `Claude Code`)**:
-   - `AbortSignal.createLinked(AbortSignal parent)` in `husky-ai` (returning an `AutoCloseable` controller that propagates parent cancellation without leaking listeners).
+   - `AbortSignal.createLinked(AbortSignal parent)` in `openhusky-ai` (returning an `AutoCloseable` controller that propagates parent cancellation without leaking listeners).
    - Per-tool execution timeout (`AgentTool.timeout()` overriding `AgentRuntime.toolTimeout()`) with linked child `AbortSignal` cancellation.
    - Malformed JSON tool arguments return an explicit `ToolResult.error(...)` so the model can self-correct instead of silently receiving `Map.of()`.
    - Stream `StreamEvent.ToolCallStart` / `ToolCallDelta` from `LlmClient` into `AgentEvent.ToolCallDelta`.
@@ -37,15 +37,15 @@ Upgrade `husky-core` from its v0.1 skeleton into a production-ready, zero-framew
    - Agent-as-Tool delegation with `SessionHeader.parentSessionId` lineage, optional `inheritHistory` (`SessionStore.fork`), linked `AbortSignal` cancellation, `maxDelegationDepth` cycle guard (default 3), and progress forwarding.
 
 ### Explicitly Out of Scope (No Over-Abstraction)
-- No graph/DAG workflow engine, no Spring/DI container, no MCP client, no HTTP/AG-UI servlet adapters inside `husky-core`.
+- No graph/DAG workflow engine, no Spring/DI container, no MCP client, no HTTP/AG-UI servlet adapters inside `openhusky-core`.
 
 ---
 
 ## 2. Detailed Component Contracts
 
-### 2.1 `husky-ai`: Linked Cancellation (`AbortSignal`)
+### 2.1 `openhusky-ai`: Linked Cancellation (`AbortSignal`)
 
-File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.java`
+File: `openhusky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.java`
 
 - Make `AbortSignal.Controller` implement `AutoCloseable` (default `close()` detaches any parent abort listener; safe to call multiple times; never aborts the signal).
 - Add factory:
@@ -60,7 +60,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
 
 ### 2.2 `ToolResult`, `AgentTool`, `AgentEvent`
 
-1. **`ToolResult`** (`io.github.huskyruntime.core.tool.ToolResult`):
+1. **`ToolResult`** (`dev.openhusky.core.tool.ToolResult`):
    ```java
    public record ToolResult(
            List<ContentBlock> content,
@@ -79,7 +79,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
      - `ToolResult.error(String message, Map<String, Object> details)`
      - `withDetails(Map<String, Object> mergedDetails)` helper returning a copy with merged `details`.
 
-2. **`AgentTool`** (`io.github.huskyruntime.core.tool.AgentTool`):
+2. **`AgentTool`** (`dev.openhusky.core.tool.AgentTool`):
    - Add:
      ```java
      default Duration timeout() {
@@ -88,7 +88,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
      ```
      (`null` means inherit `AgentRuntime.toolTimeout()`).
 
-3. **`AgentEvent`** (`io.github.huskyruntime.core.event.AgentEvent`):
+3. **`AgentEvent`** (`dev.openhusky.core.event.AgentEvent`):
    - Add permitted variants:
      - `record ToolCallDelta(String sessionId, String runId, String toolCallId, String toolName, String argumentsDelta, Instant timestamp) implements AgentEvent {}`
      - `record ModelChanged(String sessionId, String runId, String providerId, String modelId, String reasoningEffort, Instant timestamp) implements AgentEvent {}`
@@ -121,7 +121,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
 
 ### 2.3 `AgentRuntime`, `AgentSession`, `AgentLoop`
 
-1. **`AgentRuntime`** (`io.github.huskyruntime.core.runtime.AgentRuntime`):
+1. **`AgentRuntime`** (`dev.openhusky.core.runtime.AgentRuntime`):
    - Nested record:
      ```java
      public record SessionContext(
@@ -142,7 +142,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
      - `Builder.toolsFrom(Object... beans)` -> scans via `AnnotatedToolScanner.scan(beans)` and registers each tool
      - `AgentRuntime.toBuilder()` -> returns a new `Builder` pre-populated with all current runtime settings (including tools and interceptors).
 
-2. **`AgentSession`** (`io.github.huskyruntime.core.runtime.AgentSession`):
+2. **`AgentSession`** (`dev.openhusky.core.runtime.AgentSession`):
    - Per-session mutable active configuration (thread-safe via `volatile` / `AtomicReference`):
      - `activeModel`: initialized to `runtime.modelSpec()`; updated via `setModel(ModelSpec)` / `setModel(ModelSpec, LlmClient)`.
      - `activeLlmClient`: initialized to `runtime.llmClient()`; optionally updated via `setModel(ModelSpec, LlmClient)`.
@@ -164,7 +164,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
    - Package-private delegation entry point:
      - `RunResult promptWithParentSignal(Message.UserMessage userMessage, AbortSignal parentSignal, Map<String, Object> inheritedAttributes, Consumer<AgentEvent> perRunListener)` — links `activeAbort` to `parentSignal` via `AbortSignal.createLinked(parentSignal)` and closes the link in `finally`.
 
-3. **`AgentLoop`** (`io.github.huskyruntime.core.runtime.AgentLoop`):
+3. **`AgentLoop`** (`dev.openhusky.core.runtime.AgentLoop`):
    - Uses `session.activeModel()`, `session.activeLlmClient()`, `session.activeReasoningEffort()`.
    - Builds `ChatRequest` with:
      - `systemPrompt`: resolved from `runtime.systemPromptSupplier()` if present (passing `new SessionContext(sessionId, principal, model, projection.state())`), else `runtime.systemPrompt()`.
@@ -187,7 +187,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
 
 ### 2.4 `CompactionCutPoint`, `ContextPipeline`, `StructuredCompactor`
 
-1. **`CompactionCutPoint`** (`io.github.huskyruntime.core.context.CompactionCutPoint`):
+1. **`CompactionCutPoint`** (`dev.openhusky.core.context.CompactionCutPoint`):
    - Public `final` utility class with:
      ```java
      public record CutResult(
@@ -208,7 +208,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
      4. **Tool-pair safety invariant**: if the candidate cut index lands on a `MessageEntry` whose `message()` is a `Message.ToolMessage`, walk backward to include the immediately preceding `AssistantMessage` (with matching tool calls) in `keptEntries` so a `ToolCall`/`ToolResult` pair is NEVER split! If walking backward reaches index 0 (leaving `entriesToCompact` empty), return `Optional.empty()`.
      5. Return `CutResult` with non-empty `entriesToCompact`, non-empty `keptEntries`, and `firstKeptEntryId = keptEntries.get(0).id()`.
 
-2. **`ContextPipeline`** (`io.github.huskyruntime.core.context.ContextPipeline`):
+2. **`ContextPipeline`** (`dev.openhusky.core.context.ContextPipeline`):
    - Add `keepRecentTokens` (default `8_000`) and Builder (`ContextPipeline.builder()...build()`) while keeping existing 4-arg constructor and `defaults()` backward-compatible.
    - Add `PreparedContext` field `String firstKeptEntryId` (with backward-compatible 5-arg constructor passing `null`).
    - Add `public PreparedContext prepareBranch(List<SessionEntry> activeBranch, ModelSpec modelSpec, boolean forceCompact)`:
@@ -220,7 +220,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
        - If a safe cut point exists, invokes `compactor.compact(toCompactMessages, modelSpec, estimatedTokens)` (or `CompactionInput` overload / `StructuredCompactor` passing `previousSummary`), builds compacted message list `[compactionSummaryUserMessage, ...keptMessages]`, sanitizes with `ToolPairSanitizer`, and returns `PreparedContext(finalMessages, true, summary, firstKeptEntryId, beforeCount, finalMessages.size())`.
        - If no safe cut point exists on `activeBranch`, falls back to `prepare(projected.messages(), modelSpec, forceCompact)` cleanly (preserving backward compatibility with custom lambda compactors in existing tests!).
 
-3. **`StructuredCompactor`** (`io.github.huskyruntime.core.context.StructuredCompactor`):
+3. **`StructuredCompactor`** (`dev.openhusky.core.context.StructuredCompactor`):
    - `public final class StructuredCompactor implements ContextPipeline.Compactor`
    - Uses `LlmClient` + `ModelSpec` (optional `customInstructions`, `maxSummaryTokens` default 1500).
    - Formats the messages to compact as a concise transcript (truncating huge individual tool outputs inside the transcript so the compaction prompt itself never overflows!).
@@ -229,7 +229,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
 
 ### 2.5 Built-in Production Interceptors
 
-1. **`OutputOffloadToolInterceptor`** (`io.github.huskyruntime.core.interceptor.OutputOffloadToolInterceptor`):
+1. **`OutputOffloadToolInterceptor`** (`dev.openhusky.core.interceptor.OutputOffloadToolInterceptor`):
    - `public final class OutputOffloadToolInterceptor implements ToolInterceptor`
    - Configurable via `builder()`:
      - `maxInlineChars` (default `32_768`, minimum `256`)
@@ -245,7 +245,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
        - Replaces text blocks with a single truncated `TextBlock` while preserving any non-text blocks (e.g., `ImageBlock`) untouched!
        - Merges `truncated=true`, `originalChars=N`, and `offloadPath=<path>` (when spilled) into `result.details()`.
 
-2. **`DoomLoopGuardInterceptor`** (`io.github.huskyruntime.core.interceptor.DoomLoopGuardInterceptor`):
+2. **`DoomLoopGuardInterceptor`** (`dev.openhusky.core.interceptor.DoomLoopGuardInterceptor`):
    - `public final class DoomLoopGuardInterceptor implements StepInterceptor`
    - Configurable via `builder()`:
      - `nudgeThreshold` (default `3`, must be `>= 2`)
@@ -264,7 +264,7 @@ File: `husky-ai/src/main/java/io/github/huskyruntime/ai/provider/AbortSignal.jav
 
 ### 2.6 Declarative `@Tool` / `@ToolParam` + `AnnotatedToolScanner`
 
-Package: `io.github.huskyruntime.core.tool`
+Package: `dev.openhusky.core.tool`
 
 1. **`@Tool`** (`@Retention(RUNTIME)`, `@Target(METHOD)`):
    - `String name() default "";` (empty -> camelCase to snake_case, e.g., `lookupOrder` -> `lookup_order`)
@@ -301,7 +301,7 @@ Package: `io.github.huskyruntime.core.tool`
 
 ### 2.7 Minimal Multi-Agent Delegation (`SubagentTool`)
 
-Package: `io.github.huskyruntime.core.subagent`
+Package: `dev.openhusky.core.subagent`
 
 - **`SubagentTool`** (`public final class SubagentTool implements AgentTool`):
   - `public static final String ATTR_DELEGATION_DEPTH = "delegationDepth";`
@@ -325,8 +325,8 @@ Package: `io.github.huskyruntime.core.subagent`
 
 ## 3. Verification & Acceptance Criteria
 
-1. **Unit Tests (`husky-ai` & `husky-core`)**:
-   - `AbortSignalTest` (in `husky-ai`): linked child cancels on parent abort, child abort does not cancel parent, `close()` detaches listener.
+1. **Unit Tests (`openhusky-ai` & `openhusky-core`)**:
+   - `AbortSignalTest` (in `openhusky-ai`): linked child cancels on parent abort, child abort does not cancel parent, `close()` detaches listener.
    - `AnnotatedToolScannerTest`: primitives, enums, lists, maps, nested `record`s, `Optional<T>`, `ToolContext`/`Principal`/`AbortSignal` injection, missing required arg error, exception handling, `camelCase -> snake_case`, `AgentRuntime.Builder.toolsFrom(...)`.
    - `CompactionTest`: `CompactionCutPoint` never splits a `ToolCall`/`ToolResult` pair, `StructuredCompactor` incremental summary + fallback on LLM failure, `AgentLoop` persists exact `firstKeptEntryId` so `SessionProjector` keeps recent tail after reload, `AgentSession.compactNow()`.
    - `ReliabilityInterceptorsTest`: `OutputOffloadToolInterceptor` disk spill + head/tail preview + `ImageBlock` preservation + `details`, `DoomLoopGuardInterceptor` nudge at 3 + hard break at 5 + `DoomLoopDetected` event.
@@ -334,6 +334,6 @@ Package: `io.github.huskyruntime.core.subagent`
    - `AgentRuntimeCoreTest` expansions: multimodal `prompt(UserMessage)`, live `setModel`/`setReasoningEffort` + `ModelChangeEntry` + `ModelChanged`, malformed JSON tool args self-correction, tool timeout + linked abort, single-active-run guard, `ToolCallDelta` streaming, `ToolResult.stateDelta` with `null` key deletion, `maxTotalTokensPerRun` budget guard, `AgentRuntime.toBuilder()`.
    - `ArchitectureGuardrailTest`: stays 100% green across all modules.
 2. **Documentation**:
-   - Update `husky-core/AGENTS.md` and `husky-core/README.md`.
+   - Update `openhusky-core/AGENTS.md` and `openhusky-core/README.md`.
 3. **Full Maven Build**:
    - `JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test` passes 100% across all 6 reactor modules with 0 failures and 0 errors.

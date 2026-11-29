@@ -1,7 +1,7 @@
-# RFC-008: `husky-agui` — Pure JDK 21 AG-UI v1.0 Protocol Adapter
+# RFC-008: `openhusky-agui` — Pure JDK 21 AG-UI v1.0 Protocol Adapter
 
 - **Status**: Approved for Implementation
-- **Module**: `husky-agui` (new Maven module depending ONLY on `husky-core`, `jackson-databind`, `slf4j-api`)
+- **Module**: `openhusky-agui` (new Maven module depending ONLY on `openhusky-core`, `jackson-databind`, `slf4j-api`)
 - **Spec Alignment**: AG-UI v1.0 open protocol (`docs.ag-ui.com`)
 - **Non-Negotiable Constraints**: Pure JDK 21 LTS (Virtual Threads, `record`, `sealed interface`, built-in `jdk.httpserver`), zero Spring, zero Jakarta/Javax Servlet API, zero Netty, zero Project Reactor, zero JDBC.
 
@@ -9,16 +9,16 @@
 
 ## 1. Module & Maven Layout
 
-1. Register `<module>husky-agui</module>` in root `pom.xml` (after `husky-mcp`, before `husky-examples`) and add `io.github.huskyruntime:husky-agui:${project.version}` in `<dependencyManagement>`.
-2. `husky-agui/pom.xml`:
+1. Register `<module>openhusky-agui</module>` in root `pom.xml` (after `openhusky-mcp`, before `openhusky-examples`) and add `dev.openhusky:openhusky-agui:${project.version}` in `<dependencyManagement>`.
+2. `openhusky-agui/pom.xml`:
    - Dependencies:
-     - `io.github.huskyruntime:husky-core` (compile)
+     - `dev.openhusky:openhusky-core` (compile)
      - `com.fasterxml.jackson.core:jackson-databind` (compile)
      - `org.slf4j:slf4j-api` (compile)
      - `org.junit.jupiter:junit-jupiter` (test)
      - `ch.qos.logback:logback-classic` (test)
      - `com.tngtech.archunit:archunit-junit5` (test — for `AgUiArchitectureGuardrailTest` enforcing zero Spring / Servlet / Netty / Reactor / JDBC!)
-3. Package: `io.github.huskyruntime.agui`
+3. Package: `dev.openhusky.agui`
 
 ---
 
@@ -113,13 +113,13 @@ Stateful per-run mapper (`public final class AgUiEventMapper`) translating each 
   - `RunError` -> closes all open reasoning/text/tool/step blocks, emits `RUN_ERROR(message, causeClassName)`.
   - `RunFinished` -> closes all open reasoning/text/tool/step blocks, emits `RUN_FINISHED(threadId, effectiveRunId, outcome, null, usageMap)` (where `outcome` is `"error"` for `ERROR`, `"aborted"` for `ABORTED`, else `"success"`).
   - Husky-specific events -> emitted as `AgUiEvent.Custom`:
-    - `ApprovalRequested` -> `CUSTOM("husky:approval_requested", {approvalId, toolCallId, toolName, argumentsJson, reason})`
-    - `ApprovalResolved` -> `CUSTOM("husky:approval_resolved", {approvalId, toolName, approved, reason})`
-    - `ToolCallProgress` -> `CUSTOM("husky:tool_progress", {toolCallId, toolName, message})`
-    - `SteeringApplied` -> `CUSTOM("husky:steering_applied", {steeringText, skippedToolsCount})`
-    - `CompactionApplied` -> `CUSTOM("husky:compaction_applied", {messagesBefore, messagesAfter})`
-    - `ModelChanged` -> `CUSTOM("husky:model_changed", {providerId, modelId, reasoningEffort})`
-    - `DoomLoopDetected` -> `CUSTOM("husky:doom_loop_detected", {toolName, consecutiveCount, action})`
+    - `ApprovalRequested` -> `CUSTOM("openhusky:approval_requested", {approvalId, toolCallId, toolName, argumentsJson, reason})`
+    - `ApprovalResolved` -> `CUSTOM("openhusky:approval_resolved", {approvalId, toolName, approved, reason})`
+    - `ToolCallProgress` -> `CUSTOM("openhusky:tool_progress", {toolCallId, toolName, message})`
+    - `SteeringApplied` -> `CUSTOM("openhusky:steering_applied", {steeringText, skippedToolsCount})`
+    - `CompactionApplied` -> `CUSTOM("openhusky:compaction_applied", {messagesBefore, messagesAfter})`
+    - `ModelChanged` -> `CUSTOM("openhusky:model_changed", {providerId, modelId, reasoningEffort})`
+    - `DoomLoopDetected` -> `CUSTOM("openhusky:doom_loop_detected", {toolName, consecutiveCount, action})`
     - `TurnStarted` / `TurnFinished` -> no-op (already bracketed by `RUN_*` / `STEP_*` / `TEXT_MESSAGE_*`).
 
 ### 2.6 `AgUiSseCodec`
@@ -175,8 +175,8 @@ Zero-dependency `com.sun.net.httpserver.HttpHandler` adapter (`public final clas
 
 ## 3. Documentation, Guardrails & Verification Plan
 
-1. Add `husky-agui/README.md` and `husky-agui/AGENTS.md`.
-2. Add `AgUiArchitectureGuardrailTest` (ArchUnit) enforcing zero Spring, Jakarta/Javax Servlet, Netty, Reactor, LangGraph4j, or JDBC/SQLite imports in `husky-agui`.
+1. Add `openhusky-agui/README.md` and `openhusky-agui/AGENTS.md`.
+2. Add `AgUiArchitectureGuardrailTest` (ArchUnit) enforcing zero Spring, Jakarta/Javax Servlet, Netty, Reactor, LangGraph4j, or JDBC/SQLite imports in `openhusky-agui`.
 3. Unit & E2E Tests:
    - `AgUiEventMapperTest`: full lifecycle state machine tests (reasoning open/close, text open/close, streaming vs non-streaming tool call dedup, RFC 6902 JSON Patch including `null -> remove` and `~`/`/` escaping, error closing, `CUSTOM` event mapping).
    - `AgUiSseCodecAndInputTest`: JSON/SSE round-trip via `AgUiSseCodec`, `AgUiRunInput` parsing (text + multimodal images).
@@ -184,4 +184,4 @@ Zero-dependency `com.sun.net.httpserver.HttpHandler` adapter (`public final clas
      1. Full SSE streaming sequence (`RUN_STARTED`, `STATE_SNAPSHOT`, `STEP_STARTED`, `REASONING_*`, `TOOL_CALL_*`, `TOOL_CALL_RESULT`, `STATE_DELTA`, `TEXT_MESSAGE_*`, `STEP_FINISHED`, `RUN_FINISHED`);
      2. Concurrent HITL approval via `POST /ag-ui/approve` unblocking a paused sensitive tool;
      3. Mid-run `POST /ag-ui/steer` and `POST /ag-ui/abort`.
-4. Full Maven build on JDK 21 across all 8 reactor modules (`parent` + `husky-ai`, `husky-session`, `husky-session-sqlite`, `husky-core`, `husky-mcp`, `husky-agui`, `husky-examples`): 100% PASS, 0 failures, 0 errors.
+4. Full Maven build on JDK 21 across all 8 reactor modules (`parent` + `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-examples`): 100% PASS, 0 failures, 0 errors.

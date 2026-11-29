@@ -1,12 +1,12 @@
-# `husky-session`
+# `openhusky-session`
 
-Append-only tree-structured session log, non-destructive compaction, shared state folding, and deterministic projection for **HuskyRuntimeAgent** (pure Java 21 + Jackson; zero JDBC, zero Spring, zero `husky-core`).
+Append-only tree-structured session log, non-destructive compaction, shared state folding, and deterministic projection for **OpenHusky** (pure Java 21 + Jackson; zero JDBC, zero Spring, zero `openhusky-core`).
 
 ## Core Concepts
 
 - **Storage-level Header (`SessionHeader`)**: Tracks format `version` (`CURRENT_FORMAT_VERSION = 1`), `tenantId`, `principalId`, `agentId`, `sessionKey`, `parentSessionId`/`parentEntryId`, and arbitrary `metadata`.
 - **Single Source of Truth (`SessionEntry`)**: Immutable append-only tree nodes with `(id, parentId, timestamp)`:
-  - `MessageEntry` — lossless `husky-ai` `Message` (`ThinkingBlock`, `ImageBlock`, `ToolCallBlock`, `ToolResultBlock`, `TokenUsage`, `StopReason`)
+  - `MessageEntry` — lossless `openhusky-ai` `Message` (`ThinkingBlock`, `ImageBlock`, `ToolCallBlock`, `ToolResultBlock`, `TokenUsage`, `StopReason`)
   - `CompactionEntry` — non-destructive summary anchor with `firstKeptEntryId`
   - `StatePatchEntry` — durable shared domain/UI state delta (AG-UI `STATE_DELTA` semantics; `null` value deletes a key)
   - `ModelChangeEntry` — provider/model/reasoning-effort switch record
@@ -15,7 +15,7 @@ Append-only tree-structured session log, non-destructive compaction, shared stat
 - **Pluggable Storage (`SessionStore`)**:
   - `InMemorySessionStore` — per-session `ReentrantLock` in-memory tree store
   - `JsonlSessionStore` — pure `java.nio.file` single-file `<baseDir>/<sessionId>.jsonl` store with atomic `create`/`fork`, format version gate, and optional `lenientTrailingLine` crash recovery
-  - Optional sibling module `husky-session-sqlite` provides `SqliteSessionStore` (SQLite WAL + FTS5 `unicode61`)
+  - Optional sibling module `openhusky-session-sqlite` provides `SqliteSessionStore` (SQLite WAL + FTS5 `unicode61`)
 - **Deterministic Projection (`SessionProjector`)**: `SessionProjector.project(branch)` computes `SessionProjection(messages, state, title, activeModel)` in a single pass; `SessionProjector.deriveMessages(branch)` delegates to it.
 
 ## Quickstart
@@ -33,5 +33,5 @@ String forkedId = store.fork("s1", "e1", "s1-branch");
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-session
+./mvnw -B -ntp test -pl openhusky-session
 ```

@@ -1,6 +1,6 @@
-# `husky-session-sqlite`
+# `openhusky-session-sqlite`
 
-Optional SQLite + FTS5 persistence backend (`SqliteSessionStore`) for `husky-session` (depends only on `husky-session` and `org.xerial:sqlite-jdbc`; zero Spring, zero HikariCP, zero `husky-core`).
+Optional SQLite + FTS5 persistence backend (`SqliteSessionStore`) for `openhusky-session` (depends only on `openhusky-session` and `org.xerial:sqlite-jdbc`; zero Spring, zero HikariCP, zero `openhusky-core`).
 
 ## Features
 
@@ -21,5 +21,5 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("data/sessions.d
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-session-sqlite
+./mvnw -B -ntp test -pl openhusky-session-sqlite
 ```

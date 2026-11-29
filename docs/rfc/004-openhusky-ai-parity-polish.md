@@ -1,6 +1,6 @@
-# RFC-004: `husky-ai` `pi-ai` 完整度收口方案（v0.1.5 封版级打磨）
+# RFC-004: `openhusky-ai` `pi-ai` 完整度收口方案（v0.1.5 封版级打磨）
 
-> **目标**：在不破坏零框架、低分配、扁平 JDK 21 原则的前提下，补齐 `husky-ai` 对标 `badlogic/pi-mono/packages/ai` 的最后 4 块高价值实战能力，使 `husky-ai` 达到可独立发布、通吃国内外主流模型的生产级标杆标准。
+> **目标**：在不破坏零框架、低分配、扁平 JDK 21 原则的前提下，补齐 `openhusky-ai` 对标 `badlogic/pi-mono/packages/ai` 的最后 4 块高价值实战能力，使 `openhusky-ai` 达到可独立发布、通吃国内外主流模型的生产级标杆标准。
 
 ---
 

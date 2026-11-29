@@ -1,6 +1,6 @@
-# `husky-skills`
+# `openhusky-skills`
 
-Pure JDK 21 implementation of the open [`agentskills.io`](https://agentskills.io) `SKILL.md` standard and hierarchical `AGENTS.md` instruction loading for `husky-core` (`io.github.huskyruntime.skills`).
+Pure JDK 21 implementation of the open [`agentskills.io`](https://agentskills.io) `SKILL.md` standard and hierarchical `AGENTS.md` instruction loading for `openhusky-core` (`dev.openhusky.skills`).
 
 ## Capabilities
 
@@ -47,5 +47,5 @@ AgentRuntime runtime = AgentRuntime.builder()
 ## Testing
 
 ```bash
-./mvnw -B -ntp test -pl husky-skills
+./mvnw -B -ntp test -pl openhusky-skills
 ```

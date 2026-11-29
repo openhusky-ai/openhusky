@@ -1,4 +1,4 @@
-# RFC-003: `husky-ai` v0.1 详细设计方案、接口契约与测试验收标准
+# RFC-003: `openhusky-ai` v0.1 详细设计方案、接口契约与测试验收标准
 
 > **定位**：纯 Java 21 零框架 LLM 接入与轻量网关层。以 **`pi-ai`** 的协议抽象与跨厂商转换机制为主干，吸收 **`LiteLLM`** 的路由/降级/重试/成本统计网关能力，同时无缝兼容外部 LiteLLM Proxy。
 
@@ -16,16 +16,16 @@
 | **厂商快捷工厂** | `Providers` 门面：`openai(...)`、`openaiResponses(...)`、`anthropic(...)`、`deepseek(...)`、`openRouter(...)`、`ollama(...)`、`litellm(...)` | `pi-ai` / `LiteLLM` |
 | **真流式取消** | `AbortSignal` 绑定底层 `HttpResponse<InputStream>`，触发 `abort()` 立即关闭流并抛出 `AbortSignal.AbortedException`，不浪费 token | `pi-ai` |
 | **LiteLLM 风格网关中间件** | 1. `RetryInterceptor`（指数退避 + Jitter + `Retry-After` + 感知 `AbortSignal` + 空响应重试）<br>2. `FallbackProvider`（有序主备降级 + 429/5xx 冷却窗口摘除 + 自动替换候选 `ModelSpec`）<br>3. `CostTrackerInterceptor`（累计 & 回调每次调用精确 USD 费用与缓存节省） | `LiteLLM` |
-| **架构硬约束** | 零 Spring / Reactor / LangGraph4j / 第三方 HTTP SDK（仅用 JDK 21 `java.net.http.HttpClient` + Jackson + SLF4J），受 ArchUnit 持续守卫 | `HuskyRuntimeAgent` |
+| **架构硬约束** | 零 Spring / Reactor / LangGraph4j / 第三方 HTTP SDK（仅用 JDK 21 `java.net.http.HttpClient` + Jackson + SLF4J），受 ArchUnit 持续守卫 | `OpenHusky` |
 
 > **v0.1 明确暂不做（留到 v0.2）**：Google Gemini 原生协议、AWS Bedrock SigV4、Embedding/Audio/TTS API、本地数据库虚拟 Key 管理。
 
 ---
 
-## 2. 包结构规划（`io.github.huskyruntime.ai`）
+## 2. 包结构规划（`dev.openhusky.ai`）
 
 ```text
-io.github.huskyruntime.ai
+dev.openhusky.ai
 ├── model/          # 不可变值对象与事件（ContentBlock, Message, ModelSpec, ChatRequest, ChatResponse,
 │                   # StreamEvent, TokenUsage, StopReason, ReasoningEffort, CacheRetention, CostBreakdown, ToolSpec）
 ├── error/          # 强类型异常体系与分类器（LlmException, RateLimitException, ContextOverflowException,
@@ -133,10 +133,10 @@ io.github.huskyruntime.ai
 JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test
 ```
 且包含以下硬门禁：
-1. `husky-core` 中 [ArchitectureGuardrailTest.java](file:///home/handlecoding/githubWork/HuskyRuntimeAgent/husky-core/src/test/java/io/github/huskyruntime/core/ArchitectureGuardrailTest.java) 全部通过（确保 `husky-ai` 未引入任何 Spring / Reactor / LangGraph4j / TTL 或非预期依赖）。
-2. `husky-session`、`husky-core`、`husky-examples` 既有全部测试保持 100% 绿灯无回退。
+1. `openhusky-core` 中 [ArchitectureGuardrailTest.java](file:///home/handlecoding/githubWork/OpenHusky/openhusky-core/src/test/java/io/github/huskyruntime/core/ArchitectureGuardrailTest.java) 全部通过（确保 `openhusky-ai` 未引入任何 Spring / Reactor / LangGraph4j / TTL 或非预期依赖）。
+2. `openhusky-session`、`openhusky-core`、`openhusky-examples` 既有全部测试保持 100% 绿灯无回退。
 
-### 4.2 `husky-ai` 必须通过的离线测试清单（基于 JDK 内置 `com.sun.net.httpserver.HttpServer`，零外网依赖）
+### 4.2 `openhusky-ai` 必须通过的离线测试清单（基于 JDK 内置 `com.sun.net.httpserver.HttpServer`，零外网依赖）
 
 #### A. ModelCatalog & CostCalculator 测试（`ModelCatalogTest`）
 - [ ] 内置主流模型（OpenAI / Anthropic / DeepSeek）可查询且 `contextWindow > maxOutputTokens > 0`
@@ -179,7 +179,7 @@ JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvn
 - [ ] `CostTrackerInterceptor`：多次调用后累计 USD 费用与单次回调账单精确一致
 
 #### H. 端到端集成验证（`HuskyAiCoreIntegrationTest`）
-- [ ] 用 `husky-core` 的 `AgentRuntime` 挂接真实 `OpenAiChatCompletionsProvider`（指向本地 mock `HttpServer`）+ `RetryInterceptor` + `CostTrackerInterceptor`，完整跑通一次多步工具调用 + 400 溢出自动压缩重试闭环！
+- [ ] 用 `openhusky-core` 的 `AgentRuntime` 挂接真实 `OpenAiChatCompletionsProvider`（指向本地 mock `HttpServer`）+ `RetryInterceptor` + `CostTrackerInterceptor`，完整跑通一次多步工具调用 + 400 溢出自动压缩重试闭环！
 
 ---
 
@@ -187,7 +187,7 @@ JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvn
 
 实现时直接对照上游 `badlogic/pi-mono`（`packages/ai/src/`）的真实源码，不做过度抽象（**禁止**无意义的 `XxxService` / `DefaultXxxImpl` / `AbstractXxxManager` 套娃），全量用扁平 `final` 类 + `record` + `sealed interface` 实现：
 
-| `pi-ai` 源码参考 | `husky-ai` 目标类（扁平实现） | 关键对标细节 |
+| `pi-ai` 源码参考 | `openhusky-ai` 目标类（扁平实现） | 关键对标细节 |
 | :--- | :--- | :--- |
 | `utils/sse.ts` | `transport/SseReader` (`final`) | 单遍线性 UTF-8 行扫描，支持 LF/CRLF/CR、多行 `data:`、`:` 注释与无尾空行 flush；零整串重复拷贝 |
 | `utils/overflow.ts` | `error/ContextOverflowDetector` (`final` 工具类) | 预编译静态 `Pattern`；完整覆盖 `OVERFLOW_PATTERNS` + **`NON_OVERFLOW_PATTERNS`**（防止 TPM 限流误判溢出）+ 静默溢出（`input+cacheRead > contextWindow`）+ 零输出截断溢出 |
