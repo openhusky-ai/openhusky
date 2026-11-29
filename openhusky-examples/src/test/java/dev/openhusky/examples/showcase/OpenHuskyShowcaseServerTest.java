@@ -1,0 +1,384 @@
+package dev.openhusky.examples.showcase;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import dev.openhusky.agui.AgUiSseCodec;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.examples.common.HttpJsonSupport;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class OpenHuskyShowcaseServerTest {
+
+    private final HttpClient http = HttpClient.newHttpClient();
+    private OpenHuskyShowcaseApp app;
+
+    @AfterEach
+    void tearDown() {
+        if (app != null) {
+            app.close();
+        }
+    }
+
+    @Test
+    void servesUnifiedShowcaseHtmlAndStatusEndpoint() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+        URI base = app.baseUri();
+
+        HttpResponse<String> htmlResp = get(base.resolve("/"), null);
+        assertEquals(200, htmlResp.statusCode());
+        assertTrue(htmlResp.body().contains("E-Commerce Copilot"));
+        assertTrue(htmlResp.body().contains("Enterprise Support Desk"));
+        assertTrue(htmlResp.body().contains("HuskyGear"));
+        assertTrue(htmlResp.body().contains("Test Cross-Tenant Access (403)"));
+
+        HttpResponse<String> statusResp = get(base.resolve("/api/status"), null);
+        assertEquals(200, statusResp.statusCode());
+        JsonNode status = HttpJsonSupport.mapper().readTree(statusResp.body());
+        assertEquals("mock", status.get("mode").asText());
+        assertFalse(status.get("live").asBoolean());
+        assertEquals(0L, status.get("simulatedToolDelayMs").asLong());
+    }
+
+    @Test
+    void demo1RunsParallelToolsStateDeltaHitlCheckoutAndStructuredComparison() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+        URI base = app.baseUri();
+
+        List<JsonNode> events = new CopyOnWriteArrayList<>();
+        CountDownLatch approvalSeen = new CountDownLatch(1);
+        StringBuilder approvalId = new StringBuilder();
+
+        Thread sseClient = Thread.ofVirtual().start(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(base.resolve("/shop/agui/run"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("""
+                                {
+                                  "threadId": "shop-test-checkout",
+                                  "messages": [{"role": "user", "content": "Add the best value pick to cart & place order"}]
+                                }
+                                """))
+                        .build();
+                HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                assertEquals(200, resp.statusCode());
+                try (InputStream is = resp.body()) {
+                    AgUiSseCodec.readSseStream(is, AbortSignal.none(), node -> {
+                        events.add(node);
+                        if ("CUSTOM".equals(node.path("type").asText())
+                                && "openhusky:approval_requested".equals(node.path("name").asText())) {
+                            approvalId.append(node.path("value").path("approvalId").asText());
+                            approvalSeen.countDown();
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                fail(e);
+            }
+        });
+
+        assertTrue(approvalSeen.await(5, TimeUnit.SECONDS), "Expected HITL approval_requested for place_order");
+
+        HttpResponse<String> approveResp = post(
+                base.resolve("/shop/agui/approve"),
+                "{\"approvalId\":\"" + approvalId + "\",\"decision\":\"APPROVE_ONCE\"}",
+                null
+        );
+        assertEquals(200, approveResp.statusCode());
+        assertTrue(approveResp.body().contains("\"resolved\":true"));
+
+        sseClient.join(5000);
+        assertFalse(sseClient.isAlive());
+
+        assertTrue(events.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "search_catalog".equals(e.path("toolCallName").asText())));
+        assertTrue(events.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "get_product_reviews".equals(e.path("toolCallName").asText())));
+        assertTrue(events.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "check_inventory".equals(e.path("toolCallName").asText())));
+        assertTrue(events.stream().anyMatch(e -> "STATE_DELTA".equals(e.path("type").asText())
+                && e.path("delta").toString().contains("/storefront/cart")));
+        assertTrue(events.stream().anyMatch(e -> "STATE_DELTA".equals(e.path("type").asText())
+                && e.path("delta").toString().contains("/storefront/orders")));
+        assertEquals("RUN_FINISHED", events.getLast().path("type").asText());
+
+        HttpResponse<String> snapResp = get(base.resolve("/shop/api/state"), null);
+        JsonNode snap = HttpJsonSupport.mapper().readTree(snapResp.body());
+        assertEquals(1, snap.path("orders").size());
+        assertEquals(0, snap.path("cart").path("itemCount").asInt());
+
+        HttpResponse<String> cmpResp = post(
+                base.resolve("/shop/api/compare"),
+                "{\"skus\":[\"HG-AUD-PULSE\",\"HG-AUD-STUDIO\"]}",
+                null
+        );
+        assertEquals(200, cmpResp.statusCode());
+        JsonNode cmp = HttpJsonSupport.mapper().readTree(cmpResp.body()).path("comparison");
+        assertEquals(2, cmp.path("rows").size());
+        assertEquals("HG-AUD-PULSE", cmp.path("winnerSku").asText());
+    }
+
+    @Test
+    void demo1MidRunSteerPivotsRecommendationUnder200() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ofMillis(250));
+        URI base = app.baseUri();
+
+        List<JsonNode> events = new CopyOnWriteArrayList<>();
+        CountDownLatch parallelToolsStarted = new CountDownLatch(1);
+
+        Thread sseClient = Thread.ofVirtual().start(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(base.resolve("/shop/agui/run"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("""
+                                {
+                                  "threadId": "shop-test-steer",
+                                  "messages": [{"role": "user", "content": "Best running shoes under $250"}]
+                                }
+                                """))
+                        .build();
+                HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                assertEquals(200, resp.statusCode());
+                try (InputStream is = resp.body()) {
+                    AgUiSseCodec.readSseStream(is, AbortSignal.none(), node -> {
+                        events.add(node);
+                        if ("TOOL_CALL_START".equals(node.path("type").asText())
+                                && "search_catalog".equals(node.path("toolCallName").asText())) {
+                            parallelToolsStarted.countDown();
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                fail(e);
+            }
+        });
+
+        assertTrue(parallelToolsStarted.await(5, TimeUnit.SECONDS));
+        HttpResponse<String> steerResp = post(
+                base.resolve("/shop/agui/steer"),
+                "{\"threadId\":\"shop-test-steer\",\"instruction\":\"Actually under $200\"}",
+                null
+        );
+        assertEquals(200, steerResp.statusCode());
+        assertTrue(steerResp.body().contains("\"accepted\":true"));
+
+        sseClient.join(5000);
+        assertFalse(sseClient.isAlive());
+
+        assertTrue(events.stream().anyMatch(e -> "CUSTOM".equals(e.path("type").asText())
+                && "openhusky:steering_applied".equals(e.path("name").asText())
+                && e.path("value").path("steeringText").asText().contains("under $200")));
+        String combinedText = events.stream()
+                .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                .map(e -> e.path("delta").asText())
+                .reduce("", String::concat);
+        assertTrue(combinedText.contains("Strider Pace Pro"));
+        assertTrue(combinedText.contains("$189.00"));
+    }
+
+    @Test
+    void demo2EnforcesAuth401And403RunsSkillsHitlTriageCrossSessionMemoryAndSingleChatSpanOtel() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+        URI base = app.baseUri();
+
+        String trailPeakAuth = "Bearer trail-peak:cust-alex-mercer";
+        String nimbusAuth = "Bearer nimbus-cloud:cust-acme-ops";
+
+        // 1. Missing auth -> HTTP 401; unknown tenant -> HTTP 403
+        HttpResponse<String> noAuthRun = post(
+                base.resolve("/support/agui/run"),
+                "{\"threadId\":\"sup-tp-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                null
+        );
+        assertEquals(401, noAuthRun.statusCode());
+
+        HttpResponse<String> noAuthTraces = get(base.resolve("/support/api/traces"), null);
+        assertEquals(401, noAuthTraces.statusCode());
+
+        HttpResponse<String> unknownTenant = get(base.resolve("/support/api/approvals"), "Bearer evil-corp:hacker");
+        assertEquals(403, unknownTenant.statusCode());
+
+        // 2. TrailPeak refund flow: load_skill + lookup_order + remember_customer_fact + HITL issue_refund
+        List<JsonNode> tpEvents = new CopyOnWriteArrayList<>();
+        CountDownLatch tpApprovalSeen = new CountDownLatch(1);
+        StringBuilder tpApprovalId = new StringBuilder();
+
+        Thread tpClient = Thread.ofVirtual().start(() -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(base.resolve("/support/agui/run"))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", trailPeakAuth)
+                        .POST(HttpRequest.BodyPublishers.ofString("""
+                                {
+                                  "threadId": "sup-tp-1",
+                                  "messages": [{"role": "user", "content": "My $185 Alpine Jacket zipper broke — I want a refund and prefer email updates"}]
+                                }
+                                """))
+                        .build();
+                HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                assertEquals(200, resp.statusCode());
+                try (InputStream is = resp.body()) {
+                    AgUiSseCodec.readSseStream(is, AbortSignal.none(), node -> {
+                        tpEvents.add(node);
+                        if ("CUSTOM".equals(node.path("type").asText())
+                                && "openhusky:approval_requested".equals(node.path("name").asText())) {
+                            tpApprovalId.append(node.path("value").path("approvalId").asText());
+                            tpApprovalSeen.countDown();
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                fail(e);
+            }
+        });
+
+        assertTrue(tpApprovalSeen.await(5, TimeUnit.SECONDS), "Expected HITL approval for issue_refund");
+
+        // 3. Cross-tenant /run and /approve on TrailPeak's threadId MUST return HTTP 403!
+        HttpResponse<String> crossRun = post(
+                base.resolve("/support/agui/run"),
+                "{\"threadId\":\"sup-tp-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hijack\"}]}",
+                nimbusAuth
+        );
+        assertEquals(403, crossRun.statusCode());
+
+        HttpResponse<String> crossApprove = post(
+                base.resolve("/support/agui/approve"),
+                "{\"approvalId\":\"" + tpApprovalId + "\",\"decision\":\"APPROVE_ONCE\"}",
+                nimbusAuth
+        );
+        assertEquals(403, crossApprove.statusCode());
+
+        // NimbusCloud approvals queue must NOT expose TrailPeak's pending approval
+        HttpResponse<String> nimbusApprovals = get(base.resolve("/support/api/approvals"), nimbusAuth);
+        assertEquals(200, nimbusApprovals.statusCode());
+        assertEquals(0, HttpJsonSupport.mapper().readTree(nimbusApprovals.body()).path("approvals").size());
+
+        // Same-tenant supervisor approves refund
+        HttpResponse<String> tpApprove = post(
+                base.resolve("/support/agui/approve"),
+                "{\"approvalId\":\"" + tpApprovalId + "\",\"decision\":\"APPROVE_ONCE\"}",
+                trailPeakAuth
+        );
+        assertEquals(200, tpApprove.statusCode());
+        assertTrue(tpApprove.body().contains("\"resolved\":true"));
+
+        tpClient.join(5000);
+        assertFalse(tpClient.isAlive());
+
+        assertTrue(tpEvents.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "load_skill".equals(e.path("toolCallName").asText())));
+        assertTrue(tpEvents.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "read_skill_resource".equals(e.path("toolCallName").asText())));
+        assertTrue(tpEvents.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
+                && "remember_customer_fact".equals(e.path("toolCallName").asText())));
+        assertEquals("RUN_FINISHED", tpEvents.getLast().path("type").asText());
+
+        // 4. Structured TicketTriage via /support/api/triage
+        HttpResponse<String> triageResp = post(
+                base.resolve("/support/api/triage"),
+                "{\"threadId\":\"sup-tp-1\"}",
+                trailPeakAuth
+        );
+        assertEquals(200, triageResp.statusCode());
+        JsonNode triage = HttpJsonSupport.mapper().readTree(triageResp.body()).path("triage");
+        assertEquals("DEFECTIVE_RETURN", triage.path("category").asText());
+        assertEquals("P2", triage.path("severity").asText());
+        assertTrue(triage.path("requiresSupervisor").asBoolean());
+
+        // Cross-tenant triage on TrailPeak's threadId also returns 403
+        HttpResponse<String> crossTriage = post(
+                base.resolve("/support/api/triage"),
+                "{\"threadId\":\"sup-tp-1\"}",
+                nimbusAuth
+        );
+        assertEquals(403, crossTriage.statusCode());
+
+        // 5. Second brand-new session recalls saved customer memory!
+        List<JsonNode> session2Events = postSse(
+                base.resolve("/support/agui/run"),
+                "{\"threadId\":\"sup-tp-session-2\",\"messages\":[{\"role\":\"user\",\"content\":\"How should you send updates for my order?\"}]}",
+                trailPeakAuth
+        );
+        String session2Text = session2Events.stream()
+                .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                .map(e -> e.path("delta").asText())
+                .reduce("", String::concat);
+        assertTrue(session2Text.toLowerCase().contains("email"), "Expected new session to recall email preference, got: " + session2Text);
+
+        // 6. OTel traces filtered by openhusky.tenant.id == trail-peak, with ZERO duplicate chat spans
+        HttpResponse<String> tracesResp = get(base.resolve("/support/api/traces"), trailPeakAuth);
+        assertEquals(200, tracesResp.statusCode());
+        JsonNode spansNode = HttpJsonSupport.mapper().readTree(tracesResp.body()).path("spans");
+        assertTrue(spansNode.size() >= 6);
+
+        List<JsonNode> spans = new java.util.ArrayList<>();
+        spansNode.forEach(spans::add);
+
+        assertTrue(spans.stream().anyMatch(s -> "invoke_agent".equals(s.path("operation").asText())
+                && "trail-peak".equals(s.path("tenantId").asText())));
+        assertTrue(spans.stream().anyMatch(s -> "execute_tool".equals(s.path("operation").asText())
+                && "execute_tool load_skill".equals(s.path("name").asText())));
+        assertTrue(spans.stream().noneMatch(s -> "nimbus-cloud".equals(s.path("tenantId").asText())));
+
+        // Verify NO duplicate chat spans: every chat span has a valid parentSpanId pointing to invoke_agent
+        // (OtelLlmInterceptor attached separately would emit orphan root chat spans with null parentSpanId)
+        List<JsonNode> chatSpans = spans.stream()
+                .filter(s -> "chat".equals(s.path("operation").asText()))
+                .toList();
+        assertFalse(chatSpans.isEmpty());
+        for (JsonNode chat : chatSpans) {
+            String parentId = chat.path("parentSpanId").asText("");
+            assertFalse(parentId.isBlank(), "Orphan duplicate chat span detected: " + chat);
+            assertTrue(spans.stream().anyMatch(p -> parentId.equals(p.path("spanId").asText())
+                    && "invoke_agent".equals(p.path("operation").asText())));
+        }
+    }
+
+    private HttpResponse<String> get(URI uri, String auth) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(uri).GET();
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> post(URI uri, String body, String auth) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private List<JsonNode> postSse(URI uri, String body, String auth) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        HttpResponse<InputStream> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+        assertEquals(200, resp.statusCode());
+        List<JsonNode> events = new java.util.ArrayList<>();
+        try (InputStream is = resp.body()) {
+            AgUiSseCodec.readSseStream(is, AbortSignal.none(), events::add);
+        }
+        return events;
+    }
+}

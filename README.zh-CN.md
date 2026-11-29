@@ -129,11 +129,14 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
 - **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
 
-### 3. 本地构建测试或启动 OpenHusky Harness
+### 3. 本地构建测试或启动交互式演示
 
 ```bash
 # 运行全量离线测试套件（需要 JDK 21+）
 ./mvnw -B -ntp verify
+
+# 一键启动统一交互式 Showcase（集成「电商导购助手」与「多租户企业客服台」，访问 http://localhost:8080）
+./mvnw -B -ntp -pl openhusky-examples -am compile exec:java
 
 # 启动 OpenHusky Harness 编程智能体工作台（自动发现环境变量中的 API Key，无 Key 时可离线体验演示模式）
 ./mvnw -B -ntp -pl openhusky-harness -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/harness.cp
@@ -156,7 +159,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
 | **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
 | **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
-| **参考应用** | **`openhusky-examples`** | 轻量级可运行业务场景 Agent 样例（如电商导购 Agent，不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
+| **参考应用** | **`openhusky-examples`** | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**，串联多租户 403、Skills、HITL 审批、旁路记忆、结构化输出与实时 OTel Trace）及精简 CLI 样例（不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
 ---
 

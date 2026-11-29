@@ -129,11 +129,14 @@ Need isolated file/command execution or a streaming HTTP endpoint? Compose them 
 - **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 
-### 3. Build Locally or Try OpenHusky Harness
+### 3. Build Locally or Try the Interactive Demos
 
 ```bash
 # Run the full offline test suite across all modules (requires JDK 21+)
 ./mvnw -B -ntp verify
+
+# Launch the Unified Interactive Showcase (E-Commerce Copilot + Multi-Tenant Enterprise Support Desk on http://localhost:8080)
+./mvnw -B -ntp -pl openhusky-examples -am compile exec:java
 
 # Launch OpenHusky Harness coding workbench (auto-discovers API keys, or runs in offline demo mode)
 ./mvnw -B -ntp -pl openhusky-harness -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/harness.cp
@@ -156,7 +159,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
-| **Reference App** | **`openhusky-examples`** | Minimal runnable business-domain reference agents (not published to Maven Central). | [README](openhusky-examples/README.md) |
+| **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
 ---
 
