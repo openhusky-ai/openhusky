@@ -61,6 +61,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
 
     private final AgUiRunner runner;
     private final String corsAllowOrigin;
+    private final String corsAllowHeaders;
     private final Duration heartbeatInterval;
     private final DisconnectPolicy disconnectPolicy;
     private final AgUiHttpPrincipalResolver httpPrincipalResolver;
@@ -68,6 +69,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     private AgUiJdkHttpHandler(Builder builder) {
         this.runner = Objects.requireNonNull(builder.runner, "runner");
         this.corsAllowOrigin = builder.corsAllowOrigin;
+        this.corsAllowHeaders = builder.corsAllowHeaders;
         this.heartbeatInterval = builder.heartbeatInterval;
         this.disconnectPolicy = builder.disconnectPolicy;
         this.httpPrincipalResolver = builder.httpPrincipalResolver;
@@ -443,7 +445,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             headers.set("Access-Control-Allow-Origin", corsAllowOrigin);
         }
         headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-        headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+        headers.set("Access-Control-Allow-Headers", corsAllowHeaders);
     }
 
     private static String relativePath(HttpExchange exchange) {
@@ -479,6 +481,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     public static final class Builder {
         private final AgUiRunner runner;
         private String corsAllowOrigin = "*";
+        private String corsAllowHeaders = "Content-Type, Authorization, Accept";
         private Duration heartbeatInterval = Duration.ofSeconds(15);
         private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
         private AgUiHttpPrincipalResolver httpPrincipalResolver;
@@ -494,6 +497,13 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
 
         public Builder corsAllowOrigin(String corsAllowOrigin) {
             this.corsAllowOrigin = corsAllowOrigin;
+            return this;
+        }
+
+        public Builder corsAllowHeaders(String corsAllowHeaders) {
+            if (corsAllowHeaders != null && !corsAllowHeaders.isBlank()) {
+                this.corsAllowHeaders = corsAllowHeaders;
+            }
             return this;
         }
 

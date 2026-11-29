@@ -9,6 +9,8 @@ import dev.openhusky.agui.AgUiHttpPrincipalResolver;
 import dev.openhusky.agui.AgUiJdkHttpHandler;
 import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -61,7 +63,7 @@ public final class SupportBackend implements AutoCloseable {
     private final ConcurrentHashMap<String, PendingApprovalView> pendingApprovals = new ConcurrentHashMap<>();
     private final AgUiHttpPrincipalResolver principalResolver;
     private final AgUiRunner runner;
-    private final AgUiJdkHttpHandler aguiHandler;
+    private final HttpHandler aguiHandler;
     private final ProviderSelection selection;
 
     public SupportBackend(boolean forceMock) {
@@ -79,14 +81,50 @@ public final class SupportBackend implements AutoCloseable {
 
         this.runner = AgUiRunner.builder(runtimes.get(TenantFixture.NIMBUS_CLOUD))
                 .approvalBroker(sharedApprovalBroker)
-                .sessionResolver((input, principal) -> requireRuntime(principal.tenantId())
-                        .openSession(input.effectiveThreadId(), principal))
+                .sessionResolver((input, principal) -> {
+                    AgentRuntime tenantRuntime = requireRuntime(principal.tenantId());
+                    AgentSession session = tenantRuntime.openSession(input.effectiveThreadId(), principal);
+                    ProviderSelection override = DemoProviderFactory.currentProviderOverride();
+                    if (override != null) {
+                        session.restoreModelBinding(
+                                override.model(), LlmClient.of(override.provider()), ReasoningEffort.NONE);
+                    } else {
+                        session.restoreModelBinding(
+                                tenantRuntime.modelSpec(), tenantRuntime.llmClient(), ReasoningEffort.NONE);
+                    }
+                    return session;
+                })
                 .build();
 
-        this.aguiHandler = AgUiJdkHttpHandler.builder(runner)
+        AgUiJdkHttpHandler delegate = AgUiJdkHttpHandler.builder(runner)
                 .principalResolver(principalResolver)
+                .corsAllowHeaders(HttpJsonSupport.CORS_ALLOW_HEADERS)
                 .heartbeatInterval(Duration.ofSeconds(15))
                 .build();
+        this.aguiHandler = wrapAgUiHandler(delegate);
+    }
+
+    private static HttpHandler wrapAgUiHandler(AgUiJdkHttpHandler delegate) {
+        return exchange -> {
+            if (HttpJsonSupport.handlePreflight(exchange)) {
+                return;
+            }
+            String lang = DemoProviderFactory.langFromHeaders(exchange.getRequestHeaders());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            ProviderSelection byok;
+            try {
+                byok = DemoProviderFactory.fromHttpHeaders(exchange.getRequestHeaders()).orElse(null);
+            } catch (IllegalArgumentException ex) {
+                HttpJsonSupport.sendError(exchange, 400, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
+                return;
+            }
+            try (AutoCloseable ignored = DemoProviderFactory.bindRequestContext(byok, lang)) {
+                delegate.handle(exchange);
+            } catch (Exception ex) {
+                throw ex instanceof IOException ioe ? ioe : new IOException(
+                        DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey), ex);
+            }
+        };
     }
 
     private void buildTenantRuntime(String tenantId, boolean forceMock) {
@@ -110,7 +148,8 @@ public final class SupportBackend implements AutoCloseable {
         SkillContextComposer composer = SkillContextComposer.builder()
                 .baseSystemPromptSupplier(ctx -> {
                     String memoryBlock = memorySidecar.formatPromptBlock(ctx.principal());
-                    return memoryBlock.isEmpty() ? basePrompt : basePrompt + "\n" + memoryBlock;
+                    String prompt = memoryBlock.isEmpty() ? basePrompt : basePrompt + "\n" + memoryBlock;
+                    return DemoProviderFactory.appendLanguageHint(prompt, DemoProviderFactory.currentLanguage());
                 })
                 .skillRegistry(skills)
                 .build();
@@ -278,9 +317,11 @@ public final class SupportBackend implements AutoCloseable {
         } catch (SessionAccessDeniedException ex) {
             HttpJsonSupport.sendError(exchange, 403, ex.getMessage());
         } catch (IllegalArgumentException ex) {
-            HttpJsonSupport.sendError(exchange, 400, ex.getMessage());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            HttpJsonSupport.sendError(exchange, 400, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
         } catch (Exception ex) {
-            HttpJsonSupport.sendError(exchange, 500, ex.getMessage());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            HttpJsonSupport.sendError(exchange, 500, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
         }
     }
 
@@ -328,18 +369,36 @@ public final class SupportBackend implements AutoCloseable {
             transcript.append("General customer support inquiry for tenant ").append(principal.tenantId());
         }
 
-        AgentRuntime runtime = requireRuntime(principal.tenantId());
-        AgentSession triageSession = runtime.openSession("triage-" + UUID.randomUUID(), principal);
-        StructuredRunResult<TicketTriage> result = triageSession.promptStructured(
-                "Classify this support ticket and recommend the next action:\n" + transcript,
-                TicketTriage.class
-        );
-        HttpJsonSupport.sendJson(exchange, 200, Map.of(
-                "tenantId", principal.tenantId(),
-                "triage", result.value(),
-                "stepsExecuted", result.stepsExecuted(),
-                "totalTokens", result.totalUsage().totalTokens()
-        ));
+        String lang = DemoProviderFactory.langFromHeaders(exchange.getRequestHeaders());
+        ProviderSelection override = DemoProviderFactory.fromHttpHeaders(exchange.getRequestHeaders()).orElse(null);
+        String langInstruction = "zh".equals(lang)
+                ? "\nWrite recommendedAction in Simplified Chinese (简体中文) while keeping category/severity/sentiment codes and citedPolicies identifiers exact."
+                : "";
+
+        try (AutoCloseable ignored = DemoProviderFactory.bindRequestContext(override, lang)) {
+            AgentRuntime runtime = requireRuntime(principal.tenantId());
+            AgentSession triageSession = runtime.openSession("triage-" + UUID.randomUUID(), principal);
+            if (override != null) {
+                triageSession.restoreModelBinding(
+                        override.model(), LlmClient.of(override.provider()), ReasoningEffort.NONE);
+            }
+            StructuredRunResult<TicketTriage> result = triageSession.promptStructured(
+                    "Classify this support ticket and recommend the next action:\n" + transcript + langInstruction,
+                    TicketTriage.class
+            );
+            HttpJsonSupport.sendJson(exchange, 200, Map.of(
+                    "tenantId", principal.tenantId(),
+                    "triage", result.value(),
+                    "stepsExecuted", result.stepsExecuted(),
+                    "totalTokens", result.totalUsage().totalTokens()
+            ));
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (RuntimeException rex) {
+            throw rex;
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex.getMessage(), ex);
+        }
     }
 
     private AgentRuntime requireRuntime(String tenantId) {

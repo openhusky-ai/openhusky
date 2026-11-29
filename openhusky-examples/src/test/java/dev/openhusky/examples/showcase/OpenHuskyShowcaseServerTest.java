@@ -1,6 +1,7 @@
 package dev.openhusky.examples.showcase;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.examples.common.HttpJsonSupport;
@@ -8,16 +9,21 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -348,6 +354,236 @@ class OpenHuskyShowcaseServerTest {
         }
     }
 
+    @Test
+    void byokRoutesPerRequestWithoutLeakingKeysAndFallsBackCleanlyToOfflineDemo() throws Exception {
+        AtomicInteger mockCalls = new AtomicInteger();
+        AtomicReference<String> lastAuthHeader = new AtomicReference<>();
+        AtomicReference<String> lastModel = new AtomicReference<>();
+        AtomicReference<String> lastSystemPrompt = new AtomicReference<>();
+        AtomicReference<Boolean> force401EchoSecret = new AtomicReference<>(false);
+
+        HttpServer mockLlm = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockLlm.createContext("/v1/chat/completions", exchange -> {
+            mockCalls.incrementAndGet();
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            lastAuthHeader.set(auth);
+            String reqText = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            JsonNode reqJson = HttpJsonSupport.mapper().readTree(reqText);
+            lastModel.set(reqJson.path("model").asText());
+            if (reqJson.has("messages") && reqJson.get("messages").isArray() && !reqJson.get("messages").isEmpty()) {
+                JsonNode first = reqJson.get("messages").get(0);
+                String role = first.path("role").asText();
+                if ("system".equals(role) || "developer".equals(role)) {
+                    lastSystemPrompt.set(first.path("content").asText());
+                }
+            }
+
+            if (Boolean.TRUE.equals(force401EchoSecret.get())) {
+                byte[] errBytes = ("{\"error\":{\"message\":\"Invalid key " + auth + "\"}}").getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(401, errBytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(errBytes);
+                }
+                return;
+            }
+
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                String sse = ""
+                        + "data: {\"id\":\"mock-1\",\"model\":\"visitor-custom-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"BYOK_LIVE_OK\"}}]}\n\n"
+                        + "data: {\"id\":\"mock-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n"
+                        + "data: [DONE]\n\n";
+                out.write(sse.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        });
+        mockLlm.start();
+
+        try {
+            String mockBaseUrl = "http://127.0.0.1:" + mockLlm.getAddress().getPort() + "/v1";
+            String visitorKey = "sk-visitor-secret-999";
+
+            app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+            URI base = app.baseUri();
+
+            // 1. CORS preflight allows BYOK & language headers
+            HttpRequest preflight = HttpRequest.newBuilder(base.resolve("/shop/agui/run"))
+                    .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                    .build();
+            HttpResponse<String> preflightResp = http.send(preflight, HttpResponse.BodyHandlers.ofString());
+            assertEquals(204, preflightResp.statusCode());
+            String allowHeaders = preflightResp.headers().firstValue("Access-Control-Allow-Headers").orElse("");
+            assertTrue(allowHeaders.contains("X-OpenHusky-Api-Key"));
+            assertTrue(allowHeaders.contains("X-OpenHusky-Lang"));
+
+            // 2. POST /api/llm/test succeeds against visitor's custom base URL + model
+            HttpResponse<String> testOk = post(
+                    base.resolve("/api/llm/test"),
+                    """
+                    {"provider":"openai-compat","baseUrl":"%s","model":"visitor-custom-model","apiKey":"%s"}
+                    """.formatted(mockBaseUrl, visitorKey),
+                    null
+            );
+            assertEquals(200, testOk.statusCode());
+            JsonNode okJson = HttpJsonSupport.mapper().readTree(testOk.body());
+            assertTrue(okJson.path("ok").asBoolean());
+            assertEquals("openai-compat", okJson.path("provider").asText());
+            assertEquals("visitor-custom-model", okJson.path("model").asText());
+            assertEquals("Bearer " + visitorKey, lastAuthHeader.get());
+            assertEquals("visitor-custom-model", lastModel.get());
+
+            // 3. Reject non-http(s) baseUrl scheme cleanly with 400
+            HttpResponse<String> badScheme = post(
+                    base.resolve("/api/llm/test"),
+                    """
+                    {"provider":"openai-compat","baseUrl":"file:///etc/passwd","model":"m","apiKey":"%s"}
+                    """.formatted(visitorKey),
+                    null
+            );
+            assertEquals(400, badScheme.statusCode());
+            assertFalse(badScheme.body().contains(visitorKey));
+
+            // 4. Upstream error redacts visitor API key
+            force401EchoSecret.set(true);
+            HttpResponse<String> testErr = post(
+                    base.resolve("/api/llm/test"),
+                    """
+                    {"provider":"openai-compat","baseUrl":"%s","model":"visitor-custom-model","apiKey":"%s"}
+                    """.formatted(mockBaseUrl, visitorKey),
+                    null
+            );
+            assertEquals(502, testErr.statusCode());
+            assertFalse(testErr.body().contains(visitorKey), "Visitor API key must be redacted from error response");
+            force401EchoSecret.set(false);
+
+            // 5. /shop/agui/run with BYOK headers calls visitor's mock LLM & propagates zh hint
+            int callsBeforeShopRun = mockCalls.get();
+            List<JsonNode> byokEvents = postSseWithHeaders(
+                    base.resolve("/shop/agui/run"),
+                    """
+                    {"threadId":"shop-byok-thread","messages":[{"role":"user","content":"Recommend shoes"}]}
+                    """,
+                    Map.of(
+                            "X-OpenHusky-Provider", "openai-compat",
+                            "X-OpenHusky-Base-Url", mockBaseUrl,
+                            "X-OpenHusky-Model", "visitor-custom-model",
+                            "X-OpenHusky-Api-Key", visitorKey,
+                            "X-OpenHusky-Lang", "zh"
+                    )
+            );
+            assertEquals(callsBeforeShopRun + 1, mockCalls.get());
+            assertEquals("Bearer " + visitorKey, lastAuthHeader.get());
+            assertTrue(lastSystemPrompt.get() != null && lastSystemPrompt.get().contains("Simplified Chinese"));
+            String byokText = byokEvents.stream()
+                    .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                    .map(e -> e.path("delta").asText())
+                    .reduce("", String::concat);
+            assertEquals("BYOK_LIVE_OK", byokText);
+
+            // 6. Subsequent request on SAME threadId WITHOUT BYOK headers does NOT touch mock LLM & falls back to Offline Demo
+            int callsAfterByok = mockCalls.get();
+            List<JsonNode> fallbackEvents = postSse(
+                    base.resolve("/shop/agui/run"),
+                    """
+                    {"threadId":"shop-byok-thread","messages":[{"role":"user","content":"Best running shoes under $250"}]}
+                    """,
+                    null
+            );
+            assertEquals(callsAfterByok, mockCalls.get(), "Must NOT reuse previous visitor's BYOK client");
+            String fallbackText = fallbackEvents.stream()
+                    .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                    .map(e -> e.path("delta").asText())
+                    .reduce("", String::concat);
+            assertTrue(fallbackText.contains("CloudStride") || fallbackText.contains("Strider Pace Pro"));
+
+            // 7. /support/agui/run with BYOK headers calls visitor's mock LLM, then falls back cleanly
+            List<JsonNode> supByokEvents = postSseWithHeaders(
+                    base.resolve("/support/agui/run"),
+                    """
+                    {"threadId":"sup-byok-thread","messages":[{"role":"user","content":"Check my invoice"}]}
+                    """,
+                    Map.of(
+                            "Authorization", "Bearer nimbus-cloud:cust-acme-ops",
+                            "X-OpenHusky-Provider", "openai-compat",
+                            "X-OpenHusky-Base-Url", mockBaseUrl,
+                            "X-OpenHusky-Model", "visitor-custom-model",
+                            "X-OpenHusky-Api-Key", visitorKey
+                    )
+            );
+            assertEquals(callsAfterByok + 1, mockCalls.get());
+            String supByokText = supByokEvents.stream()
+                    .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                    .map(e -> e.path("delta").asText())
+                    .reduce("", String::concat);
+            assertEquals("BYOK_LIVE_OK", supByokText);
+
+            List<JsonNode> supFallbackEvents = postSse(
+                    base.resolve("/support/agui/run"),
+                    """
+                    {"threadId":"sup-byok-thread","messages":[{"role":"user","content":"Check INV-9042"}]}
+                    """,
+                    "Bearer nimbus-cloud:cust-acme-ops"
+            );
+            assertEquals(callsAfterByok + 1, mockCalls.get());
+            String supFallbackText = supFallbackEvents.stream()
+                    .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                    .map(e -> e.path("delta").asText())
+                    .reduce("", String::concat);
+            assertTrue(supFallbackText.contains("INV-9042"));
+        } finally {
+            mockLlm.stop(0);
+        }
+    }
+
+    @Test
+    void bilingualChineseOfflineFlowsWorkForBothDemos() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+        URI base = app.baseUri();
+
+        // 1. Demo 1 Chinese discovery & structured comparison
+        List<JsonNode> shopZhEvents = postSseWithHeaders(
+                base.resolve("/shop/agui/run"),
+                """
+                {"threadId":"shop-zh-1","messages":[{"role":"user","content":"推荐 $250 以内最好的跑鞋"}]}
+                """,
+                Map.of("X-OpenHusky-Lang", "zh")
+        );
+        String shopZhText = shopZhEvents.stream()
+                .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                .map(e -> e.path("delta").asText())
+                .reduce("", String::concat);
+        assertTrue(shopZhText.contains("精选") || shopZhText.contains("库存"), "Expected Chinese response, got: " + shopZhText);
+
+        HttpResponse<String> cmpZhResp = postWithHeaders(
+                base.resolve("/shop/api/compare"),
+                "{\"skus\":[\"HG-AUD-PULSE\",\"HG-AUD-STUDIO\"]}",
+                Map.of("X-OpenHusky-Lang", "zh")
+        );
+        assertEquals(200, cmpZhResp.statusCode());
+        JsonNode cmpZh = HttpJsonSupport.mapper().readTree(cmpZhResp.body()).path("comparison");
+        assertTrue(cmpZh.path("summary").asText().contains("对比"));
+        assertTrue(cmpZh.path("winnerReason").asText().contains("领先"));
+
+        // 2. Demo 2 Chinese TrailPeak refund + memory flow
+        List<JsonNode> supZhEvents = postSseWithHeaders(
+                base.resolve("/support/agui/run"),
+                """
+                {"threadId":"sup-zh-tp-1","messages":[{"role":"user","content":"帮我查一下订单 ORD-TP-7721 的状态"}]}
+                """,
+                Map.of(
+                        "Authorization", "Bearer trail-peak:cust-alex-mercer",
+                        "X-OpenHusky-Lang", "zh"
+                )
+        );
+        String supZhText = supZhEvents.stream()
+                .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.path("type").asText()))
+                .map(e -> e.path("delta").asText())
+                .reduce("", String::concat);
+        assertTrue(supZhText.contains("质保期"), "Expected Chinese response, got: " + supZhText);
+    }
+
     private HttpResponse<String> get(URI uri, String auth) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri).GET();
         if (auth != null) {
@@ -357,21 +593,29 @@ class OpenHuskyShowcaseServerTest {
     }
 
     private HttpResponse<String> post(URI uri, String body, String auth) throws Exception {
+        return postWithHeaders(uri, body, auth != null ? Map.of("Authorization", auth) : Map.of());
+    }
+
+    private HttpResponse<String> postWithHeaders(URI uri, String body, Map<String, String> headers) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
-        if (auth != null) {
-            b.header("Authorization", auth);
+        if (headers != null) {
+            headers.forEach(b::header);
         }
         return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private List<JsonNode> postSse(URI uri, String body, String auth) throws Exception {
+        return postSseWithHeaders(uri, body, auth != null ? Map.of("Authorization", auth) : Map.of());
+    }
+
+    private List<JsonNode> postSseWithHeaders(URI uri, String body, Map<String, String> headers) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
-        if (auth != null) {
-            b.header("Authorization", auth);
+        if (headers != null) {
+            headers.forEach(b::header);
         }
         HttpResponse<InputStream> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
         assertEquals(200, resp.statusCode());

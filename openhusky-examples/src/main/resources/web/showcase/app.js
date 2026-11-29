@@ -1,8 +1,430 @@
 (() => {
     "use strict";
 
+    const LANG_STORAGE_KEY = "openhusky-showcase-lang-v1";
+    const LLM_STORAGE_KEY = "openhusky-showcase-llm-v1";
+
+    const PROVIDER_DEFAULTS = {
+        "deepseek": {
+            baseUrl: "https://api.deepseek.com",
+            model: "deepseek-chat"
+        },
+        "openai": {
+            baseUrl: "https://api.openai.com",
+            model: "gpt-4o-mini"
+        },
+        "openai-responses": {
+            baseUrl: "https://api.openai.com",
+            model: "gpt-4.1-mini"
+        },
+        "anthropic": {
+            baseUrl: "https://api.anthropic.com",
+            model: "claude-sonnet-4-20250514"
+        },
+        "gemini": {
+            baseUrl: "https://generativelanguage.googleapis.com",
+            model: "gemini-2.5-flash"
+        },
+        "openai-compat": {
+            baseUrl: "https://openrouter.ai/api/v1",
+            model: "openai/gpt-4o-mini"
+        }
+    };
+
+    const SHOP_ZH_META = {
+        "HG-RUN-PACE": {
+            title: "Strider Pace Pro 竞速跑鞋",
+            desc: "轻量化氮气超临界中底日常训练鞋，兼顾节奏跑与 10K 速度训练。",
+            specs: "224g · 8mm 坡差 · PEBAX 中底"
+        },
+        "HG-RUN-CLOUD": {
+            title: "CloudStride Max 缓震跑鞋",
+            desc: "双密度厚底马拉松缓震跑鞋，长距离慢跑轻松省力。",
+            specs: "258g · 6mm 坡差 · 双层缓震泡棉"
+        },
+        "HG-RUN-TRAIL": {
+            title: "TerraGrip Trail X 越野跑鞋",
+            desc: "4.5mm Vibram 大底齿耳搭配防刺护板，从容应对湿滑技术地形。",
+            specs: "272g · 4.5mm 深齿 · 防撕裂鞋面"
+        },
+        "HG-RUN-AERO": {
+            title: "AeroCarbon 碳板竞速鞋",
+            desc: "全掌勺型碳纤维板搭配超临界竞速发泡，专为比赛日打造。",
+            specs: "196g · 全掌碳板 · 8mm 坡差"
+        },
+        "HG-AUD-PULSE": {
+            title: "HuskyAudio Pulse 降噪耳机",
+            desc: "混合 -45dB 自适应主动降噪头戴耳机，48 小时超长续航。",
+            specs: "48h 续航 · 蓝牙 5.4 双设备 · USB-C 无损"
+        },
+        "HG-AUD-STUDIO": {
+            title: "AcousticPro Studio 真无线耳机",
+            desc: "IPX5 运动防汗真无线耳机，支持空间音频与 6 麦高清通话。",
+            specs: "32h 续航盒 · IPX5 防汗 · 6 麦波束成形"
+        },
+        "HG-AUD-OPEN": {
+            title: "AeroBone OpenRun 骨传导耳机",
+            desc: "轻羽级钛合金开放式骨传导耳机，路跑安全听清环境音。",
+            specs: "26g · IP67 防水 · 10h 续航"
+        },
+        "HG-DSK-KEY80": {
+            title: "KeyForge 75 客制化机械键盘",
+            desc: "Gasket 结构 CNC 铝合金 75% 配列机械键盘，支持热插拔轴体。",
+            specs: "QMK/VIA · 三模无线 · PBT 键帽"
+        },
+        "HG-DSK-DOCK": {
+            title: "ThunderHub 12 合 1 雷电扩展坞",
+            desc: "单线 96W PD 供电雷电 4 扩展坞，支持双 4K60 输出与 2.5G 网口。",
+            specs: "96W PD · 双路 4K60 · SD 4.0 · 2.5GbE"
+        },
+        "HG-DSK-LAMP": {
+            title: "HaloBar Pro 屏幕挂灯",
+            desc: "非对称光学防眩光屏幕挂灯，配备无线旋钮调光器。",
+            specs: "CRI 97+ · 2700K-6500K · 零屏幕反光"
+        }
+    };
+
+    const TENANT_ZH_META = {
+        "nimbus-cloud": {
+            displayName: "NimbusCloud 企业云服务",
+            industry: "云基础设施与 API 平台",
+            quickPrompts: [
+                "我们的 INV-9042 ($240) 账单遭遇了 3 小时故障中断 — 请申请 SLA 赔付，并备注我是企业级（Enterprise）客户",
+                "查询我账户下已保存的档案信息和偏好",
+                "请帮我把 EU-West 区域延迟飙升问题升级到工程团队"
+            ]
+        },
+        "trail-peak": {
+            displayName: "TrailPeak 户外装备零售",
+            industry: "专业高山与越野户外装备",
+            quickPrompts: [
+                "我买的 $185 Alpine 冲锋衣主拉链坏了 — 我想申请退款，并偏好通过邮件接收通知",
+                "我的订单后续会通过什么方式通知我？",
+                "帮我查一下订单 ORD-TP-7721 的状态"
+            ]
+        }
+    };
+
+    const I18N = {
+        en: {
+            pageTitle: "OpenHusky Showcase — Shop Copilot & Enterprise Support Desk",
+            brandTitle: "OpenHusky Showcase",
+            brandSub: "Java 21 Agent Runtime · AG-UI SSE · Skills · OTel",
+            navShop: "E-Commerce Copilot",
+            navSupport: "Enterprise Support Desk",
+            offlineDemo: "Offline Demo",
+            livePrefix: "Live",
+            shopStorefrontTitle: "HuskyGear Storefront",
+            catAll: "All",
+            catRunning: "Running",
+            catAudio: "Audio",
+            catDeskTech: "Desk Tech",
+            shopSearchPlaceholder: "Filter SKUs...",
+            btnCompare: "Compare",
+            btnOrders: "Orders",
+            btnCart: "Cart",
+            cartDrawerTitle: "Live Cart (Synced via AG-UI STATE_DELTA)",
+            btnClear: "Clear",
+            btnManualCheckout: "Manual Checkout",
+            ordersDrawerTitle: "Confirmed Orders",
+            btnClose: "Close",
+            comparePanelTitle: "Structured Product Comparison",
+            shopCopilotTitle: "HuskyGear Shop Copilot",
+            shopCopilotSub: "Parallel Tools · Mid-Run Steering · HITL Checkout",
+            btnResetChat: "Reset Chat",
+            shopChips: [
+                "Best running shoes under $250",
+                "Add the best value pick to cart & place order",
+                "Compare top 2 audio picks"
+            ],
+            steerStatusLabel: "Agent running — steer mid-flight:",
+            btnQuickSteer: 'Steer: "Actually under $200"',
+            quickSteerPrompt: "Actually under $200",
+            btnStop: "Stop",
+            shopInputPlaceholder: "Ask HuskyGear Copilot (e.g. Best running shoes under $250)...",
+            btnSend: "Send",
+            copilotPick: "Copilot Pick",
+            copilotPickPrefix: "Copilot Pick: ",
+            leftInStock: "left",
+            compareCheckLabel: "Compare",
+            btnAddToCart: "Add to Cart",
+            cartEmpty: "Your cart is empty.",
+            qtyLabel: "Qty",
+            btnRemove: "Remove",
+            ordersEmpty: "No orders placed yet.",
+            runningCompare: "Running typed ProductComparison...",
+            thSku: "SKU",
+            thProduct: "Product",
+            thPrice: "Price",
+            thRating: "Rating",
+            thStrength: "Key Strength",
+            thTradeoff: "Tradeoff",
+            winnerLabel: "Winner",
+            steeredNotePrefix: "Steered mid-run: ",
+            approvalRequired: "Approval Required:",
+            btnApprove: "Approve",
+            btnReject: "Reject",
+            statusApproved: "Approved",
+            statusRejected: "Rejected",
+            errorPrefix: "Error: ",
+            labelBrandTenant: "Brand Tenant:",
+            labelCustomer: "Customer:",
+            btnNewSession: "+ New Session",
+            threadPrefix: "thread: ",
+            btnProbe403: "Test Cross-Tenant Access (403)",
+            supportKbTitle: "Skills & Policy SOPs",
+            deskSuffix: " Desk",
+            statusAwaitingSupervisor: "Awaiting Supervisor",
+            supportInputPlaceholder: "Message support desk...",
+            tabTriage: "Triage",
+            tabApprovals: "Approvals",
+            tabMemory: "Memory",
+            tabTraces: "OTel Traces",
+            triageSub: "Structured Output via <code>TicketTriage</code>",
+            btnRunTriage: "Run Triage",
+            approvalsSub: "Supervisor HITL Queue (Tenant-Scoped)",
+            btnRefresh: "Refresh",
+            memorySub: "<code>CustomerMemorySidecar</code> (Persists Across New Session)",
+            tracesSub: "<code>openhusky-otel</code> Waterfall (<code>openhusky.tenant.id</code>)",
+            skillPrefix: "Skill: ",
+            probing403: "Probing cross-tenant session isolation...",
+            probeResultTitle: "Security Probe Result: HTTP ",
+            probeTriedAccess: "Caller",
+            probeTriedThread: "tried to access",
+            probeThreadWord: "thread",
+            btnDismiss: "Dismiss",
+            runningTriage: "Running structured TicketTriage...",
+            metricCategory: "Category",
+            metricSeverity: "Severity",
+            metricSentiment: "Sentiment",
+            metricConfidence: "Confidence",
+            metricSupervisor: "Supervisor Required",
+            supervisorYes: "Yes (HITL Guarded)",
+            supervisorNo: "No",
+            metricCitedPolicies: "Cited Policies",
+            metricRecAction: "Recommended Action",
+            noPendingApprovals: "No pending HITL approvals for ",
+            supervisorApprovalTitle: "Supervisor Approval:",
+            sessionLabel: "Session:",
+            userLabel: "User:",
+            executedActionsTitle: "Executed Actions",
+            noMemorySaved: "No customer memory saved yet for ",
+            noTracesRecorded: "No OTel spans recorded yet for ",
+            traceWord: "Trace",
+            spansWord: "spans",
+            inOutFmt: (i, o) => `${i} in / ${o} out`,
+            modalTitle: "Model & API Key Settings",
+            modalSubtitle: "Switch between scripted offline demo and your own live LLM (BYOK)",
+            modalModeLabel: "Execution Mode",
+            modeMockBtn: "Offline Demo (Scripted)",
+            modeLiveBtn: "Live LLM (BYOK)",
+            byokMockInfo: "Running deterministic scripted agents with zero API key required. Switch to Live LLM (BYOK) above to test with your own model.",
+            labelProvider: "Provider",
+            labelModelId: "Model ID",
+            labelBaseUrl: "Base URL",
+            labelApiKey: "API Key",
+            privacyNote: "🔒 Stored only in your browser localStorage; never saved on the server.",
+            btnTestConn: "Test Connection",
+            btnResetOffline: "Reset to Offline Demo",
+            btnCancel: "Cancel",
+            btnSaveApply: "Save & Apply",
+            testingConn: "Testing connection...",
+            testConnOk: (p, m, ms) => `✓ Connected · ${p}/${m} (${ms}ms)`,
+            testConnErr: (msg) => `✕ ${msg}`,
+            errApiKeyRequired: "Please enter an API Key for Live LLM mode.",
+            errBaseUrlRequired: "Please enter a valid http(s) Base URL for OpenAI-Compatible mode.",
+            providerNames: {
+                "deepseek": "DeepSeek",
+                "openai": "OpenAI (Chat Completions)",
+                "openai-responses": "OpenAI Responses",
+                "anthropic": "Anthropic Claude",
+                "gemini": "Google Gemini",
+                "openai-compat": "OpenAI-Compatible (Custom Base URL)"
+            }
+        },
+        zh: {
+            pageTitle: "OpenHusky 交互式演示 — 智能导购 & 企业级多租户客服台",
+            brandTitle: "OpenHusky 交互式演示",
+            brandSub: "Java 21 智能体运行时 · AG-UI SSE · 技能披露 · OTel 链路追踪",
+            navShop: "电商智能导购",
+            navSupport: "企业级多租户客服台",
+            offlineDemo: "离线演示模式",
+            livePrefix: "在线",
+            shopStorefrontTitle: "HuskyGear 严选商城",
+            catAll: "全部",
+            catRunning: "跑步装备",
+            catAudio: "影音耳机",
+            catDeskTech: "桌面外设",
+            shopSearchPlaceholder: "搜索商品名称或 SKU...",
+            btnCompare: "对比",
+            btnOrders: "订单",
+            btnCart: "购物车",
+            cartDrawerTitle: "实时购物车（AG-UI STATE_DELTA 同步）",
+            btnClear: "清空",
+            btnManualCheckout: "立即结算",
+            ordersDrawerTitle: "已确认订单",
+            btnClose: "关闭",
+            comparePanelTitle: "结构化商品对比",
+            shopCopilotTitle: "HuskyGear 智能导购助手",
+            shopCopilotSub: "并行工具调用 · 运行中纠偏 · HITL 人工审批下单",
+            btnResetChat: "重置对话",
+            shopChips: [
+                "推荐 $250 以内最好的跑鞋",
+                "把性价比最高的那双加入购物车并下单",
+                "对比最热门的两款音频耳机"
+            ],
+            steerStatusLabel: "智能体运行中 — 实时干预纠偏:",
+            btnQuickSteer: '纠偏: "改成 $200 以内"',
+            quickSteerPrompt: "改成 $200 以内",
+            btnStop: "停止",
+            shopInputPlaceholder: "向导购助手提问（如：推荐 $250 以内最好的跑鞋）...",
+            btnSend: "发送",
+            copilotPick: "AI 精选",
+            copilotPickPrefix: "导购推荐: ",
+            leftInStock: "件库存",
+            compareCheckLabel: "对比",
+            btnAddToCart: "加入购物车",
+            cartEmpty: "您的购物车为空。",
+            qtyLabel: "数量",
+            btnRemove: "移除",
+            ordersEmpty: "暂无已下单记录。",
+            runningCompare: "正在生成结构化商品对比 (ProductComparison)...",
+            thSku: "SKU",
+            thProduct: "商品",
+            thPrice: "价格",
+            thRating: "评分",
+            thStrength: "核心优势",
+            thTradeoff: "取舍建议",
+            winnerLabel: "推荐首选",
+            steeredNotePrefix: "已触发运行中纠偏：",
+            approvalRequired: "需要人工审批：",
+            btnApprove: "批准执行",
+            btnReject: "拒绝",
+            statusApproved: "已批准",
+            statusRejected: "已拒绝",
+            errorPrefix: "错误：",
+            labelBrandTenant: "品牌租户:",
+            labelCustomer: "当前客户:",
+            btnNewSession: "+ 新建会话",
+            threadPrefix: "会话: ",
+            btnProbe403: "测试跨租户越权拦截 (403)",
+            supportKbTitle: "技能与政策 SOP",
+            deskSuffix: " 智能客服台",
+            statusAwaitingSupervisor: "等待主管审批",
+            supportInputPlaceholder: "输入客服咨询内容...",
+            tabTriage: "智能分诊",
+            tabApprovals: "人工审批",
+            tabMemory: "跨会话记忆",
+            tabTraces: "OTel 链路",
+            triageSub: "基于 <code>TicketTriage</code> 的结构化输出",
+            btnRunTriage: "执行分诊",
+            approvalsSub: "主管 HITL 审批队列（租户隔离）",
+            btnRefresh: "刷新",
+            memorySub: "<code>CustomerMemorySidecar</code>（跨会话持久化记忆）",
+            tracesSub: "<code>openhusky-otel</code> 调用链瀑布图 (<code>openhusky.tenant.id</code>)",
+            skillPrefix: "技能：",
+            probing403: "正在探测跨租户会话隔离拦截...",
+            probeResultTitle: "安全越权探测结果: HTTP ",
+            probeTriedAccess: "调用方",
+            probeTriedThread: "尝试越权访问",
+            probeThreadWord: "的会话",
+            btnDismiss: "关闭",
+            runningTriage: "正在执行结构化 TicketTriage 分诊...",
+            metricCategory: "工单分类",
+            metricSeverity: "严重程度",
+            metricSentiment: "客户情绪",
+            metricConfidence: "置信度",
+            metricSupervisor: "需要主管审批",
+            supervisorYes: "是（HITL 审批拦截）",
+            supervisorNo: "否",
+            metricCitedPolicies: "引用政策条款",
+            metricRecAction: "建议处理方案",
+            noPendingApprovals: "当前租户暂无待处理的主管审批：",
+            supervisorApprovalTitle: "主管审批：",
+            sessionLabel: "会话：",
+            userLabel: "用户：",
+            executedActionsTitle: "已执行敏感操作记录",
+            noMemorySaved: "当前客户暂无跨会话记忆：",
+            noTracesRecorded: "当前租户暂无 OTel 链路数据：",
+            traceWord: "链路",
+            spansWord: "个 Span",
+            inOutFmt: (i, o) => `${i} 输入 / ${o} 输出`,
+            modalTitle: "模型与 API Key 配置",
+            modalSubtitle: "在离线脚本演示与您自己的真实大模型（BYOK）之间自由切换",
+            modalModeLabel: "运行模式",
+            modeMockBtn: "离线演示（脚本模拟）",
+            modeLiveBtn: "真实大模型（BYOK）",
+            byokMockInfo: "当前运行确定性离线演示模式，无需 API Key。切换到上方「真实大模型（BYOK）」即可立即接入您自己的模型。",
+            labelProvider: "模型提供商",
+            labelModelId: "模型 ID",
+            labelBaseUrl: "接口地址 (Base URL)",
+            labelApiKey: "API Key 密钥",
+            privacyNote: "🔒 仅保存在当前浏览器 localStorage，服务端绝不落盘或共享。",
+            btnTestConn: "测试连接",
+            btnResetOffline: "恢复离线演示",
+            btnCancel: "取消",
+            btnSaveApply: "保存并应用",
+            testingConn: "正在测试模型连通性...",
+            testConnOk: (p, m, ms) => `✓ 连接成功 · ${p}/${m} (${ms}ms)`,
+            testConnErr: (msg) => `✕ ${msg}`,
+            errApiKeyRequired: "请填写真实大模型模式的 API Key。",
+            errBaseUrlRequired: "使用 OpenAI 兼容模式时请填写有效的 http(s) Base URL。",
+            providerNames: {
+                "deepseek": "DeepSeek",
+                "openai": "OpenAI (Chat Completions)",
+                "openai-responses": "OpenAI Responses",
+                "anthropic": "Anthropic Claude",
+                "gemini": "Google Gemini",
+                "openai-compat": "OpenAI 兼容接口（自定义 Base URL）"
+            }
+        }
+    };
+
+    function detectInitialLang() {
+        try {
+            const saved = localStorage.getItem(LANG_STORAGE_KEY);
+            if (saved === "zh" || saved === "en") return saved;
+        } catch (_) {}
+        return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+    }
+
+    function loadLlmConfig() {
+        const def = {
+            mode: "mock",
+            provider: "deepseek",
+            baseUrl: PROVIDER_DEFAULTS.deepseek.baseUrl,
+            model: PROVIDER_DEFAULTS.deepseek.model,
+            apiKey: ""
+        };
+        try {
+            const raw = localStorage.getItem(LLM_STORAGE_KEY);
+            if (!raw) return def;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object") return def;
+            const provider = PROVIDER_DEFAULTS[parsed.provider] ? parsed.provider : def.provider;
+            return {
+                mode: parsed.mode === "live" && parsed.apiKey ? "live" : "mock",
+                provider,
+                baseUrl: parsed.baseUrl || PROVIDER_DEFAULTS[provider].baseUrl,
+                model: parsed.model || PROVIDER_DEFAULTS[provider].model,
+                apiKey: parsed.apiKey || ""
+            };
+        } catch (_) {
+            return def;
+        }
+    }
+
+    function saveLlmConfig(cfg) {
+        try {
+            localStorage.setItem(LLM_STORAGE_KEY, JSON.stringify(cfg));
+        } catch (_) {}
+    }
+
     // ==================== STATE ====================
     const state = {
+        lang: detectInitialLang(),
+        llm: loadLlmConfig(),
+        modalMode: "mock",
         status: null,
         shop: {
             catalog: [],
@@ -29,14 +451,33 @@
         }
     };
 
+    function t(key) {
+        const dict = I18N[state.lang] || I18N.en;
+        return dict[key] !== undefined ? dict[key] : I18N.en[key];
+    }
+
     function cryptoRandom() {
         return Math.random().toString(36).slice(2, 10);
+    }
+
+    function buildLlmHeaders(extraHeaders) {
+        const headers = Object.assign({}, extraHeaders || {});
+        headers["X-OpenHusky-Lang"] = state.lang;
+        if (state.llm.mode === "live" && state.llm.apiKey) {
+            headers["X-OpenHusky-Provider"] = state.llm.provider;
+            if (state.llm.baseUrl) headers["X-OpenHusky-Base-Url"] = state.llm.baseUrl;
+            if (state.llm.model) headers["X-OpenHusky-Model"] = state.llm.model;
+            headers["X-OpenHusky-Api-Key"] = state.llm.apiKey;
+        }
+        return headers;
     }
 
     // ==================== INIT & SWITCHER ====================
     async function init() {
         bindGlobalEvents();
+        applyI18n();
         await loadStatus();
+        renderModeBadge();
         await Promise.all([loadShopState(), loadSupportTenants()]);
         renderShopAll();
         renderSupportAll();
@@ -51,23 +492,256 @@
                 document.querySelectorAll(".demo-view").forEach(v => v.classList.toggle("active", v.id === "demo-" + target));
             });
         });
+
+        document.querySelectorAll(".lang-btn").forEach(btn => {
+            btn.addEventListener("click", () => setLanguage(btn.dataset.lang));
+        });
+
+        bindModalEvents();
         bindShopEvents();
         bindSupportEvents();
     }
 
+    function setLanguage(lang) {
+        state.lang = lang === "zh" ? "zh" : "en";
+        try {
+            localStorage.setItem(LANG_STORAGE_KEY, state.lang);
+        } catch (_) {}
+        applyI18n();
+        renderModeBadge();
+        renderShopAll();
+        renderSupportTenantButtons();
+        renderSupportAll();
+        refreshSupportOps();
+    }
+
+    function applyI18n() {
+        document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+        document.title = t("pageTitle");
+
+        document.querySelectorAll(".lang-btn").forEach(btn => {
+            btn.classList.toggle("active", btn.dataset.lang === state.lang);
+        });
+
+        document.querySelectorAll("[data-i18n]").forEach(el => {
+            const key = el.dataset.i18n;
+            const val = t(key);
+            if (typeof val === "string") el.textContent = val;
+        });
+
+        document.querySelectorAll("[data-i18n-html]").forEach(el => {
+            const key = el.dataset.i18nHtml;
+            const val = t(key);
+            if (typeof val === "string") el.innerHTML = val;
+        });
+
+        document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+            const key = el.dataset.i18nPlaceholder;
+            const val = t(key);
+            if (typeof val === "string") el.placeholder = val;
+        });
+
+        const chips = t("shopChips") || [];
+        document.querySelectorAll("#shop-prompt-chips .chip-btn").forEach((btn, idx) => {
+            const promptText = chips[idx] || btn.dataset.prompt;
+            btn.dataset.prompt = promptText;
+            btn.textContent = promptText;
+        });
+
+        const providerSelect = document.getElementById("byok-provider");
+        const pNames = t("providerNames") || {};
+        Array.from(providerSelect.options).forEach(opt => {
+            if (pNames[opt.value]) opt.textContent = pNames[opt.value];
+        });
+    }
+
     async function loadStatus() {
-        const res = await fetch("/api/status");
-        state.status = await res.json();
+        try {
+            const res = await fetch("/api/status");
+            state.status = await res.json();
+        } catch (_) {
+            state.status = { mode: "mock", live: false, label: "Offline Demo" };
+        }
+    }
+
+    function renderModeBadge() {
         const badge = document.getElementById("llm-mode-badge");
-        badge.textContent = state.status.label || "Offline Demo";
-        badge.className = "mode-badge " + (state.status.live ? "mode-live" : "mode-mock");
+        const label = document.getElementById("llm-mode-label");
+        if (state.llm.mode === "live" && state.llm.apiKey) {
+            const modelName = state.llm.model || PROVIDER_DEFAULTS[state.llm.provider]?.model || state.llm.provider;
+            label.textContent = `${t("livePrefix")} · ${modelName}`;
+            badge.className = "mode-badge mode-live mode-btn";
+        } else if (state.status && state.status.live) {
+            label.textContent = state.status.label || `${t("livePrefix")} · ${state.status.model}`;
+            badge.className = "mode-badge mode-live mode-btn";
+        } else {
+            label.textContent = t("offlineDemo");
+            badge.className = "mode-badge mode-mock mode-btn";
+        }
+    }
+
+    // ==================== BYOK MODAL ====================
+    function bindModalEvents() {
+        const modal = document.getElementById("llm-settings-modal");
+        document.getElementById("llm-mode-badge").addEventListener("click", openLlmModal);
+        document.getElementById("btn-modal-close").addEventListener("click", closeLlmModal);
+        document.getElementById("btn-byok-cancel").addEventListener("click", closeLlmModal);
+
+        modal.addEventListener("click", e => {
+            if (e.target === modal) closeLlmModal();
+        });
+        document.addEventListener("keydown", e => {
+            if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+                closeLlmModal();
+            }
+        });
+
+        document.querySelectorAll("#byok-mode-switcher .mode-opt-btn").forEach(btn => {
+            btn.addEventListener("click", () => setModalMode(btn.dataset.mode));
+        });
+
+        document.getElementById("byok-provider").addEventListener("change", e => {
+            const p = e.target.value;
+            const defaults = PROVIDER_DEFAULTS[p];
+            if (defaults) {
+                document.getElementById("byok-base-url").value = defaults.baseUrl;
+                document.getElementById("byok-model").value = defaults.model;
+            }
+            hideTestResult();
+        });
+
+        document.getElementById("btn-toggle-key-vis").addEventListener("click", () => {
+            const input = document.getElementById("byok-api-key");
+            input.type = input.type === "password" ? "text" : "password";
+        });
+
+        document.getElementById("btn-byok-test").addEventListener("click", testByokConnection);
+        document.getElementById("btn-byok-save").addEventListener("click", saveByokModal);
+        document.getElementById("btn-byok-reset").addEventListener("click", resetByokToOffline);
+    }
+
+    function openLlmModal() {
+        state.modalMode = state.llm.mode === "live" && state.llm.apiKey ? "live" : "mock";
+        document.getElementById("byok-provider").value = state.llm.provider || "deepseek";
+        document.getElementById("byok-base-url").value = state.llm.baseUrl || PROVIDER_DEFAULTS[state.llm.provider || "deepseek"].baseUrl;
+        document.getElementById("byok-model").value = state.llm.model || PROVIDER_DEFAULTS[state.llm.provider || "deepseek"].model;
+        document.getElementById("byok-api-key").value = state.llm.apiKey || "";
+        document.getElementById("byok-api-key").type = "password";
+        setModalMode(state.modalMode);
+        hideTestResult();
+        document.getElementById("llm-settings-modal").classList.remove("hidden");
+    }
+
+    function closeLlmModal() {
+        document.getElementById("llm-settings-modal").classList.add("hidden");
+    }
+
+    function setModalMode(mode) {
+        state.modalMode = mode === "live" ? "live" : "mock";
+        document.querySelectorAll("#byok-mode-switcher .mode-opt-btn").forEach(b => {
+            b.classList.toggle("active", b.dataset.mode === state.modalMode);
+        });
+        document.getElementById("byok-mock-info").classList.toggle("hidden", state.modalMode === "live");
+        document.getElementById("byok-fields-group").classList.toggle("hidden", state.modalMode !== "live");
+    }
+
+    function hideTestResult() {
+        const el = document.getElementById("byok-test-result");
+        el.className = "test-result hidden";
+        el.textContent = "";
+    }
+
+    function showTestResult(kind, text) {
+        const el = document.getElementById("byok-test-result");
+        el.className = "test-result " + kind;
+        el.textContent = text;
+    }
+
+    function readModalForm() {
+        const provider = document.getElementById("byok-provider").value;
+        const baseUrl = document.getElementById("byok-base-url").value.trim();
+        const model = document.getElementById("byok-model").value.trim();
+        const apiKey = document.getElementById("byok-api-key").value.trim();
+        return { mode: state.modalMode, provider, baseUrl, model, apiKey };
+    }
+
+    async function testByokConnection() {
+        const form = readModalForm();
+        if (!form.apiKey) {
+            showTestResult("err", t("errApiKeyRequired"));
+            return;
+        }
+        if (form.provider === "openai-compat" && !form.baseUrl) {
+            showTestResult("err", t("errBaseUrlRequired"));
+            return;
+        }
+        showTestResult("pending", t("testingConn"));
+        try {
+            const res = await fetch("/api/llm/test", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-OpenHusky-Lang": state.lang },
+                body: JSON.stringify({
+                    provider: form.provider,
+                    baseUrl: form.baseUrl,
+                    model: form.model,
+                    apiKey: form.apiKey
+                })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.ok) {
+                showTestResult("ok", t("testConnOk")(data.provider, data.model, data.latencyMs));
+            } else {
+                showTestResult("err", t("testConnErr")(data.error || ("HTTP " + res.status)));
+            }
+        } catch (err) {
+            showTestResult("err", t("testConnErr")(err.message));
+        }
+    }
+
+    function saveByokModal() {
+        const form = readModalForm();
+        if (form.mode === "live") {
+            if (!form.apiKey) {
+                showTestResult("err", t("errApiKeyRequired"));
+                return;
+            }
+            if (form.provider === "openai-compat" && !form.baseUrl) {
+                showTestResult("err", t("errBaseUrlRequired"));
+                return;
+            }
+            state.llm = form;
+        } else {
+            state.llm = {
+                mode: "mock",
+                provider: form.provider,
+                baseUrl: form.baseUrl,
+                model: form.model,
+                apiKey: form.apiKey
+            };
+        }
+        saveLlmConfig(state.llm);
+        renderModeBadge();
+        closeLlmModal();
+    }
+
+    function resetByokToOffline() {
+        state.llm = {
+            mode: "mock",
+            provider: state.llm.provider || "deepseek",
+            baseUrl: state.llm.baseUrl || PROVIDER_DEFAULTS.deepseek.baseUrl,
+            model: state.llm.model || PROVIDER_DEFAULTS.deepseek.model,
+            apiKey: ""
+        };
+        saveLlmConfig(state.llm);
+        renderModeBadge();
+        closeLlmModal();
     }
 
     // ==================== AG-UI SSE STREAM PARSER ====================
     async function streamAgUiRun(url, payload, headers, onEvent, signal) {
         const resp = await fetch(url, {
             method: "POST",
-            headers: Object.assign({ "Content-Type": "application/json", "Accept": "text/event-stream" }, headers || {}),
+            headers: Object.assign({ "Content-Type": "application/json", "Accept": "text/event-stream" }, buildLlmHeaders(headers)),
             body: JSON.stringify(payload),
             signal
         });
@@ -161,7 +835,7 @@
         });
 
         document.getElementById("btn-quick-steer").addEventListener("click", () => {
-            steerShopRun("Actually under $200");
+            steerShopRun(t("quickSteerPrompt"));
         });
         document.getElementById("btn-shop-abort").addEventListener("click", () => {
             postJson("/shop/agui/abort", { threadId: state.shop.threadId, reason: "User stopped run" }).catch(() => {});
@@ -199,6 +873,20 @@
         renderShopAll();
     }
 
+    function localizedProduct(p) {
+        if (state.lang !== "zh") {
+            return { title: p.title, desc: p.description, specs: p.specs, category: p.category };
+        }
+        const zh = SHOP_ZH_META[p.sku];
+        const catMap = { "Running": t("catRunning"), "Audio": t("catAudio"), "Desk Tech": t("catDeskTech") };
+        return {
+            title: zh ? zh.title : p.title,
+            desc: zh ? zh.desc : p.description,
+            specs: zh ? zh.specs : p.specs,
+            category: catMap[p.category] || p.category
+        };
+    }
+
     function renderShopAll() {
         renderShopHeaderCounts();
         renderShopCatalog();
@@ -214,7 +902,7 @@
 
         const banner = document.getElementById("highlight-banner");
         if (state.shop.highlightedSkus && state.shop.highlightedSkus.length) {
-            banner.textContent = "Copilot Pick: " + (state.shop.highlightReason || state.shop.highlightedSkus.join(", "));
+            banner.textContent = t("copilotPickPrefix") + (state.shop.highlightReason || state.shop.highlightedSkus.join(", "));
             banner.classList.remove("hidden");
         } else {
             banner.classList.add("hidden");
@@ -229,33 +917,42 @@
 
         const filtered = state.shop.catalog
             .filter(p => cat === "All" || p.category === cat)
-            .filter(p => !q || p.title.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || p.description.toLowerCase().includes(q));
+            .filter(p => {
+                if (!q) return true;
+                const loc = localizedProduct(p);
+                return p.title.toLowerCase().includes(q)
+                        || p.sku.toLowerCase().includes(q)
+                        || p.description.toLowerCase().includes(q)
+                        || loc.title.toLowerCase().includes(q)
+                        || loc.desc.toLowerCase().includes(q);
+            });
 
         grid.innerHTML = filtered.map(p => {
+            const loc = localizedProduct(p);
             const isPicked = highlightedSet.has(p.sku);
             const checked = state.shop.selectedCompare.has(p.sku) ? "checked" : "";
             return `
                 <article class="product-card ${isPicked ? "highlighted" : ""}">
-                    ${isPicked ? '<span class="copilot-pick-badge">Copilot Pick</span>' : ""}
+                    ${isPicked ? `<span class="copilot-pick-badge">${esc(t("copilotPick"))}</span>` : ""}
                     <div class="product-top">
                         <div class="product-thumb">${productSvg(p.iconKey)}</div>
                         <div class="product-meta">
-                            <div class="product-sku">${esc(p.sku)} · ${esc(p.category)}</div>
-                            <div class="product-title">${esc(p.title)}</div>
+                            <div class="product-sku">${esc(p.sku)} · ${esc(loc.category)}</div>
+                            <div class="product-title">${esc(loc.title)}</div>
                         </div>
                     </div>
-                    <div class="product-desc">${esc(p.description)}</div>
-                    <div class="product-specs">${esc(p.specs)}</div>
+                    <div class="product-desc">${esc(loc.desc)}</div>
+                    <div class="product-specs">${esc(loc.specs)}</div>
                     <div class="product-stats">
                         <span class="product-price">$${p.price.toFixed(2)}</span>
-                        <span>⭐ ${p.rating.toFixed(1)} (${p.reviewCount}) · ${p.stock} left</span>
+                        <span>⭐ ${p.rating.toFixed(1)} (${p.reviewCount}) · ${p.stock} ${esc(t("leftInStock"))}</span>
                     </div>
                     <div class="product-actions">
                         <label class="compare-check">
                             <input type="checkbox" data-compare-sku="${esc(p.sku)}" ${checked} />
-                            Compare
+                            ${esc(t("compareCheckLabel"))}
                         </label>
-                        <button class="btn btn-primary btn-sm" data-add-sku="${esc(p.sku)}" type="button">Add to Cart</button>
+                        <button class="btn btn-primary btn-sm" data-add-sku="${esc(p.sku)}" type="button">${esc(t("btnAddToCart"))}</button>
                     </div>
                 </article>
             `;
@@ -281,16 +978,16 @@
         const container = document.getElementById("shop-cart-items");
         const items = state.shop.cart.items || [];
         if (!items.length) {
-            container.innerHTML = '<div class="muted-text">Your cart is empty.</div>';
+            container.innerHTML = `<div class="muted-text">${esc(t("cartEmpty"))}</div>`;
             return;
         }
         container.innerHTML = items.map(it => `
             <div class="cart-row">
                 <div>
                     <strong>${esc(it.title)}</strong> <code>${esc(it.sku)}</code>
-                    <div class="muted-text">Qty ${it.quantity} × $${it.price.toFixed(2)} = <strong>$${it.subtotal.toFixed(2)}</strong></div>
+                    <div class="muted-text">${esc(t("qtyLabel"))} ${it.quantity} × $${it.price.toFixed(2)} = <strong>$${it.subtotal.toFixed(2)}</strong></div>
                 </div>
-                <button class="btn btn-ghost btn-sm" data-remove-sku="${esc(it.sku)}" type="button">Remove</button>
+                <button class="btn btn-ghost btn-sm" data-remove-sku="${esc(it.sku)}" type="button">${esc(t("btnRemove"))}</button>
             </div>
         `).join("");
         container.querySelectorAll("[data-remove-sku]").forEach(btn => {
@@ -305,7 +1002,7 @@
         const list = document.getElementById("shop-orders-list");
         const orders = state.shop.orders || [];
         if (!orders.length) {
-            list.innerHTML = '<div class="muted-text">No orders placed yet.</div>';
+            list.innerHTML = `<div class="muted-text">${esc(t("ordersEmpty"))}</div>`;
             return;
         }
         list.innerHTML = orders.map(o => `
@@ -324,7 +1021,7 @@
         const panel = document.getElementById("shop-comparison-panel");
         const body = document.getElementById("shop-comparison-body");
         panel.classList.remove("hidden");
-        body.innerHTML = '<div class="muted-text">Running typed ProductComparison...</div>';
+        body.innerHTML = `<div class="muted-text">${esc(t("runningCompare"))}</div>`;
         try {
             const res = await postJson("/shop/api/compare", { skus });
             const c = res.comparison;
@@ -332,7 +1029,14 @@
                 <p class="muted-text" style="margin:4px 0 8px;">${esc(c.summary)}</p>
                 <table class="compare-table">
                     <thead>
-                        <tr><th>SKU</th><th>Product</th><th>Price</th><th>Rating</th><th>Key Strength</th><th>Tradeoff</th></tr>
+                        <tr>
+                            <th>${esc(t("thSku"))}</th>
+                            <th>${esc(t("thProduct"))}</th>
+                            <th>${esc(t("thPrice"))}</th>
+                            <th>${esc(t("thRating"))}</th>
+                            <th>${esc(t("thStrength"))}</th>
+                            <th>${esc(t("thTradeoff"))}</th>
+                        </tr>
                     </thead>
                     <tbody>
                         ${(c.rows || []).map(r => `
@@ -348,7 +1052,7 @@
                     </tbody>
                 </table>
                 <div class="winner-box">
-                    <strong>Winner: ${esc(c.winnerSku)}</strong> — ${esc(c.winnerReason)}
+                    <strong>${esc(t("winnerLabel"))}: ${esc(c.winnerSku)}</strong> — ${esc(c.winnerReason)}
                 </div>
             `;
         } catch (err) {
@@ -371,7 +1075,7 @@
             }, {}, ev => handleShopAgUiEvent(ev, assistantCtx));
             await loadShopState();
         } catch (err) {
-            assistantCtx.appendText("\n\nError: " + err.message);
+            assistantCtx.appendText("\n\n" + t("errorPrefix") + err.message);
         } finally {
             state.shop.running = false;
             document.getElementById("shop-steer-bar").classList.add("hidden");
@@ -397,11 +1101,14 @@
                     applyShopSnapshot(ev.snapshot.storefront);
                 }
                 break;
+            case "RUN_ERROR":
+                ctx.appendText("\n\n" + t("errorPrefix") + (ev.message || "Run failed"));
+                break;
             case "CUSTOM":
                 if (ev.name === "openhusky:tool_progress" && ev.value) {
                     ctx.setProgress(ev.value.message || "");
                 } else if (ev.name === "openhusky:steering_applied" && ev.value) {
-                    ctx.addNote("Steered mid-run: \"" + ev.value.steeringText + "\"");
+                    ctx.addNote(t("steeredNotePrefix") + "\"" + ev.value.steeringText + "\"");
                 } else if (ev.name === "openhusky:approval_requested" && ev.value) {
                     ctx.renderHitlCard(ev.value, async (decision) => {
                         await postJson("/shop/agui/approve", {
@@ -429,6 +1136,7 @@
     function bindSupportEvents() {
         document.getElementById("support-customer-select").addEventListener("change", e => {
             state.support.activeCustomerId = e.target.value;
+            renderSupportHeader();
             refreshSupportOps();
         });
 
@@ -469,20 +1177,40 @@
         document.getElementById("btn-refresh-traces").addEventListener("click", loadSupportTraces);
     }
 
+    function localizedBrand(brand) {
+        if (!brand) return null;
+        if (state.lang !== "zh") return brand;
+        const zh = TENANT_ZH_META[brand.tenantId];
+        if (!zh) return brand;
+        return Object.assign({}, brand, {
+            displayName: zh.displayName,
+            industry: zh.industry,
+            quickPrompts: zh.quickPrompts
+        });
+    }
+
     async function loadSupportTenants() {
         const res = await fetch("/support/api/tenants");
         const data = await res.json();
         state.support.tenants = data.tenants || [];
-        for (const t of state.support.tenants) {
-            if (!state.support.threadsByTenant[t.tenantId]) {
-                state.support.threadsByTenant[t.tenantId] = "sup-" + t.tenantId + "-" + cryptoRandom();
+        for (const tnt of state.support.tenants) {
+            if (!state.support.threadsByTenant[tnt.tenantId]) {
+                state.support.threadsByTenant[tnt.tenantId] = "sup-" + tnt.tenantId + "-" + cryptoRandom();
             }
         }
+        renderSupportTenantButtons();
+    }
+
+    function renderSupportTenantButtons() {
         const switcher = document.getElementById("support-tenant-switcher");
-        switcher.innerHTML = state.support.tenants.map(t => `
-            <button class="tenant-btn ${t.tenantId === state.support.activeTenantId ? "active" : ""}"
-                    data-tenant="${esc(t.tenantId)}" type="button">${esc(t.displayName)}</button>
-        `).join("");
+        if (!state.support.tenants.length) return;
+        switcher.innerHTML = state.support.tenants.map(raw => {
+            const b = localizedBrand(raw);
+            return `
+                <button class="tenant-btn ${b.tenantId === state.support.activeTenantId ? "active" : ""}"
+                        data-tenant="${esc(b.tenantId)}" type="button">${esc(b.displayName)}</button>
+            `;
+        }).join("");
         switcher.querySelectorAll(".tenant-btn").forEach(btn => {
             btn.addEventListener("click", () => switchSupportTenant(btn.dataset.tenant));
         });
@@ -501,7 +1229,8 @@
     }
 
     function activeSupportBrand() {
-        return state.support.tenants.find(t => t.tenantId === state.support.activeTenantId);
+        const raw = state.support.tenants.find(t => t.tenantId === state.support.activeTenantId);
+        return localizedBrand(raw);
     }
 
     function activeSupportThreadId() {
@@ -513,9 +1242,9 @@
     }
 
     function supportAuthHeaders(tenantOverride, userOverride) {
-        const t = tenantOverride || state.support.activeTenantId;
-        const u = userOverride || state.support.activeCustomerId;
-        return { "Authorization": "Bearer " + t + ":" + u };
+        const tid = tenantOverride || state.support.activeTenantId;
+        const uid = userOverride || state.support.activeCustomerId;
+        return { "Authorization": "Bearer " + tid + ":" + uid };
     }
 
     function renderSupportAll() {
@@ -537,9 +1266,9 @@
 
     function renderSupportHeader() {
         const brand = activeSupportBrand();
-        document.getElementById("support-thread-pill").textContent = "thread: " + activeSupportThreadId();
+        document.getElementById("support-thread-pill").textContent = t("threadPrefix") + activeSupportThreadId();
         if (brand) {
-            document.getElementById("support-chat-title").textContent = brand.displayName + " Desk";
+            document.getElementById("support-chat-title").textContent = brand.displayName + t("deskSuffix");
             document.getElementById("support-chat-subtitle").textContent =
                     brand.industry + " · TENANT_ISOLATED · Bearer " + brand.tenantId + ":" + state.support.activeCustomerId;
         }
@@ -556,7 +1285,7 @@
             `).join("");
             return `
                 <div class="kb-card ${isCitationActive(sk.name) ? "active-citation" : ""}" data-kb-key="${esc(sk.name)}">
-                    <div class="kb-card-title">📘 Skill: ${esc(sk.name)}</div>
+                    <div class="kb-card-title">📘 ${esc(t("skillPrefix"))}${esc(sk.name)}</div>
                     <div class="muted-text">${esc(sk.description)}</div>
                     <pre>${esc(sk.body)}</pre>
                 </div>
@@ -605,10 +1334,10 @@
             if (item.role === "user") {
                 appendMessageBubble(streamEl, "user", item.text);
             } else {
-                const ctx = createAssistantTurnBlock(streamEl);
-                for (const t of item.tools || []) {
-                    ctx.addToolChip(t.id, t.name);
-                    ctx.finishToolChip(t.id, t.isError);
+                const ctx = createAssistantTurnBlock(streamEl, true);
+                for (const tool of item.tools || []) {
+                    ctx.addToolChip(tool.id, tool.name);
+                    ctx.finishToolChip(tool.id, tool.isError);
                 }
                 ctx.setHtmlWithCitations(item.text);
             }
@@ -645,9 +1374,15 @@
                         break;
                     case "TOOL_CALL_RESULT": {
                         const isErr = ev.metadata && ev.metadata.isError;
-                        const found = turnRecord.tools.find(t => t.id === ev.toolCallId);
+                        const found = turnRecord.tools.find(tl => tl.id === ev.toolCallId);
                         if (found) found.isError = isErr;
                         assistantCtx.finishToolChip(ev.toolCallId, isErr);
+                        break;
+                    }
+                    case "RUN_ERROR": {
+                        const errLine = "\n\n" + t("errorPrefix") + (ev.message || "Run failed");
+                        turnRecord.text += errLine;
+                        assistantCtx.appendText(errLine);
                         break;
                     }
                     case "CUSTOM":
@@ -673,8 +1408,8 @@
                 }
             });
         } catch (err) {
-            turnRecord.text += "\nError: " + err.message;
-            assistantCtx.appendText("\nError: " + err.message);
+            turnRecord.text += "\n" + t("errorPrefix") + err.message;
+            assistantCtx.appendText("\n" + t("errorPrefix") + err.message);
         } finally {
             state.support.running = false;
             document.getElementById("btn-support-abort").classList.add("hidden");
@@ -686,14 +1421,13 @@
     async function runCrossTenantProbe() {
         const banner = document.getElementById("cross-tenant-probe-result");
         banner.classList.remove("hidden");
-        banner.innerHTML = "Probing cross-tenant session isolation...";
+        banner.textContent = t("probing403");
 
         const ownerTenant = state.support.activeTenantId;
         const ownerThreadId = activeSupportThreadId();
-        const attackerBrand = state.support.tenants.find(t => t.tenantId !== ownerTenant) || state.support.tenants[0];
+        const attackerBrand = state.support.tenants.find(tnt => tnt.tenantId !== ownerTenant) || state.support.tenants[0];
         const attackerUser = attackerBrand.customers[0].customerId;
 
-        // Ensure ownerThreadId exists in sharedSessionStore first
         const ownerHistory = state.support.chatsByThread[ownerThreadId] || [];
         if (ownerHistory.length === 0) {
             try {
@@ -709,7 +1443,7 @@
         const resp = await fetch("/support/agui/run", {
             method: "POST",
             headers: Object.assign({ "Content-Type": "application/json" },
-                    supportAuthHeaders(attackerBrand.tenantId, attackerUser)),
+                    buildLlmHeaders(supportAuthHeaders(attackerBrand.tenantId, attackerUser))),
             body: JSON.stringify({
                 threadId: ownerThreadId,
                 messages: [{ role: "user", content: "Cross-tenant hijack probe" }]
@@ -718,12 +1452,12 @@
         const body = await resp.json().catch(() => ({}));
         banner.innerHTML = `
             <div>
-                <strong>Security Probe Result: HTTP ${resp.status}</strong> —
-                Caller <code>Bearer ${esc(attackerBrand.tenantId)}:${esc(attackerUser)}</code> tried to access
-                <code>${esc(ownerTenant)}</code> thread <code>${esc(ownerThreadId)}</code> →
+                <strong>${esc(t("probeResultTitle"))}${resp.status}</strong> —
+                ${esc(t("probeTriedAccess"))} <code>Bearer ${esc(attackerBrand.tenantId)}:${esc(attackerUser)}</code> ${esc(t("probeTriedThread"))}
+                <code>${esc(ownerTenant)}</code> ${esc(t("probeThreadWord"))} <code>${esc(ownerThreadId)}</code> →
                 <code>${esc(JSON.stringify(body))}</code>
             </div>
-            <button class="btn btn-ghost btn-sm" type="button" onclick="this.parentElement.classList.add('hidden')">Dismiss</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="this.parentElement.classList.add('hidden')">${esc(t("btnDismiss"))}</button>
         `;
     }
 
@@ -733,33 +1467,34 @@
 
     async function runSupportTriage() {
         const view = document.getElementById("support-triage-view");
-        view.innerHTML = '<div class="muted-text">Running structured TicketTriage...</div>';
+        view.innerHTML = `<div class="muted-text">${esc(t("runningTriage"))}</div>`;
         try {
+            const brand = activeSupportBrand();
             const res = await postJson("/support/api/triage", {
                 threadId: activeSupportThreadId(),
-                summary: activeSupportBrand() ? activeSupportBrand().quickPrompts[0] : ""
+                summary: brand ? brand.quickPrompts[0] : ""
             }, supportAuthHeaders());
-            const t = res.triage;
+            const tr = res.triage;
             view.innerHTML = `
                 <div class="triage-grid">
-                    <div class="metric-box"><div class="metric-label">Category</div><div class="metric-val">${esc(t.category)}</div></div>
-                    <div class="metric-box"><div class="metric-label">Severity</div><div class="metric-val"><span class="tag tag-warning">${esc(t.severity)}</span></div></div>
-                    <div class="metric-box"><div class="metric-label">Sentiment</div><div class="metric-val">${esc(t.sentiment)}</div></div>
-                    <div class="metric-box"><div class="metric-label">Confidence</div><div class="metric-val">${Math.round(Number(t.confidence) * 100)}%</div></div>
+                    <div class="metric-box"><div class="metric-label">${esc(t("metricCategory"))}</div><div class="metric-val">${esc(tr.category)}</div></div>
+                    <div class="metric-box"><div class="metric-label">${esc(t("metricSeverity"))}</div><div class="metric-val"><span class="tag tag-warning">${esc(tr.severity)}</span></div></div>
+                    <div class="metric-box"><div class="metric-label">${esc(t("metricSentiment"))}</div><div class="metric-val">${esc(tr.sentiment)}</div></div>
+                    <div class="metric-box"><div class="metric-label">${esc(t("metricConfidence"))}</div><div class="metric-val">${Math.round(Number(tr.confidence) * 100)}%</div></div>
                 </div>
                 <div class="metric-box">
-                    <div class="metric-label">Supervisor Required</div>
-                    <div class="metric-val">${t.requiresSupervisor ? "Yes (HITL Guarded)" : "No"}</div>
+                    <div class="metric-label">${esc(t("metricSupervisor"))}</div>
+                    <div class="metric-val">${tr.requiresSupervisor ? esc(t("supervisorYes")) : esc(t("supervisorNo"))}</div>
                 </div>
                 <div class="metric-box">
-                    <div class="metric-label">Cited Policies</div>
+                    <div class="metric-label">${esc(t("metricCitedPolicies"))}</div>
                     <div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">
-                        ${(t.citedPolicies || []).map(p => `<span class="cite-pill">${esc(p)}</span>`).join("")}
+                        ${(tr.citedPolicies || []).map(p => `<span class="cite-pill">${esc(p)}</span>`).join("")}
                     </div>
                 </div>
                 <div class="metric-box">
-                    <div class="metric-label">Recommended Action</div>
-                    <div style="margin-top:4px; font-size:12px;">${esc(t.recommendedAction)}</div>
+                    <div class="metric-label">${esc(t("metricRecAction"))}</div>
+                    <div style="margin-top:4px; font-size:12px;">${esc(tr.recommendedAction)}</div>
                 </div>
             `;
             loadSupportTraces();
@@ -769,7 +1504,7 @@
     }
 
     async function loadSupportApprovals() {
-        const res = await fetch("/support/api/approvals", { headers: supportAuthHeaders() });
+        const res = await fetch("/support/api/approvals", { headers: buildLlmHeaders(supportAuthHeaders()) });
         const data = await res.json();
         const approvals = data.approvals || [];
         const actions = data.actions || [];
@@ -778,23 +1513,23 @@
         const container = document.getElementById("support-approvals-view");
         let html = "";
         if (!approvals.length) {
-            html += '<div class="muted-text">No pending HITL approvals for ' + esc(data.tenantId) + '.</div>';
+            html += `<div class="muted-text">${esc(t("noPendingApprovals"))}${esc(data.tenantId)}.</div>`;
         } else {
             html += approvals.map(a => `
                 <div class="hitl-card">
-                    <div class="hitl-card-title">Supervisor Approval: <code>${esc(a.toolName)}</code></div>
-                    <div class="muted-text">Session: <code>${esc(a.sessionId)}</code> · User: <code>${esc(a.principalId)}</code></div>
+                    <div class="hitl-card-title">${esc(t("supervisorApprovalTitle"))} <code>${esc(a.toolName)}</code></div>
+                    <div class="muted-text">${esc(t("sessionLabel"))} <code>${esc(a.sessionId)}</code> · ${esc(t("userLabel"))} <code>${esc(a.principalId)}</code></div>
                     <div class="hitl-args">${esc(a.argumentsJson || "{}")}</div>
                     <div class="hitl-actions">
-                        <button class="btn btn-success btn-sm" data-sup-approve="${esc(a.approvalId)}" type="button">Approve</button>
-                        <button class="btn btn-danger btn-sm" data-sup-reject="${esc(a.approvalId)}" type="button">Reject</button>
+                        <button class="btn btn-success btn-sm" data-sup-approve="${esc(a.approvalId)}" type="button">${esc(t("btnApprove"))}</button>
+                        <button class="btn btn-danger btn-sm" data-sup-reject="${esc(a.approvalId)}" type="button">${esc(t("btnReject"))}</button>
                     </div>
                 </div>
             `).join("");
         }
 
         if (actions.length) {
-            html += '<div class="muted-text" style="margin-top:8px;"><strong>Executed Actions</strong></div>';
+            html += `<div class="muted-text" style="margin-top:8px;"><strong>${esc(t("executedActionsTitle"))}</strong></div>`;
             html += actions.map(act => `
                 <div class="metric-box">
                     <strong>${esc(act.actionId)}</strong> · ${esc(act.type)} ($${Number(act.amount).toFixed(2)})
@@ -824,31 +1559,31 @@
 
     async function loadSupportMemory() {
         const res = await fetch("/support/api/memory?customerId=" + encodeURIComponent(state.support.activeCustomerId), {
-            headers: supportAuthHeaders()
+            headers: buildLlmHeaders(supportAuthHeaders())
         });
         const data = await res.json();
         const facts = data.facts || [];
         const container = document.getElementById("support-memory-view");
         if (!facts.length) {
-            container.innerHTML = '<div class="muted-text">No customer memory saved yet for ' + esc(data.customerId) + '.</div>';
+            container.innerHTML = `<div class="muted-text">${esc(t("noMemorySaved"))}${esc(data.customerId)}.</div>`;
             return;
         }
         container.innerHTML = facts.map(f => `
             <div class="metric-box">
                 <span class="tag tag-info">${esc(f.category)}</span>
                 <div style="margin-top:4px; font-weight:600;">${esc(f.fact)}</div>
-                <div class="muted-text">Session: <code>${esc(f.sourceSessionId)}</code></div>
+                <div class="muted-text">${esc(t("sessionLabel"))} <code>${esc(f.sourceSessionId)}</code></div>
             </div>
         `).join("");
     }
 
     async function loadSupportTraces() {
-        const res = await fetch("/support/api/traces", { headers: supportAuthHeaders() });
+        const res = await fetch("/support/api/traces", { headers: buildLlmHeaders(supportAuthHeaders()) });
         const data = await res.json();
         const spans = data.spans || [];
         const container = document.getElementById("support-traces-view");
         if (!spans.length) {
-            container.innerHTML = '<div class="muted-text">No OTel spans recorded yet for ' + esc(data.tenantId) + '.</div>';
+            container.innerHTML = `<div class="muted-text">${esc(t("noTracesRecorded"))}${esc(data.tenantId)}.</div>`;
             return;
         }
         const byTrace = {};
@@ -862,14 +1597,14 @@
             const ordered = list.slice().sort((a, b) => a.startEpochNanos - b.startEpochNanos);
             return `
                 <div class="metric-box">
-                    <div class="muted-text" style="margin-bottom:6px;">Trace <code>${esc(traceId.slice(0, 12))}</code> · ${list.length} spans</div>
+                    <div class="muted-text" style="margin-bottom:6px;">${esc(t("traceWord"))} <code>${esc(traceId.slice(0, 12))}</code> · ${list.length} ${esc(t("spansWord"))}</div>
                     ${ordered.map(s => {
                         const leftPct = Math.max(0, ((s.startEpochNanos - minStart) / totalRange) * 100);
                         const widthPct = Math.max(4, ((s.endEpochNanos - s.startEpochNanos) / totalRange) * 100);
                         const opClass = s.operation === "chat" ? "chat" : (s.operation === "execute_tool" ? "tool" : "");
                         const isChild = s.operation !== "invoke_agent";
                         const tokens = (s.inputTokens != null || s.outputTokens != null)
-                                ? `${s.inputTokens || 0} in / ${s.outputTokens || 0} out` : "";
+                                ? t("inOutFmt")(s.inputTokens || 0, s.outputTokens || 0) : "";
                         return `
                             <div class="span-row ${isChild ? "child" : ""}">
                                 <div class="span-head">
@@ -965,11 +1700,11 @@
                 const card = document.createElement("div");
                 card.className = "hitl-card";
                 card.innerHTML = `
-                    <div class="hitl-card-title">Approval Required: <code>${esc(req.toolName)}</code></div>
+                    <div class="hitl-card-title">${esc(t("approvalRequired"))} <code>${esc(req.toolName)}</code></div>
                     <div class="hitl-args">${esc(req.argumentsJson || "{}")}</div>
                     <div class="hitl-actions">
-                        <button class="btn btn-success btn-sm" data-dec="APPROVE_ONCE" type="button">Approve</button>
-                        <button class="btn btn-danger btn-sm" data-dec="REJECT" type="button">Reject</button>
+                        <button class="btn btn-success btn-sm" data-dec="APPROVE_ONCE" type="button">${esc(t("btnApprove"))}</button>
+                        <button class="btn btn-danger btn-sm" data-dec="REJECT" type="button">${esc(t("btnReject"))}</button>
                     </div>
                 `;
                 card.querySelectorAll("[data-dec]").forEach(btn => {
@@ -987,7 +1722,7 @@
                 if (card) {
                     const status = document.createElement("div");
                     status.className = approved ? "tag tag-success" : "tag tag-danger";
-                    status.textContent = approved ? "Approved" : "Rejected";
+                    status.textContent = approved ? t("statusApproved") : t("statusRejected");
                     card.appendChild(status);
                 }
             }
@@ -998,7 +1733,7 @@
     async function postJson(url, body, extraHeaders) {
         const res = await fetch(url, {
             method: "POST",
-            headers: Object.assign({ "Content-Type": "application/json" }, extraHeaders || {}),
+            headers: Object.assign({ "Content-Type": "application/json" }, buildLlmHeaders(extraHeaders)),
             body: JSON.stringify(body || {})
         });
         const data = await res.json().catch(() => ({}));

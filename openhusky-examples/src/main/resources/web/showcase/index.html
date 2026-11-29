@@ -22,22 +22,30 @@
             </svg>
         </span>
         <div>
-            <div class="brand-title">OpenHusky Showcase</div>
-            <div class="brand-sub">Java 21 Agent Runtime · AG-UI SSE · Skills · OTel</div>
+            <div class="brand-title" data-i18n="brandTitle">OpenHusky Showcase</div>
+            <div class="brand-sub" data-i18n="brandSub">Java 21 Agent Runtime · AG-UI SSE · Skills · OTel</div>
         </div>
     </div>
 
     <nav class="demo-switcher" aria-label="Showcase Switcher">
         <button id="tab-btn-shop" class="switcher-btn active" data-demo="shop" type="button">
-            <span>🛒</span> E-Commerce Copilot
+            <span>🛒</span> <span data-i18n="navShop">E-Commerce Copilot</span>
         </button>
         <button id="tab-btn-support" class="switcher-btn" data-demo="support" type="button">
-            <span>🎧</span> Enterprise Support Desk
+            <span>🎧</span> <span data-i18n="navSupport">Enterprise Support Desk</span>
         </button>
     </nav>
 
     <div class="topbar-right">
-        <span id="llm-mode-badge" class="mode-badge mode-mock">Offline Demo</span>
+        <div class="lang-switcher" role="group" aria-label="Language">
+            <button class="lang-btn active" data-lang="en" type="button">EN</button>
+            <button class="lang-btn" data-lang="zh" type="button">中文</button>
+        </div>
+        <button id="llm-mode-badge" class="mode-badge mode-mock mode-btn" type="button">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="llm-mode-label">Offline Demo</span>
+            <span class="badge-gear" aria-hidden="true">⚙</span>
+        </button>
     </div>
 </header>
 
@@ -49,25 +57,25 @@
             <div class="shop-storefront">
                 <div class="store-toolbar">
                     <div class="store-title-wrap">
-                        <h2>HuskyGear Storefront</h2>
+                        <h2 data-i18n="shopStorefrontTitle">HuskyGear Storefront</h2>
                         <span id="highlight-banner" class="highlight-banner hidden"></span>
                     </div>
                     <div class="store-controls">
                         <div class="category-pills" id="shop-categories">
-                            <button class="pill-btn active" data-cat="All" type="button">All</button>
-                            <button class="pill-btn" data-cat="Running" type="button">Running</button>
-                            <button class="pill-btn" data-cat="Audio" type="button">Audio</button>
-                            <button class="pill-btn" data-cat="Desk Tech" type="button">Desk Tech</button>
+                            <button class="pill-btn active" data-cat="All" data-i18n="catAll" type="button">All</button>
+                            <button class="pill-btn" data-cat="Running" data-i18n="catRunning" type="button">Running</button>
+                            <button class="pill-btn" data-cat="Audio" data-i18n="catAudio" type="button">Audio</button>
+                            <button class="pill-btn" data-cat="Desk Tech" data-i18n="catDeskTech" type="button">Desk Tech</button>
                         </div>
-                        <input id="shop-search-input" class="search-input" type="search" placeholder="Filter SKUs..." />
+                        <input id="shop-search-input" class="search-input" type="search" placeholder="Filter SKUs..." data-i18n-placeholder="shopSearchPlaceholder" />
                         <button id="btn-compare-selected" class="btn btn-secondary" type="button">
-                            Compare (<span id="compare-count">2</span>)
+                            <span data-i18n="btnCompare">Compare</span> (<span id="compare-count">2</span>)
                         </button>
                         <button id="btn-toggle-orders" class="btn btn-secondary" type="button">
-                            Orders (<span id="orders-count">0</span>)
+                            <span data-i18n="btnOrders">Orders</span> (<span id="orders-count">0</span>)
                         </button>
                         <button id="btn-toggle-cart" class="btn btn-primary" type="button">
-                            Cart (<span id="cart-count">0</span>) · $<span id="cart-total">0.00</span>
+                            <span data-i18n="btnCart">Cart</span> (<span id="cart-count">0</span>) · $<span id="cart-total">0.00</span>
                         </button>
                     </div>
                 </div>
@@ -75,10 +83,10 @@
                 <!-- Collapsible Cart Drawer -->
                 <div id="shop-cart-drawer" class="drawer-panel hidden">
                     <div class="drawer-header">
-                        <strong>Live Cart (Synced via AG-UI STATE_DELTA)</strong>
+                        <strong data-i18n="cartDrawerTitle">Live Cart (Synced via AG-UI STATE_DELTA)</strong>
                         <div class="drawer-actions">
-                            <button id="btn-cart-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
-                            <button id="btn-cart-checkout" class="btn btn-primary btn-sm" type="button">Manual Checkout</button>
+                            <button id="btn-cart-clear" class="btn btn-ghost btn-sm" data-i18n="btnClear" type="button">Clear</button>
+                            <button id="btn-cart-checkout" class="btn btn-primary btn-sm" data-i18n="btnManualCheckout" type="button">Manual Checkout</button>
                         </div>
                     </div>
                     <div id="shop-cart-items" class="cart-items-list"></div>
@@ -87,8 +95,8 @@
                 <!-- Collapsible Orders Panel -->
                 <div id="shop-orders-drawer" class="drawer-panel hidden">
                     <div class="drawer-header">
-                        <strong>Confirmed Orders</strong>
-                        <button id="btn-close-orders" class="btn btn-ghost btn-sm" type="button">Close</button>
+                        <strong data-i18n="ordersDrawerTitle">Confirmed Orders</strong>
+                        <button id="btn-close-orders" class="btn btn-ghost btn-sm" data-i18n="btnClose" type="button">Close</button>
                     </div>
                     <div id="shop-orders-list" class="orders-list"></div>
                 </div>
@@ -97,10 +105,10 @@
                 <div id="shop-comparison-panel" class="comparison-panel hidden">
                     <div class="drawer-header">
                         <div>
-                            <strong>Structured Product Comparison</strong>
+                            <strong data-i18n="comparePanelTitle">Structured Product Comparison</strong>
                             <span class="tag tag-info">session.promptStructured(ProductComparison.class)</span>
                         </div>
-                        <button id="btn-close-compare" class="btn btn-ghost btn-sm" type="button">Close</button>
+                        <button id="btn-close-compare" class="btn btn-ghost btn-sm" data-i18n="btnClose" type="button">Close</button>
                     </div>
                     <div id="shop-comparison-body"></div>
                 </div>
@@ -113,20 +121,20 @@
             <aside class="shop-copilot">
                 <div class="copilot-header">
                     <div>
-                        <h3>HuskyGear Shop Copilot</h3>
-                        <div class="copilot-sub">Parallel Tools · Mid-Run Steering · HITL Checkout</div>
+                        <h3 data-i18n="shopCopilotTitle">HuskyGear Shop Copilot</h3>
+                        <div class="copilot-sub" data-i18n="shopCopilotSub">Parallel Tools · Mid-Run Steering · HITL Checkout</div>
                     </div>
-                    <button id="btn-shop-new-chat" class="btn btn-ghost btn-sm" type="button">Reset Chat</button>
+                    <button id="btn-shop-new-chat" class="btn btn-ghost btn-sm" data-i18n="btnResetChat" type="button">Reset Chat</button>
                 </div>
 
                 <div class="prompt-chips" id="shop-prompt-chips">
-                    <button class="chip-btn" data-prompt="Best running shoes under $250" type="button">
+                    <button class="chip-btn" data-chip-idx="0" data-prompt="Best running shoes under $250" type="button">
                         Best running shoes under $250
                     </button>
-                    <button class="chip-btn" data-prompt="Add the best value pick to cart &amp; place order" type="button">
+                    <button class="chip-btn" data-chip-idx="1" data-prompt="Add the best value pick to cart &amp; place order" type="button">
                         Add the best value pick to cart &amp; place order
                     </button>
-                    <button class="chip-btn" data-prompt="Compare top 2 audio picks" type="button">
+                    <button class="chip-btn" data-chip-idx="2" data-prompt="Compare top 2 audio picks" type="button">
                         Compare top 2 audio picks
                     </button>
                 </div>
@@ -137,19 +145,19 @@
                 <div id="shop-steer-bar" class="steer-bar hidden">
                     <div class="steer-status">
                         <span class="pulse-dot"></span>
-                        <span>Agent running — steer mid-flight:</span>
+                        <span data-i18n="steerStatusLabel">Agent running — steer mid-flight:</span>
                     </div>
                     <div class="steer-actions">
-                        <button id="btn-quick-steer" class="btn btn-warning btn-sm" type="button">
+                        <button id="btn-quick-steer" class="btn btn-warning btn-sm" data-i18n="btnQuickSteer" type="button">
                             Steer: "Actually under $200"
                         </button>
-                        <button id="btn-shop-abort" class="btn btn-danger btn-sm" type="button">Stop</button>
+                        <button id="btn-shop-abort" class="btn btn-danger btn-sm" data-i18n="btnStop" type="button">Stop</button>
                     </div>
                 </div>
 
                 <form id="shop-chat-form" class="chat-composer">
-                    <input id="shop-chat-input" type="text" placeholder="Ask HuskyGear Copilot (e.g. Best running shoes under $250)..." autocomplete="off" />
-                    <button id="btn-shop-send" class="btn btn-primary" type="submit">Send</button>
+                    <input id="shop-chat-input" type="text" placeholder="Ask HuskyGear Copilot (e.g. Best running shoes under $250)..." data-i18n-placeholder="shopInputPlaceholder" autocomplete="off" />
+                    <button id="btn-shop-send" class="btn btn-primary" data-i18n="btnSend" type="submit">Send</button>
                 </form>
             </aside>
         </div>
@@ -159,23 +167,23 @@
     <section id="demo-support" class="demo-view">
         <div class="support-subbar">
             <div class="support-brand-controls">
-                <span class="subbar-label">Brand Tenant:</span>
+                <span class="subbar-label" data-i18n="labelBrandTenant">Brand Tenant:</span>
                 <div id="support-tenant-switcher" class="segmented-sm">
                     <button class="tenant-btn active" data-tenant="nimbus-cloud" type="button">NimbusCloud B2B SaaS</button>
                     <button class="tenant-btn" data-tenant="trail-peak" type="button">TrailPeak Outdoor Retail</button>
                 </div>
 
-                <span class="subbar-label">Customer:</span>
+                <span class="subbar-label" data-i18n="labelCustomer">Customer:</span>
                 <select id="support-customer-select" class="select-input"></select>
 
-                <button id="btn-support-new-session" class="btn btn-secondary btn-sm" type="button">
+                <button id="btn-support-new-session" class="btn btn-secondary btn-sm" data-i18n="btnNewSession" type="button">
                     + New Session
                 </button>
             </div>
 
             <div class="support-security-controls">
                 <span id="support-thread-pill" class="thread-pill">thread: —</span>
-                <button id="btn-probe-403" class="btn btn-danger-outline btn-sm" type="button">
+                <button id="btn-probe-403" class="btn btn-danger-outline btn-sm" data-i18n="btnProbe403" type="button">
                     Test Cross-Tenant Access (403)
                 </button>
             </div>
@@ -187,7 +195,7 @@
             <!-- Left ~22%: KB & SOP Viewer -->
             <aside class="support-kb-col">
                 <div class="col-header">
-                    <h3>Skills &amp; Policy SOPs</h3>
+                    <h3 data-i18n="supportKbTitle">Skills &amp; Policy SOPs</h3>
                     <span class="tag tag-neutral">openhusky-skills</span>
                 </div>
                 <div id="support-kb-viewer" class="kb-viewer"></div>
@@ -200,7 +208,7 @@
                         <h3 id="support-chat-title">Support Conversation</h3>
                         <div class="copilot-sub" id="support-chat-subtitle">Tenant-isolated AG-UI SSE · Skill Disclosure · HITL</div>
                     </div>
-                    <span id="support-approval-status-pill" class="status-pill hidden">Awaiting Supervisor</span>
+                    <span id="support-approval-status-pill" class="status-pill hidden" data-i18n="statusAwaitingSupervisor">Awaiting Supervisor</span>
                 </div>
 
                 <div id="support-quick-chips" class="prompt-chips"></div>
@@ -208,52 +216,52 @@
                 <div id="support-chat-stream" class="chat-stream"></div>
 
                 <form id="support-chat-form" class="chat-composer">
-                    <input id="support-chat-input" type="text" placeholder="Message support desk..." autocomplete="off" />
-                    <button id="btn-support-abort" class="btn btn-ghost btn-sm hidden" type="button">Stop</button>
-                    <button id="btn-support-send" class="btn btn-primary" type="submit">Send</button>
+                    <input id="support-chat-input" type="text" placeholder="Message support desk..." data-i18n-placeholder="supportInputPlaceholder" autocomplete="off" />
+                    <button id="btn-support-abort" class="btn btn-ghost btn-sm hidden" data-i18n="btnStop" type="button">Stop</button>
+                    <button id="btn-support-send" class="btn btn-primary" data-i18n="btnSend" type="submit">Send</button>
                 </form>
             </div>
 
             <!-- Right ~36%: Agent Intelligence & Ops Panel -->
             <aside class="support-ops-col">
                 <div class="ops-tabs" role="tablist">
-                    <button class="ops-tab active" data-ops="triage" type="button">Triage</button>
+                    <button class="ops-tab active" data-ops="triage" data-i18n="tabTriage" type="button">Triage</button>
                     <button class="ops-tab" data-ops="approvals" type="button">
-                        Approvals <span id="approvals-badge" class="count-badge">0</span>
+                        <span data-i18n="tabApprovals">Approvals</span> <span id="approvals-badge" class="count-badge">0</span>
                     </button>
-                    <button class="ops-tab" data-ops="memory" type="button">Memory</button>
-                    <button class="ops-tab" data-ops="traces" type="button">OTel Traces</button>
+                    <button class="ops-tab" data-ops="memory" data-i18n="tabMemory" type="button">Memory</button>
+                    <button class="ops-tab" data-ops="traces" data-i18n="tabTraces" type="button">OTel Traces</button>
                 </div>
 
                 <div class="ops-body">
                     <div id="ops-pane-triage" class="ops-pane active">
                         <div class="ops-pane-bar">
-                            <span class="muted-text">Structured Output via <code>TicketTriage</code></span>
-                            <button id="btn-run-triage" class="btn btn-primary btn-sm" type="button">Run Triage</button>
+                            <span class="muted-text" data-i18n-html="triageSub">Structured Output via <code>TicketTriage</code></span>
+                            <button id="btn-run-triage" class="btn btn-primary btn-sm" data-i18n="btnRunTriage" type="button">Run Triage</button>
                         </div>
                         <div id="support-triage-view" class="ops-content"></div>
                     </div>
 
                     <div id="ops-pane-approvals" class="ops-pane">
                         <div class="ops-pane-bar">
-                            <span class="muted-text">Supervisor HITL Queue (Tenant-Scoped)</span>
-                            <button id="btn-refresh-approvals" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+                            <span class="muted-text" data-i18n="approvalsSub">Supervisor HITL Queue (Tenant-Scoped)</span>
+                            <button id="btn-refresh-approvals" class="btn btn-ghost btn-sm" data-i18n="btnRefresh" type="button">Refresh</button>
                         </div>
                         <div id="support-approvals-view" class="ops-content"></div>
                     </div>
 
                     <div id="ops-pane-memory" class="ops-pane">
                         <div class="ops-pane-bar">
-                            <span class="muted-text"><code>CustomerMemorySidecar</code> (Persists Across New Session)</span>
-                            <button id="btn-refresh-memory" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+                            <span class="muted-text" data-i18n-html="memorySub"><code>CustomerMemorySidecar</code> (Persists Across New Session)</span>
+                            <button id="btn-refresh-memory" class="btn btn-ghost btn-sm" data-i18n="btnRefresh" type="button">Refresh</button>
                         </div>
                         <div id="support-memory-view" class="ops-content"></div>
                     </div>
 
                     <div id="ops-pane-traces" class="ops-pane">
                         <div class="ops-pane-bar">
-                            <span class="muted-text"><code>openhusky-otel</code> Waterfall (<code>openhusky.tenant.id</code>)</span>
-                            <button id="btn-refresh-traces" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+                            <span class="muted-text" data-i18n-html="tracesSub"><code>openhusky-otel</code> Waterfall (<code>openhusky.tenant.id</code>)</span>
+                            <button id="btn-refresh-traces" class="btn btn-ghost btn-sm" data-i18n="btnRefresh" type="button">Refresh</button>
                         </div>
                         <div id="support-traces-view" class="ops-content"></div>
                     </div>
@@ -262,6 +270,83 @@
         </div>
     </section>
 </main>
+
+<!-- ==================== BYOK MODEL & API KEY SETTINGS MODAL ==================== -->
+<div id="llm-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-llm-title">
+    <div class="modal-card">
+        <div class="modal-header">
+            <div>
+                <h3 id="modal-llm-title" data-i18n="modalTitle">Model &amp; API Key Settings</h3>
+                <div class="muted-text" data-i18n="modalSubtitle">Switch between scripted offline demo and your own live LLM (BYOK)</div>
+            </div>
+            <button id="btn-modal-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">✕</button>
+        </div>
+
+        <div class="modal-body">
+            <div class="form-group">
+                <label class="form-label" data-i18n="modalModeLabel">Execution Mode</label>
+                <div class="segmented-mode" id="byok-mode-switcher">
+                    <button class="mode-opt-btn active" data-mode="mock" data-i18n="modeMockBtn" type="button">Offline Demo (Scripted)</button>
+                    <button class="mode-opt-btn" data-mode="live" data-i18n="modeLiveBtn" type="button">Live LLM (BYOK)</button>
+                </div>
+            </div>
+
+            <div id="byok-mock-info" class="info-banner">
+                <span data-i18n="byokMockInfo">Running deterministic scripted agents with zero API key required. Switch to Live LLM (BYOK) above to test with your own model.</span>
+            </div>
+
+            <div id="byok-fields-group" class="byok-fields hidden">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="byok-provider" data-i18n="labelProvider">Provider</label>
+                        <select id="byok-provider" class="select-input full-width">
+                            <option value="deepseek">DeepSeek</option>
+                            <option value="openai">OpenAI (Chat Completions)</option>
+                            <option value="openai-responses">OpenAI Responses</option>
+                            <option value="anthropic">Anthropic Claude</option>
+                            <option value="gemini">Google Gemini</option>
+                            <option value="openai-compat">OpenAI-Compatible (Custom Base URL)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="byok-model" data-i18n="labelModelId">Model ID</label>
+                        <input id="byok-model" class="search-input full-width" type="text" placeholder="deepseek-chat" autocomplete="off" />
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="byok-base-url" data-i18n="labelBaseUrl">Base URL</label>
+                    <input id="byok-base-url" class="search-input full-width" type="url" placeholder="https://api.deepseek.com" autocomplete="off" />
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="byok-api-key" data-i18n="labelApiKey">API Key</label>
+                    <div class="input-with-btn">
+                        <input id="byok-api-key" class="search-input full-width" type="password" placeholder="sk-..." autocomplete="off" />
+                        <button id="btn-toggle-key-vis" class="btn btn-secondary btn-sm" type="button" title="Show/Hide">👁</button>
+                    </div>
+                </div>
+
+                <div class="privacy-note" data-i18n="privacyNote">
+                    🔒 Stored only in your browser localStorage; never saved on the server.
+                </div>
+
+                <div class="test-row">
+                    <button id="btn-byok-test" class="btn btn-secondary" data-i18n="btnTestConn" type="button">Test Connection</button>
+                    <div id="byok-test-result" class="test-result hidden"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="modal-footer">
+            <button id="btn-byok-reset" class="btn btn-ghost" data-i18n="btnResetOffline" type="button">Reset to Offline Demo</button>
+            <div class="modal-footer-right">
+                <button id="btn-byok-cancel" class="btn btn-secondary" data-i18n="btnCancel" type="button">Cancel</button>
+                <button id="btn-byok-save" class="btn btn-primary" data-i18n="btnSaveApply" type="button">Save &amp; Apply</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <script src="/app.js"></script>
 </body>

@@ -7,6 +7,8 @@ import dev.openhusky.agui.AgUiApprovalBroker;
 import dev.openhusky.agui.AgUiJdkHttpHandler;
 import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -39,7 +41,7 @@ public final class ShopBackend implements AutoCloseable {
     private final AgentRuntime runtime;
     private final AgUiApprovalBroker approvalBroker;
     private final AgUiRunner runner;
-    private final AgUiJdkHttpHandler aguiHandler;
+    private final HttpHandler aguiHandler;
 
     public ShopBackend(boolean forceMock, Duration simulatedToolDelay) {
         this.store = new ShopStoreService();
@@ -50,16 +52,18 @@ public final class ShopBackend implements AutoCloseable {
         );
         this.approvalBroker = new AgUiApprovalBroker(Duration.ofMinutes(5));
         ShopTools shopTools = new ShopTools(store, simulatedToolDelay);
+        String basePrompt = """
+                You are the HuskyGear Shop Copilot embedded in an e-commerce storefront.
+                Always ground product advice in search_catalog, get_product_reviews, and check_inventory.
+                Use highlight_products to visually feature recommended SKUs and add_to_cart when requested.
+                Call place_order only when the user explicitly asks to place an order (it pauses for HITL approval).
+                """;
 
         this.runtime = AgentRuntime.builder()
                 .provider(selection.provider())
                 .model(selection.model())
-                .systemPrompt("""
-                        You are the HuskyGear Shop Copilot embedded in an e-commerce storefront.
-                        Always ground product advice in search_catalog, get_product_reviews, and check_inventory.
-                        Use highlight_products to visually feature recommended SKUs and add_to_cart when requested.
-                        Call place_order only when the user explicitly asks to place an order (it pauses for HITL approval).
-                        """)
+                .systemPromptSupplier(ctx -> DemoProviderFactory.appendLanguageHint(
+                        basePrompt, DemoProviderFactory.currentLanguage()))
                 .toolsFrom(shopTools)
                 .permissionPolicy(PermissionPolicy.failClosed()
                         .allow("search_catalog", "get_product_reviews", "check_inventory",
@@ -71,11 +75,48 @@ public final class ShopBackend implements AutoCloseable {
 
         this.runner = AgUiRunner.builder(runtime)
                 .approvalBroker(approvalBroker)
+                .sessionResolver((input, principal) -> {
+                    AgentSession session = runtime.openSession(input.effectiveThreadId(), principal);
+                    ProviderSelection override = DemoProviderFactory.currentProviderOverride();
+                    if (override != null) {
+                        session.restoreModelBinding(
+                                override.model(), LlmClient.of(override.provider()), ReasoningEffort.NONE);
+                    } else {
+                        session.restoreModelBinding(
+                                selection.model(), runtime.llmClient(), ReasoningEffort.NONE);
+                    }
+                    return session;
+                })
                 .build();
 
-        this.aguiHandler = AgUiJdkHttpHandler.builder(runner)
+        AgUiJdkHttpHandler delegate = AgUiJdkHttpHandler.builder(runner)
+                .corsAllowHeaders(HttpJsonSupport.CORS_ALLOW_HEADERS)
                 .heartbeatInterval(Duration.ofSeconds(15))
                 .build();
+        this.aguiHandler = wrapAgUiHandler(delegate);
+    }
+
+    private static HttpHandler wrapAgUiHandler(AgUiJdkHttpHandler delegate) {
+        return exchange -> {
+            if (HttpJsonSupport.handlePreflight(exchange)) {
+                return;
+            }
+            String lang = DemoProviderFactory.langFromHeaders(exchange.getRequestHeaders());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            ProviderSelection byok;
+            try {
+                byok = DemoProviderFactory.fromHttpHeaders(exchange.getRequestHeaders()).orElse(null);
+            } catch (IllegalArgumentException ex) {
+                HttpJsonSupport.sendError(exchange, 400, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
+                return;
+            }
+            try (AutoCloseable ignored = DemoProviderFactory.bindRequestContext(byok, lang)) {
+                delegate.handle(exchange);
+            } catch (Exception ex) {
+                throw ex instanceof IOException ioe ? ioe : new IOException(
+                        DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey), ex);
+            }
+        };
     }
 
     public HttpHandler aguiHandler() {
@@ -160,9 +201,11 @@ public final class ShopBackend implements AutoCloseable {
                 default -> HttpJsonSupport.sendError(exchange, 404, "Not Found: " + relPath);
             }
         } catch (IllegalArgumentException | IllegalStateException ex) {
-            HttpJsonSupport.sendError(exchange, 400, ex.getMessage());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            HttpJsonSupport.sendError(exchange, 400, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
         } catch (Exception ex) {
-            HttpJsonSupport.sendError(exchange, 500, ex.getMessage());
+            String rawApiKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+            HttpJsonSupport.sendError(exchange, 500, DemoProviderFactory.redactSecret(ex.getMessage(), rawApiKey));
         }
     }
 
@@ -187,19 +230,36 @@ public final class ShopBackend implements AutoCloseable {
                     .append(p.rating()).append(" stars, ").append(p.specs()).append(")\n"));
         }
 
-        String sessionId = "shop-compare-" + UUID.randomUUID();
-        AgentSession session = runtime.openSession(sessionId, Principal.of("shopper", "shop"));
-        StructuredRunResult<ProductComparison> structured = session.promptStructured(
-                "Produce a concise structured comparison for SKUs " + String.join(", ", skus)
-                        + " using these catalog specs:\n" + details,
-                ProductComparison.class
-        );
+        String lang = DemoProviderFactory.langFromHeaders(exchange.getRequestHeaders());
+        ProviderSelection override = DemoProviderFactory.fromHttpHeaders(exchange.getRequestHeaders()).orElse(null);
+        String langInstruction = "zh".equals(lang)
+                ? "\nWrite narrative fields (summary, keyStrength, tradeoff, bestFor, winnerReason) in Simplified Chinese (简体中文) while keeping SKU codes and product titles exact."
+                : "";
 
-        Map<String, Object> response = new LinkedHashMap<>();
-        response.put("comparison", structured.value());
-        response.put("stepsExecuted", structured.stepsExecuted());
-        response.put("totalTokens", structured.totalUsage().totalTokens());
-        HttpJsonSupport.sendJson(exchange, 200, response);
+        try (AutoCloseable ignored = DemoProviderFactory.bindRequestContext(override, lang)) {
+            String sessionId = "shop-compare-" + UUID.randomUUID();
+            AgentSession session = runtime.openSession(sessionId, Principal.of("shopper", "shop"));
+            if (override != null) {
+                session.restoreModelBinding(override.model(), LlmClient.of(override.provider()), ReasoningEffort.NONE);
+            }
+            StructuredRunResult<ProductComparison> structured = session.promptStructured(
+                    "Produce a concise structured comparison for SKUs " + String.join(", ", skus)
+                            + " using these catalog specs:\n" + details + langInstruction,
+                    ProductComparison.class
+            );
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("comparison", structured.value());
+            response.put("stepsExecuted", structured.stepsExecuted());
+            response.put("totalTokens", structured.totalUsage().totalTokens());
+            HttpJsonSupport.sendJson(exchange, 200, response);
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (RuntimeException rex) {
+            throw rex;
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex.getMessage(), ex);
+        }
     }
 
     private static String text(JsonNode node, String field) {

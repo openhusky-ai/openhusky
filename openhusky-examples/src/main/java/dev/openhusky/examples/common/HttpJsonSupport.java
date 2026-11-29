@@ -19,6 +19,10 @@ import java.util.Map;
  */
 public final class HttpJsonSupport {
 
+    public static final String CORS_ALLOW_HEADERS =
+            "Content-Type, Authorization, Accept, X-OpenHusky-Provider, X-OpenHusky-Base-Url, "
+                    + "X-OpenHusky-Model, X-OpenHusky-Api-Key, X-OpenHusky-Lang";
+
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper()
             .copy()
             .setSerializationInclusion(JsonInclude.Include.NON_NULL);
@@ -42,7 +46,7 @@ public final class HttpJsonSupport {
     public static void applyCors(Headers headers) {
         headers.set("Access-Control-Allow-Origin", "*");
         headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+        headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
     }
 
     public static String readBody(HttpExchange exchange) throws IOException {

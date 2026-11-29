@@ -1,7 +1,13 @@
 package dev.openhusky.examples.showcase;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import dev.openhusky.ai.model.ChatRequest;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.provider.LlmClient;
+import dev.openhusky.examples.common.DemoProviderFactory;
 import dev.openhusky.examples.common.DemoProviderFactory.ProviderSelection;
 import dev.openhusky.examples.common.HttpJsonSupport;
 import dev.openhusky.examples.common.StaticResourceHandler;
@@ -15,8 +21,13 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Unified Interactive Showcase Web App hosting both:
@@ -93,6 +104,7 @@ public final class OpenHuskyShowcaseApp implements AutoCloseable {
 
         server.createContext("/", new StaticResourceHandler("web/showcase"));
         server.createContext("/api/status", exchange -> handleStatus(exchange, shopBackend, supportBackend, effectiveDelay));
+        server.createContext("/api/llm/test", exchange -> handleLlmTest(exchange, executor));
         server.createContext("/shop/agui", shopBackend.aguiHandler());
         server.createContext("/shop/api", shopBackend.apiHandler());
         server.createContext("/support/agui", supportBackend.aguiHandler());
@@ -127,6 +139,106 @@ public final class OpenHuskyShowcaseApp implements AutoCloseable {
         payload.put("simulatedToolDelayMs", simulatedToolDelay.toMillis());
         payload.put("demos", List.of("shop", "support"));
         HttpJsonSupport.sendJson(exchange, 200, payload);
+    }
+
+    private static void handleLlmTest(HttpExchange exchange, ExecutorService executor) throws IOException {
+        if (HttpJsonSupport.handlePreflight(exchange)) {
+            return;
+        }
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            HttpJsonSupport.sendError(exchange, 405, "Method Not Allowed");
+            return;
+        }
+
+        String headerKey = exchange.getRequestHeaders().getFirst(DemoProviderFactory.HEADER_API_KEY);
+        String rawApiKey = headerKey;
+        final ProviderSelection selection;
+        try {
+            JsonNode body = HttpJsonSupport.readJsonObject(exchange);
+            String bodyKey = text(body, "apiKey");
+            if (rawApiKey == null || rawApiKey.isBlank()) {
+                rawApiKey = bodyKey;
+            }
+            Optional<ProviderSelection> resolved = (headerKey != null && !headerKey.isBlank())
+                    ? DemoProviderFactory.fromHttpHeaders(exchange.getRequestHeaders())
+                    : DemoProviderFactory.fromValues(
+                            text(body, "provider"),
+                            text(body, "baseUrl"),
+                            text(body, "model"),
+                            bodyKey);
+            if (resolved.isEmpty()) {
+                HttpJsonSupport.sendJson(exchange, 400, Map.of(
+                        "ok", false,
+                        "error", "API key is required"
+                ));
+                return;
+            }
+            selection = resolved.get();
+        } catch (IllegalArgumentException ex) {
+            HttpJsonSupport.sendJson(exchange, 400, Map.of(
+                    "ok", false,
+                    "error", safeError(ex.getMessage(), rawApiKey, "Invalid LLM configuration")
+            ));
+            return;
+        } catch (Exception ex) {
+            HttpJsonSupport.sendJson(exchange, 400, Map.of(
+                    "ok", false,
+                    "error", safeError(ex.getMessage(), rawApiKey, "Invalid request body")
+            ));
+            return;
+        }
+
+        long startedNanos = System.nanoTime();
+        LlmClient client = LlmClient.of(selection.provider());
+        ChatRequest pingRequest = ChatRequest.builder(selection.model())
+                .messages(List.of(Message.UserMessage.of("Reply with OK")))
+                .maxOutputTokens(16)
+                .build();
+
+        try (AbortSignal.Controller controller = AbortSignal.create()) {
+            CompletableFuture<?> future = CompletableFuture.supplyAsync(
+                    () -> client.complete(pingRequest, controller.signal()), executor);
+            try {
+                future.get(15, TimeUnit.SECONDS);
+                long latencyMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+                Map<String, Object> ok = new LinkedHashMap<>();
+                ok.put("ok", true);
+                ok.put("provider", selection.providerId());
+                ok.put("model", selection.modelId());
+                ok.put("latencyMs", latencyMs);
+                HttpJsonSupport.sendJson(exchange, 200, ok);
+            } catch (TimeoutException te) {
+                controller.abort("Connection test timed out after 15s");
+                future.cancel(true);
+                HttpJsonSupport.sendJson(exchange, 502, Map.of(
+                        "ok", false,
+                        "error", "Connection test timed out after 15s"
+                ));
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                HttpJsonSupport.sendJson(exchange, 502, Map.of(
+                        "ok", false,
+                        "error", safeError(cause.getMessage(), rawApiKey, "Connection failed")
+                ));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                controller.abort("Interrupted");
+                HttpJsonSupport.sendJson(exchange, 502, Map.of(
+                        "ok", false,
+                        "error", "Connection test interrupted"
+                ));
+            }
+        }
+    }
+
+    private static String safeError(String raw, String apiKey, String fallback) {
+        String redacted = DemoProviderFactory.redactSecret(raw, apiKey);
+        return (redacted == null || redacted.isBlank()) ? fallback : redacted;
+    }
+
+    private static String text(JsonNode node, String field) {
+        JsonNode child = node.get(field);
+        return (child != null && child.isTextual()) ? child.asText() : null;
     }
 
     public int port() {
