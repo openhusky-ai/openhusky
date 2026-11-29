@@ -17,7 +17,8 @@ public record OpenAiCompat(
         boolean supportsStreamUsage,
         boolean supportsPromptCacheKey,
         boolean requiresToolResultName,
-        boolean requiresThinkingReplayOnToolTurn
+        boolean requiresThinkingReplayOnToolTurn,
+        StructuredOutputMode structuredOutputMode
 ) {
     public enum MaxTokensField {
         MAX_COMPLETION_TOKENS,
@@ -32,9 +33,33 @@ public record OpenAiCompat(
         NONE
     }
 
+    public enum StructuredOutputMode {
+        JSON_SCHEMA,
+        JSON_OBJECT_ONLY,
+        PROMPT_ONLY
+    }
+
     public OpenAiCompat {
         maxTokensField = maxTokensField == null ? MaxTokensField.MAX_COMPLETION_TOKENS : maxTokensField;
         thinkingFormat = thinkingFormat == null ? ThinkingFormat.OPENAI_REASONING_EFFORT : thinkingFormat;
+        structuredOutputMode = structuredOutputMode == null ? StructuredOutputMode.JSON_SCHEMA : structuredOutputMode;
+    }
+
+    /**
+     * 7-argument auxiliary constructor retained for binary and source compatibility with {@code 0.1.0}.
+     */
+    public OpenAiCompat(
+            MaxTokensField maxTokensField,
+            ThinkingFormat thinkingFormat,
+            boolean supportsDeveloperRole,
+            boolean supportsStreamUsage,
+            boolean supportsPromptCacheKey,
+            boolean requiresToolResultName,
+            boolean requiresThinkingReplayOnToolTurn
+    ) {
+        this(maxTokensField, thinkingFormat, supportsDeveloperRole, supportsStreamUsage,
+                supportsPromptCacheKey, requiresToolResultName, requiresThinkingReplayOnToolTurn,
+                StructuredOutputMode.JSON_SCHEMA);
     }
 
     public static OpenAiCompat openai() {
@@ -45,7 +70,8 @@ public record OpenAiCompat(
                 true,
                 true,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 
@@ -57,7 +83,8 @@ public record OpenAiCompat(
                 true,
                 true,
                 false,
-                true
+                true,
+                StructuredOutputMode.JSON_OBJECT_ONLY
         );
     }
 
@@ -69,7 +96,8 @@ public record OpenAiCompat(
                 true,
                 false,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 
@@ -81,7 +109,8 @@ public record OpenAiCompat(
                 true,
                 false,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_OBJECT_ONLY
         );
     }
 
@@ -93,7 +122,8 @@ public record OpenAiCompat(
                 true,
                 false,
                 true,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 
@@ -105,7 +135,8 @@ public record OpenAiCompat(
                 true,
                 false,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 
@@ -117,7 +148,8 @@ public record OpenAiCompat(
                 true,
                 false,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 
@@ -129,7 +161,8 @@ public record OpenAiCompat(
                 true,
                 true,
                 false,
-                false
+                false,
+                StructuredOutputMode.JSON_SCHEMA
         );
     }
 

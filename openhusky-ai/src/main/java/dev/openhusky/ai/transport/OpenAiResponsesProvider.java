@@ -14,6 +14,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -389,8 +390,31 @@ public final class OpenAiResponsesProvider implements LlmProvider {
             }
         }
 
+        applyResponseFormat(root, request.responseFormat());
+
         TransportSupport.mergeExtraOptions(root, request.extraOptions());
         return root;
+    }
+
+    private static void applyResponseFormat(ObjectNode root, ResponseFormat responseFormat) {
+        if (responseFormat == null || responseFormat instanceof ResponseFormat.Text) {
+            return;
+        }
+        ObjectNode format = root.putObject("text").putObject("format");
+        switch (responseFormat) {
+            case ResponseFormat.Text ignored -> {
+            }
+            case ResponseFormat.JsonObject ignored -> format.put("type", "json_object");
+            case ResponseFormat.JsonSchema js -> {
+                format.put("type", "json_schema");
+                format.put("name", TransportSupport.sanitizeSchemaName(js.name()));
+                if (!js.description().isEmpty()) {
+                    format.put("description", UnicodeSanitizer.sanitizeSurrogates(js.description()));
+                }
+                format.set("schema", js.schemaNode());
+                format.put("strict", js.strict());
+            }
+        }
     }
 
     private void appendConvertedInput(ArrayNode out, List<Message> messages, ModelSpec model) {

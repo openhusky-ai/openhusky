@@ -13,6 +13,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -269,26 +270,8 @@ public final class GoogleGeminiProvider implements LlmProvider {
 
         List<Message> transformed = MessageTransformer.transform(request.messages(), model);
         String systemPrompt = collectSystemPrompt(request.systemPrompt(), transformed);
-        if (!systemPrompt.isEmpty()) {
-            ObjectNode sysInst = root.putObject("systemInstruction");
-            sysInst.putArray("parts").addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(systemPrompt));
-        }
 
-        ArrayNode contents = root.putArray("contents");
-        appendConvertedContents(contents, transformed, model);
-
-        if (!request.tools().isEmpty()) {
-            ArrayNode toolsArr = root.putArray("tools");
-            ObjectNode toolEntry = toolsArr.addObject();
-            ArrayNode decls = toolEntry.putArray("functionDeclarations");
-            for (ToolSpec tool : request.tools()) {
-                ObjectNode fn = decls.addObject();
-                fn.put("name", tool.name());
-                fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
-                fn.set("parameters", sanitizeSchema(tool.inputSchema(), false));
-            }
-        }
-
+        boolean hasTools = !request.tools().isEmpty();
         ObjectNode genConfig = mapper.createObjectNode();
         if (request.temperature() != null) {
             genConfig.put("temperature", request.temperature());
@@ -305,6 +288,44 @@ public final class GoogleGeminiProvider implements LlmProvider {
                 thinkingConfig.put("thinkingBudget", thinkingBudgetFor(model.id(), request.reasoningEffort()));
             }
         }
+
+        ResponseFormat rf = request.responseFormat();
+        if (rf instanceof ResponseFormat.JsonObject) {
+            if (hasTools) {
+                // Gemini returns HTTP 400 when tools and responseMimeType="application/json" are sent together.
+                systemPrompt = TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonObjectInstruction());
+            } else {
+                genConfig.put("responseMimeType", "application/json");
+            }
+        } else if (rf instanceof ResponseFormat.JsonSchema js) {
+            if (hasTools) {
+                systemPrompt = TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonSchemaInstruction(js));
+            } else {
+                genConfig.put("responseMimeType", "application/json");
+                genConfig.set("responseSchema", sanitizeSchema(js.schemaNode(), false));
+            }
+        }
+
+        if (!systemPrompt.isEmpty()) {
+            ObjectNode sysInst = root.putObject("systemInstruction");
+            sysInst.putArray("parts").addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(systemPrompt));
+        }
+
+        ArrayNode contents = root.putArray("contents");
+        appendConvertedContents(contents, transformed, model);
+
+        if (hasTools) {
+            ArrayNode toolsArr = root.putArray("tools");
+            ObjectNode toolEntry = toolsArr.addObject();
+            ArrayNode decls = toolEntry.putArray("functionDeclarations");
+            for (ToolSpec tool : request.tools()) {
+                ObjectNode fn = decls.addObject();
+                fn.put("name", tool.name());
+                fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                fn.set("parameters", sanitizeSchema(tool.inputSchema(), false));
+            }
+        }
+
         if (!genConfig.isEmpty()) {
             root.set("generationConfig", genConfig);
         }
@@ -458,6 +479,12 @@ public final class GoogleGeminiProvider implements LlmProvider {
         if (!schema.isObject()) {
             return schema;
         }
+        if (!insidePropertiesMap && schema.has("anyOf") && schema.get("anyOf").isArray()) {
+            JsonNode flattened = tryFlattenNullableAnyOf(schema, mapper);
+            if (flattened != null) {
+                return flattened;
+            }
+        }
         ObjectNode out = mapper.createObjectNode();
         Iterator<Map.Entry<String, JsonNode>> fields = schema.fields();
         while (fields.hasNext()) {
@@ -466,10 +493,87 @@ public final class GoogleGeminiProvider implements LlmProvider {
             if (!insidePropertiesMap && DISALLOWED_SCHEMA_FIELDS.contains(key)) {
                 continue;
             }
+            if (!insidePropertiesMap && "type".equals(key) && entry.getValue().isArray()) {
+                applySanitizedTypeArray(out, entry.getValue(), mapper);
+                continue;
+            }
             boolean childIsPropertiesMap = !insidePropertiesMap && "properties".equals(key);
             out.set(key, sanitizeSchema(entry.getValue(), childIsPropertiesMap));
         }
         return out;
+    }
+
+    private static JsonNode tryFlattenNullableAnyOf(JsonNode schema, ObjectMapper mapper) {
+        JsonNode anyOf = schema.get("anyOf");
+        if (anyOf.size() != 2) {
+            return null;
+        }
+        JsonNode first = anyOf.get(0);
+        JsonNode second = anyOf.get(1);
+        JsonNode nonNull = null;
+        if (isNullTypeSchema(first) && !isNullTypeSchema(second)) {
+            nonNull = second;
+        } else if (isNullTypeSchema(second) && !isNullTypeSchema(first)) {
+            nonNull = first;
+        }
+        if (nonNull == null) {
+            return null;
+        }
+        JsonNode sanitizedInner = sanitizeSchema(nonNull, false);
+        ObjectNode out = mapper.createObjectNode();
+        if (sanitizedInner.isObject()) {
+            Iterator<Map.Entry<String, JsonNode>> innerFields = sanitizedInner.fields();
+            while (innerFields.hasNext()) {
+                Map.Entry<String, JsonNode> e = innerFields.next();
+                out.set(e.getKey(), e.getValue());
+            }
+        }
+        Iterator<Map.Entry<String, JsonNode>> outerFields = schema.fields();
+        while (outerFields.hasNext()) {
+            Map.Entry<String, JsonNode> e = outerFields.next();
+            String key = e.getKey();
+            if ("anyOf".equals(key) || DISALLOWED_SCHEMA_FIELDS.contains(key)) {
+                continue;
+            }
+            out.set(key, sanitizeSchema(e.getValue(), "properties".equals(key)));
+        }
+        out.put("nullable", true);
+        return out;
+    }
+
+    private static boolean isNullTypeSchema(JsonNode node) {
+        return node != null && node.isObject() && "null".equals(node.path("type").asText())
+                && !node.has("properties") && !node.has("items");
+    }
+
+    private static void applySanitizedTypeArray(ObjectNode out, JsonNode typeArray, ObjectMapper mapper) {
+        List<String> nonNullTypes = new ArrayList<>();
+        boolean hasNull = false;
+        for (JsonNode item : typeArray) {
+            if (item.isTextual()) {
+                String t = item.asText();
+                if ("null".equals(t)) {
+                    hasNull = true;
+                } else {
+                    nonNullTypes.add(t);
+                }
+            }
+        }
+        if (nonNullTypes.size() == 1) {
+            out.put("type", nonNullTypes.get(0));
+            if (hasNull) {
+                out.put("nullable", true);
+            }
+            return;
+        }
+        if (!nonNullTypes.isEmpty()) {
+            ArrayNode arr = mapper.createArrayNode();
+            nonNullTypes.forEach(arr::add);
+            out.set("type", arr);
+            if (hasNull) {
+                out.put("nullable", true);
+            }
+        }
     }
 
     private static JsonNode parseArgsObject(String json) {

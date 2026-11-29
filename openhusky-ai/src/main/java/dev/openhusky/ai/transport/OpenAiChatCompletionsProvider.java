@@ -14,6 +14,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -306,17 +307,22 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
             }
         }
 
+        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        ObjectNode responseFormatNode = resolveResponseFormat(
+                request.responseFormat(), compat, !request.tools().isEmpty());
+        String effectiveSystemPrompt = resolveEffectiveSystemPrompt(
+                request.responseFormat(), compat, transformed, request.systemPrompt());
+
         String instructionRole = (compat.supportsDeveloperRole() && model.capabilities().thinking())
                 ? "developer"
                 : "system";
         ArrayNode messagesArray = root.putArray("messages");
-        if (!request.systemPrompt().isBlank()) {
+        if (!effectiveSystemPrompt.isBlank()) {
             ObjectNode sys = messagesArray.addObject();
             sys.put("role", instructionRole);
-            sys.put("content", UnicodeSanitizer.sanitizeSurrogates(request.systemPrompt()));
+            sys.put("content", UnicodeSanitizer.sanitizeSurrogates(effectiveSystemPrompt));
         }
 
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
         appendConvertedMessages(messagesArray, transformed, model, compat, instructionRole);
 
         if (!request.tools().isEmpty()) {
@@ -330,9 +336,94 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                 fn.set("parameters", tool.inputSchema());
             }
         }
+        if (responseFormatNode != null) {
+            root.set("response_format", responseFormatNode);
+        }
 
         TransportSupport.mergeExtraOptions(root, request.extraOptions());
         return root;
+    }
+
+    private static ObjectNode resolveResponseFormat(
+            ResponseFormat responseFormat,
+            OpenAiCompat compat,
+            boolean hasTools
+    ) {
+        if (responseFormat == null || responseFormat instanceof ResponseFormat.Text) {
+            return null;
+        }
+        ObjectMapper mapper = TransportSupport.mapper();
+        OpenAiCompat.StructuredOutputMode mode = compat.structuredOutputMode();
+        return switch (responseFormat) {
+            case ResponseFormat.Text ignored -> null;
+            case ResponseFormat.JsonObject ignored -> {
+                if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
+                    yield null;
+                }
+                yield mapper.createObjectNode().put("type", "json_object");
+            }
+            case ResponseFormat.JsonSchema js -> switch (mode) {
+                case JSON_SCHEMA -> {
+                    ObjectNode rf = mapper.createObjectNode();
+                    rf.put("type", "json_schema");
+                    ObjectNode jsNode = rf.putObject("json_schema");
+                    jsNode.put("name", TransportSupport.sanitizeSchemaName(js.name()));
+                    if (!js.description().isEmpty()) {
+                        jsNode.put("description", UnicodeSanitizer.sanitizeSurrogates(js.description()));
+                    }
+                    jsNode.set("schema", js.schemaNode());
+                    jsNode.put("strict", js.strict());
+                    yield rf;
+                }
+                case JSON_OBJECT_ONLY -> hasTools ? null : mapper.createObjectNode().put("type", "json_object");
+                case PROMPT_ONLY -> null;
+            };
+        };
+    }
+
+    private static String resolveEffectiveSystemPrompt(
+            ResponseFormat responseFormat,
+            OpenAiCompat compat,
+            List<Message> transformed,
+            String systemPrompt
+    ) {
+        if (responseFormat == null || responseFormat instanceof ResponseFormat.Text) {
+            return systemPrompt;
+        }
+        OpenAiCompat.StructuredOutputMode mode = compat.structuredOutputMode();
+        return switch (responseFormat) {
+            case ResponseFormat.Text ignored -> systemPrompt;
+            case ResponseFormat.JsonObject ignored -> {
+                if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
+                    yield TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonObjectInstruction());
+                }
+                if (mode == OpenAiCompat.StructuredOutputMode.JSON_OBJECT_ONLY
+                        && !containsJsonKeyword(systemPrompt)
+                        && !systemMessagesContainJson(transformed)) {
+                    yield TransportSupport.appendSystemInstruction(systemPrompt, "Respond with a valid JSON object.");
+                }
+                yield systemPrompt;
+            }
+            case ResponseFormat.JsonSchema js -> {
+                if (mode == OpenAiCompat.StructuredOutputMode.JSON_SCHEMA) {
+                    yield systemPrompt;
+                }
+                yield TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonSchemaInstruction(js));
+            }
+        };
+    }
+
+    private static boolean containsJsonKeyword(String text) {
+        return text != null && text.toLowerCase(Locale.ROOT).contains("json");
+    }
+
+    private static boolean systemMessagesContainJson(List<Message> messages) {
+        for (Message msg : messages) {
+            if (msg instanceof Message.SystemMessage sm && containsJsonKeyword(sm.plainText())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void applyThinkingOptions(ObjectNode root, ReasoningEffort effort, OpenAiCompat compat) {

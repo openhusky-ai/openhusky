@@ -14,6 +14,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -26,6 +27,7 @@ import dev.openhusky.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -377,6 +379,22 @@ public final class AnthropicMessagesProvider implements LlmProvider {
 
         List<Message> transformed = MessageTransformer.transform(request.messages(), model);
         String systemText = collectSystemPrompt(request.systemPrompt(), transformed);
+
+        ObjectNode outputConfig = null;
+        ResponseFormat rf = request.responseFormat();
+        if (rf instanceof ResponseFormat.JsonObject) {
+            systemText = TransportSupport.appendSystemInstruction(systemText, TransportSupport.jsonObjectInstruction());
+        } else if (rf instanceof ResponseFormat.JsonSchema js) {
+            if (supportsNativeJsonSchema(model.id(), config)) {
+                outputConfig = mapper.createObjectNode();
+                ObjectNode fmt = outputConfig.putObject("format");
+                fmt.put("type", "json_schema");
+                fmt.set("schema", ensureAnthropicStrictSchema(js.schemaNode(), false));
+            } else {
+                systemText = TransportSupport.appendSystemInstruction(systemText, TransportSupport.jsonSchemaInstruction(js));
+            }
+        }
+
         if (!systemText.isEmpty()) {
             ArrayNode sysArr = root.putArray("system");
             ObjectNode sysBlock = sysArr.addObject();
@@ -408,8 +426,64 @@ public final class AnthropicMessagesProvider implements LlmProvider {
             }
         }
 
+        if (outputConfig != null) {
+            root.set("output_config", outputConfig);
+        }
+
         TransportSupport.mergeExtraOptions(root, request.extraOptions());
         return root;
+    }
+
+    static boolean supportsNativeJsonSchema(String modelId, ProviderConfig config) {
+        String provider = config.providerId().toLowerCase(Locale.ROOT);
+        String baseUrl = config.baseUrl().toLowerCase(Locale.ROOT);
+        if (provider.contains("deepseek") || baseUrl.contains("deepseek")) {
+            return false;
+        }
+        if (modelId == null) {
+            return true;
+        }
+        String lower = modelId.toLowerCase(Locale.ROOT);
+        if ((lower.startsWith("claude-3-") || lower.startsWith("claude-3."))
+                && !lower.startsWith("claude-3-7-")
+                && !lower.startsWith("claude-3.7-")) {
+            return false;
+        }
+        return true;
+    }
+
+    private static JsonNode ensureAnthropicStrictSchema(JsonNode schema, boolean insidePropertiesMap) {
+        ObjectMapper mapper = TransportSupport.mapper();
+        if (schema == null || schema.isNull()) {
+            return mapper.createObjectNode().put("type", "object").put("additionalProperties", false);
+        }
+        if (schema.isArray()) {
+            ArrayNode arr = mapper.createArrayNode();
+            for (JsonNode item : schema) {
+                arr.add(ensureAnthropicStrictSchema(item, false));
+            }
+            return arr;
+        }
+        if (!schema.isObject()) {
+            return schema;
+        }
+        ObjectNode out = mapper.createObjectNode();
+        boolean isObjectSchema = false;
+        Iterator<Map.Entry<String, JsonNode>> fields = schema.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            String key = entry.getKey();
+            JsonNode val = entry.getValue();
+            if (!insidePropertiesMap && "type".equals(key) && "object".equals(val.asText())) {
+                isObjectSchema = true;
+            }
+            boolean childIsPropertiesMap = !insidePropertiesMap && "properties".equals(key);
+            out.set(key, ensureAnthropicStrictSchema(val, childIsPropertiesMap));
+        }
+        if (!insidePropertiesMap && (isObjectSchema || out.has("properties"))) {
+            out.put("additionalProperties", false);
+        }
+        return out;
     }
 
     private static String collectSystemPrompt(String topSystemPrompt, List<Message> messages) {

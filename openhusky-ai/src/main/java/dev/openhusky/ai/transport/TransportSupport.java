@@ -12,6 +12,7 @@ import dev.openhusky.ai.error.RateLimitException;
 import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 
@@ -95,6 +96,47 @@ final class TransportSupport {
                 "model", model.id(),
                 "protocol", model.protocol().name()
         );
+    }
+
+    static String sanitizeSchemaName(String name) {
+        if (name == null || name.isBlank()) {
+            return "response";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(name.length(), 64));
+        for (int i = 0; i < name.length() && sb.length() < 64; i++) {
+            char c = name.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String sanitized = sb.toString();
+        return sanitized.isBlank() ? "response" : sanitized;
+    }
+
+    static String appendSystemInstruction(String existing, String instruction) {
+        if (instruction == null || instruction.isBlank()) {
+            return existing == null ? "" : existing;
+        }
+        if (existing == null || existing.isBlank()) {
+            return instruction;
+        }
+        return existing + "\n\n" + instruction;
+    }
+
+    static String jsonObjectInstruction() {
+        return "Respond ONLY with a valid JSON object. Do not include markdown fences or commentary.";
+    }
+
+    static String jsonSchemaInstruction(ResponseFormat.JsonSchema schema) {
+        StringBuilder sb = new StringBuilder("Respond ONLY with valid JSON");
+        if (!schema.description().isEmpty()) {
+            sb.append(" (").append(schema.description()).append(')');
+        }
+        sb.append(" matching this JSON Schema (no markdown fences or commentary):\n");
+        sb.append(schema.schemaJson());
+        return sb.toString();
     }
 
     static void executeSse(

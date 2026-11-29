@@ -7,28 +7,21 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.schema.JsonSchemaGenerator;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.RecordComponent;
 import java.lang.reflect.Type;
-import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Pure JDK 21 reflection + Jackson scanner that converts {@link Tool}-annotated methods
@@ -112,7 +105,7 @@ public final class AnnotatedToolScanner {
             boolean isRequired = !isOptional && (tp == null || tp.required());
 
             Type schemaType = isOptional ? unwrapOptional(param.getParameterizedType()) : param.getParameterizedType();
-            ObjectNode propSchema = buildSchema(schemaType, new HashSet<>());
+            ObjectNode propSchema = JsonSchemaGenerator.generate(schemaType, false);
             if (tp != null && !tp.description().isBlank()) {
                 propSchema.put("description", tp.description().trim());
             }
@@ -234,139 +227,6 @@ public final class AnnotatedToolScanner {
         } catch (Exception ex) {
             return ToolResult.error("Tool '" + toolName + "' execution error: " + ex.getMessage());
         }
-    }
-
-    private static ObjectNode buildSchema(Type type, Set<Type> visiting) {
-        if (type instanceof ParameterizedType pt) {
-            Type raw = pt.getRawType();
-            if (raw instanceof Class<?> rawClass) {
-                if (rawClass == Optional.class) {
-                    return buildSchema(unwrapOptional(pt), visiting);
-                }
-                if (Collection.class.isAssignableFrom(rawClass)) {
-                    ObjectNode arrayNode = MAPPER.createObjectNode().put("type", "array");
-                    Type elemType = pt.getActualTypeArguments().length > 0 ? pt.getActualTypeArguments()[0] : Object.class;
-                    arrayNode.set("items", buildSchema(elemType, visiting));
-                    return arrayNode;
-                }
-                if (Map.class.isAssignableFrom(rawClass)) {
-                    ObjectNode objNode = MAPPER.createObjectNode().put("type", "object");
-                    Type valType = pt.getActualTypeArguments().length > 1 ? pt.getActualTypeArguments()[1] : Object.class;
-                    objNode.set("additionalProperties", buildSchema(valType, visiting));
-                    return objNode;
-                }
-            }
-            return buildSchema(raw, visiting);
-        }
-
-        if (!(type instanceof Class<?> clazz)) {
-            return MAPPER.createObjectNode().put("type", "object");
-        }
-
-        if (clazz == String.class || CharSequence.class.isAssignableFrom(clazz)) {
-            return MAPPER.createObjectNode().put("type", "string");
-        }
-        if (clazz == int.class || clazz == Integer.class
-                || clazz == long.class || clazz == Long.class
-                || clazz == short.class || clazz == Short.class
-                || clazz == byte.class || clazz == Byte.class
-                || clazz == BigInteger.class) {
-            return MAPPER.createObjectNode().put("type", "integer");
-        }
-        if (clazz == double.class || clazz == Double.class
-                || clazz == float.class || clazz == Float.class
-                || clazz == BigDecimal.class) {
-            return MAPPER.createObjectNode().put("type", "number");
-        }
-        if (clazz == boolean.class || clazz == Boolean.class) {
-            return MAPPER.createObjectNode().put("type", "boolean");
-        }
-        if (clazz.isEnum()) {
-            ObjectNode enumNode = MAPPER.createObjectNode().put("type", "string");
-            ArrayNode values = enumNode.putArray("enum");
-            for (Object constant : clazz.getEnumConstants()) {
-                values.add(((Enum<?>) constant).name());
-            }
-            return enumNode;
-        }
-        if (clazz.isArray()) {
-            ObjectNode arrayNode = MAPPER.createObjectNode().put("type", "array");
-            arrayNode.set("items", buildSchema(clazz.getComponentType(), visiting));
-            return arrayNode;
-        }
-        if (Collection.class.isAssignableFrom(clazz)) {
-            ObjectNode arrayNode = MAPPER.createObjectNode().put("type", "array");
-            arrayNode.set("items", MAPPER.createObjectNode().put("type", "object"));
-            return arrayNode;
-        }
-        if (Map.class.isAssignableFrom(clazz)) {
-            return MAPPER.createObjectNode().put("type", "object").put("additionalProperties", true);
-        }
-
-        if (!visiting.add(clazz)) {
-            return MAPPER.createObjectNode().put("type", "object");
-        }
-        try {
-            ObjectNode objNode = MAPPER.createObjectNode().put("type", "object");
-            ObjectNode props = objNode.putObject("properties");
-            ArrayNode req = MAPPER.createArrayNode();
-
-            if (clazz.isRecord()) {
-                for (RecordComponent rc : clazz.getRecordComponents()) {
-                    ToolParam tp = rc.getAnnotation(ToolParam.class);
-                    String propName = (tp != null && !tp.name().isBlank()) ? tp.name().trim() : rc.getName();
-                    boolean isOpt = rc.getType() == Optional.class;
-                    Type propType = isOpt ? unwrapOptional(rc.getGenericType()) : rc.getGenericType();
-                    ObjectNode propSchema = buildSchema(propType, visiting);
-                    if (tp != null && !tp.description().isBlank()) {
-                        propSchema.put("description", tp.description().trim());
-                    }
-                    props.set(propName, propSchema);
-                    if (!isOpt && (tp == null || tp.required())) {
-                        req.add(propName);
-                    }
-                }
-            } else if (!clazz.getName().startsWith("java.")) {
-                for (Field field : collectFields(clazz)) {
-                    ToolParam tp = field.getAnnotation(ToolParam.class);
-                    String propName = (tp != null && !tp.name().isBlank()) ? tp.name().trim() : field.getName();
-                    boolean isOpt = field.getType() == Optional.class;
-                    Type propType = isOpt ? unwrapOptional(field.getGenericType()) : field.getGenericType();
-                    ObjectNode propSchema = buildSchema(propType, visiting);
-                    if (tp != null && !tp.description().isBlank()) {
-                        propSchema.put("description", tp.description().trim());
-                    }
-                    props.set(propName, propSchema);
-                    if (!isOpt && (tp == null || tp.required())) {
-                        req.add(propName);
-                    }
-                }
-            }
-
-            if (!req.isEmpty()) {
-                objNode.set("required", req);
-            }
-            return objNode;
-        } finally {
-            visiting.remove(clazz);
-        }
-    }
-
-    private static List<Field> collectFields(Class<?> clazz) {
-        List<Class<?>> hierarchy = new ArrayList<>();
-        for (Class<?> c = clazz; c != null && c != Object.class; c = c.getSuperclass()) {
-            hierarchy.add(c);
-        }
-        List<Field> fields = new ArrayList<>();
-        for (int i = hierarchy.size() - 1; i >= 0; i--) {
-            for (Field field : hierarchy.get(i).getDeclaredFields()) {
-                int mod = field.getModifiers();
-                if (!Modifier.isStatic(mod) && !field.isSynthetic()) {
-                    fields.add(field);
-                }
-            }
-        }
-        return fields;
     }
 
     private static Type unwrapOptional(Type type) {

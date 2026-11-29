@@ -1,5 +1,6 @@
 package dev.openhusky.core.runtime;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
@@ -18,6 +19,7 @@ import dev.openhusky.session.SessionStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Type;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -231,6 +233,101 @@ public final class AgentSession {
         return promptWithParentSignal(userMessage, AbortSignal.none(), Map.of(), perRunListener);
     }
 
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt, Class<T> responseType) {
+        return promptStructured(userPrompt, responseType, StructuredOutputOptions.defaults(), null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         Class<T> responseType,
+                                                         StructuredOutputOptions options) {
+        return promptStructured(userPrompt, responseType, options, null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         Class<T> responseType,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(userPrompt, "userPrompt");
+        return promptStructured(Message.UserMessage.of(userPrompt), responseType, options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
+                                                         Class<T> responseType,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(responseType, "responseType");
+        return promptStructuredInternal(userMessage, responseType, options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt, TypeReference<T> responseType) {
+        return promptStructured(userPrompt, responseType, StructuredOutputOptions.defaults(), null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         TypeReference<T> responseType,
+                                                         StructuredOutputOptions options) {
+        return promptStructured(userPrompt, responseType, options, null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         TypeReference<T> responseType,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(userPrompt, "userPrompt");
+        return promptStructured(Message.UserMessage.of(userPrompt), responseType, options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
+                                                         TypeReference<T> responseType,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(responseType, "responseType");
+        return promptStructuredInternal(userMessage, responseType.getType(), options, perRunListener);
+    }
+
+    private <T> StructuredRunResult<T> promptStructuredInternal(Message.UserMessage userMessage,
+                                                                 Type targetType,
+                                                                 StructuredOutputOptions options,
+                                                                 Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(userMessage, "userMessage");
+        StructuredOutputOptions effectiveOptions = options != null ? options : StructuredOutputOptions.defaults();
+        StructuredOutputCodec<T> codec = StructuredOutputCodec.forType(targetType, effectiveOptions);
+        AgentLoop.StructuredOutputTask<T> task = new AgentLoop.StructuredOutputTask<>(
+                codec, effectiveOptions.maxValidationRetries());
+
+        AgentLoop.StructuredLoopOutcome<T> outcome = executeWithLease(
+                AbortSignal.none(),
+                perRunListener,
+                (signal, broadcast) -> loop.runStructured(
+                        userMessage,
+                        this::modelBinding,
+                        this::currentPolicyState,
+                        steeringQueue,
+                        followUpQueue,
+                        signal,
+                        Map.of(),
+                        broadcast,
+                        task
+                ));
+
+        RunResult runResult = outcome.runResult();
+        if (outcome.hasValue()) {
+            return new StructuredRunResult<>(outcome.value(), runResult);
+        }
+        String rawText = runResult.finalText();
+        Throwable cause = outcome.validationError();
+        if (runResult.terminationReason() != RunTerminationReason.COMPLETED) {
+            String msg = "Structured output run terminated early (" + runResult.terminationReason() + ")"
+                    + (cause != null && cause.getMessage() != null ? ": " + cause.getMessage() : "");
+            throw new StructuredOutputException(msg, rawText, runResult, cause);
+        }
+        String detail = cause != null && cause.getMessage() != null ? cause.getMessage() : "unknown validation error";
+        throw new StructuredOutputException(
+                "Failed to produce valid structured output after "
+                        + (effectiveOptions.maxValidationRetries() + 1) + " attempt(s): " + detail,
+                rawText, runResult, cause);
+    }
+
     /**
      * Hierarchical delegation entry point used by {@code SubagentTool}: links the session's
      * active {@link AbortSignal} to {@code parentSignal} and propagates {@code inheritedAttributes}
@@ -241,6 +338,26 @@ public final class AgentSession {
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
+        return executeWithLease(parentSignal, perRunListener, (signal, broadcast) -> loop.run(
+                userMessage,
+                this::modelBinding,
+                this::currentPolicyState,
+                steeringQueue,
+                followUpQueue,
+                signal,
+                inheritedAttributes,
+                broadcast
+        ));
+    }
+
+    @FunctionalInterface
+    private interface LoopInvocation<R> {
+        R run(AbortSignal signal, Consumer<AgentEvent> broadcast);
+    }
+
+    private <R> R executeWithLease(AbortSignal parentSignal,
+                                   Consumer<AgentEvent> perRunListener,
+                                   LoopInvocation<R> invocation) {
         ensureSessionAuthorizedAndCreated();
         try (SessionExecutionCoordinator.Lease ignoredLease =
                      SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "prompt");
@@ -253,16 +370,7 @@ public final class AgentSession {
                 broadcastToSubscribers(event);
             };
             try {
-                return loop.run(
-                        userMessage,
-                        this::modelBinding,
-                        this::currentPolicyState,
-                        steeringQueue,
-                        followUpQueue,
-                        controller.signal(),
-                        inheritedAttributes,
-                        broadcast
-                );
+                return invocation.run(controller.signal(), broadcast);
             } finally {
                 activeAbort.compareAndSet(controller, null);
                 steeringQueue.clear();

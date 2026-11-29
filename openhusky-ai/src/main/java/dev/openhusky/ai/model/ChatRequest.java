@@ -18,7 +18,8 @@ public record ChatRequest(
         CacheRetention cacheRetention,
         String cacheKey,
         Map<String, String> extraHeaders,
-        Map<String, Object> extraOptions
+        Map<String, Object> extraOptions,
+        ResponseFormat responseFormat
 ) {
     public ChatRequest {
         model = Objects.requireNonNull(model, "model");
@@ -31,13 +32,33 @@ public record ChatRequest(
         extraOptions = extraOptions == null ? Map.of() : Map.copyOf(extraOptions);
     }
 
+    /**
+     * 11-argument auxiliary constructor retained for binary and source compatibility with {@code 0.1.0}.
+     */
+    public ChatRequest(
+            ModelSpec model,
+            String systemPrompt,
+            List<Message> messages,
+            List<ToolSpec> tools,
+            Double temperature,
+            Integer maxOutputTokens,
+            ReasoningEffort reasoningEffort,
+            CacheRetention cacheRetention,
+            String cacheKey,
+            Map<String, String> extraHeaders,
+            Map<String, Object> extraOptions
+    ) {
+        this(model, systemPrompt, messages, tools, temperature, maxOutputTokens,
+                reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions, null);
+    }
+
     public static Builder builder(ModelSpec model) {
         return new Builder(model);
     }
 
     public ChatRequest withModel(ModelSpec newModel) {
         return new ChatRequest(newModel, systemPrompt, messages, tools, temperature, maxOutputTokens,
-                reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions);
+                reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions, responseFormat);
     }
 
     public Builder toBuilder() {
@@ -51,7 +72,8 @@ public record ChatRequest(
                 .cacheRetention(cacheRetention)
                 .cacheKey(cacheKey)
                 .extraHeaders(extraHeaders)
-                .extraOptions(extraOptions);
+                .extraOptions(extraOptions)
+                .responseFormat(responseFormat);
     }
 
     public static final class Builder {
@@ -66,6 +88,7 @@ public record ChatRequest(
         private String cacheKey;
         private Map<String, String> extraHeaders = Map.of();
         private Map<String, Object> extraOptions = Map.of();
+        private ResponseFormat responseFormat;
 
         private Builder(ModelSpec model) {
             this.model = Objects.requireNonNull(model, "model");
@@ -121,9 +144,14 @@ public record ChatRequest(
             return this;
         }
 
+        public Builder responseFormat(ResponseFormat responseFormat) {
+            this.responseFormat = responseFormat;
+            return this;
+        }
+
         public ChatRequest build() {
             return new ChatRequest(model, systemPrompt, messages, tools, temperature, maxOutputTokens,
-                    reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions);
+                    reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions, responseFormat);
         }
     }
 }
