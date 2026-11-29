@@ -387,6 +387,40 @@ class HarnessServerIntegrationTest {
     }
 
     @Test
+    void coldOpeningPersistedHighEffortSessionDoesNotAppendPhantomModelChangeEntries() throws Exception {
+        Path workspace = tempDir.resolve("cold-open-ws");
+        Files.createDirectories(workspace.resolve(".openhusky"));
+        Path dbPath = workspace.resolve(".openhusky/studio.db");
+        String sid = "persisted-high-effort";
+
+        try (SqliteSessionStore store = SqliteSessionStore.open(dbPath)) {
+            store.create(SessionHeader.builder(sid).agentId("coding-ops").build());
+            String e1 = UUID.randomUUID().toString();
+            store.append(sid, new SessionEntry.ModelChangeEntry(
+                    e1, null, Instant.now(), "demo", "demo-mock", "HIGH"));
+            String e2 = UUID.randomUUID().toString();
+            store.append(sid, new SessionEntry.MessageEntry(
+                    e2, e1, Instant.now(), Message.UserMessage.of("hello")));
+        }
+
+        HarnessConfig cfg = HarnessConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(workspace)
+                .build();
+        server = HarnessServer.start(cfg, HarnessModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()));
+        URI base = URI.create(server.baseUrl());
+
+        JsonNode detail1 = getJson(base.resolve("/api/sessions/" + sid));
+        assertEquals("HIGH", detail1.get("reasoningEffort").asText());
+        assertEquals(2, detail1.get("entries").size(), "Cold GET must not append phantom ModelChangeEntry");
+
+        JsonNode detail2 = getJson(base.resolve("/api/sessions/" + sid));
+        assertEquals(2, detail2.get("entries").size(), "Repeated GET must not append phantom ModelChangeEntry");
+    }
+
+    @Test
     void deepSeekWebToolsMetaBalanceAndMultimodalImagePersistenceWorkEndToEnd() throws Exception {
         String fakeKey = "sk-deepseek-secret-do-not-leak";
         com.sun.net.httpserver.HttpServer mockDeepSeek =

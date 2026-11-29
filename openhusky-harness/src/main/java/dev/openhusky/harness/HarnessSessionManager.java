@@ -541,18 +541,13 @@ public final class HarnessSessionManager {
             ReasoningEffort effort,
             HarnessPermissionMode permMode
     ) {
-        // Set permission policy (does not write to SessionStore)
+        // Restore in-memory model/client/effort & permission policy without appending
+        // phantom ModelChangeEntry rows to SessionStore on read/rehydration.
         managed.agentSession.setPermissionPolicy(permMode.policy(), permMode.id());
+        managed.agentSession.restoreModelBinding(model.spec(), model.client(), effort);
         managed.modelId = model.spec().id();
         managed.reasoningEffort = effort;
         managed.permissionMode = permMode;
-        // Note: AgentSession.setModel appends a ModelChangeEntry. Only call it if the active model differs
-        // from runtime default so reloading existing sessions doesn't spam ModelChangeEntry.
-        if (!model.spec().id().equals(managed.agentSession.activeModel().id())
-                || effort != managed.agentSession.activeReasoningEffort()) {
-            // If different from runtime default, ensure the session uses the right model/client/effort atomically
-            managed.agentSession.setModel(model.spec(), model.client(), effort);
-        }
     }
 
     private void syncHandleFromBranch(ManagedSession managed, List<SessionEntry> branch) {
@@ -565,6 +560,7 @@ public final class HarnessSessionManager {
         managed.modelId = model.spec().id();
         managed.reasoningEffort = effort;
         managed.permissionMode = permMode;
+        managed.agentSession.restoreModelBinding(model.spec(), model.client(), effort);
         managed.agentSession.setPermissionPolicy(permMode.policy(), permMode.id());
     }
 

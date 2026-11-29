@@ -178,6 +178,21 @@ public final class AgentSession {
         persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
     }
 
+    /**
+     * Restores the in-memory {@link ModelSpec}, {@link LlmClient}, and {@link ReasoningEffort}
+     * binding when rehydrating an existing persisted session handle (e.g., after a server restart
+     * or branch rewind) without appending a duplicate {@link SessionEntry.ModelChangeEntry} to
+     * {@link SessionStore} or emitting a {@link AgentEvent.ModelChanged} event.
+     */
+    public void restoreModelBinding(ModelSpec model, LlmClient client, ReasoningEffort effort) {
+        Objects.requireNonNull(model, "model");
+        Objects.requireNonNull(client, "client");
+        verifyAccessIfExists();
+        ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
+        ModelBinding restored = new ModelBinding(model, client, effectiveEffort);
+        bindingState.set(new BindingState(restored, new EventContext(sessionId, principal, model)));
+    }
+
     public void setReasoningEffort(ReasoningEffort effort) {
         ensureSessionAuthorizedAndCreated();
         ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
