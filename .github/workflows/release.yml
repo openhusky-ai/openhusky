@@ -1,0 +1,42 @@
+name: Release to Maven Central
+
+on:
+  workflow_dispatch:
+    inputs:
+      auto_publish:
+        description: 'Auto-publish to Maven Central after Sonatype validation passes'
+        type: boolean
+        default: false
+
+jobs:
+  publish:
+    name: Build, Sign & Publish to Maven Central
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Deploy release artifacts to Sonatype Central Portal
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          WAIT_UNTIL="validated"
+          if [ "${{ inputs.auto_publish }}" = "true" ]; then
+            WAIT_UNTIL="published"
+          fi
+          ./mvnw -B -ntp -Prelease \
+            -Dcentral.autoPublish=${{ inputs.auto_publish }} \
+            -Dcentral.waitUntil="${WAIT_UNTIL}" \
+            clean deploy

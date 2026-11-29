@@ -11,7 +11,7 @@
 
     <artifactId>openhusky-mcp</artifactId>
     <name>openhusky-mcp</name>
-    <description>Pure JDK 21 Model Context Protocol (MCP 2025-11-25) client and husky-core AgentTool bridge.</description>
+    <description>Pure JDK 21 Model Context Protocol (MCP 2025-11-25) client and openhusky-core AgentTool bridge.</description>
 
     <dependencies>
         <dependency>

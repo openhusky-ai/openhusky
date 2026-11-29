@@ -20,6 +20,17 @@
         </license>
     </licenses>
 
+    <developers>
+        <developer>
+            <id>HandleCoding</id>
+            <name>HandleCoding</name>
+            <email>handlecoding@gmail.com</email>
+            <url>https://github.com/HandleCoding</url>
+            <organization>OpenHusky</organization>
+            <organizationUrl>https://openhusky.dev</organizationUrl>
+        </developer>
+    </developers>
+
     <scm>
         <url>https://github.com/openhusky-ai/openhusky</url>
         <connection>scm:git:https://github.com/openhusky-ai/openhusky.git</connection>
@@ -52,6 +63,8 @@
         <archunit.version>1.4.0</archunit.version>
         <junit.excluded.groups>live</junit.excluded.groups>
         <surefire.failIfNoSpecifiedTests>true</surefire.failIfNoSpecifiedTests>
+        <central.autoPublish>false</central.autoPublish>
+        <central.waitUntil>validated</central.waitUntil>
     </properties>
 
     <profiles>
@@ -61,6 +74,63 @@
                 <junit.excluded.groups></junit.excluded.groups>
                 <surefire.failIfNoSpecifiedTests>false</surefire.failIfNoSpecifiedTests>
             </properties>
+        </profile>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>attach-sources</id>
+                                <goals>
+                                    <goal>jar-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.11.2</version>
+                        <configuration>
+                            <doclint>none</doclint>
+                            <quiet>true</quiet>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <configuration>
+                                    <gpgArguments>
+                                        <arg>--pinentry-mode</arg>
+                                        <arg>loopback</arg>
+                                    </gpgArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
     </profiles>
 
@@ -181,5 +251,19 @@
                 </plugin>
             </plugins>
         </pluginManagement>
+
+        <plugins>
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <version>0.12.0</version>
+                <extensions>true</extensions>
+                <configuration>
+                    <publishingServerId>central</publishingServerId>
+                    <autoPublish>${central.autoPublish}</autoPublish>
+                    <waitUntil>${central.waitUntil}</waitUntil>
+                </configuration>
+            </plugin>
+        </plugins>
     </build>
 </project>

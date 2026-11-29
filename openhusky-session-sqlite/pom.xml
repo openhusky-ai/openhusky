@@ -11,7 +11,7 @@
 
     <artifactId>openhusky-session-sqlite</artifactId>
     <name>openhusky-session-sqlite</name>
-    <description>Optional SQLite + FTS5 SessionStore implementation for husky-session (zero Spring, zero HikariCP).</description>
+    <description>Optional SQLite + FTS5 SessionStore implementation for openhusky-session (zero Spring, zero HikariCP).</description>
 
     <dependencies>
         <dependency>

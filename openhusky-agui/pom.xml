@@ -11,7 +11,7 @@
 
     <artifactId>openhusky-agui</artifactId>
     <name>openhusky-agui</name>
-    <description>Pure JDK 21 AG-UI v1.0 protocol adapter for husky-core (SSE streaming, HITL approval, Steering/Abort, and jdk.httpserver handler).</description>
+    <description>Pure JDK 21 AG-UI v1.0 protocol adapter for openhusky-core (SSE streaming, HITL approval, Steering/Abort, and jdk.httpserver handler).</description>
 
     <dependencies>
         <dependency>
