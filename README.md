@@ -36,41 +36,36 @@ Instead of locking you into a single vertical agent or a heavy application stack
 ## Architecture
 
 ```mermaid
+%%{init: {'flowchart': {'htmlLabels': false}}}%%
 flowchart TD
-    subgraph Apps["Reference Applications (First-Party Consumers)"]
-        Studio["openhusky-studio<br/>Reference Web Workbench"]
-        Examples["openhusky-examples<br/>Lightweight Embedded Agents"]
+    subgraph Apps["Reference Applications"]
+        Studio["openhusky-studio<br/>Web Workbench"]
+        Examples["openhusky-examples<br/>Sample Agents"]
     end
 
-    subgraph Capabilities["Outer Ring — Pluggable Capabilities, Hand & Protocols"]
-        MCP["openhusky-mcp<br/>MCP Client & Tool Bridge"]
-        Skills["openhusky-skills<br/>Agent Skills & AGENTS.md"]
-        Sandbox["openhusky-sandbox<br/>Execution Plane (L0–L3) & File/Shell Tools"]
-        AGUI["openhusky-agui<br/>AG-UI v1.0 SSE & HITL Protocol"]
+    subgraph Capabilities["Outer Ring — Capabilities, Hand & Protocols"]
+        MCP["openhusky-mcp<br/>MCP Client"]
+        Skills["openhusky-skills<br/>Skills & AGENTS.md"]
+        Sandbox["openhusky-sandbox<br/>Sandbox (L0-L3)"]
+        AGUI["openhusky-agui<br/>AG-UI SSE"]
     end
 
-    subgraph Kernel["Brain — Pure Agent Microkernel"]
-        Core["openhusky-core<br/>AgentLoop · Dual Queues · Permissions · Compaction · Subagents"]
+    subgraph Kernel["Brain — Pure Microkernel"]
+        Core["openhusky-core<br/>AgentLoop · Queues · Permissions · Compaction"]
     end
 
-    subgraph Foundation["Foundation — Model Gateway & Event-Sourced Storage"]
-        AI["openhusky-ai<br/>Unified Streaming LLM Gateway"]
-        Session["openhusky-session<br/>Tree Session Model & SessionStore SPI (InMemory / JSONL)"]
-        SQLite["openhusky-session-sqlite<br/>Optional SQLite WAL + FTS5 Store"]
+    subgraph Foundation["Foundation — Model Gateway & Storage"]
+        AI["openhusky-ai<br/>LLM Gateway"]
+        Session["openhusky-session<br/>Tree Session & SPI"]
+        SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
     end
 
-    Studio --> MCP
-    Studio --> Skills
-    Studio --> Sandbox
-    Studio --> AGUI
-    Studio --> SQLite
+    Studio --> Capabilities
     Examples --> Core
-
     MCP --> Core
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
-
     Core --> AI
     Core --> Session
     SQLite --> Session

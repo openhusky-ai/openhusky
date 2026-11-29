@@ -36,41 +36,36 @@ OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层�
 ## 整体架构
 
 ```mermaid
+%%{init: {'flowchart': {'htmlLabels': false}}}%%
 flowchart TD
-    subgraph Apps["上层参考应用（底座的第一方消费者）"]
-        Studio["openhusky-studio<br/>官方参考 Web 工作台"]
-        Examples["openhusky-examples<br/>轻量级嵌入式业务 Agent 样例"]
+    subgraph Apps["上层参考应用（第一方消费者）"]
+        Studio["openhusky-studio<br/>参考 Web 工作台"]
+        Examples["openhusky-examples<br/>业务 Agent 样例"]
     end
 
-    subgraph Capabilities["外圈能力 — 可插拔执行平面、外设与开放协议"]
-        MCP["openhusky-mcp<br/>MCP 客户端与工具桥接"]
-        Skills["openhusky-skills<br/>Agent Skills 与 AGENTS.md"]
-        Sandbox["openhusky-sandbox<br/>手：L0–L3 沙箱 SPI 与文件/命令行工具"]
-        AGUI["openhusky-agui<br/>对外交互：AG-UI v1.0 SSE 与 HITL 协议"]
+    subgraph Capabilities["外圈能力 — 可插拔执行面、外设与协议"]
+        MCP["openhusky-mcp<br/>MCP 客户端"]
+        Skills["openhusky-skills<br/>Skills / AGENTS.md"]
+        Sandbox["openhusky-sandbox<br/>执行沙箱 L0-L3"]
+        AGUI["openhusky-agui<br/>AG-UI SSE 协议"]
     end
 
     subgraph Kernel["脑 — 纯净 Agent 微内核"]
-        Core["openhusky-core<br/>AgentLoop · 双队列 · 权限审批 · 压缩 · 子 Agent"]
+        Core["openhusky-core<br/>AgentLoop · 双队列 · 权限审批 · 压缩"]
     end
 
-    subgraph Foundation["底层底座 — 大模型网关与事件溯源存储"]
-        AI["openhusky-ai<br/>统一流式大模型网关"]
-        Session["openhusky-session<br/>会话树模型与 SessionStore SPI（InMemory / JSONL）"]
-        SQLite["openhusky-session-sqlite<br/>可选 SQLite WAL + FTS5 存储插件"]
+    subgraph Foundation["底层底座 — 大模型网关与会话存储"]
+        AI["openhusky-ai<br/>统一流式模型网关"]
+        Session["openhusky-session<br/>会话树与存储 SPI"]
+        SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
     end
 
-    Studio --> MCP
-    Studio --> Skills
-    Studio --> Sandbox
-    Studio --> AGUI
-    Studio --> SQLite
+    Studio --> Capabilities
     Examples --> Core
-
     MCP --> Core
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
-
     Core --> AI
     Core --> Session
     SQLite --> Session
