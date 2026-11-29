@@ -66,7 +66,7 @@ public final class LocalHostSandbox implements AgentSandbox {
 
     public static LocalHostSandbox ephemeral() {
         try {
-            Path tempDir = Files.createTempDirectory("husky-sandbox-");
+            Path tempDir = Files.createTempDirectory("openhusky-sandbox-");
             return builder(tempDir).deleteOnClose(true).build();
         } catch (IOException e) {
             throw new SandboxException("Failed to create ephemeral workspace directory", e);
@@ -150,7 +150,7 @@ public final class LocalHostSandbox implements AgentSandbox {
                 }
             }
             Path tempDir = parent != null ? parent : realRoot;
-            Path tmp = Files.createTempFile(tempDir, ".husky-write-", ".tmp");
+            Path tmp = Files.createTempFile(tempDir, ".openhusky-write-", ".tmp");
             try {
                 Files.write(tmp, content);
                 try {

@@ -225,7 +225,7 @@ class AgUiHttpEndToEndTest {
                     AgUiSseCodec.readSseStream(is, AbortSignal.none(), node -> {
                         events.add(node);
                         if ("CUSTOM".equals(node.get("type").asText())
-                                && "husky:approval_requested".equals(node.get("name").asText())) {
+                                && "openhusky:approval_requested".equals(node.get("name").asText())) {
                             approvalIdHolder.append(node.get("value").get("approvalId").asText());
                             approvalSeen.countDown();
                         }
@@ -247,7 +247,7 @@ class AgUiHttpEndToEndTest {
 
         assertTrue(events.stream().anyMatch(n ->
                 "CUSTOM".equals(n.get("type").asText())
-                        && "husky:approval_resolved".equals(n.get("name").asText())
+                        && "openhusky:approval_resolved".equals(n.get("name").asText())
                         && n.get("value").get("approved").asBoolean()));
         assertTrue(events.stream().anyMatch(n ->
                 "TOOL_CALL_RESULT".equals(n.get("type").asText())
@@ -329,7 +329,7 @@ class AgUiHttpEndToEndTest {
         steerClient.join(5000);
         assertTrue(steerEvents.stream().anyMatch(n ->
                 "CUSTOM".equals(n.get("type").asText())
-                        && "husky:steering_applied".equals(n.get("name").asText())
+                        && "openhusky:steering_applied".equals(n.get("name").asText())
                         && n.get("value").get("skippedToolsCount").asInt() == 1));
 
         // Now test mid-run /abort

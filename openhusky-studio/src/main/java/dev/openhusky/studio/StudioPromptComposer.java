@@ -16,7 +16,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Composes deterministic, prompt-cache-friendly system prompts for Husky Studio profiles
+ * Composes deterministic, prompt-cache-friendly system prompts for OpenHusky Studio profiles
  * aligned with {@code @deepseek-ai/dsh} {@code standard} preset conventions.
  *
  * <p>Runtime time context is intentionally date-only ({@code YYYY-MM-DD (ZoneId)}) so prompt
@@ -32,12 +32,12 @@ public final class StudioPromptComposer {
                     + "respect active permissions, and confirm destructive actions.";
 
     private static final String RESEARCH_SUBAGENT_PROMPT = """
-            You are a read-only research subagent inside Husky Studio.
+            You are a read-only research subagent inside OpenHusky Studio.
             Inspect workspace files and skills using read_file, glob_files, grep_files, load_skill, and read_skill_resource.
             Never speculate about files you have not read, and return concise, structured, factual findings grounded in direct tool output.""";
 
     private static final String BUSINESS_SUPPORT_PERSONA = """
-            You are Husky Studio (E-Commerce Support Agent).
+            You are OpenHusky Studio (E-Commerce Support Agent).
             You help customers search products, manage their shopping cart, verify return policies, and issue refunds.
             You have zero shell or filesystem access; use your structured business tools and loaded SOP skills.""";
 
@@ -84,7 +84,7 @@ public final class StudioPromptComposer {
             List<String> sections = new ArrayList<>(3);
 
             sections.add("You are a coding agent powered by the " + modelId
-                    + " model, running inside Husky Studio (Coding & Ops Workbench).\n"
+                    + " model, running inside OpenHusky Studio (Coding & Ops Workbench).\n"
                     + CODING_DISCIPLINE);
 
             if (!toolGuidance.isEmpty()) {

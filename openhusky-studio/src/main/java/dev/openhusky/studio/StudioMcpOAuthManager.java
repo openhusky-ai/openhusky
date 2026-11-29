@@ -137,7 +137,7 @@ public final class StudioMcpOAuthManager {
         );
 
         McpOAuthClient.PendingAuthorization pending = oauthClient.startAuthorization(
-                mcpUri, effectiveWwwAuth, oauthConfig, callbackUrl, "Husky Studio");
+                mcpUri, effectiveWwwAuth, oauthConfig, callbackUrl, "OpenHusky Studio");
 
         pruneExpiredPending();
         pendingByState.put(pending.state(), new PendingState(server.name(), pending, Instant.now()));

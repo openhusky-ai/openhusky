@@ -63,7 +63,7 @@ public final class DeepSeekWebTools {
     static final String FETCH_TRUNCATION_FOOTER =
             "\n\n(Content truncated. Fetch a more specific URL or section for the full text.)";
     private static final String SUMMARY_ELLIPSIS = "\u2026";
-    private static final String USER_AGENT = "husky-studio/0.1.0";
+    private static final String USER_AGENT = "openhusky-studio/0.1.0";
 
     private static final Duration SEARCH_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration FETCH_TIMEOUT = Duration.ofSeconds(30);

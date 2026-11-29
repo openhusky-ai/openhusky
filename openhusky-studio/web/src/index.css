@@ -127,7 +127,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-@keyframes husky-shimmer-sweep {
+@keyframes openhusky-shimmer-sweep {
   0% {
     background-position: 200% 0;
   }
@@ -136,7 +136,7 @@
   }
 }
 
-.husky-shimmer {
+.openhusky-shimmer {
   background-image: linear-gradient(
     90deg,
     var(--label-tertiary) 0%,
@@ -150,11 +150,11 @@
   -webkit-background-clip: text;
   color: transparent;
   -webkit-text-fill-color: transparent;
-  animation: husky-shimmer-sweep 2.2s linear infinite;
+  animation: openhusky-shimmer-sweep 2.2s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .husky-shimmer {
+  .openhusky-shimmer {
     background-image: none;
     background-clip: border-box;
     -webkit-background-clip: border-box;

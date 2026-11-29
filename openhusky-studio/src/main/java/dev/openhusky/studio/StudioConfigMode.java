@@ -3,7 +3,7 @@ package dev.openhusky.studio;
 import java.util.Locale;
 
 /**
- * Controls whether Husky Studio configuration endpoints allow mutations or operate in read-only demo mode.
+ * Controls whether OpenHusky Studio configuration endpoints allow mutations or operate in read-only demo mode.
  */
 public enum StudioConfigMode {
     EDITABLE("editable"),

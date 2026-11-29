@@ -1,9 +1,16 @@
 package dev.openhusky.studio;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,8 +31,12 @@ public record StudioConfig(
         StudioConfigMode configMode,
         Path settingsPath
 ) {
+    private static final Logger log = LoggerFactory.getLogger(StudioConfig.class);
+
     public static final String DEFAULT_HOST = "127.0.0.1";
     public static final int DEFAULT_PORT = 3080;
+    public static final String DATA_DIR_NAME = ".openhusky";
+    private static final String LEGACY_DATA_DIR_NAME = "." + "husky";
 
     public StudioConfig(
             String host,
@@ -47,7 +58,7 @@ public record StudioConfig(
             throw new IllegalArgumentException("port must be between 0 and 65535, got: " + port);
         }
         workspaceDir = Objects.requireNonNull(workspaceDir, "workspaceDir").toAbsolutePath().normalize();
-        dbPath = (dbPath != null ? dbPath : workspaceDir.resolve(".husky/studio.db")).toAbsolutePath().normalize();
+        dbPath = (dbPath != null ? dbPath : workspaceDir.resolve(DATA_DIR_NAME + "/studio.db")).toAbsolutePath().normalize();
         skillsDirs = skillsDirs == null ? List.of() : skillsDirs.stream()
                 .filter(Objects::nonNull)
                 .map(p -> p.toAbsolutePath().normalize())
@@ -57,7 +68,59 @@ public record StudioConfig(
         configMode = configMode == null ? StudioConfigMode.EDITABLE : configMode;
         settingsPath = (settingsPath != null
                 ? settingsPath
-                : workspaceDir.resolve(".husky/studio-settings.json")).toAbsolutePath().normalize();
+                : workspaceDir.resolve(DATA_DIR_NAME + "/studio-settings.json")).toAbsolutePath().normalize();
+    }
+
+    /**
+     * One-time automatic migration from legacy {@code .husky/} data directory to {@code .openhusky/}.
+     * Safe and idempotent: runs only when {@code .openhusky/} does not yet exist and the legacy
+     * directory exists. Falls back to recursive copy on cross-device moves, preserving the legacy
+     * directory untouched as backup.
+     */
+    public static boolean migrateLegacyDataDirIfNeeded(Path workspaceDir) {
+        if (workspaceDir == null) {
+            return false;
+        }
+        Path normalized = workspaceDir.toAbsolutePath().normalize();
+        Path newDir = normalized.resolve(DATA_DIR_NAME);
+        Path legacyDir = normalized.resolve(LEGACY_DATA_DIR_NAME);
+        if (Files.exists(newDir) || !Files.isDirectory(legacyDir)) {
+            return false;
+        }
+        try {
+            Files.move(legacyDir, newDir);
+            log.info("Migrated legacy data directory {} -> {}", legacyDir, newDir);
+            return true;
+        } catch (IOException moveEx) {
+            log.warn("Atomic move {} -> {} failed ({}); falling back to recursive copy",
+                    legacyDir, newDir, moveEx.getMessage());
+            try {
+                copyDirectoryRecursively(legacyDir, newDir);
+                log.info("Copied legacy data directory {} -> {} (legacy directory preserved as backup)",
+                        legacyDir, newDir);
+                return true;
+            } catch (IOException copyEx) {
+                log.error("Failed to migrate legacy data directory {} -> {}: {}",
+                        legacyDir, newDir, copyEx.getMessage(), copyEx);
+                return false;
+            }
+        }
+    }
+
+    private static void copyDirectoryRecursively(Path source, Path target) throws IOException {
+        Files.walkFileTree(source, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                Files.createDirectories(target.resolve(source.relativize(dir)));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.copy(file, target.resolve(source.relativize(file)), StandardCopyOption.COPY_ATTRIBUTES);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     public static Builder builder() {
@@ -68,23 +131,23 @@ public record StudioConfig(
         Map<String, String> safeEnv = env == null ? Map.of() : env;
         Builder builder = builder();
 
-        String envHost = nonBlank(safeEnv.get("HUSKY_STUDIO_HOST"));
+        String envHost = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_HOST");
         if (envHost != null) {
             builder.host(envHost);
         }
-        String envPort = nonBlank(safeEnv.get("HUSKY_STUDIO_PORT"));
+        String envPort = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_PORT");
         if (envPort != null) {
             builder.port(parsePort(envPort));
         }
-        String envWorkspace = nonBlank(safeEnv.get("HUSKY_STUDIO_WORKSPACE"));
+        String envWorkspace = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_WORKSPACE");
         if (envWorkspace != null) {
             builder.workspaceDir(Path.of(envWorkspace));
         }
-        String envDb = nonBlank(safeEnv.get("HUSKY_STUDIO_DB"));
+        String envDb = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_DB");
         if (envDb != null) {
             builder.dbPath(Path.of(envDb));
         }
-        String envSkills = nonBlank(safeEnv.get("HUSKY_STUDIO_SKILLS_DIR"));
+        String envSkills = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_SKILLS_DIR");
         if (envSkills != null) {
             for (String part : envSkills.split(",")) {
                 String trimmed = nonBlank(part);
@@ -93,23 +156,23 @@ public record StudioConfig(
                 }
             }
         }
-        String envMcp = nonBlank(safeEnv.get("HUSKY_STUDIO_MCP_CONFIG"));
+        String envMcp = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_MCP_CONFIG");
         if (envMcp != null) {
             builder.mcpConfigPath(Path.of(envMcp));
         }
-        String envWeb = nonBlank(safeEnv.get("HUSKY_STUDIO_WEB_DIR"));
+        String envWeb = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_WEB_DIR");
         if (envWeb != null) {
             builder.webDir(Path.of(envWeb));
         }
-        String envOsSandbox = nonBlank(safeEnv.get("HUSKY_STUDIO_OS_SANDBOX"));
+        String envOsSandbox = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_OS_SANDBOX");
         if (envOsSandbox != null) {
             builder.osSandbox(Boolean.parseBoolean(envOsSandbox));
         }
-        String envConfigMode = nonBlank(safeEnv.get("HUSKY_STUDIO_CONFIG_MODE"));
+        String envConfigMode = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_CONFIG_MODE");
         if (envConfigMode != null) {
             builder.configMode(StudioConfigMode.fromString(envConfigMode));
         }
-        String envSettingsFile = nonBlank(safeEnv.get("HUSKY_STUDIO_SETTINGS_FILE"));
+        String envSettingsFile = resolveEnv(safeEnv, "OPENHUSKY_STUDIO_SETTINGS_FILE");
         if (envSettingsFile != null) {
             builder.settingsPath(Path.of(envSettingsFile));
         }
@@ -175,6 +238,22 @@ public record StudioConfig(
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("Invalid port: " + raw, e);
         }
+    }
+
+    private static String resolveEnv(Map<String, String> env, String openHuskyName) {
+        String primary = nonBlank(env.get(openHuskyName));
+        if (primary != null) {
+            return primary;
+        }
+        if (openHuskyName.startsWith("OPENHUSKY_")) {
+            String legacyName = openHuskyName.substring("OPEN".length());
+            String legacy = nonBlank(env.get(legacyName));
+            if (legacy != null) {
+                log.warn("Environment variable {} is deprecated; please migrate to {}", legacyName, openHuskyName);
+                return legacy;
+            }
+        }
+        return null;
     }
 
     private static String nonBlank(String s) {
@@ -257,7 +336,7 @@ public record StudioConfig(
             Path effectiveWorkspace = workspaceDir;
             if (effectiveWorkspace == null) {
                 try {
-                    effectiveWorkspace = Files.createTempDirectory("husky-studio-workspace-");
+                    effectiveWorkspace = Files.createTempDirectory("openhusky-studio-workspace-");
                 } catch (IOException e) {
                     throw new UncheckedIOException("Failed to create temporary workspace directory", e);
                 }

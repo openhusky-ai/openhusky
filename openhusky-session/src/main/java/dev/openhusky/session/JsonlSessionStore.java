@@ -500,7 +500,7 @@ public final class JsonlSessionStore implements SessionStore {
             throw new SessionFormatException(
                     "Unsupported session format version " + versionNode.intValue()
                             + " (max supported: " + SessionHeader.CURRENT_FORMAT_VERSION
-                            + "); please upgrade HuskyRuntimeAgent");
+                            + "); please upgrade OpenHusky");
         }
         JsonlLine decoded = SessionJsonCodec.decodeJsonlLine(firstLine);
         if (!(decoded instanceof JsonlLine.HeaderLine hl)) {
@@ -511,7 +511,7 @@ public final class JsonlSessionStore implements SessionStore {
             throw new SessionFormatException(
                     "Unsupported session format version " + header.version()
                             + " (max supported: " + SessionHeader.CURRENT_FORMAT_VERSION
-                            + "); please upgrade HuskyRuntimeAgent");
+                            + "); please upgrade OpenHusky");
         }
         return header;
     }

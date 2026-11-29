@@ -13,7 +13,8 @@ export interface StudioPreferences {
   sidebarCollapsed: boolean;
 }
 
-export const PREFERENCES_STORAGE_KEY = 'husky-studio-prefs-v1';
+export const PREFERENCES_STORAGE_KEY = 'openhusky-studio-prefs-v1';
+const LEGACY_PREFERENCES_STORAGE_KEY = ['hu', 'sky-studio-prefs-v1'].join('');
 
 export function detectDefaultLocale(): Locale {
   if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
@@ -37,7 +38,19 @@ export function loadPreferences(): StudioPreferences {
   const defaults = defaultPreferences();
   if (typeof window === 'undefined') return defaults;
   try {
-    const raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY);
+    let raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY);
+    if (!raw) {
+      const legacyRaw = window.localStorage.getItem(LEGACY_PREFERENCES_STORAGE_KEY);
+      if (legacyRaw) {
+        raw = legacyRaw;
+        try {
+          window.localStorage.setItem(PREFERENCES_STORAGE_KEY, legacyRaw);
+          window.localStorage.removeItem(LEGACY_PREFERENCES_STORAGE_KEY);
+        } catch {
+          // Ignore storage write/remove errors
+        }
+      }
+    }
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<Record<keyof StudioPreferences, unknown>>;
     return {

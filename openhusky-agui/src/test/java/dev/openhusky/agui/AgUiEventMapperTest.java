@@ -177,23 +177,23 @@ class AgUiEventMapperTest {
 
         // Custom Husky events
         assertCustom(mapper.map(new AgentEvent.ApprovalRequested("t1", "r1", "a1", "c1", "rm", "{}", "unsafe", T0)),
-                "husky:approval_requested");
+                "openhusky:approval_requested");
         assertCustom(mapper.map(new AgentEvent.ApprovalResolved("t1", "r1", "a1", "rm", true, null, T0)),
-                "husky:approval_resolved");
+                "openhusky:approval_resolved");
         assertCustom(mapper.map(new AgentEvent.ToolCallProgress("t1", "r1", "c1", "rm", "50%", T0)),
-                "husky:tool_progress");
+                "openhusky:tool_progress");
         assertCustom(mapper.map(new AgentEvent.SteeringApplied("t1", "r1", "stop", 2, T0)),
-                "husky:steering_applied");
+                "openhusky:steering_applied");
         assertCustom(mapper.map(new AgentEvent.CompactionApplied("t1", "r1", 20, 6, T0)),
-                "husky:compaction_applied");
+                "openhusky:compaction_applied");
         assertCustom(mapper.map(new AgentEvent.ModelChanged("t1", "r1", "openai", "gpt-5", "HIGH", T0)),
-                "husky:model_changed");
+                "openhusky:model_changed");
         List<AgUiEvent> policyChanged = mapper.map(
                 new AgentEvent.PermissionPolicyChanged("t1", "r1", "read_only", T0));
-        assertCustom(policyChanged, "husky:permission_policy_changed");
+        assertCustom(policyChanged, "openhusky:permission_policy_changed");
         assertEquals(Map.of("modeName", "read_only"), ((AgUiEvent.Custom) policyChanged.getFirst()).value());
         assertCustom(mapper.map(new AgentEvent.DoomLoopDetected("t1", "r1", "search", 3, "BREAK", T0)),
-                "husky:doom_loop_detected");
+                "openhusky:doom_loop_detected");
     }
 
     private static void assertCustom(List<AgUiEvent> events, String expectedName) {

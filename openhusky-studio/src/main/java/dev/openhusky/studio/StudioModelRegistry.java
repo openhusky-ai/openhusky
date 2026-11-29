@@ -134,7 +134,7 @@ public final class StudioModelRegistry {
                     preferredDefault = modelId;
                 }
             }
-            log.info("Registered Google Gemini models for Husky Studio");
+            log.info("Registered Google Gemini models for OpenHusky Studio");
         }
 
         // 2. LiteLLM / OpenAI-compatible gateway (LITELLM_BASE_URL + LITELLM_API_KEY)
@@ -159,7 +159,7 @@ public final class StudioModelRegistry {
                             preferredDefault = modelId;
                         }
                     }
-                    log.info("Registered LiteLLM models ({}) for Husky Studio", modelIds.size());
+                    log.info("Registered LiteLLM models ({}) for OpenHusky Studio", modelIds.size());
                 }
             }
         }
@@ -182,7 +182,7 @@ public final class StudioModelRegistry {
                     preferredDefault = modelId;
                 }
             }
-            log.info("Registered OpenAI models for Husky Studio");
+            log.info("Registered OpenAI models for OpenHusky Studio");
         }
 
         // 4. Anthropic (ANTHROPIC_API_KEY)
@@ -202,7 +202,7 @@ public final class StudioModelRegistry {
             if (preferredDefault == null) {
                 preferredDefault = modelId;
             }
-            log.info("Registered Anthropic model for Husky Studio");
+            log.info("Registered Anthropic model for OpenHusky Studio");
         }
 
         // 5. Built-in deterministic offline demo provider (ALWAYS registered)
@@ -870,7 +870,7 @@ public final class StudioModelRegistry {
 
     /**
      * Deterministic offline {@link LlmProvider} streaming realistic thinking deltas, tool calls,
-     * edits/diffs, skills, and state deltas so Husky Studio works cleanly with zero API keys.
+     * edits/diffs, skills, and state deltas so OpenHusky Studio works cleanly with zero API keys.
      */
     static final class DemoMockLlmProvider implements LlmProvider {
 
@@ -964,7 +964,7 @@ public final class StudioModelRegistry {
                             onEvent,
                             "I will inspect the workspace environment using `shell_exec`.",
                             "shell_exec",
-                            "{\"command\":\"echo 'Husky Studio Sandbox Ready' && ls -la\"}",
+                            "{\"command\":\"echo 'OpenHusky Studio Sandbox Ready' && ls -la\"}",
                             new TokenUsage(220, 38, 80, 0)
                     );
                 }
@@ -986,7 +986,7 @@ public final class StudioModelRegistry {
                             onEvent,
                             "I will apply a surgical edit to `demo/hello.txt` and generate a unified diff.",
                             "edit_file",
-                            "{\"path\":\"demo/hello.txt\",\"old_text\":\"Status: draft\",\"new_text\":\"Status: verified\\nUpdated-By: husky-studio\"}",
+                            "{\"path\":\"demo/hello.txt\",\"old_text\":\"Status: draft\",\"new_text\":\"Status: verified\\nUpdated-By: openhusky-studio\"}",
                             new TokenUsage(240, 48, 80, 0)
                     );
                 }
@@ -996,7 +996,7 @@ public final class StudioModelRegistry {
                             onEvent,
                             "Planning the file change: I will write `demo/hello.txt` in the workspace sandbox.",
                             "write_file",
-                            "{\"path\":\"demo/hello.txt\",\"content\":\"Hello Husky Studio!\\nProfile: coding-ops\\nStatus: draft\\n\"}",
+                            "{\"path\":\"demo/hello.txt\",\"content\":\"Hello OpenHusky Studio!\\nProfile: coding-ops\\nStatus: draft\\n\"}",
                             new TokenUsage(240, 52, 80, 0)
                     );
                 }
@@ -1014,7 +1014,7 @@ public final class StudioModelRegistry {
                         signal,
                         onEvent,
                         "No tools are enabled under the current policy; responding directly.",
-                        "Hello from **Husky Studio** (`demo-mock`). Switch permission modes or ask me to inspect or edit workspace files.",
+                        "Hello from **OpenHusky Studio** (`demo-mock`). Switch permission modes or ask me to inspect or edit workspace files.",
                         new TokenUsage(150, 35, 0, 0)
                 );
             }
@@ -1026,7 +1026,7 @@ public final class StudioModelRegistry {
                         onEvent,
                         "`demo/hello.txt` does not exist yet; creating it first before editing.",
                         "write_file",
-                        "{\"path\":\"demo/hello.txt\",\"content\":\"Hello Husky Studio!\\nProfile: coding-ops\\nStatus: draft\\n\"}",
+                        "{\"path\":\"demo/hello.txt\",\"content\":\"Hello OpenHusky Studio!\\nProfile: coding-ops\\nStatus: draft\\n\"}",
                         new TokenUsage(260, 54, 110, 0)
                 );
             }
@@ -1039,7 +1039,7 @@ public final class StudioModelRegistry {
                         onEvent,
                         "Now that `demo/hello.txt` exists, applying the follow-up edit so the line diff is visible.",
                         "edit_file",
-                        "{\"path\":\"demo/hello.txt\",\"old_text\":\"Status: draft\",\"new_text\":\"Status: verified\\nUpdated-By: husky-studio\"}",
+                        "{\"path\":\"demo/hello.txt\",\"old_text\":\"Status: draft\",\"new_text\":\"Status: verified\\nUpdated-By: openhusky-studio\"}",
                         new TokenUsage(290, 56, 128, 0)
                 );
             }
@@ -1132,9 +1132,9 @@ public final class StudioModelRegistry {
                     return emitSingleToolCall(
                             signal,
                             onEvent,
-                            "Adding the top-rated match `HUSKY-RUN-01` to the customer's cart state.",
+                            "Adding the top-rated match `OPENHUSKY-RUN-01` to the customer's cart state.",
                             "add_to_cart",
-                            "{\"sku\":\"HUSKY-RUN-01\",\"quantity\":1}",
+                            "{\"sku\":\"OPENHUSKY-RUN-01\",\"quantity\":1}",
                             new TokenUsage(270, 48, 128, 0)
                     );
                 }
@@ -1153,7 +1153,7 @@ public final class StudioModelRegistry {
 
             String reply = wantsRefund
                     ? "Refund processed for order `ORD-1001` ($469.00) per the `return-policy` SOP. Check the **State & Usage** inspector tab to view the updated `refunds` state."
-                    : "Added **AeroStride Pro Running Shoes** (`HUSKY-RUN-01`, $129.00) to your cart. Check the **State & Usage** inspector tab to inspect the live RFC 6902 `cart` state.";
+                    : "Added **AeroStride Pro Running Shoes** (`OPENHUSKY-RUN-01`, $129.00) to your cart. Check the **State & Usage** inspector tab to inspect the live RFC 6902 `cart` state.";
             return respondText(
                     signal,
                     onEvent,

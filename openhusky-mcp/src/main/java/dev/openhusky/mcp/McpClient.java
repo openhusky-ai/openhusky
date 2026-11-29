@@ -526,7 +526,7 @@ public final class McpClient implements AutoCloseable {
     public static final class Builder {
         private final String serverName;
         private final McpTransport transport;
-        private String clientName = "husky-runtime";
+        private String clientName = "openhusky-runtime";
         private String clientVersion = "0.1.0";
         private Duration defaultTimeout = Duration.ofSeconds(60);
         private Runnable onToolsChanged;

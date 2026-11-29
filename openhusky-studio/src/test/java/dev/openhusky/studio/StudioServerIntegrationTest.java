@@ -114,7 +114,7 @@ class StudioServerIntegrationTest {
 
         // 2. GET /api/meta
         JsonNode meta = getJson(base.resolve("/api/meta"));
-        assertEquals("husky-studio", meta.get("name").asText());
+        assertEquals("openhusky-studio", meta.get("name").asText());
         assertEquals("demo-mock", meta.get("defaultModelId").asText());
         assertTrue(meta.get("models").size() >= 1);
         assertEquals(2, meta.get("profiles").size());
@@ -142,7 +142,7 @@ class StudioServerIntegrationTest {
                         """.formatted(sessionId), node -> {
                     run1Events.add(node);
                     if ("CUSTOM".equals(node.get("type").asText())
-                            && "husky:approval_requested".equals(node.get("name").asText())) {
+                            && "openhusky:approval_requested".equals(node.get("name").asText())) {
                         approvalId.append(node.get("value").get("approvalId").asText());
                         approvalRequested.countDown();
                     }
@@ -169,7 +169,7 @@ class StudioServerIntegrationTest {
         assertTrue(run1Events.stream().anyMatch(n -> "REASONING_MESSAGE_CONTENT".equals(n.get("type").asText())));
         assertTrue(run1Events.stream().anyMatch(n ->
                 "CUSTOM".equals(n.get("type").asText())
-                        && "husky:approval_resolved".equals(n.get("name").asText())
+                        && "openhusky:approval_resolved".equals(n.get("name").asText())
                         && n.get("value").get("approved").asBoolean()));
 
         // 5. Switch permission to auto-accept-edits and run an edit to verify diff + workspace file
@@ -282,7 +282,7 @@ class StudioServerIntegrationTest {
         assertTrue(turn1.stream().anyMatch(n -> "STATE_DELTA".equals(n.get("type").asText())));
 
         JsonNode detail = getJson(base.resolve("/api/sessions/" + sessionId));
-        assertEquals("HUSKY-RUN-01", detail.get("projectedState").get("cart").get("lastAddedSku").asText());
+        assertEquals("OPENHUSKY-RUN-01", detail.get("projectedState").get("cart").get("lastAddedSku").asText());
         assertTrue(detail.get("usage").get("totalTokens").asInt() > 0);
 
         // Turn 2 must emit STATE_SNAPSHOT right after RUN_STARTED
@@ -292,7 +292,7 @@ class StudioServerIntegrationTest {
                 """.formatted(sessionId), turn2::add);
         assertEquals("RUN_STARTED", turn2.get(0).get("type").asText());
         assertEquals("STATE_SNAPSHOT", turn2.get(1).get("type").asText());
-        assertEquals("HUSKY-RUN-01",
+        assertEquals("OPENHUSKY-RUN-01",
                 turn2.get(1).get("snapshot").get("cart").get("lastAddedSku").asText());
         assertEquals("RUN_FINISHED", turn2.getLast().get("type").asText());
 

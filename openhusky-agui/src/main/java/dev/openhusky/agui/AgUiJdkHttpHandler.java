@@ -51,7 +51,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     private static final byte[] HEARTBEAT_FRAME = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
     private static final ScheduledExecutorService HEARTBEAT_SCHEDULER =
             Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread thread = new Thread(r, "husky-agui-sse-heartbeat");
+                Thread thread = new Thread(r, "openhusky-agui-sse-heartbeat");
                 thread.setDaemon(true);
                 return thread;
             });

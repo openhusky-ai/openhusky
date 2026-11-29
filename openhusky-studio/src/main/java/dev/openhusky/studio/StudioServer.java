@@ -123,6 +123,7 @@ public final class StudioServer implements AutoCloseable {
     ) throws IOException {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(modelRegistry, "modelRegistry");
+        StudioConfig.migrateLegacyDataDirIfNeeded(config.workspaceDir());
         DeepSeekWebTools envWeb = deepSeekWebTools != null ? deepSeekWebTools : DeepSeekWebTools.fromEnvironment();
 
         StudioSettingsStore settingsStore = new StudioSettingsStore(config.settingsPath());
@@ -179,7 +180,7 @@ public final class StudioServer implements AutoCloseable {
         httpServer.createContext("/", studio.new StaticHandler());
         httpServer.start();
 
-        log.info("Husky Studio listening on http://{}:{} (workspace={}, defaultModel={}, configMode={})",
+        log.info("OpenHusky Studio listening on http://{}:{} (workspace={}, defaultModel={}, configMode={})",
                 config.host(), studio.port(), config.workspaceDir(), modelRegistry.defaultModelId(),
                 config.configMode().id());
         return studio;
@@ -372,7 +373,7 @@ public final class StudioServer implements AutoCloseable {
 
         private void handleGetMeta(HttpExchange exchange) throws IOException {
             Map<String, Object> meta = new LinkedHashMap<>();
-            meta.put("name", "husky-studio");
+            meta.put("name", "openhusky-studio");
             meta.put("version", "0.1.0-SNAPSHOT");
             meta.put("configMode", config.configMode().id());
             meta.put("workspaceDir", config.workspaceDir().toString());
@@ -1483,7 +1484,10 @@ public final class StudioServer implements AutoCloseable {
                 List<Map<String, Object>> files = new ArrayList<>();
                 for (FileEntry entry : entries) {
                     String relPath = entry.relativePath();
-                    if (".husky".equals(relPath) || relPath.startsWith(".husky/")) {
+                    if (StudioConfig.DATA_DIR_NAME.equals(relPath)
+                            || relPath.startsWith(StudioConfig.DATA_DIR_NAME + "/")
+                            || ("." + "husky").equals(relPath)
+                            || relPath.startsWith("." + "husky/")) {
                         continue;
                     }
                     Map<String, Object> item = new LinkedHashMap<>();
@@ -1665,7 +1669,7 @@ public final class StudioServer implements AutoCloseable {
                 asset = loadStaticAsset("index.html");
             }
             if (asset.isEmpty()) {
-                byte[] fallback = ("Husky Studio UI bundle not found. Run `pnpm run build` in `husky-studio/web/`.\n")
+                byte[] fallback = ("OpenHusky Studio UI bundle not found. Run `npm run build` in `openhusky-studio/web/`.\n")
                         .getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
                 exchange.sendResponseHeaders(404, fallback.length);
@@ -1981,7 +1985,7 @@ public final class StudioServer implements AutoCloseable {
 
     private static String buildOAuthCallbackHtml(String serverName, boolean ok, String error) {
         Map<String, Object> msg = new LinkedHashMap<>();
-        msg.put("type", "husky-mcp-oauth-complete");
+        msg.put("type", "openhusky-mcp-oauth-complete");
         msg.put("serverName", serverName);
         msg.put("ok", ok);
         msg.put("error", error);
@@ -1989,7 +1993,7 @@ public final class StudioServer implements AutoCloseable {
         try {
             jsonPayload = MAPPER.writeValueAsString(msg).replace("<", "\\u003c");
         } catch (IOException e) {
-            jsonPayload = "{\"type\":\"husky-mcp-oauth-complete\",\"ok\":false}";
+            jsonPayload = "{\"type\":\"openhusky-mcp-oauth-complete\",\"ok\":false}";
         }
         String title = ok ? "Authorization Complete" : "Authorization Failed";
         String bodyText = ok
@@ -2003,7 +2007,7 @@ public final class StudioServer implements AutoCloseable {
                 <head>
                   <meta charset="utf-8" />
                   <meta name="viewport" content="width=device-width, initial-scale=1" />
-                  <title>%s - Husky Studio</title>
+                  <title>%s - OpenHusky Studio</title>
                   <style>
                     body { font-family: system-ui, -apple-system, sans-serif; background: #0f1115; color: #f1f5f9;
                            display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }

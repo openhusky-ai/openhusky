@@ -26,7 +26,7 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * Unified Execution Plane SPI decoupling the Agent Control Plane ({@code husky-core}, {@code husky-skills})
+ * Unified Execution Plane SPI decoupling the Agent Control Plane ({@code openhusky-core}, {@code openhusky-skills})
  * from concrete isolation backends (L0 in-memory, L1 host, L2 OS sandbox, L3 Docker, L4 cloud).
  */
 public interface AgentSandbox extends AutoCloseable {

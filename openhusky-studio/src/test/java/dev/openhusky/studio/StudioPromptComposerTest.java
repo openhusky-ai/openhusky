@@ -51,13 +51,13 @@ class StudioPromptComposerTest {
 
         String promptA = supplier.apply(contextForModel("deepseek-v4-1-flash-1017"));
         assertTrue(promptA.startsWith(
-                "You are a coding agent powered by the deepseek-v4-1-flash-1017 model, running inside Husky Studio (Coding & Ops Workbench)."));
+                "You are a coding agent powered by the deepseek-v4-1-flash-1017 model, running inside OpenHusky Studio (Coding & Ops Workbench)."));
         assertTrue(promptA.contains("Workspace root: . (sandboxed relative paths; execution mode: OS sandbox (BUBBLEWRAP))"));
         assertTrue(promptA.contains("Current date: 2026-06-15 (UTC)"));
 
         String promptB = supplier.apply(contextForModel("claude-sonnet-4-5"));
         assertTrue(promptB.startsWith(
-                "You are a coding agent powered by the claude-sonnet-4-5 model, running inside Husky Studio (Coding & Ops Workbench)."));
+                "You are a coding agent powered by the claude-sonnet-4-5 model, running inside OpenHusky Studio (Coding & Ops Workbench)."));
         assertFalse(promptB.contains("deepseek-v4-1-flash-1017"));
 
         assertEquals("OS sandbox (SEATBELT)",

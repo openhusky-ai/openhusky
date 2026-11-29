@@ -714,6 +714,65 @@ class StudioSettingsAndOAuthIntegrationTest {
         }
     }
 
+    @Test
+    void legacyDotHuskyDataDirMigratesAutomaticallyToDotOpenHusky() throws Exception {
+        Path ws = tempDir.resolve("ws-legacy-migrate");
+        Path legacyDir = ws.resolve(".husky");
+        Files.createDirectories(legacyDir);
+        Files.writeString(
+                legacyDir.resolve("studio-settings.json"),
+                "{\"maxStepsPerTurn\":77,\"providers\":[],\"mcpServers\":[]}",
+                StandardCharsets.UTF_8
+        );
+
+        StudioConfig cfg = StudioConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .workspaceDir(ws)
+                .build();
+        assertEquals(ws.resolve(".openhusky/studio.db").toAbsolutePath().normalize(), cfg.dbPath());
+        assertEquals(ws.resolve(".openhusky/studio-settings.json").toAbsolutePath().normalize(), cfg.settingsPath());
+
+        try (StudioServer server = StudioServer.start(cfg, StudioModelRegistry.fromEnvironment(Map.of()),
+                DeepSeekWebTools.fromEnvironment(Map.of()))) {
+            assertTrue(Files.isDirectory(ws.resolve(".openhusky")), "Expected .openhusky directory after migration");
+            assertFalse(Files.exists(legacyDir), "Expected legacy .husky directory moved to .openhusky");
+            URI base = URI.create(server.baseUrl());
+            assertEquals(77, getJson(base.resolve("/api/meta")).get("maxStepsPerTurn").asInt());
+        }
+    }
+
+    @Test
+    void envVarsPreferOpenHuskyAndFallBackToDeprecatedHuskyPrefix() {
+        Path wsLegacy = tempDir.resolve("ws-env-legacy");
+        StudioConfig legacyCfg = StudioConfig.fromArgsAndEnv(
+                new String[0],
+                Map.of(
+                        "HUSKY_STUDIO_WORKSPACE", wsLegacy.toString(),
+                        "HUSKY_STUDIO_PORT", "3199",
+                        "HUSKY_STUDIO_CONFIG_MODE", "readonly"
+                )
+        );
+        assertEquals(3199, legacyCfg.port());
+        assertEquals(StudioConfigMode.READONLY, legacyCfg.configMode());
+
+        Path wsNew = tempDir.resolve("ws-env-new");
+        StudioConfig mixedCfg = StudioConfig.fromArgsAndEnv(
+                new String[0],
+                Map.of(
+                        "HUSKY_STUDIO_WORKSPACE", wsLegacy.toString(),
+                        "OPENHUSKY_STUDIO_WORKSPACE", wsNew.toString(),
+                        "HUSKY_STUDIO_PORT", "3199",
+                        "OPENHUSKY_STUDIO_PORT", "3299",
+                        "HUSKY_STUDIO_CONFIG_MODE", "readonly",
+                        "OPENHUSKY_STUDIO_CONFIG_MODE", "editable"
+                )
+        );
+        assertEquals(wsNew.toAbsolutePath().normalize(), mixedCfg.workspaceDir());
+        assertEquals(3299, mixedCfg.port());
+        assertEquals(StudioConfigMode.EDITABLE, mixedCfg.configMode());
+    }
+
     private JsonNode getJson(URI uri) throws Exception {
         HttpResponse<String> resp = http.send(HttpRequest.newBuilder(uri).GET().build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, resp.statusCode(), () -> "GET " + uri + " -> " + resp.body());

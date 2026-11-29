@@ -41,7 +41,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
- * Defines, builds, and hot-reloads the two orthogonal Husky Studio agent profiles:
+ * Defines, builds, and hot-reloads the two orthogonal OpenHusky Studio agent profiles:
  * <ul>
  *   <li>{@code coding-ops}: Execution Plane sandbox + skills mounted to {@code .skills/} + {@code AGENTS.md} + read-only subagent + optional MCP &amp; web tools</li>
  *   <li>{@code business-support}: Zero shell/filesystem tools + {@code return-policy} SOP + pure Java {@code @Tool} commerce actions</li>
@@ -614,7 +614,7 @@ public final class StudioProfiles implements AutoCloseable {
                 .permissionPolicy(StudioPermissionMode.APPROVAL_REQUIRED.policy())
                 .approvalHandler(approvalBroker)
                 .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(
-                        config.workspaceDir().resolve(".husky/offload"),
+                        config.workspaceDir().resolve(StudioConfig.DATA_DIR_NAME + "/offload"),
                         OutputOffloadToolInterceptor.DEFAULT_MAX_INLINE_CHARS))
                 .stepInterceptor(DoomLoopGuardInterceptor.defaults())
                 .build();
@@ -799,11 +799,14 @@ public final class StudioProfiles implements AutoCloseable {
 
     private static void seedWorkspaceIfEmpty(Path workspaceDir) {
         try (var stream = Files.list(workspaceDir)) {
-            boolean hasUserFiles = stream.anyMatch(p -> !".husky".equals(p.getFileName().toString()));
+            boolean hasUserFiles = stream.anyMatch(p -> {
+                String name = p.getFileName().toString();
+                return !StudioConfig.DATA_DIR_NAME.equals(name) && !("." + "husky").equals(name);
+            });
             if (!hasUserFiles) {
                 Files.writeString(
                         workspaceDir.resolve("README.md"),
-                        "# Husky Studio Workspace\n\nThis sandboxed workspace is managed by Husky Studio (`coding-ops`).\n",
+                        "# OpenHusky Studio Workspace\n\nThis sandboxed workspace is managed by OpenHusky Studio (`coding-ops`).\n",
                         StandardCharsets.UTF_8
                 );
             }
@@ -821,10 +824,10 @@ public final class StudioProfiles implements AutoCloseable {
         private record Product(String sku, String title, String category, double price, double rating, int stock) {}
 
         private static final List<Product> CATALOG = List.of(
-                new Product("HUSKY-RUN-01", "AeroStride Pro Running Shoes", "Footwear", 129.00, 4.9, 24),
-                new Product("HUSKY-RUN-02", "TrailGrip X Carbon Runners", "Footwear", 169.00, 4.8, 12),
-                new Product("HUSKY-AUDIO-01", "QuietWave ANC Headphones", "Electronics", 249.00, 4.7, 15),
-                new Product("HUSKY-JACKET-01", "AlpineShell Windbreaker", "Apparel", 145.00, 4.8, 30)
+                new Product("OPENHUSKY-RUN-01", "AeroStride Pro Running Shoes", "Footwear", 129.00, 4.9, 24),
+                new Product("OPENHUSKY-RUN-02", "TrailGrip X Carbon Runners", "Footwear", 169.00, 4.8, 12),
+                new Product("OPENHUSKY-AUDIO-01", "QuietWave ANC Headphones", "Electronics", 249.00, 4.7, 15),
+                new Product("OPENHUSKY-JACKET-01", "AlpineShell Windbreaker", "Apparel", 145.00, 4.8, 30)
         );
 
         @dev.openhusky.core.tool.Tool(
@@ -878,9 +881,9 @@ public final class StudioProfiles implements AutoCloseable {
         ) {
             String id = (orderId == null || orderId.isBlank()) ? "ORD-1001" : orderId.trim();
             if ("ORD-1002".equalsIgnoreCase(id)) {
-                return dev.openhusky.core.tool.ToolResult.ok("{\"orderId\":\"ORD-1002\",\"sku\":\"HUSKY-AUDIO-01\",\"category\":\"Electronics\",\"amount\":249.00,\"ageDays\":22,\"status\":\"DELIVERED\"}");
+                return dev.openhusky.core.tool.ToolResult.ok("{\"orderId\":\"ORD-1002\",\"sku\":\"OPENHUSKY-AUDIO-01\",\"category\":\"Electronics\",\"amount\":249.00,\"ageDays\":22,\"status\":\"DELIVERED\"}");
             }
-            return dev.openhusky.core.tool.ToolResult.ok("{\"orderId\":\"" + id + "\",\"sku\":\"HUSKY-RUN-01\",\"category\":\"Footwear\",\"amount\":469.00,\"ageDays\":12,\"tagsIntact\":true,\"status\":\"DELIVERED\"}");
+            return dev.openhusky.core.tool.ToolResult.ok("{\"orderId\":\"" + id + "\",\"sku\":\"OPENHUSKY-RUN-01\",\"category\":\"Footwear\",\"amount\":469.00,\"ageDays\":12,\"tagsIntact\":true,\"status\":\"DELIVERED\"}");
         }
 
         @dev.openhusky.core.tool.Tool(
@@ -894,7 +897,7 @@ public final class StudioProfiles implements AutoCloseable {
                 @dev.openhusky.core.tool.ToolParam(name = "sku", description = "Product SKU") String sku,
                 @dev.openhusky.core.tool.ToolParam(name = "quantity", description = "Quantity to add", required = false) Integer quantity
         ) {
-            String effectiveSku = (sku == null || sku.isBlank()) ? "HUSKY-RUN-01" : sku.trim();
+            String effectiveSku = (sku == null || sku.isBlank()) ? "OPENHUSKY-RUN-01" : sku.trim();
             int qty = (quantity != null && quantity > 0) ? quantity : 1;
             Product product = CATALOG.stream()
                     .filter(p -> p.sku().equalsIgnoreCase(effectiveSku))

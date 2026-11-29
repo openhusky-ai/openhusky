@@ -9,7 +9,7 @@ import java.util.Map;
  * Immutable metadata parsed from a {@code SKILL.md} YAML frontmatter header per {@code agentskills.io}.
  *
  * <p>{@code allowedTools} is purely advisory/observability metadata and never bypasses
- * {@code husky-core}'s {@code PermissionPolicy}.</p>
+ * {@code openhusky-core}'s {@code PermissionPolicy}.</p>
  */
 public record SkillMetadata(
         String name,

@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Lossless JSON codec for {@link SessionHeader}, {@link SessionEntry}, and {@code husky-ai} domain types
+ * Lossless JSON codec for {@link SessionHeader}, {@link SessionEntry}, and {@code openhusky-ai} domain types
  * using non-invasive Jackson MixIns and a single shared {@link ObjectMapper}.
  */
 public final class SessionJsonCodec {

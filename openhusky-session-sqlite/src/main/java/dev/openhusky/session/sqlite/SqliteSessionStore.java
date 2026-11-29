@@ -512,7 +512,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 throw new SessionFormatException(
                         "Unsupported SQLite session schema user_version " + userVersion
                                 + " (max supported: " + SessionHeader.CURRENT_FORMAT_VERSION
-                                + "); please upgrade HuskyRuntimeAgent");
+                                + "); please upgrade OpenHusky");
             }
 
             st.execute("""

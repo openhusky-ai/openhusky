@@ -189,7 +189,7 @@ public final class AgUiEventMapper {
                     v.put("toolName", ar.toolName());
                     v.put("argumentsJson", ar.argumentsJson());
                     v.put("reason", ar.reason());
-                    out.add(new AgUiEvent.Custom("husky:approval_requested", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:approval_requested", v, ts, Map.of()));
                 }
                 case AgentEvent.ApprovalResolved ar -> {
                     Map<String, Object> v = new LinkedHashMap<>();
@@ -197,45 +197,45 @@ public final class AgUiEventMapper {
                     v.put("toolName", ar.toolName());
                     v.put("approved", ar.approved());
                     v.put("reason", ar.reason());
-                    out.add(new AgUiEvent.Custom("husky:approval_resolved", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:approval_resolved", v, ts, Map.of()));
                 }
                 case AgentEvent.ToolCallProgress tcp -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("toolCallId", tcp.toolCallId());
                     v.put("toolName", tcp.toolName());
                     v.put("message", tcp.message());
-                    out.add(new AgUiEvent.Custom("husky:tool_progress", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:tool_progress", v, ts, Map.of()));
                 }
                 case AgentEvent.SteeringApplied sa -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("steeringText", sa.steeringText());
                     v.put("skippedToolsCount", sa.skippedToolsCount());
-                    out.add(new AgUiEvent.Custom("husky:steering_applied", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:steering_applied", v, ts, Map.of()));
                 }
                 case AgentEvent.CompactionApplied ca -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("messagesBefore", ca.messagesBefore());
                     v.put("messagesAfter", ca.messagesAfter());
-                    out.add(new AgUiEvent.Custom("husky:compaction_applied", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:compaction_applied", v, ts, Map.of()));
                 }
                 case AgentEvent.ModelChanged mc -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("providerId", mc.providerId());
                     v.put("modelId", mc.modelId());
                     v.put("reasoningEffort", mc.reasoningEffort());
-                    out.add(new AgUiEvent.Custom("husky:model_changed", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:model_changed", v, ts, Map.of()));
                 }
                 case AgentEvent.PermissionPolicyChanged ppc -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("modeName", ppc.modeName());
-                    out.add(new AgUiEvent.Custom("husky:permission_policy_changed", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:permission_policy_changed", v, ts, Map.of()));
                 }
                 case AgentEvent.DoomLoopDetected dld -> {
                     Map<String, Object> v = new LinkedHashMap<>();
                     v.put("toolName", dld.toolName());
                     v.put("consecutiveCount", dld.consecutiveCount());
                     v.put("action", dld.action());
-                    out.add(new AgUiEvent.Custom("husky:doom_loop_detected", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:doom_loop_detected", v, ts, Map.of()));
                 }
                 case AgentEvent.ModelRetryScheduled mrs -> {
                     Map<String, Object> v = new LinkedHashMap<>();
@@ -244,7 +244,7 @@ public final class AgUiEventMapper {
                     v.put("delayMs", mrs.delayMs());
                     v.put("nextRetryAt", ts + Math.max(0L, mrs.delayMs()));
                     v.put("reason", mrs.reason() != null ? mrs.reason() : "");
-                    out.add(new AgUiEvent.Custom("husky:model_retry", v, ts, Map.of()));
+                    out.add(new AgUiEvent.Custom("openhusky:model_retry", v, ts, Map.of()));
                 }
                 case AgentEvent.TurnStarted ignored -> {
                     // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.

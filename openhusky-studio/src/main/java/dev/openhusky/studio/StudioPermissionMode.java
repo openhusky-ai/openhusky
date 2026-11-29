@@ -5,7 +5,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import java.util.Locale;
 
 /**
- * Standard live-switchable permission modes exposed by Husky Studio.
+ * Standard live-switchable permission modes exposed by OpenHusky Studio.
  */
 public enum StudioPermissionMode {
     READ_ONLY(

@@ -209,12 +209,12 @@ class LocalHostSandboxTest {
             assertEquals("\uFEFFONE\r\nTWO\r\nTHREE\r\nFOUR\r\n",
                     new String(sandbox.readBytes("app.txt", 4096), StandardCharsets.UTF_8));
 
-            // Atomic write_file leaves zero .husky-write-*.tmp files
+            // Atomic write_file leaves zero .openhusky-write-*.tmp files
             ToolResult writeRes = tools.get("write_file").execute(ctx, Map.of(
                     "path", "nested/atomic.txt", "content", "atomic-ok\n"));
             assertFalse(writeRes.isError());
             try (Stream<Path> files = Files.walk(Path.of(sandbox.workspaceRoot()))) {
-                assertTrue(files.noneMatch(p -> p.getFileName().toString().startsWith(".husky-write-")));
+                assertTrue(files.noneMatch(p -> p.getFileName().toString().startsWith(".openhusky-write-")));
             }
         }
     }

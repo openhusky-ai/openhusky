@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Bridges an MCP {@link McpModels.ToolDefinition} into a {@code husky-core} {@link AgentTool},
+ * Bridges an MCP {@link McpModels.ToolDefinition} into a {@code openhusky-core} {@link AgentTool},
  * translating multimodal outputs, {@code readOnlyHint}, progress notifications, and {@link AbortSignal}.
  */
 public final class McpToolAdapter implements AgentTool {

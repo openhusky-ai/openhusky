@@ -75,7 +75,7 @@ final class AgentLoop {
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
     private static final ThreadFactory APPROVAL_THREAD_FACTORY =
-            Thread.ofVirtual().name("husky-approval-", 0).factory();
+            Thread.ofVirtual().name("openhusky-approval-", 0).factory();
 
     private final AgentRuntime runtime;
     private final String sessionId;

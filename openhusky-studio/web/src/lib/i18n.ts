@@ -2,7 +2,7 @@ import type { Locale } from './preferences';
 
 const en = {
   // Brand & common
-  'brand.title': 'Husky Studio',
+  'brand.title': 'OpenHusky Studio',
   'brand.subtitle': 'Pure JDK 21 Workbench',
   'common.newSession': 'New Session',
   'common.close': 'Close',
@@ -78,7 +78,7 @@ const en = {
   'hero.startersHeading': 'Try asking',
 
   // Input Bar (Composer)
-  'composer.placeholder.idle': 'Ask Husky Studio to inspect files, edit code, run tools, or manage workflows...',
+  'composer.placeholder.idle': 'Ask OpenHusky Studio to inspect files, edit code, run tools, or manage workflows...',
   'composer.placeholder.running': 'Send a mid-run steering instruction (injected at the next tool boundary)...',
   'composer.send': 'Send',
   'composer.steer': 'Steer',
@@ -279,7 +279,7 @@ const en = {
   'settings.runtime.permission': 'Permission Policy',
   'settings.runtime.permissionDesc': 'Controls how write, shell, and state-mutating tools are authorized.',
   'settings.runtime.sandbox': 'OS Sandbox Status',
-  'settings.runtime.sandboxDesc': 'Kernel-level isolation reported by the local Husky runtime.',
+  'settings.runtime.sandboxDesc': 'Kernel-level isolation reported by the local OpenHusky runtime.',
   'settings.runtime.sandboxEnabled': 'Active',
   'settings.runtime.sandboxHost': 'Host Mode',
   'settings.runtime.webTools': 'DeepSeek Web Search & Fetch',
@@ -389,7 +389,7 @@ export type MessageKey = keyof typeof en;
 
 const zh: Record<MessageKey, string> = {
   // Brand & common
-  'brand.title': 'Husky Studio',
+  'brand.title': 'OpenHusky Studio',
   'brand.subtitle': '纯 JDK 21 智能体工作台',
   'common.newSession': '新建会话',
   'common.close': '关闭',
@@ -465,7 +465,7 @@ const zh: Record<MessageKey, string> = {
   'hero.startersHeading': '快速开始',
 
   // Input Bar (Composer)
-  'composer.placeholder.idle': '向 Husky Studio 提问：检查代码、编辑文件、运行工具或处理业务流程...',
+  'composer.placeholder.idle': '向 OpenHusky Studio 提问：检查代码、编辑文件、运行工具或处理业务流程...',
   'composer.placeholder.running': '发送运行中引导指令（将在下一个工具边界注入）...',
   'composer.send': '发送',
   'composer.steer': '引导',
@@ -664,7 +664,7 @@ const zh: Record<MessageKey, string> = {
   'settings.runtime.permission': '权限策略',
   'settings.runtime.permissionDesc': '控制文件写入、Shell 执行与状态变更工具的授权方式。',
   'settings.runtime.sandbox': '操作系统沙箱状态',
-  'settings.runtime.sandboxDesc': '本地 Husky 运行时检测到的内核级隔离能力。',
+  'settings.runtime.sandboxDesc': '本地 OpenHusky 运行时检测到的内核级隔离能力。',
   'settings.runtime.sandboxEnabled': '已启用',
   'settings.runtime.sandboxHost': '宿主机模式',
   'settings.runtime.webTools': 'DeepSeek 联网搜索与网页抓取',

@@ -64,7 +64,7 @@ public final class LocalOsSandbox implements AgentSandbox {
 
     public static LocalOsSandbox ephemeral() {
         try {
-            Path tempDir = Files.createTempDirectory("husky-os-sandbox-");
+            Path tempDir = Files.createTempDirectory("openhusky-os-sandbox-");
             return builder(tempDir).deleteOnClose(true).build();
         } catch (IOException e) {
             throw new SandboxException("Failed to create ephemeral OS sandbox directory", e);

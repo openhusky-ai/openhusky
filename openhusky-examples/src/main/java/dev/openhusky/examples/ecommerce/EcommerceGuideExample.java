@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * Runnable reference example: E-Commerce Shopping Guide Agent built on HuskyRuntimeAgent.
+ * Runnable reference example: E-Commerce Shopping Guide Agent built on OpenHusky.
  *
  * <p>Demonstrates in ~100 lines of pure Java 21 (zero Spring, zero Reactor):</p>
  * <ul>

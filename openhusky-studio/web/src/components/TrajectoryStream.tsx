@@ -547,7 +547,7 @@ const ProcessGroupBar: React.FC<{ tools: LiveToolCall[]; t: TranslateFn }> = ({ 
         {liveHeader ? (
           <>
             <Loader2 className="w-3.5 h-3.5 text-[var(--accent-primary)] animate-spin shrink-0" />
-            <span className="font-medium shrink-0 whitespace-nowrap husky-shimmer">
+            <span className="font-medium shrink-0 whitespace-nowrap openhusky-shimmer">
               {liveHeader.primary}
             </span>
             {liveHeader.detail ? (
@@ -624,7 +624,7 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
             streaming ? 'text-[var(--accent-primary)] animate-pulse' : 'text-[var(--label-tertiary)]'
           }`}
         />
-        <span className={`font-medium shrink-0 whitespace-nowrap ${streaming ? 'husky-shimmer' : ''}`}>
+        <span className={`font-medium shrink-0 whitespace-nowrap ${streaming ? 'openhusky-shimmer' : ''}`}>
           {streaming ? t('trajectory.thinking') : t('trajectory.thoughtProcess')}
         </span>
         {!open && preview && (
@@ -633,7 +633,7 @@ const ThinkingBlock: React.FC<{ text: string; streaming: boolean; t: TranslateFn
               ·
             </span>
             <span className="truncate min-w-0 flex-1 text-[var(--label-caption)]">
-              <span className={streaming ? 'husky-shimmer' : undefined}>{preview}</span>
+              <span className={streaming ? 'openhusky-shimmer' : undefined}>{preview}</span>
             </span>
           </>
         )}

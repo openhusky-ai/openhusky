@@ -214,7 +214,7 @@ export const McpSettingsTab: React.FC<McpSettingsTabProps> = ({
           ok?: boolean;
           error?: string;
         } | null;
-        if (!data || data.type !== 'husky-mcp-oauth-complete') return;
+        if (!data || data.type !== 'openhusky-mcp-oauth-complete') return;
         window.removeEventListener('message', onMessage);
         oauthListenerRef.current = null;
         setBusyServer(null);
@@ -230,7 +230,7 @@ export const McpSettingsTab: React.FC<McpSettingsTabProps> = ({
 
       const popup = window.open(
         authorizationUrl,
-        'husky-mcp-oauth',
+        'openhusky-mcp-oauth',
         'width=560,height=720,menubar=no,toolbar=no',
       );
       if (!popup) {

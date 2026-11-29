@@ -367,7 +367,7 @@ export const App: React.FC = () => {
         await refreshWorkspace();
       } catch (err) {
         if (mounted) {
-          setErrorBanner(err instanceof Error ? err.message : 'Failed to initialize Husky Studio');
+          setErrorBanner(err instanceof Error ? err.message : 'Failed to initialize OpenHusky Studio');
         }
       }
     })();
@@ -823,7 +823,7 @@ export const App: React.FC = () => {
           case 'CUSTOM': {
             const name = event.name;
             const val = (event.value ?? {}) as Record<string, unknown>;
-            if (name === 'husky:approval_requested') {
+            if (name === 'openhusky:approval_requested') {
               const approvalId = String(val.approvalId ?? '');
               const toolCallId = String(val.toolCallId ?? '');
               turn.approvals.push({
@@ -839,7 +839,7 @@ export const App: React.FC = () => {
               setSessions((list) =>
                 list.map((s) => (s.id === activeThreadId ? { ...s, status: 'WAITING_APPROVAL' } : s)),
               );
-            } else if (name === 'husky:approval_resolved') {
+            } else if (name === 'openhusky:approval_resolved') {
               const approvalId = String(val.approvalId ?? '');
               const approved = Boolean(val.approved);
               const app = turn.approvals.find((a) => a.approvalId === approvalId);
@@ -852,26 +852,26 @@ export const App: React.FC = () => {
               setSessions((list) =>
                 list.map((s) => (s.id === activeThreadId ? { ...s, status: 'RUNNING' } : s)),
               );
-            } else if (name === 'husky:tool_progress') {
+            } else if (name === 'openhusky:tool_progress') {
               const tc = turn.toolCalls.find((tItem) => tItem.id === String(val.toolCallId ?? ''));
               if (tc && typeof val.message === 'string') {
                 tc.progressMessages.push(val.message);
               }
-            } else if (name === 'husky:steering_applied') {
+            } else if (name === 'openhusky:steering_applied') {
               turn.notices.push({
                 id: `steer-${event.timestamp}`,
                 kind: 'steering',
                 message: `Steering applied: "${String(val.steeringText ?? '')}" (skipped ${String(val.skippedToolsCount ?? 0)} tool(s))`,
                 timestamp: event.timestamp,
               });
-            } else if (name === 'husky:doom_loop_detected') {
+            } else if (name === 'openhusky:doom_loop_detected') {
               turn.notices.push({
                 id: `doom-${event.timestamp}`,
                 kind: 'doom_loop',
                 message: `Doom loop guard (${String(val.action ?? '')}): ${String(val.toolName ?? '')} x${String(val.consecutiveCount ?? '')}`,
                 timestamp: event.timestamp,
               });
-            } else if (name === 'husky:model_retry') {
+            } else if (name === 'openhusky:model_retry') {
               const attempt = Number(val.attempt ?? 1);
               const maxRetries = Number(val.maxRetries ?? 2);
               const delayMs = Math.max(0, Number(val.delayMs ?? 0));
@@ -1160,7 +1160,7 @@ export const App: React.FC = () => {
 
   const handleAbort = async () => {
     if (!activeSessionId) return;
-    await abortRun(activeSessionId, 'Aborted from Husky Studio UI');
+    await abortRun(activeSessionId, 'Aborted from OpenHusky Studio UI');
   };
 
   const handleResolveApproval = async (

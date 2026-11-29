@@ -141,7 +141,7 @@ public final class McpOAuthClient {
         }
 
         ObjectNode payload = MAPPER.createObjectNode();
-        payload.put("client_name", nonBlank(clientName) != null ? clientName.trim() : "Husky Studio");
+        payload.put("client_name", nonBlank(clientName) != null ? clientName.trim() : "OpenHusky Studio");
         ArrayNode redirects = payload.putArray("redirect_uris");
         redirects.add(effectiveRedirect);
         ArrayNode grants = payload.putArray("grant_types");
