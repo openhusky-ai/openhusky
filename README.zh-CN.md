@@ -48,6 +48,7 @@ flowchart TD
         Skills["openhusky-skills<br/>Skills / AGENTS.md"]
         Sandbox["openhusky-sandbox<br/>执行沙箱 L0-L3"]
         AGUI["openhusky-agui<br/>AG-UI SSE 协议"]
+        OTel["openhusky-otel<br/>OTel GenAI 追踪"]
     end
 
     subgraph Kernel["脑 — 纯净 Agent 微内核"]
@@ -66,6 +67,7 @@ flowchart TD
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
+    OTel --> Core
     Core --> AI
     Core --> Session
     SQLite --> Session
@@ -147,11 +149,12 @@ java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.s
 | **底层底座** | **`openhusky-ai`** | 统一流式大模型网关（OpenAI Chat & Responses、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 兼容网关），内置跨厂商消息转换、重试、降级与成本/缓存统计。 | [README](openhusky-ai/README.md) |
 | **底层底座** | **`openhusky-session`** | 只追加可分叉会话树模型（`fork`、`rewind`、无损压缩、状态 Patch）与 `SessionStore` SPI，内置内存与 JSONL 两种默认存储实现。 | [README](openhusky-session/README.md) |
 | **存储插件** | **`openhusky-session-sqlite`** | 可选的 `SessionStore` 插件实现，基于 SQLite WAL 模式与 FTS5 中英文全文检索。 | [README](openhusky-session-sqlite/README.md) |
-| **大脑内核** | **`openhusky-core`** | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](openhusky-core/README.md) |
+| **大脑内核** | **`openhusky-core`** | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、多租户 `SessionAccessPolicy`、全局 `eventListener`、强类型 `promptStructured` 输出、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](openhusky-core/README.md) |
+| **可观测性** | **`openhusky-otel`** | 可选 OpenTelemetry GenAI 语义规范追踪插件（`invoke_agent` / `chat` / `execute_tool`），支持并发虚拟线程工具与子 Agent 自动嵌套 Span 传递。 | [README](openhusky-otel/README.md) |
 | **手（执行面）** | **`openhusky-sandbox`** | 统一 `AgentSandbox` 执行隔离平面（L0 内存、L1 宿主机路径边界、L2 OS 沙箱 `bwrap`/Seatbelt、L3 Docker）及 6 个沙箱工具（`read_file`、`write_file`、`edit_file`、`glob_files`、`grep_files`、`shell_exec`）。 | [README](openhusky-sandbox/README.md) |
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
-| **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
+| **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
 | **参考应用** | **`openhusky-studio`** | 官方第一方参考 Web 工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-studio/README.md) |
 | **参考应用** | **`openhusky-examples`** | 轻量级可运行业务场景 Agent 样例（如电商导购 Agent，不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 

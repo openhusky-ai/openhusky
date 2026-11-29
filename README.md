@@ -48,6 +48,7 @@ flowchart TD
         Skills["openhusky-skills<br/>Skills & AGENTS.md"]
         Sandbox["openhusky-sandbox<br/>Sandbox (L0-L3)"]
         AGUI["openhusky-agui<br/>AG-UI SSE"]
+        OTel["openhusky-otel<br/>OpenTelemetry GenAI"]
     end
 
     subgraph Kernel["Brain — Pure Microkernel"]
@@ -66,6 +67,7 @@ flowchart TD
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
+    OTel --> Core
     Core --> AI
     Core --> Session
     SQLite --> Session
@@ -147,11 +149,12 @@ java -cp "openhusky-studio/target/classes:$(cat /tmp/studio.cp)" dev.openhusky.s
 | **Foundation** | **`openhusky-ai`** | Unified streaming LLM gateway (OpenAI Chat & Responses, Anthropic Messages, Google Gemini, DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider message transformation, retries, fallback, and cost/cache tracking. | [README](openhusky-ai/README.md) |
 | **Foundation** | **`openhusky-session`** | Append-only tree session model (`fork`, `rewind`, non-destructive compaction, state patches) and `SessionStore` SPI with built-in In-Memory and JSONL stores. | [README](openhusky-session/README.md) |
 | **Storage Plugin** | **`openhusky-session-sqlite`** | Optional `SessionStore` implementation backed by SQLite WAL + FTS5 full-text search. | [README](openhusky-session-sqlite/README.md) |
-| **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
+| **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
+| **Observability** | **`openhusky-otel`** | Optional OpenTelemetry GenAI semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`) with virtual-thread span propagation for parallel tools and subagents. | [README](openhusky-otel/README.md) |
 | **Hand (Execution)** | **`openhusky-sandbox`** | Unified `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
-| **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
+| **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
 | **Reference App** | **`openhusky-studio`** | First-party reference web workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-studio/README.md) |
 | **Reference App** | **`openhusky-examples`** | Minimal runnable business-domain reference agents (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
