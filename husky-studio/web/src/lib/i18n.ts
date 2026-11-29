@@ -46,6 +46,15 @@ const en = {
   'sidebar.status.running': 'Running',
   'sidebar.status.waitingApproval': 'Waiting for approval',
   'sidebar.status.idle': 'Idle',
+  'sidebar.time.now': 'now',
+  'sidebar.time.minutes': '{n}min',
+  'sidebar.time.hours': '{n}h',
+  'sidebar.time.days': '{n}d',
+  'sidebar.time.months': '{n}mo',
+  'sidebar.time.years': '{n}y',
+  'sidebar.time.ago': '{t} ago',
+  'sidebar.time.tooltip': '{ago} · {exact} · {count} msgs',
+  'sidebar.time.tooltipNow': 'just now · {exact} · {count} msgs',
 
   // Header & Context Meter
   'header.readingWidth.standard': 'Switch to wide reading width',
@@ -424,6 +433,15 @@ const zh: Record<MessageKey, string> = {
   'sidebar.status.running': '运行中',
   'sidebar.status.waitingApproval': '等待审批',
   'sidebar.status.idle': '空闲',
+  'sidebar.time.now': '刚刚',
+  'sidebar.time.minutes': '{n}分钟',
+  'sidebar.time.hours': '{n}小时',
+  'sidebar.time.days': '{n}天',
+  'sidebar.time.months': '{n}个月',
+  'sidebar.time.years': '{n}年',
+  'sidebar.time.ago': '{t}前',
+  'sidebar.time.tooltip': '{ago} · {exact} · {count} 条消息',
+  'sidebar.time.tooltipNow': '刚刚 · {exact} · {count} 条消息',
 
   // Header & Context Meter
   'header.readingWidth.standard': '切换为宽屏阅读宽度',

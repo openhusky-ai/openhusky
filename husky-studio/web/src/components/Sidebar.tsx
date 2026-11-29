@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Code2,
   GitBranch,
@@ -58,7 +58,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettings,
   t,
 }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const groupedSessions = useMemo(() => groupSessionsByDate(sessions), [sessions]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   return (
     <>
@@ -274,9 +282,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 </span>
                               )}
                             </div>
-                            <span className="font-mono tabular-nums shrink-0">
-                              {session.messageCount}m
-                            </span>
+                            {(() => {
+                              const activeIso = session.updatedAt || session.createdAt;
+                              const timeLabel = formatRelativeActiveTime(activeIso, nowMs, t);
+                              if (!timeLabel) return null;
+                              const timeTooltip = formatRelativeActiveTooltip(
+                                activeIso,
+                                session.messageCount,
+                                nowMs,
+                                t,
+                              );
+                              return (
+                                <span
+                                  title={timeTooltip}
+                                  className="font-sans tabular-nums shrink-0"
+                                >
+                                  {timeLabel}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
                       );
@@ -370,4 +394,52 @@ function groupSessionsByDate(sessions: SessionSummary[]): SessionDateGroup[] {
       labelKey: entry.labelKey,
       items: buckets[entry.key],
     }));
+}
+
+function formatExactTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatRelativeActiveTime(
+  iso: string | null | undefined,
+  nowMs: number,
+  t: TranslateFn,
+): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return t('sidebar.time.now');
+  if (diffSec < 3600) return t('sidebar.time.minutes', { n: Math.floor(diffSec / 60) });
+  if (diffSec < 86400) return t('sidebar.time.hours', { n: Math.floor(diffSec / 3600) });
+  if (diffSec < 30 * 86400) return t('sidebar.time.days', { n: Math.floor(diffSec / 86400) });
+  if (diffSec < 365 * 86400) {
+    return t('sidebar.time.months', { n: Math.max(1, Math.floor(diffSec / (30 * 86400))) });
+  }
+  return t('sidebar.time.years', { n: Math.max(1, Math.floor(diffSec / (365 * 86400))) });
+}
+
+function formatRelativeActiveTooltip(
+  iso: string | null | undefined,
+  messageCount: number,
+  nowMs: number,
+  t: TranslateFn,
+): string | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return undefined;
+  const rel = formatRelativeActiveTime(iso, nowMs, t);
+  if (!rel) return undefined;
+  const exact = formatExactTimestamp(ts);
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) {
+    return t('sidebar.time.tooltipNow', { exact, count: messageCount });
+  }
+  return t('sidebar.time.tooltip', {
+    ago: t('sidebar.time.ago', { t: rel }),
+    exact,
+    count: messageCount,
+  });
 }
