@@ -112,6 +112,19 @@
             brandSub: "Java 21 Agent Runtime · AG-UI SSE · Skills · OTel",
             navShop: "E-Commerce Copilot",
             navSupport: "Enterprise Support Desk",
+            navShopShort: "E-Commerce",
+            navSupportShort: "Support Desk",
+            mobileTabStorefront: "Storefront",
+            mobileTabCopilot: "Copilot",
+            mobileTabChat: "Chat",
+            mobileTabOps: "Ops",
+            mobileTabKb: "KB",
+            btnAskCopilot: "Ask",
+            shopAskProductPrompt: (title, sku) => `Tell me about ${title} (${sku}) — is it a good pick?`,
+            jumpToCopilotApproval: "Approval required in Copilot",
+            jumpToCopilotCart: "Order placed! Continue shopping or open Copilot.",
+            btnOpenCopilot: "Copilot →",
+            btnReviewInOps: "Review in Ops →",
             offlineDemo: "Offline Demo",
             livePrefix: "Live",
             shopStorefrontTitle: "HuskyGear Storefront",
@@ -248,6 +261,19 @@
             brandSub: "Java 21 智能体运行时 · AG-UI SSE · 技能披露 · OTel 链路追踪",
             navShop: "电商智能导购",
             navSupport: "企业级多租户客服台",
+            navShopShort: "电商导购",
+            navSupportShort: "客服工作台",
+            mobileTabStorefront: "商店",
+            mobileTabCopilot: "导购助手",
+            mobileTabChat: "对话",
+            mobileTabOps: "智能运维",
+            mobileTabKb: "知识库",
+            btnAskCopilot: "问导购",
+            shopAskProductPrompt: (title, sku) => `介绍一下 ${title} (${sku})，适合什么需求？`,
+            jumpToCopilotApproval: "结算需要您在导购助手中审批",
+            jumpToCopilotCart: "订单已提交！可继续浏览或查看导购助手。",
+            btnOpenCopilot: "前往导购 →",
+            btnReviewInOps: "前往运维审批 →",
             offlineDemo: "离线演示模式",
             livePrefix: "在线",
             shopStorefrontTitle: "HuskyGear 严选商城",
@@ -437,7 +463,9 @@
             selectedCompare: new Set(["HG-AUD-PULSE", "HG-AUD-STUDIO"]),
             threadId: "shop-" + cryptoRandom(),
             running: false,
-            abortController: null
+            abortController: null,
+            mobilePane: "storefront",
+            pendingApprovalCount: 0
         },
         support: {
             tenants: [],
@@ -447,7 +475,8 @@
             chatsByThread: {},
             running: false,
             abortController: null,
-            activeCitation: null
+            activeCitation: null,
+            mobilePane: "chat"
         }
     };
 
@@ -472,10 +501,16 @@
         return headers;
     }
 
+    function isMobileViewport() {
+        return window.innerWidth <= 960;
+    }
+
     // ==================== INIT & SWITCHER ====================
     async function init() {
         bindGlobalEvents();
         applyI18n();
+        setShopMobilePane(state.shop.mobilePane);
+        setSupportMobilePane(state.support.mobilePane);
         await loadStatus();
         renderModeBadge();
         await Promise.all([loadShopState(), loadSupportTenants()]);
@@ -817,9 +852,17 @@
             const res = await postJson("/shop/api/checkout", {});
             applyShopSnapshot(res.snapshot);
             document.getElementById("shop-orders-drawer").classList.remove("hidden");
+            showShopMobileJumpBanner(t("jumpToCopilotCart"));
         });
 
         document.getElementById("btn-compare-selected").addEventListener("click", runStructuredComparison);
+
+        document.querySelectorAll("#shop-mobile-pane-bar .mobile-pane-tab").forEach(btn => {
+            btn.addEventListener("click", () => setShopMobilePane(btn.dataset.shopPane));
+        });
+        document.getElementById("btn-shop-jump-copilot").addEventListener("click", () => {
+            setShopMobilePane("copilot");
+        });
 
         document.querySelectorAll("#shop-prompt-chips .chip-btn").forEach(btn => {
             btn.addEventListener("click", () => sendShopMessage(btn.dataset.prompt));
@@ -842,8 +885,53 @@
         });
         document.getElementById("btn-shop-new-chat").addEventListener("click", () => {
             state.shop.threadId = "shop-" + cryptoRandom();
+            state.shop.pendingApprovalCount = 0;
+            updateShopMobileIndicators();
             document.getElementById("shop-chat-stream").innerHTML = "";
         });
+    }
+
+    function setShopMobilePane(pane) {
+        const activePane = pane === "copilot" ? "copilot" : "storefront";
+        state.shop.mobilePane = activePane;
+        document.querySelectorAll("#shop-mobile-pane-bar .mobile-pane-tab").forEach(btn => {
+            const isActive = btn.dataset.shopPane === activePane;
+            btn.classList.toggle("active", isActive);
+            btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        });
+        const storefrontEl = document.querySelector(".shop-storefront");
+        const copilotEl = document.querySelector(".shop-copilot");
+        if (storefrontEl) storefrontEl.classList.toggle("mobile-pane-active", activePane === "storefront");
+        if (copilotEl) copilotEl.classList.toggle("mobile-pane-active", activePane === "copilot");
+
+        if (activePane === "copilot") {
+            const jumpBanner = document.getElementById("shop-mobile-jump-banner");
+            if (jumpBanner) jumpBanner.classList.add("hidden");
+            requestAnimationFrame(() => {
+                const stream = document.getElementById("shop-chat-stream");
+                if (stream) stream.scrollTop = stream.scrollHeight;
+            });
+        }
+    }
+
+    function updateShopMobileIndicators() {
+        const cartBadge = document.getElementById("mobile-shop-cart-badge");
+        if (cartBadge) cartBadge.textContent = state.shop.cart.itemCount || 0;
+        const dot = document.getElementById("mobile-shop-activity-dot");
+        if (dot) {
+            const hasActivity = state.shop.running || state.shop.pendingApprovalCount > 0;
+            dot.classList.toggle("hidden", !hasActivity);
+            dot.classList.toggle("attention", state.shop.pendingApprovalCount > 0);
+        }
+    }
+
+    function showShopMobileJumpBanner(message) {
+        const banner = document.getElementById("shop-mobile-jump-banner");
+        const textEl = document.getElementById("shop-mobile-jump-text");
+        if (!banner || !textEl) return;
+        if (!isMobileViewport() || state.shop.mobilePane === "copilot") return;
+        textEl.textContent = message;
+        banner.classList.remove("hidden");
     }
 
     async function loadShopState() {
@@ -899,6 +987,7 @@
         document.getElementById("cart-total").textContent = Number(state.shop.cart.total || 0).toFixed(2);
         document.getElementById("orders-count").textContent = (state.shop.orders || []).length;
         document.getElementById("compare-count").textContent = state.shop.selectedCompare.size;
+        updateShopMobileIndicators();
 
         const banner = document.getElementById("highlight-banner");
         if (state.shop.highlightedSkus && state.shop.highlightedSkus.length) {
@@ -952,7 +1041,10 @@
                             <input type="checkbox" data-compare-sku="${esc(p.sku)}" ${checked} />
                             ${esc(t("compareCheckLabel"))}
                         </label>
-                        <button class="btn btn-primary btn-sm" data-add-sku="${esc(p.sku)}" type="button">${esc(t("btnAddToCart"))}</button>
+                        <div class="product-actions-right">
+                            <button class="btn btn-ghost btn-sm" data-ask-sku="${esc(p.sku)}" type="button">✨ ${esc(t("btnAskCopilot"))}</button>
+                            <button class="btn btn-primary btn-sm" data-add-sku="${esc(p.sku)}" type="button">${esc(t("btnAddToCart"))}</button>
+                        </div>
                     </div>
                 </article>
             `;
@@ -962,6 +1054,24 @@
             btn.addEventListener("click", async () => {
                 const snap = await postJson("/shop/api/cart/add", { sku: btn.dataset.addSku, quantity: 1 });
                 applyShopSnapshot(snap);
+            });
+        });
+        grid.querySelectorAll("[data-ask-sku]").forEach(btn => {
+            btn.addEventListener("click", () => {
+                const prod = state.shop.catalog.find(item => item.sku === btn.dataset.askSku);
+                if (!prod) return;
+                const loc = localizedProduct(prod);
+                const prompt = t("shopAskProductPrompt")(loc.title, prod.sku);
+                if (isMobileViewport()) setShopMobilePane("copilot");
+                if (state.shop.running) {
+                    const input = document.getElementById("shop-chat-input");
+                    if (input) {
+                        input.value = prompt;
+                        input.focus();
+                    }
+                } else {
+                    sendShopMessage(prompt);
+                }
             });
         });
         grid.querySelectorAll("[data-compare-sku]").forEach(cb => {
@@ -1022,35 +1132,38 @@
         const body = document.getElementById("shop-comparison-body");
         panel.classList.remove("hidden");
         body.innerHTML = `<div class="muted-text">${esc(t("runningCompare"))}</div>`;
+        panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
         try {
             const res = await postJson("/shop/api/compare", { skus });
             const c = res.comparison;
             body.innerHTML = `
                 <p class="muted-text" style="margin:4px 0 8px;">${esc(c.summary)}</p>
-                <table class="compare-table">
-                    <thead>
-                        <tr>
-                            <th>${esc(t("thSku"))}</th>
-                            <th>${esc(t("thProduct"))}</th>
-                            <th>${esc(t("thPrice"))}</th>
-                            <th>${esc(t("thRating"))}</th>
-                            <th>${esc(t("thStrength"))}</th>
-                            <th>${esc(t("thTradeoff"))}</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${(c.rows || []).map(r => `
+                <div class="comparison-table-wrap">
+                    <table class="compare-table">
+                        <thead>
                             <tr>
-                                <td><code>${esc(r.sku)}</code></td>
-                                <td><strong>${esc(r.title)}</strong></td>
-                                <td>$${Number(r.price).toFixed(2)}</td>
-                                <td>${Number(r.rating).toFixed(1)}★</td>
-                                <td>${esc(r.keyStrength)}</td>
-                                <td>${esc(r.tradeoff)}</td>
+                                <th>${esc(t("thSku"))}</th>
+                                <th>${esc(t("thProduct"))}</th>
+                                <th>${esc(t("thPrice"))}</th>
+                                <th>${esc(t("thRating"))}</th>
+                                <th>${esc(t("thStrength"))}</th>
+                                <th>${esc(t("thTradeoff"))}</th>
                             </tr>
-                        `).join("")}
-                    </tbody>
-                </table>
+                        </thead>
+                        <tbody>
+                            ${(c.rows || []).map(r => `
+                                <tr>
+                                    <td><code>${esc(r.sku)}</code></td>
+                                    <td><strong>${esc(r.title)}</strong></td>
+                                    <td>$${Number(r.price).toFixed(2)}</td>
+                                    <td>${Number(r.rating).toFixed(1)}★</td>
+                                    <td>${esc(r.keyStrength)}</td>
+                                    <td>${esc(r.tradeoff)}</td>
+                                </tr>
+                            `).join("")}
+                        </tbody>
+                    </table>
+                </div>
                 <div class="winner-box">
                     <strong>${esc(t("winnerLabel"))}: ${esc(c.winnerSku)}</strong> — ${esc(c.winnerReason)}
                 </div>
@@ -1066,6 +1179,7 @@
         const assistantCtx = createAssistantTurnBlock(streamEl);
 
         state.shop.running = true;
+        updateShopMobileIndicators();
         document.getElementById("shop-steer-bar").classList.remove("hidden");
 
         try {
@@ -1078,6 +1192,7 @@
             assistantCtx.appendText("\n\n" + t("errorPrefix") + err.message);
         } finally {
             state.shop.running = false;
+            updateShopMobileIndicators();
             document.getElementById("shop-steer-bar").classList.add("hidden");
         }
     }
@@ -1110,6 +1225,9 @@
                 } else if (ev.name === "openhusky:steering_applied" && ev.value) {
                     ctx.addNote(t("steeredNotePrefix") + "\"" + ev.value.steeringText + "\"");
                 } else if (ev.name === "openhusky:approval_requested" && ev.value) {
+                    state.shop.pendingApprovalCount += 1;
+                    updateShopMobileIndicators();
+                    showShopMobileJumpBanner(t("jumpToCopilotApproval"));
                     ctx.renderHitlCard(ev.value, async (decision) => {
                         await postJson("/shop/agui/approve", {
                             approvalId: ev.value.approvalId,
@@ -1117,6 +1235,12 @@
                         });
                     });
                 } else if (ev.name === "openhusky:approval_resolved" && ev.value) {
+                    state.shop.pendingApprovalCount = Math.max(0, state.shop.pendingApprovalCount - 1);
+                    updateShopMobileIndicators();
+                    if (state.shop.pendingApprovalCount === 0) {
+                        const jumpBanner = document.getElementById("shop-mobile-jump-banner");
+                        if (jumpBanner) jumpBanner.classList.add("hidden");
+                    }
                     ctx.markApprovalResolved(ev.value.approvalId, ev.value.approved);
                 }
                 break;
@@ -1164,17 +1288,54 @@
         });
 
         document.querySelectorAll(".ops-tab").forEach(tab => {
-            tab.addEventListener("click", () => {
-                const target = tab.dataset.ops;
-                document.querySelectorAll(".ops-tab").forEach(t => t.classList.toggle("active", t === tab));
-                document.querySelectorAll(".ops-pane").forEach(p => p.classList.toggle("active", p.id === "ops-pane-" + target));
-            });
+            tab.addEventListener("click", () => setSupportOpsTab(tab.dataset.ops));
+        });
+
+        document.querySelectorAll("#support-mobile-pane-bar .mobile-pane-tab").forEach(btn => {
+            btn.addEventListener("click", () => setSupportMobilePane(btn.dataset.supportPane));
+        });
+
+        document.getElementById("support-approval-status-pill").addEventListener("click", () => {
+            setSupportMobilePane("ops");
+            setSupportOpsTab("approvals");
         });
 
         document.getElementById("btn-run-triage").addEventListener("click", runSupportTriage);
         document.getElementById("btn-refresh-approvals").addEventListener("click", loadSupportApprovals);
         document.getElementById("btn-refresh-memory").addEventListener("click", loadSupportMemory);
         document.getElementById("btn-refresh-traces").addEventListener("click", loadSupportTraces);
+    }
+
+    function setSupportMobilePane(pane) {
+        const activePane = (pane === "ops" || pane === "kb") ? pane : "chat";
+        state.support.mobilePane = activePane;
+        document.querySelectorAll("#support-mobile-pane-bar .mobile-pane-tab").forEach(btn => {
+            const isActive = btn.dataset.supportPane === activePane;
+            btn.classList.toggle("active", isActive);
+            btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        });
+        const chatEl = document.querySelector(".support-chat-col");
+        const opsEl = document.querySelector(".support-ops-col");
+        const kbEl = document.querySelector(".support-kb-col");
+        if (chatEl) chatEl.classList.toggle("mobile-pane-active", activePane === "chat");
+        if (opsEl) opsEl.classList.toggle("mobile-pane-active", activePane === "ops");
+        if (kbEl) kbEl.classList.toggle("mobile-pane-active", activePane === "kb");
+
+        if (activePane === "chat") {
+            requestAnimationFrame(() => {
+                const stream = document.getElementById("support-chat-stream");
+                if (stream) stream.scrollTop = stream.scrollHeight;
+            });
+        }
+    }
+
+    function setSupportOpsTab(opsTab) {
+        document.querySelectorAll(".ops-tab").forEach(tab => {
+            tab.classList.toggle("active", tab.dataset.ops === opsTab);
+        });
+        document.querySelectorAll(".ops-pane").forEach(pane => {
+            pane.classList.toggle("active", pane.id === "ops-pane-" + opsTab);
+        });
     }
 
     function localizedBrand(brand) {
@@ -1309,10 +1470,15 @@
 
     function highlightCitation(citeText) {
         state.support.activeCitation = citeText;
+        if (isMobileViewport()) {
+            setSupportMobilePane("kb");
+        }
         const brand = activeSupportBrand();
         if (brand) renderSupportKb(brand);
-        const match = document.querySelector("#support-kb-viewer .kb-card.active-citation");
-        if (match) match.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        requestAnimationFrame(() => {
+            const match = document.querySelector("#support-kb-viewer .kb-card.active-citation");
+            if (match) match.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
     }
 
     function renderSupportChips(brand) {
@@ -1396,6 +1562,11 @@
                                     approvalId: ev.value.approvalId,
                                     decision
                                 }, supportAuthHeaders());
+                            }, {
+                                onReviewInOps: () => {
+                                    setSupportMobilePane("ops");
+                                    setSupportOpsTab("approvals");
+                                }
                             });
                         } else if (ev.name === "openhusky:approval_resolved" && ev.value) {
                             document.getElementById("support-approval-status-pill").classList.add("hidden");
@@ -1509,6 +1680,15 @@
         const approvals = data.approvals || [];
         const actions = data.actions || [];
         document.getElementById("approvals-badge").textContent = approvals.length;
+        const mobileBadge = document.getElementById("mobile-ops-approvals-badge");
+        const mobileOpsTab = document.querySelector('#support-mobile-pane-bar [data-support-pane="ops"]');
+        if (mobileBadge) {
+            mobileBadge.textContent = approvals.length;
+            mobileBadge.classList.toggle("has-pending", approvals.length > 0);
+        }
+        if (mobileOpsTab) {
+            mobileOpsTab.classList.toggle("has-pending", approvals.length > 0);
+        }
 
         const container = document.getElementById("support-approvals-view");
         let html = "";
@@ -1696,23 +1876,31 @@
                 });
                 container.scrollTop = container.scrollHeight;
             },
-            renderHitlCard(req, onDecision) {
+            renderHitlCard(req, onDecision, opts) {
                 const card = document.createElement("div");
                 card.className = "hitl-card";
+                const reviewBtnHtml = opts && typeof opts.onReviewInOps === "function"
+                        ? `<button class="btn btn-secondary btn-sm" data-review-ops="1" type="button">${esc(t("btnReviewInOps"))}</button>`
+                        : "";
                 card.innerHTML = `
                     <div class="hitl-card-title">${esc(t("approvalRequired"))} <code>${esc(req.toolName)}</code></div>
                     <div class="hitl-args">${esc(req.argumentsJson || "{}")}</div>
                     <div class="hitl-actions">
                         <button class="btn btn-success btn-sm" data-dec="APPROVE_ONCE" type="button">${esc(t("btnApprove"))}</button>
                         <button class="btn btn-danger btn-sm" data-dec="REJECT" type="button">${esc(t("btnReject"))}</button>
+                        ${reviewBtnHtml}
                     </div>
                 `;
                 card.querySelectorAll("[data-dec]").forEach(btn => {
                     btn.addEventListener("click", async () => {
-                        card.querySelectorAll("button").forEach(b => b.disabled = true);
+                        card.querySelectorAll("[data-dec]").forEach(b => b.disabled = true);
                         await onDecision(btn.dataset.dec);
                     });
                 });
+                const reviewBtn = card.querySelector("[data-review-ops]");
+                if (reviewBtn && opts && typeof opts.onReviewInOps === "function") {
+                    reviewBtn.addEventListener("click", () => opts.onReviewInOps());
+                }
                 hitlWrap.appendChild(card);
                 hitlCards.set(req.approvalId, card);
                 container.scrollTop = container.scrollHeight;

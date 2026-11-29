@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>OpenHusky Showcase — Shop Copilot &amp; Enterprise Support Desk</title>
     <link rel="stylesheet" href="/app.css" />
 </head>
@@ -29,10 +29,14 @@
 
     <nav class="demo-switcher" aria-label="Showcase Switcher">
         <button id="tab-btn-shop" class="switcher-btn active" data-demo="shop" type="button">
-            <span>🛒</span> <span data-i18n="navShop">E-Commerce Copilot</span>
+            <span>🛒</span>
+            <span class="nav-label-full" data-i18n="navShop">E-Commerce Copilot</span>
+            <span class="nav-label-short" data-i18n="navShopShort">E-Commerce</span>
         </button>
         <button id="tab-btn-support" class="switcher-btn" data-demo="support" type="button">
-            <span>🎧</span> <span data-i18n="navSupport">Enterprise Support Desk</span>
+            <span>🎧</span>
+            <span class="nav-label-full" data-i18n="navSupport">Enterprise Support Desk</span>
+            <span class="nav-label-short" data-i18n="navSupportShort">Support Desk</span>
         </button>
     </nav>
 
@@ -52,9 +56,21 @@
 <main class="workspace">
     <!-- ==================== DEMO 1: HUSKYGEAR SHOP COPILOT ==================== -->
     <section id="demo-shop" class="demo-view active">
+        <div id="shop-mobile-pane-bar" class="mobile-pane-bar" role="tablist" aria-label="Shop Panes">
+            <button class="mobile-pane-tab active" data-shop-pane="storefront" type="button" role="tab" aria-selected="true">
+                <span aria-hidden="true">🛍️</span>
+                <span data-i18n="mobileTabStorefront">Storefront</span>
+                <span id="mobile-shop-cart-badge" class="count-badge">0</span>
+            </button>
+            <button class="mobile-pane-tab" data-shop-pane="copilot" type="button" role="tab" aria-selected="false">
+                <span aria-hidden="true">✨</span>
+                <span data-i18n="mobileTabCopilot">Copilot</span>
+                <span id="mobile-shop-activity-dot" class="mobile-activity-dot hidden" aria-hidden="true"></span>
+            </button>
+        </div>
         <div class="shop-layout">
             <!-- Left ~60%: Storefront -->
-            <div class="shop-storefront">
+            <div class="shop-storefront mobile-pane-active">
                 <div class="store-toolbar">
                     <div class="store-title-wrap">
                         <h2 data-i18n="shopStorefrontTitle">HuskyGear Storefront</h2>
@@ -78,6 +94,12 @@
                             <span data-i18n="btnCart">Cart</span> (<span id="cart-count">0</span>) · $<span id="cart-total">0.00</span>
                         </button>
                     </div>
+                </div>
+
+                <!-- Mobile 1-tap Jump Banner -->
+                <div id="shop-mobile-jump-banner" class="mobile-jump-banner hidden">
+                    <span id="shop-mobile-jump-text"></span>
+                    <button id="btn-shop-jump-copilot" class="btn btn-primary btn-sm" data-i18n="btnOpenCopilot" type="button">Copilot →</button>
                 </div>
 
                 <!-- Collapsible Cart Drawer -->
@@ -191,6 +213,22 @@
 
         <div id="cross-tenant-probe-result" class="probe-banner hidden"></div>
 
+        <div id="support-mobile-pane-bar" class="mobile-pane-bar mobile-pane-bar-3" role="tablist" aria-label="Support Panes">
+            <button class="mobile-pane-tab active" data-support-pane="chat" type="button" role="tab" aria-selected="true">
+                <span aria-hidden="true">💬</span>
+                <span data-i18n="mobileTabChat">Chat</span>
+            </button>
+            <button class="mobile-pane-tab" data-support-pane="ops" type="button" role="tab" aria-selected="false">
+                <span aria-hidden="true">📊</span>
+                <span data-i18n="mobileTabOps">Ops</span>
+                <span id="mobile-ops-approvals-badge" class="count-badge">0</span>
+            </button>
+            <button class="mobile-pane-tab" data-support-pane="kb" type="button" role="tab" aria-selected="false">
+                <span aria-hidden="true">📚</span>
+                <span data-i18n="mobileTabKb">KB</span>
+            </button>
+        </div>
+
         <div class="support-grid">
             <!-- Left ~22%: KB & SOP Viewer -->
             <aside class="support-kb-col">
@@ -202,13 +240,13 @@
             </aside>
 
             <!-- Center ~42%: Intercom Fin Style Customer Chat -->
-            <div class="support-chat-col">
+            <div class="support-chat-col mobile-pane-active">
                 <div class="col-header">
                     <div>
                         <h3 id="support-chat-title">Support Conversation</h3>
                         <div class="copilot-sub" id="support-chat-subtitle">Tenant-isolated AG-UI SSE · Skill Disclosure · HITL</div>
                     </div>
-                    <span id="support-approval-status-pill" class="status-pill hidden" data-i18n="statusAwaitingSupervisor">Awaiting Supervisor</span>
+                    <button id="support-approval-status-pill" class="status-pill status-pill-btn hidden" type="button" data-i18n="statusAwaitingSupervisor">Awaiting Supervisor</button>
                 </div>
 
                 <div id="support-quick-chips" class="prompt-chips"></div>
