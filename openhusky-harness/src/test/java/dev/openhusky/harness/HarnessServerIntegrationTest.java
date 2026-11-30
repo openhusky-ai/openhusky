@@ -527,6 +527,49 @@ class HarnessServerIntegrationTest {
         assertEquals(0, balance.get("balances").size());
     }
 
+    @Test
+    void rejectsOversizedApiRequestBodyWith413() throws Exception {
+        com.sun.net.httpserver.HttpServer limitServer =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        limitServer.createContext("/required", exchange -> {
+            JsonNode body = HarnessHttp.readRequiredJsonBody(exchange, 128);
+            if (body != null) {
+                HarnessHttp.sendJson(exchange, 200, Map.of("ok", true));
+            }
+        });
+        limitServer.createContext("/optional", exchange -> {
+            JsonNode body = HarnessHttp.readOptionalJsonBody(exchange, 128);
+            if (body != null) {
+                HarnessHttp.sendJson(exchange, 200, Map.of("ok", true));
+            }
+        });
+        limitServer.start();
+        try {
+            URI base = URI.create("http://127.0.0.1:" + limitServer.getAddress().getPort());
+            String oversized = "{\"title\":\"" + "a".repeat(200) + "\"}";
+
+            JsonNode requiredErr = postJson(base.resolve("/required"), oversized, 413);
+            assertTrue(requiredErr.get("error").asText().contains("128"));
+
+            // Chunked transfer encoding (no Content-Length) must also be rejected with 413
+            byte[] oversizedBytes = oversized.getBytes(StandardCharsets.UTF_8);
+            HttpResponse<String> chunkedResp = http.send(
+                    HttpRequest.newBuilder(base.resolve("/optional"))
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofInputStream(
+                                    () -> new java.io.ByteArrayInputStream(oversizedBytes)))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(413, chunkedResp.statusCode());
+            assertTrue(chunkedResp.body().contains("128"));
+
+            JsonNode ok = postJson(base.resolve("/required"), "{\"title\":\"ok\"}", 200);
+            assertTrue(ok.get("ok").asBoolean());
+        } finally {
+            limitServer.stop(0);
+        }
+    }
+
     private HttpResponse<String> get(URI uri) throws Exception {
         return http.send(HttpRequest.newBuilder(uri).GET().build(), HttpResponse.BodyHandlers.ofString());
     }

@@ -36,6 +36,9 @@ import java.util.function.Consumer;
  */
 public final class StreamableHttpMcpTransport implements McpTransport {
 
+    /** Default maximum JSON response body size accepted from an MCP server (16 MiB). */
+    public static final int DEFAULT_MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+
     private static final Logger log = LoggerFactory.getLogger(StreamableHttpMcpTransport.class);
     private static final int MAX_ERROR_BODY_BYTES = 16 * 1024;
 
@@ -43,6 +46,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private final Map<String, String> customHeaders;
     private final McpAuthProvider authProvider;
     private final Duration requestTimeout;
+    private final int maxResponseBodyBytes;
     private final HttpClient httpClient;
     private final ReentrantLock reinitLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -57,6 +61,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         this.customHeaders = Map.copyOf(builder.headers);
         this.authProvider = builder.authProvider;
         this.requestTimeout = builder.requestTimeout;
+        this.maxResponseBodyBytes = builder.maxResponseBodyBytes;
         this.httpClient = builder.httpClient != null
                 ? builder.httpClient
                 : HttpClient.newBuilder()
@@ -348,7 +353,12 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     }
 
     private Response readJsonResponse(long requestId, InputStream bodyStream) throws IOException {
-        byte[] bytes = bodyStream.readAllBytes();
+        int readLimit = maxResponseBodyBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE : maxResponseBodyBytes + 1;
+        byte[] bytes = bodyStream.readNBytes(readLimit);
+        if (bytes.length > maxResponseBodyBytes) {
+            throw new McpException("MCP HTTP JSON response exceeded maxResponseBodyBytes ("
+                    + maxResponseBodyBytes + ") for id=" + requestId);
+        }
         if (bytes.length == 0) {
             throw new McpException("Empty MCP HTTP JSON response for id=" + requestId);
         }
@@ -481,6 +491,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         private McpAuthProvider authProvider;
         private Duration connectTimeout = Duration.ofSeconds(15);
         private Duration requestTimeout = Duration.ofSeconds(60);
+        private int maxResponseBodyBytes = DEFAULT_MAX_RESPONSE_BODY_BYTES;
         private ProxySelector proxySelector = EnvProxySelector.systemDefault();
         private HttpClient httpClient;
 
@@ -510,6 +521,14 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
         public Builder proxySelector(ProxySelector proxySelector) {
             this.proxySelector = proxySelector == null ? EnvProxySelector.systemDefault() : proxySelector;
+            return this;
+        }
+
+        public Builder maxResponseBodyBytes(int maxResponseBodyBytes) {
+            if (maxResponseBodyBytes <= 0) {
+                throw new IllegalArgumentException("maxResponseBodyBytes must be positive: " + maxResponseBodyBytes);
+            }
+            this.maxResponseBodyBytes = maxResponseBodyBytes;
             return this;
         }
 

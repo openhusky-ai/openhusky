@@ -281,6 +281,57 @@ class StreamableHttpMcpTransportTest {
         }
     }
 
+    @Test
+    void rejectsOversizedJsonResponseBody() throws Exception {
+        assertThrows(IllegalArgumentException.class,
+                () -> StreamableHttpMcpTransport.builder("http://127.0.0.1:1/mcp").maxResponseBodyBytes(0));
+        assertThrows(IllegalArgumentException.class,
+                () -> StreamableHttpMcpTransport.builder("http://127.0.0.1:1/mcp").maxResponseBodyBytes(-1));
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/mcp", exchange -> {
+            JsonNode req = MAPPER.readTree(exchange.getRequestBody());
+            String method = req.path("method").asText("");
+            JsonNode idNode = req.get("id");
+
+            if ("notifications/initialized".equals(method)) {
+                exchange.sendResponseHeaders(202, -1);
+                exchange.close();
+                return;
+            }
+            if ("initialize".equals(method)) {
+                ObjectNode res = MAPPER.createObjectNode();
+                res.put("protocolVersion", "2025-11-25");
+                res.putObject("serverInfo").put("name", "limit-http").put("version", "1.0");
+                res.putObject("capabilities").putObject("tools");
+                sendJsonRpcResult(exchange, idNode, res);
+                return;
+            }
+            if ("tools/call".equals(method)) {
+                ObjectNode res = MAPPER.createObjectNode();
+                res.putArray("content").addObject()
+                        .put("type", "text")
+                        .put("text", "z".repeat(2048));
+                res.put("isError", false);
+                sendJsonRpcResult(exchange, idNode, res);
+            }
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        StreamableHttpMcpTransport transport = StreamableHttpMcpTransport.builder(url)
+                .maxResponseBodyBytes(512)
+                .build();
+        try (McpClient client = McpClient.builder("limit-http", transport).build()) {
+            client.initialize();
+            McpException ex = assertThrows(McpException.class, () -> client.callTool("huge", Map.of()));
+            assertTrue(ex.getMessage().contains("maxResponseBodyBytes"),
+                    "Unexpected exception message: " + ex.getMessage());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static void sendJsonRpcResult(HttpExchange exchange, JsonNode idNode, JsonNode result) throws IOException {
         byte[] bytes = jsonRpcResultString(idNode, result).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");

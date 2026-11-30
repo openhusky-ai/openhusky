@@ -81,7 +81,9 @@ public final class LocalOsSandbox implements AgentSandbox {
             return probeBwrap() ? Capability.BUBBLEWRAP : Capability.UNAVAILABLE;
         }
         if (os.contains("mac") || os.contains("darwin")) {
-            return Files.isExecutable(Path.of(MACOS_SANDBOX_EXEC)) ? Capability.SEATBELT : Capability.UNAVAILABLE;
+            return Files.isExecutable(Path.of(MACOS_SANDBOX_EXEC)) && probeSeatbelt()
+                    ? Capability.SEATBELT
+                    : Capability.UNAVAILABLE;
         }
         return Capability.UNAVAILABLE;
     }
@@ -251,6 +253,7 @@ public final class LocalOsSandbox implements AgentSandbox {
         sb.append("(allow process-fork)\n");
         sb.append("(allow sysctl-read)\n");
         sb.append("(allow file-read-metadata)\n");
+        sb.append("(allow file-read-data (literal \"/\"))\n");
         sb.append("(allow file-read*\n");
         sb.append("  (subpath \"/usr\")\n");
         sb.append("  (subpath \"/bin\")\n");
@@ -296,6 +299,27 @@ public final class LocalOsSandbox implements AgentSandbox {
         try {
             Process p = new ProcessBuilder(
                     "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            boolean finished = p.waitFor(5, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return false;
+            }
+            return p.exitValue() == 0;
+        } catch (IOException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static boolean probeSeatbelt() {
+        try {
+            Process p = new ProcessBuilder(
+                    MACOS_SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true")
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();

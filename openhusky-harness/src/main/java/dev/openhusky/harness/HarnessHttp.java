@@ -24,12 +24,20 @@ final class HarnessHttp {
 
     static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     static final String READONLY_ERROR = "Configuration is locked in read-only demo mode";
+    static final int MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 
     private HarnessHttp() {
     }
 
     static JsonNode readOptionalJsonBody(HttpExchange exchange) throws IOException {
-        String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        return readOptionalJsonBody(exchange, MAX_REQUEST_BODY_BYTES);
+    }
+
+    static JsonNode readOptionalJsonBody(HttpExchange exchange, int maxBytes) throws IOException {
+        String raw = readRequestBodyUtf8(exchange, maxBytes);
+        if (raw == null) {
+            return null;
+        }
         if (raw.isBlank()) {
             return MAPPER.createObjectNode();
         }
@@ -37,12 +45,45 @@ final class HarnessHttp {
     }
 
     static JsonNode readRequiredJsonBody(HttpExchange exchange) throws IOException {
-        String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        return readRequiredJsonBody(exchange, MAX_REQUEST_BODY_BYTES);
+    }
+
+    static JsonNode readRequiredJsonBody(HttpExchange exchange, int maxBytes) throws IOException {
+        String raw = readRequestBodyUtf8(exchange, maxBytes);
+        if (raw == null) {
+            return null;
+        }
         if (raw.isBlank()) {
             sendJson(exchange, 400, Map.of("error", "Request body must not be empty"));
             return null;
         }
         return parseJsonObject(exchange, raw);
+    }
+
+    private static String readRequestBodyUtf8(HttpExchange exchange, int maxBytes) throws IOException {
+        String contentLengthHeader = exchange.getRequestHeaders().getFirst("Content-Length");
+        if (contentLengthHeader != null) {
+            try {
+                long declaredLength = Long.parseLong(contentLengthHeader.trim());
+                if (declaredLength > maxBytes) {
+                    exchange.getResponseHeaders().set("Connection", "close");
+                    sendJson(exchange, 413, Map.of(
+                            "error", "Request body exceeds maximum size of " + maxBytes + " bytes"));
+                    return null;
+                }
+            } catch (NumberFormatException ignored) {
+                // Fall through to bounded stream read.
+            }
+        }
+        int readLimit = maxBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE : maxBytes + 1;
+        byte[] bytes = exchange.getRequestBody().readNBytes(readLimit);
+        if (bytes.length > maxBytes) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            sendJson(exchange, 413, Map.of(
+                    "error", "Request body exceeds maximum size of " + maxBytes + " bytes"));
+            return null;
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static JsonNode parseJsonObject(HttpExchange exchange, String raw) throws IOException {

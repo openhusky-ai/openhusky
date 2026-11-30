@@ -440,6 +440,57 @@ class AgUiHttpEndToEndTest {
         assertFalse(customSession.history().isEmpty());
     }
 
+    @Test
+    void rejectsOversizedRequestBodiesWith413() throws Exception {
+        AtomicInteger providerCalls = new AtomicInteger();
+        LlmProvider provider = (ChatRequest req, AbortSignal signal, Consumer<StreamEvent> onEvent) -> {
+            providerCalls.incrementAndGet();
+            onEvent.accept(new StreamEvent.TextDelta("ok"));
+            return new ChatResponse(Message.AssistantMessage.text("ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        AgentRuntime runtime = AgentRuntime.builder().provider(provider).model(MODEL).build();
+        AgUiRunner runner = AgUiRunner.builder(runtime).build();
+
+        assertThrows(IllegalArgumentException.class,
+                () -> AgUiJdkHttpHandler.builder(runner).maxRequestBodyBytes(0));
+        assertThrows(IllegalArgumentException.class,
+                () -> AgUiJdkHttpHandler.builder(runner).maxRequestBodyBytes(-1));
+
+        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverExecutor);
+        server.createContext("/ag-ui", AgUiJdkHttpHandler.builder(runner).maxRequestBodyBytes(128).build());
+        server.start();
+        URI baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+
+        String oversizedRun = "{\"threadId\":\"t1\",\"messages\":[{\"role\":\"user\",\"content\":\""
+                + "x".repeat(200) + "\"}]}";
+        HttpResponse<String> fixedLengthResp = postJson(baseUri.resolve("/ag-ui/run"), oversizedRun);
+        assertEquals(413, fixedLengthResp.statusCode());
+        assertTrue(fixedLengthResp.body().contains("128"));
+
+        // Chunked transfer encoding (no Content-Length header) must also be rejected with 413
+        byte[] oversizedBytes = oversizedRun.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        HttpRequest chunkedReq = HttpRequest.newBuilder(baseUri.resolve("/ag-ui/run"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new java.io.ByteArrayInputStream(oversizedBytes)))
+                .build();
+        HttpResponse<String> chunkedResp = httpClient.send(chunkedReq, HttpResponse.BodyHandlers.ofString());
+        assertEquals(413, chunkedResp.statusCode());
+
+        // Control routes (/steer) also enforce the same limit
+        String oversizedSteer = "{\"threadId\":\"t1\",\"instruction\":\"" + "y".repeat(200) + "\"}";
+        HttpResponse<String> steerResp = postJson(baseUri.resolve("/ag-ui/steer"), oversizedSteer);
+        assertEquals(413, steerResp.statusCode());
+        assertEquals(0, providerCalls.get());
+
+        // Valid payload within the 128-byte limit succeeds
+        List<JsonNode> events = postSse(baseUri.resolve("/ag-ui/run"),
+                "{\"threadId\":\"t1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertEquals(1, providerCalls.get());
+    }
+
     private List<JsonNode> postSse(URI uri, String body) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")

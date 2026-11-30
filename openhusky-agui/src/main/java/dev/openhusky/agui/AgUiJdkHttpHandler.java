@@ -50,6 +50,9 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         ABORT
     }
 
+    /** Default maximum HTTP request body size accepted by this handler (4 MiB). */
+    public static final int DEFAULT_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+
     private static final Logger log = LoggerFactory.getLogger(AgUiJdkHttpHandler.class);
     private static final byte[] HEARTBEAT_FRAME = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
     private static final ScheduledExecutorService HEARTBEAT_SCHEDULER =
@@ -65,6 +68,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     private final Duration heartbeatInterval;
     private final DisconnectPolicy disconnectPolicy;
     private final AgUiHttpPrincipalResolver httpPrincipalResolver;
+    private final int maxRequestBodyBytes;
 
     private AgUiJdkHttpHandler(Builder builder) {
         this.runner = Objects.requireNonNull(builder.runner, "runner");
@@ -73,6 +77,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         this.heartbeatInterval = builder.heartbeatInterval;
         this.disconnectPolicy = builder.disconnectPolicy;
         this.httpPrincipalResolver = builder.httpPrincipalResolver;
+        this.maxRequestBodyBytes = builder.maxRequestBodyBytes;
     }
 
     public static AgUiJdkHttpHandler of(AgUiRunner runner) {
@@ -139,7 +144,10 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         if (!auth.authenticated()) {
             return;
         }
-        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String body = readRequestBodyUtf8(exchange);
+        if (body == null) {
+            return;
+        }
         final AgUiRunInput input;
         try {
             input = AgUiRunInput.fromJson(body);
@@ -410,8 +418,37 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         }
     }
 
+    private String readRequestBodyUtf8(HttpExchange exchange) throws IOException {
+        String contentLengthHeader = exchange.getRequestHeaders().getFirst("Content-Length");
+        if (contentLengthHeader != null) {
+            try {
+                long declaredLength = Long.parseLong(contentLengthHeader.trim());
+                if (declaredLength > maxRequestBodyBytes) {
+                    exchange.getResponseHeaders().set("Connection", "close");
+                    sendJson(exchange, 413, Map.of(
+                            "error", "Request body exceeds maximum size of " + maxRequestBodyBytes + " bytes"));
+                    return null;
+                }
+            } catch (NumberFormatException ignored) {
+                // Fall through to bounded stream read.
+            }
+        }
+        int readLimit = maxRequestBodyBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE : maxRequestBodyBytes + 1;
+        byte[] bytes = exchange.getRequestBody().readNBytes(readLimit);
+        if (bytes.length > maxRequestBodyBytes) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            sendJson(exchange, 413, Map.of(
+                    "error", "Request body exceeds maximum size of " + maxRequestBodyBytes + " bytes"));
+            return null;
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
     private JsonNode parseJsonObject(HttpExchange exchange) throws IOException {
-        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String body = readRequestBodyUtf8(exchange);
+        if (body == null) {
+            return null;
+        }
         if (body.isBlank()) {
             sendJson(exchange, 400, Map.of("error", "Request body must not be empty"));
             return null;
@@ -485,6 +522,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         private Duration heartbeatInterval = Duration.ofSeconds(15);
         private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
         private AgUiHttpPrincipalResolver httpPrincipalResolver;
+        private int maxRequestBodyBytes = DEFAULT_MAX_REQUEST_BODY_BYTES;
 
         private Builder(AgUiRunner runner) {
             this.runner = Objects.requireNonNull(runner, "runner");
@@ -522,6 +560,19 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
          */
         public Builder disconnectPolicy(DisconnectPolicy disconnectPolicy) {
             this.disconnectPolicy = Objects.requireNonNull(disconnectPolicy, "disconnectPolicy");
+            return this;
+        }
+
+        /**
+         * Sets the maximum allowed HTTP request body size in bytes. Defaults to
+         * {@link #DEFAULT_MAX_REQUEST_BODY_BYTES} (4 MiB). Requests exceeding this limit
+         * are rejected with HTTP {@code 413 Payload Too Large}.
+         */
+        public Builder maxRequestBodyBytes(int maxRequestBodyBytes) {
+            if (maxRequestBodyBytes <= 0) {
+                throw new IllegalArgumentException("maxRequestBodyBytes must be positive: " + maxRequestBodyBytes);
+            }
+            this.maxRequestBodyBytes = maxRequestBodyBytes;
             return this;
         }
 
