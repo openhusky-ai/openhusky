@@ -11,11 +11,11 @@ OpenHusky's outer ring connects your core agent runtime to external protocols, d
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.1.0")
+implementation("dev.openhusky:openhusky-agui:0.2.0")
 ```
 :::
 
@@ -32,11 +32,11 @@ implementation("dev.openhusky:openhusky-agui:0.1.0")
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-skills</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.1.0")
+implementation("dev.openhusky:openhusky-skills:0.2.0")
 ```
 :::
 

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="husky-fav" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#husky-fav)"/>
+  <path d="M31 46L39 23L55 39H73L89 23L97 46L101 72L64 103L27 72L31 46Z" fill="#ffffff"/>
+  <path d="M40 48L44 33L55 44H73L84 33L88 48L90 67L64 89L38 67L40 48Z" fill="#0f172a"/>
+  <path d="M64 42L72 58L64 89L56 58L64 42Z" fill="#f8fafc"/>
+  <path d="M44 58L55 61L52 67L43 63L44 58Z" fill="#38bdf8"/>
+  <path d="M84 58L73 61L76 67L85 63L84 58Z" fill="#38bdf8"/>
+</svg>

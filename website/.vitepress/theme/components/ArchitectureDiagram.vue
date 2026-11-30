@@ -42,7 +42,7 @@ const copy = computed(() =>
           {
             name: 'openhusky-otel',
             desc: 'OTel GenAI 追踪',
-            badge: 'v0.2 / main',
+            badge: 'v0.2.0',
             anchor: '#openhusky-otel',
           },
         ],
@@ -97,7 +97,7 @@ const copy = computed(() =>
           {
             name: 'openhusky-otel',
             desc: 'OTel GenAI Tracing',
-            badge: 'v0.2 / main',
+            badge: 'v0.2.0',
             anchor: '#openhusky-otel',
           },
         ],

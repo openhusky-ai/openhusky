@@ -258,6 +258,6 @@ public interface McpTransport extends AutoCloseable {
    - `McpToolkitAndCoreIntegrationTest`: tests `McpToolNaming` (sanitization + >64 char deterministic hash), `McpServerConfig.parseMcpJson` (`${VAR}` + `${VAR:-default}` + `disabled: true`), `resilientStartup(true)`, `McpToolAdapter` multimodal (`TextItem` + `ImageItem` + `structuredContent` + `isError`), `readOnlyHint -> PARALLEL_SAFE`, and full `AgentRuntime` + `PermissionPolicy` wildcard (`mcp__mock__*`) E2E execution!
 4. Full Maven build on JDK 21:
    ```bash
-   cd /home/handlecoding/githubWork/OpenHusky && JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test
+   ./mvnw -B -ntp test
    ```
    All 7 reactor modules (`parent` + `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-examples`) MUST compile and pass 100%.

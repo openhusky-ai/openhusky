@@ -84,9 +84,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {/* Brand Row */}
           <div className="px-3.5 pt-3 pb-2 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-emerald-500 flex items-center justify-center text-[#0b0d12] font-bold text-sm shadow-xs shrink-0">
-                H
-              </div>
+              <img
+                src="/favicon.svg"
+                alt="OpenHusky"
+                className="w-7 h-7 rounded-lg shadow-xs shrink-0"
+              />
               <div className="min-w-0">
                 <div className="text-[14px] font-semibold tracking-tight text-[var(--label-primary)] leading-none truncate">
                   {t('brand.title')}

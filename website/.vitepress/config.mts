@@ -23,10 +23,11 @@ export default defineConfig({
     ['meta', { property: 'og:title', content: ogTitle }],
     ['meta', { property: 'og:description', content: ogDescription }],
     ['meta', { property: 'og:url', content: 'https://openhusky.dev' }],
-    ['meta', { property: 'og:image', content: 'https://openhusky.dev/logo.svg' }],
-    ['meta', { name: 'twitter:card', content: 'summary' }],
+    ['meta', { property: 'og:image', content: 'https://openhusky.dev/social-preview.png' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: ogTitle }],
     ['meta', { name: 'twitter:description', content: ogDescription }],
+    ['meta', { name: 'twitter:image', content: 'https://openhusky.dev/social-preview.png' }],
   ],
 
   themeConfig: {
@@ -75,7 +76,7 @@ export default defineConfig({
           { text: 'Modules', link: '/reference/modules', activeMatch: '/reference/' },
           { text: 'Live Demo', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.1.0',
+            text: 'v0.2.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },
@@ -146,7 +147,7 @@ export default defineConfig({
           { text: '模块全景', link: '/zh/reference/modules', activeMatch: '/zh/reference/' },
           { text: '在线演示', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.1.0',
+            text: 'v0.2.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="husky-grad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="55%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="husky-inner" x1="28" y1="24" x2="100" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#e0f2fe" stop-opacity="0.92"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded shield/hex emblem -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#husky-grad)"/>
+  <!-- Subtle inner rim -->
+  <rect x="11" y="11" width="106" height="106" rx="25" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+  <!-- Minimalist geometric husky ears & silhouette -->
+  <path d="M31 46L39 23L55 39H73L89 23L97 46L101 72L64 103L27 72L31 46Z" fill="url(#husky-inner)"/>
+  <!-- Dark cobalt geometric husky mask -->
+  <path d="M40 48L44 33L55 44H73L84 33L88 48L90 67L64 89L38 67L40 48Z" fill="#0f172a" fill-opacity="0.88"/>
+  <!-- Center blaze -->
+  <path d="M64 42L72 58L64 89L56 58L64 42Z" fill="#f8fafc"/>
+  <!-- Sharp cyan eyes -->
+  <path d="M44 58L55 61L52 67L43 63L44 58Z" fill="#38bdf8"/>
+  <path d="M84 58L73 61L76 67L85 63L84 58Z" fill="#38bdf8"/>
+  <!-- Geometric nose -->
+  <path d="M59 77H69L64 83L59 77Z" fill="#0f172a"/>
+</svg>

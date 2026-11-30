@@ -1,14 +1,27 @@
-# OpenHusky
+<p align="center">
+  <a href="https://openhusky.dev/zh/">
+    <img src="docs/assets/logo.svg" width="88" height="88" alt="OpenHusky Logo" />
+  </a>
+</p>
 
-[![CI](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg)](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml)
-[![Maven Central](https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=g:dev.openhusky)
-[![JDK 21+](https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Website](https://img.shields.io/badge/Website-openhusky.dev-4176e6.svg)](https://openhusky.dev)
+<h1 align="center">OpenHusky</h1>
 
-[English](README.md) | **简体中文**
+<p align="center">
+  <strong>面向 Java 生态的持久化、可嵌入 AI Agent 运行时基座。</strong>
+</p>
 
-**面向 Java 生态的持久化、可嵌入 AI Agent 运行时基座。**
+<p align="center">
+  <a href="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml"><img src="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://central.sonatype.com/search?q=g:dev.openhusky"><img src="https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central" alt="Maven Central" /></a>
+  <a href="https://openjdk.org/projects/jdk/21/"><img src="https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white" alt="JDK 21+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="License: MIT" /></a>
+  <a href="https://openhusky.dev/zh/"><img src="https://img.shields.io/badge/Website-openhusky.dev-2563eb.svg" alt="Website" /></a>
+  <a href="https://demo.openhusky.dev"><img src="https://img.shields.io/badge/Live%20Demo-demo.openhusky.dev-0ea5e9.svg" alt="Live Demo" /></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://openhusky.dev/zh/">中文文档</a> · <a href="https://demo.openhusky.dev">在线交互演示</a>
+</p>
 
 OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI 开放协议适配层。
 
@@ -81,24 +94,24 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.1.0`，运行环境要求 **JDK 21+**）：
+按需引入所需模块（Maven Central `dev.openhusky:0.2.0`，运行环境要求 **JDK 21+**）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件 -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
-<!-- 按需追加：openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui -->
+<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui -->
 ```
 
 ### 2. 在 Java 应用中嵌入 Agent 运行时

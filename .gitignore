@@ -45,3 +45,5 @@ openhusky-harness/web/.vite/
 website/node_modules/
 website/.vitepress/cache/
 website/.vitepress/dist/
+.wrangler/
+website/.wrangler/

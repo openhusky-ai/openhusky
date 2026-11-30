@@ -20,14 +20,14 @@ Build and run your first durable Java 21 AI agent in under 5 minutes.
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-core</artifactId>
-        <version>0.1.0</version>
+        <version>0.2.0</version>
     </dependency>
 
     <!-- Optional: SQLite WAL + FTS5 persistence -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-session-sqlite</artifactId>
-        <version>0.1.0</version>
+        <version>0.2.0</version>
     </dependency>
 </dependencies>
 ```
@@ -35,10 +35,10 @@ Build and run your first durable Java 21 AI agent in under 5 minutes.
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
     // Core agent runtime (includes openhusky-ai + openhusky-session)
-    implementation("dev.openhusky:openhusky-core:0.1.0")
+    implementation("dev.openhusky:openhusky-core:0.2.0")
 
     // Optional: SQLite WAL + FTS5 persistence
-    implementation("dev.openhusky:openhusky-session-sqlite:0.1.0")
+    implementation("dev.openhusky:openhusky-session-sqlite:0.2.0")
 }
 ```
 

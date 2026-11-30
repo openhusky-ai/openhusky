@@ -1,14 +1,27 @@
-# OpenHusky
+<p align="center">
+  <a href="https://openhusky.dev">
+    <img src="docs/assets/logo.svg" width="88" height="88" alt="OpenHusky Logo" />
+  </a>
+</p>
 
-[![CI](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg)](https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml)
-[![Maven Central](https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central)](https://central.sonatype.com/search?q=g:dev.openhusky)
-[![JDK 21+](https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Website](https://img.shields.io/badge/Website-openhusky.dev-4176e6.svg)](https://openhusky.dev)
+<h1 align="center">OpenHusky</h1>
 
-**English** | [简体中文](README.zh-CN.md)
+<p align="center">
+  <strong>The durable, embeddable Agent Runtime foundation for Java.</strong>
+</p>
 
-**The durable, embeddable Agent Runtime foundation for Java.**
+<p align="center">
+  <a href="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml"><img src="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://central.sonatype.com/search?q=g:dev.openhusky"><img src="https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central" alt="Maven Central" /></a>
+  <a href="https://openjdk.org/projects/jdk/21/"><img src="https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white" alt="JDK 21+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="License: MIT" /></a>
+  <a href="https://openhusky.dev"><img src="https://img.shields.io/badge/Website-openhusky.dev-2563eb.svg" alt="Website" /></a>
+  <a href="https://demo.openhusky.dev"><img src="https://img.shields.io/badge/Live%20Demo-demo.openhusky.dev-0ea5e9.svg" alt="Live Demo" /></a>
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://openhusky.dev">Documentation</a> · <a href="https://demo.openhusky.dev">Interactive Showcase</a>
+</p>
 
 OpenHusky provides the core runtime building blocks for production AI Agents in Java — streaming multi-provider LLM gateway, append-only tree sessions, steerable virtual-thread execution loop, fail-closed permissions & human-in-the-loop approvals, pluggable execution sandboxes, and open protocol adapters (MCP, Agent Skills, AG-UI).
 
@@ -81,24 +94,24 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.1.0` on Maven Central, requires **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.2.0` on Maven Central, requires **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
 <!-- Optional: SQLite WAL + FTS5 persistence -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
-<!-- Optional: Add openhusky-sandbox, openhusky-mcp, openhusky-skills, or openhusky-agui as needed -->
+<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, or openhusky-agui as needed -->
 ```
 
 ### 2. Embed an Agent in Pure Java

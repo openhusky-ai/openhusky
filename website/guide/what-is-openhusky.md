@@ -29,12 +29,12 @@ Most agent frameworks tightly couple LLM orchestration, prompt conventions, pers
 
 OpenHusky builds directly on **JDK 21** primitives—Virtual Threads, `java.net.http.HttpClient`, `jdk.httpserver`, and `sealed` records/interfaces—with minimal third-party dependencies (Jackson for JSON, optional `sqlite-jdbc`, optional OpenTelemetry API). You can embed it inside Spring Boot, Quarkus, Micronaut, Ktor, Vert.x, or a bare `main()` method without dependency conflicts.
 
-## Release Lineup (`0.1.0` & `v0.2 / main`)
+## Release Lineup (`0.2.0`)
 
-::: info Maven Central vs. `main`
-Artifacts for **`0.1.0`** (`openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`) are published on **Maven Central** under `dev.openhusky`.
+::: info Maven Central (`dev.openhusky:0.2.0`)
+All 10 runtime & application artifacts (`openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.2.0`**.
 
-Features marked with <VersionBadge />—including `openhusky-otel`, `promptStructured(...)`, `SessionAccessPolicy`, `AgUiHttpPrincipalResolver`, and `AgentRuntime.Builder.eventListener(...)`—are available on `main` and scheduled for the upcoming `0.2.0` release.
+Badges marked <VersionBadge /> highlight new capabilities introduced in `0.2.0`, including `openhusky-otel`, typed `promptStructured(...)`, `SessionAccessPolicy`, `AgUiHttpPrincipalResolver`, and `AgentRuntime.Builder.eventListener(...)`.
 :::
 
 ## Next Steps

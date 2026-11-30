@@ -29,12 +29,12 @@ OpenHusky 不绑定单一垂直场景，也不强制捆绑重量级应用框架�
 
 OpenHusky 直接构建在 **JDK 21** 原生能力之上（虚拟线程、`java.net.http.HttpClient`、`jdk.httpserver` 与 `sealed` 类型），极少引入三方依赖（仅依赖 Jackson 及可选的 `sqlite-jdbc` / OpenTelemetry API）。你可以把它轻松嵌入 Spring Boot、Quarkus、Micronaut、Ktor、Vert.x 甚至纯 `main()` 进程，彻底告别依赖冲突。
 
-## 版本矩阵说明（`0.1.0` 与 `v0.2 / main`）
+## 版本矩阵说明（`0.2.0`）
 
-::: info Maven Central 已发布版本与 `main` 分支新特性
-**`0.1.0`** 版本的核心与外围模块（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-harness`）已发布至 **Maven Central**（GroupId：`dev.openhusky`）。
+::: info Maven Central（`dev.openhusky:0.2.0`）
+全部 10 个运行时与参考应用模块（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-harness`）以及父 POM 均已发布至 **Maven Central**（版本 **`0.2.0`**）。
 
-文档中标注 <VersionBadge /> 的特性（包括 `openhusky-otel`、`promptStructured(...)`、`SessionAccessPolicy`、`AgUiHttpPrincipalResolver` 以及 `AgentRuntime.Builder.eventListener(...)`）目前位于 `main` 分支，并将在即将发布的 **`0.2.0`** 版本中随包发布。
+文档中标注 <VersionBadge /> 的特性均为 `0.2.0` 新增能力，包括 `openhusky-otel`、类型化 `promptStructured(...)`、`SessionAccessPolicy`、`AgUiHttpPrincipalResolver` 以及运行时全局 `AgentRuntime.Builder.eventListener(...)`。
 :::
 
 ## 下一步
