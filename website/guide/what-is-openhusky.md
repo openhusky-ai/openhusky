@@ -15,7 +15,8 @@ Most agent frameworks tightly couple LLM orchestration, prompt conventions, pers
   - `openhusky-mcp` for external MCP (`2025-11-25`) servers over Stdio & Streamable HTTP
   - `openhusky-skills` for progressive [`agentskills.io`](https://agentskills.io) `SKILL.md` and `AGENTS.md` loading
   - `openhusky-agui` for AG-UI v1.0 SSE streaming, RFC 6902 state deltas, and HITL over HTTP
-  - `openhusky-otel` <VersionBadge /> for OpenTelemetry GenAI semantic-convention tracing
+  - `openhusky-otel` for OpenTelemetry GenAI semantic-convention tracing
+  - `openhusky-spring-boot-starter` <VersionBadge /> & `openhusky-bom` <VersionBadge /> for thin Spring Boot 3.4+ auto-configuration and unified dependency management
 
 ## The Three-Track Runtime
 
@@ -23,22 +24,22 @@ Most agent frameworks tightly couple LLM orchestration, prompt conventions, pers
 
 1. **Control Track (`AgentSession`)**: Single-active-run lease per session, cooperative `AbortSignal` cancellation, mid-run `steer(...)`, queued `followUp(...)`, live `setModel(...)` / `setReasoningEffort(...)`, and `compactNow()`.
 2. **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Synchronous waterfall interception chains around every LLM call, reasoning step, and tool execution—powering retries, cost tracking, doom-loop detection, output offloading, and audit logging.
-3. **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: A unified `sealed interface` of runtime events broadcast to callers and runtime-level `eventListener`s <VersionBadge />, persisted to an append-only event-sourced session tree supporting `fork` and `rewind`.
+3. **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: A unified `sealed interface` of runtime events broadcast to callers and runtime-level `eventListener`s, persisted to an append-only event-sourced session tree supporting `fork` and `rewind`.
 
 ## Why Standard-Library-First?
 
 OpenHusky builds directly on **JDK 21** primitives—Virtual Threads, `java.net.http.HttpClient`, `jdk.httpserver`, and `sealed` records/interfaces—with minimal third-party dependencies (Jackson for JSON, optional `sqlite-jdbc`, optional OpenTelemetry API). You can embed it inside Spring Boot, Quarkus, Micronaut, Ktor, Vert.x, or a bare `main()` method without dependency conflicts.
 
-## Release Lineup (`0.2.0`)
+## Release Lineup (`0.3.0`)
 
-::: info Maven Central (`dev.openhusky:0.2.0`)
-All 10 runtime & application artifacts (`openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.2.0`**.
+::: info Maven Central (`dev.openhusky:0.3.0`)
+All 12 published artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.3.0`**.
 
-Badges marked <VersionBadge /> highlight new capabilities introduced in `0.2.0`, including `openhusky-otel`, typed `promptStructured(...)`, `SessionAccessPolicy`, `AgUiHttpPrincipalResolver`, and `AgentRuntime.Builder.eventListener(...)`.
+Badges marked <VersionBadge /> highlight new capabilities introduced in `0.3.0`, including `openhusky-bom`, `openhusky-spring-boot-starter` (AOP-safe `@OpenHuskyTools`, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming).
 :::
 
 ## Next Steps
 
 - [Getting Started](/guide/getting-started) — Add `openhusky-core` and run your first `@Tool` agent in 5 minutes.
-- [Model Gateway (`openhusky-ai`)](/guide/providers) — Configure OpenAI, Anthropic, Gemini, DeepSeek, Qwen, or LiteLLM with automatic fallback.
-- [Module Matrix](/reference/modules) — Inspect all 11 modules and their coordinates.
+- [Embedding in Spring Boot](/manual/spring-boot-integration) — Auto-configure OpenHusky with `openhusky-spring-boot-starter`.
+- [Module Matrix](/reference/modules) — Inspect all 13 modules and their coordinates.

@@ -94,27 +94,27 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.2.0` on Maven Central, requires **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.3.0` on Maven Central, requires **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- Optional: SQLite WAL + FTS5 persistence -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 
-<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, or openhusky-agui as needed -->
+<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, openhusky-agui, or openhusky-spring-boot-starter as needed -->
 ```
 
-> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** On `main` (`0.2.1-SNAPSHOT` / upcoming `0.3.0`), `openhusky-bom` manages all published module versions and `openhusky-spring-boot-starter` provides thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
+> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.3.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
 
 ### 2. Embed an Agent in Pure Java
 
@@ -173,8 +173,8 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
-| **Spring Integration** | **`openhusky-spring-boot-starter`** | *(New on `main` / upcoming `0.3.0`)* Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/AG-UI MVC SSE bridge. | [README](openhusky-spring-boot-starter/README.md) |
-| **Dependency BOM** | **`openhusky-bom`** | *(New on `main` / upcoming `0.3.0`)* Maven Bill of Materials managing compatible versions across all 11 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
+| **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/AG-UI MVC SSE bridge. | [README](openhusky-spring-boot-starter/README.md) |
+| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 11 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 

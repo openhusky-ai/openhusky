@@ -6,10 +6,10 @@ OpenHusky 不把 Agent 简单视为一次 Prompt Chain，也不将运行时强�
 
 ## 架构能力横向对比
 
-| 能力维度 | OpenHusky (`0.2.0`) | Spring AI | LangChain4j |
+| 能力维度 | OpenHusky (`0.3.0`) | Spring AI | LangChain4j |
 |---|---|---|---|
 | **核心定位** | 可嵌入的 **Agent 运行时微内核**（持久化循环、实时控制、权限审批、沙箱与开放协议） | Spring 原生 AI 集成层（ChatClient、Advisor、VectorStore、Boot Starter） | 通用大模型 / RAG / AiServices 工具箱与生态集成 |
-| **框架耦合度** | 核心/模型/会话/协议层 **零框架依赖**（纯 JDK 21，ArchUnit 自动守卫） | 深度绑定 Spring Framework / Spring Boot | 核心较轻，提供独立 Spring Boot Starter |
+| **框架耦合度** | 核心/模型/会话/协议层 **零框架依赖**（纯 JDK 21，ArchUnit 自动守卫）+ 可选超薄 `openhusky-spring-boot-starter` | 深度绑定 Spring Framework / Spring Boot | 核心较轻，提供独立 Spring Boot Starter |
 | **会话持久化模型** | **事件溯源只追加会话树**（原生 `fork`、`rewindTo`、`StatePatchEntry`、切点安全压缩） | 扁平 `ChatMemory` 消息列表 | 扁平 `ChatMemory` 消息列表 |
 | **运行中实时控制** | **一等公民**：虚拟线程双队列 `steer` / `followUp` + 协作式 `abort` | 需业务自行实现 | 需业务自行实现 |
 | **工具权限与 HITL 审批** | **Fail-Closed `PermissionPolicy`** + 虚拟线程挂起审批 + AG-UI `/approve` 协调器 | 需自行通过 Advisor 扩展 | 需自行通过拦截器扩展 |

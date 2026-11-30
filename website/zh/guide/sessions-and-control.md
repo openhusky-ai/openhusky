@@ -74,7 +74,7 @@ OpenHusky 提供三组同步瀑布拦截器与运行时级事件监听机制：
 - **`LlmInterceptor`**（`openhusky-ai`）：`RetryInterceptor`、`CostTrackerInterceptor` 以及自定义请求头/审计钩子。
 - **`StepInterceptor`**（`openhusky-core`）：`DoomLoopGuardInterceptor`（基于历史无状态检测重复相同的工具调用循环，默认 `nudgeThreshold = 3`、`breakThreshold = 5`）。
 - **`ToolInterceptor`**（`openhusky-core`）：`OutputOffloadToolInterceptor`（对超大工具输出进行内存截断或磁盘溢写，同时保留 `ImageBlock` 与 `details`）。
-- **运行时 `eventListener(...)`** <VersionBadge />：在 `AgentRuntime.Builder` 上统一订阅全量会话的 `(EventContext, AgentEvent)`（`openhusky-otel` 与跨会话记忆旁路即基于此构建）：
+- **运行时 `eventListener(...)`**：在 `AgentRuntime.Builder` 上统一订阅全量会话的 `(EventContext, AgentEvent)`（`openhusky-otel` 与跨会话记忆旁路即基于此构建）：
 
 ```java
 AgentRuntime runtime = AgentRuntime.builder()

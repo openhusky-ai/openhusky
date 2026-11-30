@@ -16,6 +16,8 @@ body:
         - openhusky-skills
         - openhusky-sandbox
         - openhusky-otel
+        - openhusky-spring-boot-starter
+        - openhusky-bom
         - openhusky-harness
         - openhusky-examples
         - website / docs
@@ -25,7 +27,7 @@ body:
     id: version
     attributes:
       label: OpenHusky & JDK Version
-      placeholder: "e.g. OpenHusky 0.2.0, Temurin JDK 21.0.5, Linux x86_64"
+      placeholder: "e.g. OpenHusky 0.3.0, Temurin JDK 21.0.5, Linux x86_64"
     validations:
       required: true
   - type: textarea

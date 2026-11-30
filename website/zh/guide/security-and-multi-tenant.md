@@ -27,11 +27,7 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 - **进程内服务 / CLI**：实现 `(req, signal) -> ApprovalDecision.approveOnce()`（或 `ApprovalDecision.reject("理由")`）。
 - **Web / SSE 应用**：配合 `openhusky-agui` 的 `AgUiApprovalBroker`，将 `approvalId` 映射为 `CompletableFuture<ApprovalDecision>`，待前端向 `/approve` 提交决策后立即恢复执行。
 
-## 多租户 `Principal` 与 `SessionAccessPolicy` <VersionBadge />
-
-::: info 已在 `0.2.0` 发布
-`SessionAccessPolicy` 与 `AgUiHttpPrincipalResolver` 已包含在 Maven Central 的 `dev.openhusky:0.2.0` 中。
-:::
+## 多租户 `Principal` 与 `SessionAccessPolicy`
 
 每个 `AgentSession` 都绑定了不可变身份 `Principal`（`Principal.of(userId, tenantId)`）。当多个租户共享同一个 `SessionStore`（例如共用的数据库或 `InMemorySessionStore`）时，`AgentRuntime` 会在每次 `openSession`、`prompt`、`compactNow`、`fork` 和 `rewindTo` 调用时强制校验 `SessionAccessPolicy`（默认值为 **`TENANT_ISOLATED`**）：
 
@@ -43,7 +39,7 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 
 跨租户访问会抛出 `SessionAccessDeniedException`（异常消息有意隐藏目标会话所属租户与主体，防止侧信道元数据泄露），并在 `AgUiJdkHttpHandler` 中自动映射为 HTTP `403 Forbidden`。
 
-## HTTP 鉴权 SPI（`AgUiHttpPrincipalResolver`） <VersionBadge />
+## HTTP 鉴权 SPI（`AgUiHttpPrincipalResolver`）
 
 在 `openhusky-agui` 中，向 `AgUiJdkHttpHandler.builder(runner)` 注入 `AgUiHttpPrincipalResolver`，即可在请求进入 `AgUiRunner` 前统一完成 `/run`、`/steer`、`/abort` 与 `/approve` 的身份解析：
 

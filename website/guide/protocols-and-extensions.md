@@ -11,11 +11,11 @@ OpenHusky's outer ring connects your core agent runtime to external protocols, d
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.2.0")
+implementation("dev.openhusky:openhusky-agui:0.3.0")
 ```
 :::
 
@@ -32,11 +32,11 @@ implementation("dev.openhusky:openhusky-agui:0.2.0")
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-skills</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.2.0")
+implementation("dev.openhusky:openhusky-skills:0.3.0")
 ```
 :::
 
@@ -80,10 +80,19 @@ Decouple your agent's file and shell primitives ("Hand") across 5 isolation tier
 
 `SandboxToolkit.tools(sandbox)` exposes `read_file`, `glob_files`, `grep_files` (`PARALLEL_SAFE`) and `write_file`, `edit_file`, `shell_exec` (`SEQUENTIAL`).
 
-## 5. OpenTelemetry GenAI Tracing (`openhusky-otel`) <VersionBadge />
+## 5. OpenTelemetry GenAI Tracing (`openhusky-otel`)
 
-::: info Published in `0.2.0`
-`openhusky-otel` is available on Maven Central at `dev.openhusky:openhusky-otel:0.2.0`.
+::: code-group
+```xml [Maven]
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-otel</artifactId>
+    <version>0.3.0</version>
+</dependency>
+```
+```kotlin [Gradle (Kotlin)]
+implementation("dev.openhusky:openhusky-otel:0.3.0")
+```
 :::
 
 Instrument `AgentRuntime` in one call with zero OpenTelemetry contamination inside `openhusky-core`:

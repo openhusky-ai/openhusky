@@ -71,11 +71,7 @@ When a model issues multiple `PARALLEL_SAFE` tool calls in one step (for example
 - Call `ctx.emitProgress("...")` inside any tool to emit `AgentEvent.ToolCallProgress` (forwarded as `openhusky:tool_progress` over AG-UI SSE).
 - Register `OutputOffloadToolInterceptor.inMemory(32_768)` (or disk-backed spill) to prevent massive tool outputs from overflowing the context window while keeping `ImageBlock`s and `details` intact.
 
-## Typed Structured Output (`promptStructured`) <VersionBadge />
-
-::: info Published in `0.2.0`
-`session.promptStructured(...)` is included in `dev.openhusky:openhusky-core:0.2.0` on Maven Central.
-:::
+## Typed Structured Output (`promptStructured`)
 
 When your backend needs validated, strongly typed Java objects instead of free-form prose—such as product comparison matrices or support ticket triage—use `session.promptStructured(...)` with any Java `record`, POJO, or Jackson `TypeReference<T>`:
 

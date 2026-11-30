@@ -3,16 +3,12 @@
 OpenHusky's core modules are intentionally **zero-framework** so they never clash with Spring Boot, Jakarta Servlet, Reactor, or Jackson versions.
 
 You can integrate OpenHusky into Spring Boot 3.4+ (JDK 21) in two ways:
-1. **Recommended (`main` / upcoming `0.3.0`)**: Use `openhusky-bom` + `openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming.
-2. **Manual (`0.2.0` on Maven Central)**: Wire `AgentRuntime`, `AgUiRunner`, and `SseEmitter` directly with two small classes.
+1. **Recommended**: Use `openhusky-bom` + `openhusky-spring-boot-starter` (`0.3.0` on Maven Central) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming.
+2. **Manual Wiring**: Wire `AgentRuntime`, `AgUiRunner`, and `SseEmitter` directly without the starter if you want full explicit control.
 
-## Option A: Official `openhusky-spring-boot-starter` (`main` / upcoming `0.3.0`)
+## Option A: Official `openhusky-spring-boot-starter` <VersionBadge />
 
-::: info Availability
-`openhusky-bom` and `openhusky-spring-boot-starter` are available on `main` (`0.2.1-SNAPSHOT`) for the upcoming `0.3.0` release. All published `0.2.0` core/protocol artifacts remain on Maven Central.
-:::
-
-Import `openhusky-bom` and add `openhusky-spring-boot-starter` plus any optional integrations (`openhusky-agui`, `openhusky-session-sqlite`, `openhusky-otel`, `spring-boot-starter-web`):
+Import `openhusky-bom` (`0.3.0`) and add `openhusky-spring-boot-starter` plus any optional integrations (`openhusky-agui`, `openhusky-session-sqlite`, `openhusky-otel`, `spring-boot-starter-web`):
 
 ```xml
 <dependencyManagement>
@@ -20,7 +16,7 @@ Import `openhusky-bom` and add `openhusky-spring-boot-starter` plus any optional
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.2.1-SNAPSHOT</version>
+            <version>0.3.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -141,7 +137,7 @@ public class MultiScenarioAgentConfig {
 
 ---
 
-## Option B: Manual Integration (`0.2.0` on Maven Central)
+## Option B: Manual Integration (Without Starter)
 
 ## 1. Dependencies & Virtual Threads
 
@@ -157,21 +153,21 @@ Add `openhusky-core` and (optionally) `openhusky-agui`, `openhusky-session-sqlit
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-core</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 
     <!-- Optional: AG-UI SSE event mapper, AgUiRunner & HITL approval broker -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-agui</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 
     <!-- Optional: SQLite WAL + FTS5 persistence (or implement SessionStore over JDBC/JPA) -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-session-sqlite</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 </dependencies>
 ```

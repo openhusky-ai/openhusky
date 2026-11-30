@@ -71,11 +71,7 @@ public final class ShopTools {
 - 在工具内部调用 `ctx.emitProgress("...")` 会立即发出 `AgentEvent.ToolCallProgress`（在 AG-UI SSE 中映射为 `openhusky:tool_progress` 自定义事件）。
 - 注册 `OutputOffloadToolInterceptor.inMemory(32_768)`（或磁盘溢写策略），可在工具返回超大文本时自动截断头尾并保留 `ImageBlock` 与 `details` 载荷，防止撑爆上下文窗口。
 
-## 强类型结构化输出（`promptStructured`） <VersionBadge />
-
-::: info 已在 `0.2.0` 发布
-`session.promptStructured(...)` 已包含在 Maven Central 的 `dev.openhusky:openhusky-core:0.2.0` 中。
-:::
+## 强类型结构化输出（`promptStructured`）
 
 当业务后端需要直接获取可反序列化、经 Schema 校验的 Java 对象（如商品对比矩阵或工单分诊结论）而非自由文本时，只需传入任意 Java `record`、POJO 或 Jackson `TypeReference<T>`：
 

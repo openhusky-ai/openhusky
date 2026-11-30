@@ -11,11 +11,11 @@ OpenHusky 外圈能力层全部基于纯 JDK 21 构建，用于将微内核接�
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.2.0")
+implementation("dev.openhusky:openhusky-agui:0.3.0")
 ```
 :::
 
@@ -32,11 +32,11 @@ implementation("dev.openhusky:openhusky-agui:0.2.0")
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-skills</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.2.0")
+implementation("dev.openhusky:openhusky-skills:0.3.0")
 ```
 :::
 
@@ -80,10 +80,19 @@ try (McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
 
 `SandboxToolkit.tools(sandbox)` 提供 6 个标准工具原语：`read_file`、`glob_files`、`grep_files`（`PARALLEL_SAFE`）以及 `write_file`、`edit_file`、`shell_exec`（`SEQUENTIAL`）。
 
-## 5. OpenTelemetry GenAI 追踪（`openhusky-otel`） <VersionBadge />
+## 5. OpenTelemetry GenAI 追踪（`openhusky-otel`）
 
-::: info 已在 `0.2.0` 发布
-`openhusky-otel` 已正式发布至 Maven Central（坐标：`dev.openhusky:openhusky-otel:0.2.0`）。
+::: code-group
+```xml [Maven]
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-otel</artifactId>
+    <version>0.3.0</version>
+</dependency>
+```
+```kotlin [Gradle (Kotlin)]
+implementation("dev.openhusky:openhusky-otel:0.3.0")
+```
 :::
 
 只需一行配置即可接入 OpenTelemetry 追踪，同时保持 `openhusky-core` 本身零 OTel 依赖污染：

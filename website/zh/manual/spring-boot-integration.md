@@ -3,16 +3,12 @@
 OpenHusky 核心层刻意保持**零框架依赖**，确保绝不会与你现有项目中的 Spring Boot、Jakarta Servlet、Reactor 或 Jackson 版本冲突。
 
 在 Spring Boot 3.4+（JDK 21）中有两种集成方式：
-1. **推荐（`main` 分支 / 即将随 `0.3.0` 发布）**：使用 `openhusky-bom` + `openhusky-spring-boot-starter` 获得开箱即用的自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 以及默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。
-2. **手动装配（Maven Central `0.2.0`）**：通过一个 `@Configuration` 类和一个薄控制器直接集成原生 `AgentRuntime` 与 `AgUiRunner`。
+1. **推荐**：使用 `openhusky-bom` + `openhusky-spring-boot-starter`（Maven Central `0.3.0`）获得开箱即用的自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 以及默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。
+2. **手动装配**：无需引入 Starter，直接通过一个 `@Configuration` 类和一个薄控制器显式集成原生 `AgentRuntime` 与 `AgUiRunner`。
 
-## 方案 A：官方 `openhusky-spring-boot-starter`（`main` / 即将发布 `0.3.0`）
+## 方案 A：官方 `openhusky-spring-boot-starter` <VersionBadge />
 
-::: info 版本说明
-`openhusky-bom` 与 `openhusky-spring-boot-starter` 已合入 `main`（`0.2.1-SNAPSHOT`），将随即将发布的 **`0.3.0`** 正式上线 Maven Central；`0.2.0` 已发布的所有核心与协议模块坐标保持不变。
-:::
-
-引入 `openhusky-bom` 与 `openhusky-spring-boot-starter`，并按需添加可选集成模块（`openhusky-agui`、`openhusky-session-sqlite`、`openhusky-otel`、`spring-boot-starter-web`）：
+引入 `openhusky-bom`（`0.3.0`）与 `openhusky-spring-boot-starter`，并按需添加可选集成模块（`openhusky-agui`、`openhusky-session-sqlite`、`openhusky-otel`、`spring-boot-starter-web`）：
 
 ```xml
 <dependencyManagement>
@@ -20,7 +16,7 @@ OpenHusky 核心层刻意保持**零框架依赖**，确保绝不会与你现有
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.2.1-SNAPSHOT</version>
+            <version>0.3.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -141,7 +137,7 @@ public class MultiScenarioAgentConfig {
 
 ---
 
-## 方案 B：手动装配（Maven Central `0.2.0`）
+## 方案 B：手动装配（不使用 Starter）
 
 ## 1. 引入依赖与开启虚拟线程
 
@@ -157,21 +153,21 @@ public class MultiScenarioAgentConfig {
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-core</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 
     <!-- 可选：AG-UI 事件映射、AgUiRunner 与 HITL 审批协调器 -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-agui</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 
     <!-- 可选：SQLite WAL + FTS5 持久化（也可用 JDBC/JPA 自定义 SessionStore） -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-session-sqlite</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </dependency>
 </dependencies>
 ```

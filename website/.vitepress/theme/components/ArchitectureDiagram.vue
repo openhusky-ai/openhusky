@@ -42,8 +42,13 @@ const copy = computed(() =>
           {
             name: 'openhusky-otel',
             desc: 'OTel GenAI 追踪',
-            badge: 'v0.2.0',
             anchor: '#openhusky-otel',
+          },
+          {
+            name: 'openhusky-spring-boot-starter',
+            desc: 'Spring Boot 3.4+ 薄自动装配',
+            badge: 'v0.3.0',
+            anchor: '#openhusky-spring-boot-starter',
           },
         ],
         core: {
@@ -97,8 +102,13 @@ const copy = computed(() =>
           {
             name: 'openhusky-otel',
             desc: 'OTel GenAI Tracing',
-            badge: 'v0.2.0',
             anchor: '#openhusky-otel',
+          },
+          {
+            name: 'openhusky-spring-boot-starter',
+            desc: 'Thin Spring Boot 3.4+ Starter',
+            badge: 'v0.3.0',
+            anchor: '#openhusky-spring-boot-starter',
           },
         ],
         core: {

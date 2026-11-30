@@ -1,88 +1,89 @@
-# 11 模块全景矩阵
+# 13 模块全景矩阵
 
-OpenHusky 在 `groupId = dev.openhusky` 下划分为 11 个职责清晰的 Maven 模块（统一要求 **JDK 21+**），并由 ArchUnit 测试强制守护模块间依赖方向，确保底层基座轻量无侵入。
+OpenHusky 在 `groupId = dev.openhusky` 下划分为 13 个职责清晰的 Maven 模块（统一要求 **JDK 21+**），并由 ArchUnit 测试强制守护模块间依赖方向，确保底层基座轻量无侵入。
 
-::: info Maven Central 已发布坐标（`0.2.0`）与即将发布的 `0.3.0`
-除仓库样例模块 `openhusky-examples` 外，其余全部 10 个运行时与参考应用模块（含新增的 `openhusky-otel`）及父 POM 均已发布至 **Maven Central**（版本 **`0.2.0`**）。`openhusky-bom` 与 `openhusky-spring-boot-starter` 已合入 `main`（`0.2.1-SNAPSHOT`），将随即将发布的 `0.3.0` 正式上线。
+::: info Maven Central 已发布坐标（`0.3.0`）
+除仓库样例模块 `openhusky-examples` 外，其余全部 12 个运行时、BOM、Spring 集成与参考应用模块（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）以及父 POM 均已发布至 **Maven Central**（版本 **`0.3.0`**）。
 :::
 
 ## 模块总览表
 
 | 架构层级 | ArtifactId | Maven Central | 核心职责 |
 |---|---|---|---|
-| **底层底座** | [`openhusky-ai`](#openhusky-ai) | `0.2.0` | 4 协议流式大模型网关、`MessageTransformer`、重试、`FallbackProvider` 与成本/缓存统计。 |
-| **底层底座** | [`openhusky-session`](#openhusky-session) | `0.2.0` | 只追加可分叉会话树（`fork`、`rewind`、`StatePatchEntry`、压缩）、`InMemorySessionStore` 与 `JsonlSessionStore`。 |
-| **存储插件** | [`openhusky-session-sqlite`](#openhusky-session-sqlite) | `0.2.0` | 基于 SQLite WAL 模式与 FTS5（`unicode61`）全文检索的 `SqliteSessionStore`，支持外部 `DataSource`。 |
-| **大脑微内核** | [`openhusky-core`](#openhusky-core) | `0.2.0` | `AgentRuntime`、`AgentSession`、虚拟线程 `AgentLoop`、`@Tool`、`PermissionPolicy`、`SubagentTool`、`promptStructured` <VersionBadge />、`SessionAccessPolicy` <VersionBadge />、`eventListener` <VersionBadge />。 |
-| **可观测性** | [`openhusky-otel`](#openhusky-otel) | `0.2.0` <VersionBadge /> | OpenTelemetry GenAI 规范追踪（`invoke_agent`、`chat`、`execute_tool`）与虚拟线程上下文传播。 |
-| **手（执行面）** | [`openhusky-sandbox`](#openhusky-sandbox) | `0.2.0` | `AgentSandbox` L0–L4 隔离平面（内存、宿主机边界、bwrap/Seatbelt、Docker）与 6 个 `SandboxToolkit` 原语。 |
-| **外部工具** | [`openhusky-mcp`](#openhusky-mcp) | `0.2.0` | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP、SSE、OAuth 2.1 PKCE）及 `McpToolkit`。 |
-| **领域知识** | [`openhusky-skills`](#openhusky-skills) | `0.2.0` | 渐进式 `agentskills.io` `SKILL.md` 发现（`Directory`、`Classpath`、`InMemory`）与 `AGENTS.md` 加载。 |
-| **协议适配** | [`openhusky-agui`](#openhusky-agui) | `0.2.0` | AG-UI v1.0 SSE 编解码、RFC 6902 `STATE_DELTA`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver` <VersionBadge />。 |
-| **Spring 集成** | [`openhusky-spring-boot-starter`](#openhusky-spring-boot-starter) | *`main` / `0.3.0`* | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`、`SpringAnnotatedToolScanner`（支持 AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 |
-| **依赖管理 BOM** | [`openhusky-bom`](#openhusky-bom) | *`main` / `0.3.0`* | Maven BOM，统一管理全部 11 个可发布 `dev.openhusky` 模块版本。 |
-| **参考应用** | [`openhusky-harness`](#openhusky-harness) | `0.2.0` | 编程智能体工作台（JDK 21 HTTP 守护进程 + React 19 UI + SQLite FTS5）。 |
+| **依赖管理 BOM** | [`openhusky-bom`](#openhusky-bom) | `0.3.0` <VersionBadge /> | Maven BOM，统一管理全部 11 个可发布 `dev.openhusky` 模块版本。 |
+| **底层底座** | [`openhusky-ai`](#openhusky-ai) | `0.3.0` | 4 协议流式大模型网关、`MessageTransformer`、重试、`FallbackProvider` 与成本/缓存统计。 |
+| **底层底座** | [`openhusky-session`](#openhusky-session) | `0.3.0` | 只追加可分叉会话树（`fork`、`rewind`、`StatePatchEntry`、压缩）、`InMemorySessionStore` 与 `JsonlSessionStore`。 |
+| **存储插件** | [`openhusky-session-sqlite`](#openhusky-session-sqlite) | `0.3.0` | 基于 SQLite WAL 模式与 FTS5（`unicode61`）全文检索的 `SqliteSessionStore`，支持外部 `DataSource`。 |
+| **大脑微内核** | [`openhusky-core`](#openhusky-core) | `0.3.0` | `AgentRuntime`、`AgentSession`、虚拟线程 `AgentLoop`、`@Tool`、`PermissionPolicy`、`SubagentTool`、`promptStructured`、`SessionAccessPolicy`、`eventListener`。 |
+| **可观测性** | [`openhusky-otel`](#openhusky-otel) | `0.3.0` | OpenTelemetry GenAI 规范追踪（`invoke_agent`、`chat`、`execute_tool`）与虚拟线程上下文传播。 |
+| **手（执行面）** | [`openhusky-sandbox`](#openhusky-sandbox) | `0.3.0` | `AgentSandbox` L0–L4 隔离平面（内存、宿主机边界、bwrap/Seatbelt、Docker）与 6 个 `SandboxToolkit` 原语。 |
+| **外部工具** | [`openhusky-mcp`](#openhusky-mcp) | `0.3.0` | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP、SSE、OAuth 2.1 PKCE）及 `McpToolkit`。 |
+| **领域知识** | [`openhusky-skills`](#openhusky-skills) | `0.3.0` | 渐进式 `agentskills.io` `SKILL.md` 发现（`Directory`、`Classpath`、`InMemory`）与 `AGENTS.md` 加载。 |
+| **协议适配** | [`openhusky-agui`](#openhusky-agui) | `0.3.0` | AG-UI v1.0 SSE 编解码、RFC 6902 `STATE_DELTA`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver`。 |
+| **Spring 集成** | [`openhusky-spring-boot-starter`](#openhusky-spring-boot-starter) | `0.3.0` <VersionBadge /> | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`、`SpringAnnotatedToolScanner`（支持 AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 |
+| **参考应用** | [`openhusky-harness`](#openhusky-harness) | `0.3.0` | 编程智能体工作台（JDK 21 HTTP 守护进程 + React 19 UI + SQLite FTS5）。 |
 | **参考应用** | [`openhusky-examples`](#openhusky-examples) | *仅源码仓库* | 统一交互式 Showcase（`demo.openhusky.dev`：HuskyGear 电商导购 + 多租户企业客服台）与 CLI 样例。 |
 
 ---
 
 ## 各模块核心类型速查
 
+### `openhusky-bom`
+- **Maven 坐标**：`dev.openhusky:openhusky-bom:0.3.0` <VersionBadge />
+- **职责**：可通过 `<type>pom</type><scope>import</scope>`（或 Gradle `platform(...)`）导入的 Maven BOM，统一锁定全部 11 个可发布 `dev.openhusky` 模块版本。
+
 ### `openhusky-ai`
-- **Maven 坐标**：`dev.openhusky:openhusky-ai:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-ai:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-ai](https://javadoc.io/doc/dev.openhusky/openhusky-ai)
 - **核心类**：`LlmProvider`、`LlmClient`、`Providers`、`OpenAiChatCompletionsProvider`、`OpenAiResponsesProvider`、`AnthropicMessagesProvider`、`GoogleGeminiProvider`、`ModelCatalog`、`ModelSpec`、`RetryInterceptor`、`FallbackProvider`、`CostTrackerInterceptor`、`MessageTransformer`。
 
 ### `openhusky-session`
-- **Maven 坐标**：`dev.openhusky:openhusky-session:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-session:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-session](https://javadoc.io/doc/dev.openhusky/openhusky-session)
 - **核心类**：`SessionStore`、`SessionHeader`、`SessionEntry`（`MessageEntry`、`CompactionEntry`、`StatePatchEntry`、`ModelChangeEntry`、`SessionInfoEntry`、`CustomEntry`）、`SessionProjector`、`SessionQuery`、`InMemorySessionStore`、`JsonlSessionStore`。
 
 ### `openhusky-session-sqlite`
-- **Maven 坐标**：`dev.openhusky:openhusky-session-sqlite:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-session-sqlite:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-session-sqlite](https://javadoc.io/doc/dev.openhusky/openhusky-session-sqlite)
 - **核心类**：`SqliteSessionStore`（`open(Path)` 与 `fromDataSource(DataSource)`）。
 
 ### `openhusky-core`
-- **Maven 坐标**：`dev.openhusky:openhusky-core:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-core:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-core](https://javadoc.io/doc/dev.openhusky/openhusky-core)
-- **核心类**：`AgentRuntime`、`AgentSession`、`AgentLoop`、`AgentEvent`、`RunResult`、`StructuredRunResult` <VersionBadge />、`@Tool`、`@ToolParam`、`ToolContext`、`ToolResult`、`PermissionPolicy`、`ApprovalDecision`、`Principal`、`SessionAccessPolicy` <VersionBadge />、`DoomLoopGuardInterceptor`、`OutputOffloadToolInterceptor`、`SubagentTool`。
+- **核心类**：`AgentRuntime`、`AgentSession`、`AgentLoop`、`AgentEvent`、`RunResult`、`StructuredRunResult`、`@Tool`、`@ToolParam`、`ToolContext`、`ToolResult`、`PermissionPolicy`、`ApprovalDecision`、`Principal`、`SessionAccessPolicy`、`DoomLoopGuardInterceptor`、`OutputOffloadToolInterceptor`、`SubagentTool`。
 
 ### `openhusky-otel`
-- **Maven 坐标**：`dev.openhusky:openhusky-otel:0.2.0` <VersionBadge />
+- **Maven 坐标**：`dev.openhusky:openhusky-otel:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-otel](https://javadoc.io/doc/dev.openhusky/openhusky-otel)
 - **核心类**：`OpenHuskyOtel`、`OpenHuskyOtelConfig`。
 
 ### `openhusky-sandbox`
-- **Maven 坐标**：`dev.openhusky:openhusky-sandbox:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-sandbox:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-sandbox](https://javadoc.io/doc/dev.openhusky/openhusky-sandbox)
 - **核心类**：`AgentSandbox`、`InMemorySandbox`、`LocalHostSandbox`、`LocalOsSandbox`、`DockerSandbox`、`SandboxToolkit`。
 
 ### `openhusky-mcp`
-- **Maven 坐标**：`dev.openhusky:openhusky-mcp:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-mcp:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-mcp](https://javadoc.io/doc/dev.openhusky/openhusky-mcp)
 - **核心类**：`McpClient`、`McpToolkit`、`McpServerConfig`、`McpToolAdapter`、`StdioMcpTransport`、`StreamableHttpMcpTransport`。
 
 ### `openhusky-skills`
-- **Maven 坐标**：`dev.openhusky:openhusky-skills:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-skills:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-skills](https://javadoc.io/doc/dev.openhusky/openhusky-skills)
 - **核心类**：`SkillRegistry`、`SkillToolkit`、`SkillContextComposer`、`InstructionLoader`、`DirectorySkillSource`、`ClasspathSkillSource`、`InMemorySkillSource`、`FrontmatterParser`。
 
 ### `openhusky-agui`
-- **Maven 坐标**：`dev.openhusky:openhusky-agui:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-agui:0.3.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-agui](https://javadoc.io/doc/dev.openhusky/openhusky-agui)
-- **核心类**：`AgUiEvent`、`AgUiEventMapper`、`AgUiSseCodec`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver` <VersionBadge />、`AgUiAuthException` <VersionBadge />。
+- **核心类**：`AgUiEvent`、`AgUiEventMapper`、`AgUiSseCodec`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver`、`AgUiAuthException`。
 
 ### `openhusky-spring-boot-starter`
-- **Maven 坐标**：`dev.openhusky:openhusky-spring-boot-starter:0.2.1-SNAPSHOT` *（`main` 新增 / 即将随 `0.3.0` 发布）*
+- **Maven 坐标**：`dev.openhusky:openhusky-spring-boot-starter:0.3.0` <VersionBadge />
+- **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-spring-boot-starter](https://javadoc.io/doc/dev.openhusky/openhusky-spring-boot-starter)
 - **核心类**：`@OpenHuskyTools`、`AgentRuntimeCustomizer`、`SpringAgUiPrincipalResolver`、`SpringAnnotatedToolScanner`、`OpenHuskyProperties`、`OpenHuskyAutoConfiguration`、`OpenHuskySqliteAutoConfiguration`、`OpenHuskyOtelAutoConfiguration`、`OpenHuskyAgUiAutoConfiguration`、`OpenHuskyAgUiMvcAutoConfiguration`、`OpenHuskyAgUiMvcController`。
 
-### `openhusky-bom`
-- **Maven 坐标**：`dev.openhusky:openhusky-bom:0.2.1-SNAPSHOT` *（`main` 新增 / 即将随 `0.3.0` 发布）*
-- **职责**：可通过 `<type>pom</type><scope>import</scope>` 导入的 Maven BOM，统一锁定全部 11 个可发布 `dev.openhusky` 模块版本。
-
 ### `openhusky-harness`
-- **Maven 坐标**：`dev.openhusky:openhusky-harness:0.2.0`
+- **Maven 坐标**：`dev.openhusky:openhusky-harness:0.3.0`
 - **核心类**：`HarnessMain` — 集成 React 19 工作台、SQLite FTS5 与隔离沙箱的完整编程智能体应用。
 
 ### `openhusky-examples`

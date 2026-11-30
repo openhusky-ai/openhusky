@@ -6,10 +6,10 @@ Instead of treating an agent as a single prompt-chain or binding your agent core
 
 ## Side-by-Side Architecture Comparison
 
-| Capability | OpenHusky (`0.2.0`) | Spring AI | LangChain4j |
+| Capability | OpenHusky (`0.3.0`) | Spring AI | LangChain4j |
 |---|---|---|---|
 | **Primary Focus** | Embeddable **Agent Runtime microkernel** (durable loop, live control, permissions, sandboxes, protocols) | Spring-native AI integration layer (ChatClient, Advisors, VectorStore, Boot Starters) | Broad LLM / RAG / AiServices toolkit & provider ecosystem |
-| **Framework Coupling** | **Zero** in core/AI/session/protocols (pure JDK 21, ArchUnit-enforced) | Tightly integrated with Spring Framework / Spring Boot | Lightweight core, separate Spring Boot starters |
+| **Framework Coupling** | **Zero** in core/AI/session/protocols (pure JDK 21, ArchUnit-enforced) + optional thin `openhusky-spring-boot-starter` | Tightly integrated with Spring Framework / Spring Boot | Lightweight core, separate Spring Boot starters |
 | **Session Persistence Model** | **Event-sourced append-only tree** (`fork`, `rewindTo`, `StatePatchEntry`, cut-point-safe compaction) | Flat `ChatMemory` message list | Flat `ChatMemory` message list |
 | **Mid-Run Control (`steer` / `followUp` / `abort`)** | **First-class** dual-queue control on virtual threads at tool boundaries | Not built-in | Not built-in |
 | **Tool Permissions & HITL** | **Fail-closed `PermissionPolicy`** + synchronous virtual-thread `ApprovalDecision.Handler` + AG-UI `/approve` broker | Manual / custom advisors | Manual / custom interceptors |

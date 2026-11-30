@@ -9,13 +9,14 @@ const props = withDefaults(
 )
 
 const modules = [
-  { id: 'openhusky-core', label: 'openhusky-core', version: '0.2.0' },
-  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', version: '0.2.0' },
-  { id: 'openhusky-otel', label: 'openhusky-otel', version: '0.2.0' },
-  { id: 'openhusky-agui', label: 'openhusky-agui', version: '0.2.0' },
-  { id: 'openhusky-mcp', label: 'openhusky-mcp', version: '0.2.0' },
-  { id: 'openhusky-skills', label: 'openhusky-skills', version: '0.2.0' },
-  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', version: '0.2.0' },
+  { id: 'openhusky-core', label: 'openhusky-core', version: '0.3.0' },
+  { id: 'openhusky-spring-boot-starter', label: 'openhusky-spring-boot-starter', version: '0.3.0' },
+  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', version: '0.3.0' },
+  { id: 'openhusky-otel', label: 'openhusky-otel', version: '0.3.0' },
+  { id: 'openhusky-agui', label: 'openhusky-agui', version: '0.3.0' },
+  { id: 'openhusky-mcp', label: 'openhusky-mcp', version: '0.3.0' },
+  { id: 'openhusky-skills', label: 'openhusky-skills', version: '0.3.0' },
+  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', version: '0.3.0' },
 ]
 
 const buildTool = ref<'maven' | 'gradle'>('maven')
@@ -25,16 +26,16 @@ const copied = ref(false)
 const snippet = computed(() => {
   const art = selectedModule.value
   if (buildTool.value === 'maven') {
-    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>0.2.0</version>\n</dependency>`
+    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>0.3.0</version>\n</dependency>`
   }
-  return `implementation("dev.openhusky:${art}:0.2.0")`
+  return `implementation("dev.openhusky:${art}:0.3.0")`
 })
 
 const inlinePreview = computed(() => {
   const art = selectedModule.value
   return buildTool.value === 'maven'
-    ? `dev.openhusky:${art}:0.2.0  (Maven Central · JDK 21+)`
-    : `implementation("dev.openhusky:${art}:0.2.0")`
+    ? `dev.openhusky:${art}:0.3.0  (Maven Central · JDK 21+)`
+    : `implementation("dev.openhusky:${art}:0.3.0")`
 })
 
 async function copySnippet() {

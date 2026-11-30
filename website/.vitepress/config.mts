@@ -31,7 +31,7 @@ const enGuideAndManualSidebar = [
     items: [
       { text: 'Core Runtime & AI API', link: '/reference/api-core' },
       { text: 'Session SPI & AG-UI HTTP API', link: '/reference/api-session-and-agui' },
-      { text: '11-Module Matrix', link: '/reference/modules' },
+      { text: '13-Module Matrix', link: '/reference/modules' },
     ],
   },
 ]
@@ -42,7 +42,7 @@ const enReferenceSidebar = [
     items: [
       { text: 'Core Runtime & AI API', link: '/reference/api-core' },
       { text: 'Session SPI & AG-UI HTTP API', link: '/reference/api-session-and-agui' },
-      { text: '11-Module Matrix', link: '/reference/modules' },
+      { text: '13-Module Matrix', link: '/reference/modules' },
     ],
   },
   {
@@ -82,7 +82,7 @@ const zhGuideAndManualSidebar = [
     items: [
       { text: '核心运行时与模型网关 API', link: '/zh/reference/api-core' },
       { text: '会话 SPI 与 AG-UI HTTP 接口', link: '/zh/reference/api-session-and-agui' },
-      { text: '11 模块全景矩阵', link: '/zh/reference/modules' },
+      { text: '13 模块全景矩阵', link: '/zh/reference/modules' },
     ],
   },
 ]
@@ -93,7 +93,7 @@ const zhReferenceSidebar = [
     items: [
       { text: '核心运行时与模型网关 API', link: '/zh/reference/api-core' },
       { text: '会话 SPI 与 AG-UI HTTP 接口', link: '/zh/reference/api-session-and-agui' },
-      { text: '11 模块全景矩阵', link: '/zh/reference/modules' },
+      { text: '13 模块全景矩阵', link: '/zh/reference/modules' },
     ],
   },
   {
@@ -179,7 +179,7 @@ export default defineConfig({
           { text: 'API Reference', link: '/reference/api-core', activeMatch: '/reference/' },
           { text: 'Live Demo', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.2.0',
+            text: 'v0.3.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },
@@ -213,7 +213,7 @@ export default defineConfig({
           { text: '接口文档', link: '/zh/reference/api-core', activeMatch: '/zh/reference/' },
           { text: '在线演示', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.2.0',
+            text: 'v0.3.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },

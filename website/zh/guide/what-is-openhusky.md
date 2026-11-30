@@ -15,7 +15,8 @@ OpenHusky 不绑定单一垂直场景，也不强制捆绑重量级应用框架�
   - `openhusky-mcp`：外部 MCP（`2025-11-25`）服务端接入（Stdio 与 Streamable HTTP）
   - `openhusky-skills`：基于 [`agentskills.io`](https://agentskills.io) 的渐进式 `SKILL.md` 与 `AGENTS.md` 加载
   - `openhusky-agui`：AG-UI v1.0 标准 SSE 流式协议、RFC 6902 状态增量与 HTTP 审批桥接
-  - `openhusky-otel` <VersionBadge />：OpenTelemetry GenAI 语义规范分布式追踪
+  - `openhusky-otel`：OpenTelemetry GenAI 语义规范分布式追踪
+  - `openhusky-spring-boot-starter` <VersionBadge /> 与 `openhusky-bom` <VersionBadge />：超薄 Spring Boot 3.4+ 自动装配与统一版本管理 BOM
 
 ## 三轨分离运行时模型
 
@@ -23,22 +24,22 @@ OpenHusky 不绑定单一垂直场景，也不强制捆绑重量级应用框架�
 
 1. **控制轨（`AgentSession`）**：单会话并发租约保护、联动 `AbortSignal` 协作式取消、运行中 `steer(...)` 纠偏、`followUp(...)` 排队追问、中途无损切换模型 `setModel(...)` / `setReasoningEffort(...)` 以及手动压缩 `compactNow()`。
 2. **扩展轨（`LlmInterceptor`、`StepInterceptor`、`ToolInterceptor`）**：覆盖大模型调用、推理步与工具执行的同步瀑布拦截链，驱动重试、成本记账、死循环防护（Doom Loop）、大输出溢写与审计日志。
-3. **事件与持久化轨（`AgentEvent` + `SessionStore`）**：统一的 `sealed interface` 运行时事件流，同时推送给调用方与运行时全局 `eventListener` <VersionBadge />，并持久化至支持 `fork` 和 `rewind` 的事件溯源会话树。
+3. **事件与持久化轨（`AgentEvent` + `SessionStore`）**：统一的 `sealed interface` 运行时事件流，同时推送给调用方与运行时全局 `eventListener`，并持久化至支持 `fork` 和 `rewind` 的事件溯源会话树。
 
 ## 为什么坚持 JDK 标准库优先？
 
 OpenHusky 直接构建在 **JDK 21** 原生能力之上（虚拟线程、`java.net.http.HttpClient`、`jdk.httpserver` 与 `sealed` 类型），极少引入三方依赖（仅依赖 Jackson 及可选的 `sqlite-jdbc` / OpenTelemetry API）。你可以把它轻松嵌入 Spring Boot、Quarkus、Micronaut、Ktor、Vert.x 甚至纯 `main()` 进程，彻底告别依赖冲突。
 
-## 版本矩阵说明（`0.2.0`）
+## 版本矩阵说明（`0.3.0`）
 
-::: info Maven Central（`dev.openhusky:0.2.0`）
-全部 10 个运行时与参考应用模块（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-harness`）以及父 POM 均已发布至 **Maven Central**（版本 **`0.2.0`**）。
+::: info Maven Central（`dev.openhusky:0.3.0`）
+全部 12 个可发布模块（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）以及父 POM 均已发布至 **Maven Central**（版本 **`0.3.0`**）。
 
-文档中标注 <VersionBadge /> 的特性均为 `0.2.0` 新增能力，包括 `openhusky-otel`、类型化 `promptStructured(...)`、`SessionAccessPolicy`、`AgUiHttpPrincipalResolver` 以及运行时全局 `AgentRuntime.Builder.eventListener(...)`。
+文档中标注 <VersionBadge /> 的特性均为 `0.3.0` 新增能力，包括 `openhusky-bom` 与超薄 `openhusky-spring-boot-starter`（支持 AOP 代理的 `@OpenHuskyTools`、`AgentRuntimeCustomizer` 与默认拒绝的 AG-UI Spring MVC 流式桥接）。
 :::
 
 ## 下一步
 
 - [快速开始](/zh/guide/getting-started) — 5 分钟引入 `openhusky-core` 并运行你的第一个 `@Tool` 智能体。
-- [模型网关 (`openhusky-ai`)](/zh/guide/providers) — 配置 OpenAI、Anthropic、Gemini、DeepSeek、Qwen 或 LiteLLM 网关与自动降级。
-- [11 模块全景矩阵](/zh/reference/modules) — 查阅全部模块的 Maven 坐标与核心类型。
+- [Spring Boot 集成实战](/zh/manual/spring-boot-integration) — 使用 `openhusky-spring-boot-starter` 3 分钟自动装配上线。
+- [13 模块全景矩阵](/zh/reference/modules) — 查阅全部模块的 Maven 坐标与核心类型。

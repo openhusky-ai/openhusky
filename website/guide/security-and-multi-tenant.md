@@ -27,11 +27,7 @@ When a tool evaluates to `REQUIRE_APPROVAL`, `AgentLoop` emits `AgentEvent.Appro
 - **Embedded CLI / Service**: implement `(req, signal) -> ApprovalDecision.approveOnce()` (or `ApprovalDecision.reject("reason")`).
 - **Web / SSE Apps**: wire `AgUiApprovalBroker` from `openhusky-agui`, which maps `approvalId` to a `CompletableFuture<ApprovalDecision>` resolved when the frontend `POST`s to `/approve`.
 
-## Multi-Tenant `Principal` & `SessionAccessPolicy` <VersionBadge />
-
-::: info Published in `0.2.0`
-`SessionAccessPolicy` and `AgUiHttpPrincipalResolver` are included in `dev.openhusky:0.2.0` on Maven Central.
-:::
+## Multi-Tenant `Principal` & `SessionAccessPolicy`
 
 Every `AgentSession` carries a `Principal` (`Principal.of(userId, tenantId)`). When multiple tenants share one `SessionStore` (for example a shared PostgreSQL/SQLite database or `InMemorySessionStore`), `AgentRuntime` enforces `SessionAccessPolicy` (default: **`TENANT_ISOLATED`**) on every `openSession`, `prompt`, `compactNow`, `fork`, and `rewindTo` call:
 
@@ -43,7 +39,7 @@ Every `AgentSession` carries a `Principal` (`Principal.of(userId, tenantId)`). W
 
 Cross-tenant access throws `SessionAccessDeniedException` (with error messages intentionally omitting owning tenant/principal details to prevent metadata leakage), mapped by `AgUiJdkHttpHandler` to HTTP `403 Forbidden`.
 
-## HTTP Authentication (`AgUiHttpPrincipalResolver`) <VersionBadge />
+## HTTP Authentication (`AgUiHttpPrincipalResolver`)
 
 In `openhusky-agui`, attach `AgUiHttpPrincipalResolver` to `AgUiJdkHttpHandler.builder(runner)` to authenticate every `/run`, `/steer`, `/abort`, and `/approve` request before it touches `AgUiRunner`:
 

@@ -61,7 +61,6 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
       {
         id: 'structured',
         title: '强类型结构化输出',
-        badge: 'v0.2.0',
         file: 'ProductCompareService.java',
         proves: '直接使用 Java record 定义 Schema，内置自动校验与失败自修复重试，返回类型安全的 StructuredRunResult<T>。',
         code: `public record ComparisonRow(
@@ -89,7 +88,6 @@ System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
       {
         id: 'guardrails',
         title: '多租户隔离与生产防护',
-        badge: 'v0.2.0',
         file: 'SupportGateway.java',
         proves: '原生多租户会话隔离（401/403）、AG-UI SSE 流式服务与 OpenTelemetry GenAI 并发虚拟线程追踪。',
         code: `AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));
@@ -160,7 +158,6 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
     {
       id: 'structured',
       title: 'Structured Output',
-      badge: 'v0.2.0',
       file: 'ProductCompareService.java',
       proves: 'Schema derived directly from Java records with automatic JSON validation, self-repair retries, and typed StructuredRunResult<T>.',
       code: `public record ComparisonRow(
@@ -188,7 +185,6 @@ System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
     {
       id: 'guardrails',
       title: 'Production Guardrails',
-      badge: 'v0.2.0',
       file: 'SupportGateway.java',
       proves: 'Tenant-isolated sessions (401/403), AG-UI SSE streaming over JDK HttpServer, and OpenTelemetry GenAI virtual-thread spans.',
       code: `AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));

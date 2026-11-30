@@ -6,7 +6,7 @@ Thin Spring Boot 3.4+ auto-configuration starter for OpenHusky (`dev.openhusky:o
 
 ## Installation
 
-Import `openhusky-bom` (upcoming `0.3.0` / `0.2.1-SNAPSHOT` on `main`) and add `openhusky-spring-boot-starter`:
+Import `openhusky-bom` (`0.3.0` on Maven Central) and add `openhusky-spring-boot-starter`:
 
 ```xml
 <dependencyManagement>
@@ -14,7 +14,7 @@ Import `openhusky-bom` (upcoming `0.3.0` / `0.2.1-SNAPSHOT` on `main`) and add `
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.2.1-SNAPSHOT</version>
+            <version>0.3.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>

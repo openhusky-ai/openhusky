@@ -1,6 +1,6 @@
 # 核心运行时与模型网关 API 文档
 
-本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.2.0`** 版本的公开契约与默认值速查。完整类/方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
+本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.0`** 版本的公开契约与默认值速查。完整类/方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
 
 ---
 

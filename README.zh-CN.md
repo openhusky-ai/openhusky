@@ -94,27 +94,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.2.0`，运行环境要求 **JDK 21+**）：
+按需引入所需模块（Maven Central `dev.openhusky:0.3.0`，运行环境要求 **JDK 21+**）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件 -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
 </dependency>
 
-<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui -->
+<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 在 `main` 分支（`0.2.1-SNAPSHOT` / 即将发布的 `0.3.0`）已新增 `openhusky-bom`（统一管理所有已发布模块版本）与超薄 `openhusky-spring-boot-starter`（提供自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接）。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.3.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入 Agent 运行时
 
@@ -173,8 +173,8 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
 | **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
-| **Spring 集成** | **`openhusky-spring-boot-starter`** | *（`main` 新增 / 即将随 `0.3.0` 发布）* 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 | [README](openhusky-spring-boot-starter/README.md) |
-| **依赖管理 BOM** | **`openhusky-bom`** | *（`main` 新增 / 即将随 `0.3.0` 发布）* 统一管理全部 11 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
+| **Spring 集成** | **`openhusky-spring-boot-starter`** | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 | [README](openhusky-spring-boot-starter/README.md) |
+| **依赖管理 BOM** | **`openhusky-bom`** | 统一管理全部 11 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
 | **参考应用** | **`openhusky-examples`** | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**，串联多租户 403、Skills、HITL 审批、旁路记忆、结构化输出与实时 OTel Trace）及精简 CLI 样例（不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 

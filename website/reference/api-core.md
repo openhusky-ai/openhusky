@@ -1,6 +1,6 @@
 # Core Runtime & AI API Reference
 
-Concise contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.2.0`**. For exhaustive method-level docs, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
+Concise contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.3.0`**. For exhaustive method-level docs, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
 
 ---
 

@@ -74,7 +74,7 @@ OpenHusky exposes three synchronous waterfall interceptor contracts plus runtime
 - **`LlmInterceptor`** (`openhusky-ai`): `RetryInterceptor`, `CostTrackerInterceptor`, custom header/guardrail hooks.
 - **`StepInterceptor`** (`openhusky-core`): `DoomLoopGuardInterceptor` (stateless detection of repeated identical tool calls with `nudgeThreshold = 3` and `breakThreshold = 5`).
 - **`ToolInterceptor`** (`openhusky-core`): `OutputOffloadToolInterceptor` (in-memory or disk spill for large tool outputs while preserving `ImageBlock`s and `details`).
-- **Runtime `eventListener(...)`** <VersionBadge />: Subscribe once on `AgentRuntime.Builder` to receive `(EventContext, AgentEvent)` across all sessions (used by `openhusky-otel` and sidecar memory modules):
+- **Runtime `eventListener(...)`**: Subscribe once on `AgentRuntime.Builder` to receive `(EventContext, AgentEvent)` across all sessions (used by `openhusky-otel` and sidecar memory modules):
 
 ```java
 AgentRuntime runtime = AgentRuntime.builder()
