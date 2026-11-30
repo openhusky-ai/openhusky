@@ -64,6 +64,7 @@ public final class StdioMcpTransport implements McpTransport {
     private volatile BufferedWriter stdinWriter;
     private volatile Thread stdoutThread;
     private volatile Thread stderrThread;
+    private volatile McpException terminalFailure;
 
     private StdioMcpTransport(Builder builder) {
         this.command = List.copyOf(builder.command);
@@ -126,6 +127,10 @@ public final class StdioMcpTransport implements McpTransport {
         if (!started.get()) {
             throw new McpException("Stdio MCP transport has not been started");
         }
+        McpException existingFailure = this.terminalFailure;
+        if (existingFailure != null) {
+            throw existingFailure;
+        }
 
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         effectiveSignal.throwIfAborted();
@@ -138,6 +143,10 @@ public final class StdioMcpTransport implements McpTransport {
         AutoCloseable abortReg = effectiveSignal.onAbort(() ->
                 future.completeExceptionally(new AbortSignal.AbortedException(effectiveSignal.reason())));
         try {
+            McpException failure = this.terminalFailure;
+            if (failure != null) {
+                throw failure;
+            }
             String jsonLine = McpProtocol.mapper().writeValueAsString(McpProtocol.request(requestId, method, params));
             writeLine(jsonLine);
 
@@ -232,6 +241,7 @@ public final class StdioMcpTransport implements McpTransport {
         if (writer == null || closed.get()) {
             throw new McpException("MCP stdio stdin stream is closed");
         }
+        IOException writeError = null;
         writeLock.lock();
         try {
             if (closed.get()) {
@@ -241,10 +251,33 @@ public final class StdioMcpTransport implements McpTransport {
             writer.write('\n');
             writer.flush();
         } catch (IOException e) {
-            throw new McpException("Failed writing to MCP stdio process stdin", e);
+            writeError = e;
         } finally {
             writeLock.unlock();
         }
+        if (writeError != null) {
+            McpException failure = awaitTerminalFailureIfExited();
+            if (failure != null) {
+                throw failure;
+            }
+            throw new McpException("Failed writing to MCP stdio process stdin", writeError);
+        }
+    }
+
+    private McpException awaitTerminalFailureIfExited() {
+        McpException failure = this.terminalFailure;
+        if (failure != null || closed.get()) {
+            return failure;
+        }
+        Thread outThread = this.stdoutThread;
+        if (outThread != null && Thread.currentThread() != outThread) {
+            try {
+                outThread.join(2_500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return this.terminalFailure;
     }
 
     private void readStdoutLoop(Process proc) {
@@ -364,11 +397,13 @@ public final class StdioMcpTransport implements McpTransport {
 
     private void handleUnexpectedExit(Process proc) {
         try {
+            // Wait first for the process to finish JVM/OS teardown after stdout EOF (returns immediately
+            // once exited; avoids racing process reaping on busy CI runners), then drain stderr.
+            proc.waitFor(2_000, TimeUnit.MILLISECONDS);
             Thread errThread = this.stderrThread;
             if (errThread != null) {
-                errThread.join(200);
+                errThread.join(500);
             }
-            proc.waitFor(200, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -377,7 +412,9 @@ public final class StdioMcpTransport implements McpTransport {
         String message = stderrSummary.isEmpty()
                 ? "MCP stdio process exited unexpectedly (" + exitInfo + ")"
                 : "MCP stdio process exited unexpectedly (" + exitInfo + "), stderr:\n" + stderrSummary;
-        failAllPending(new McpException(message));
+        McpException failure = new McpException(message);
+        this.terminalFailure = failure;
+        failAllPending(failure);
     }
 
     private void failAllPending(McpException failure) {
