@@ -42,3 +42,6 @@ node_modules/
 .vite/
 openhusky-harness/web/node_modules/
 openhusky-harness/web/.vite/
+website/node_modules/
+website/.vitepress/cache/
+website/.vitepress/dist/
