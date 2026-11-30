@@ -38,6 +38,7 @@
     </scm>
 
     <modules>
+        <module>openhusky-bom</module>
         <module>openhusky-ai</module>
         <module>openhusky-session</module>
         <module>openhusky-session-sqlite</module>
@@ -48,6 +49,7 @@
         <module>openhusky-skills</module>
         <module>openhusky-sandbox</module>
         <module>openhusky-harness</module>
+        <module>openhusky-spring-boot-starter</module>
         <module>openhusky-examples</module>
     </modules>
 
@@ -63,6 +65,7 @@
         <junit.version>5.12.1</junit.version>
         <archunit.version>1.4.0</archunit.version>
         <opentelemetry.version>1.49.0</opentelemetry.version>
+        <spring-boot.version>3.4.4</spring-boot.version>
         <junit.excluded.groups>live</junit.excluded.groups>
         <surefire.failIfNoSpecifiedTests>true</surefire.failIfNoSpecifiedTests>
         <central.autoPublish>false</central.autoPublish>
@@ -188,6 +191,17 @@
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-harness</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-bom</artifactId>
+                <version>${project.version}</version>
+                <type>pom</type>
             </dependency>
 
             <!-- SQLite -->

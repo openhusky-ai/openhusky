@@ -1,0 +1,627 @@
+package dev.openhusky.spring;
+
+import dev.openhusky.ai.model.CacheRetention;
+import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Configuration properties for OpenHusky Spring Boot auto-configuration ({@code openhusky.*}).
+ */
+@ConfigurationProperties(prefix = "openhusky")
+public class OpenHuskyProperties {
+
+    /**
+     * Master switch to enable or disable OpenHusky auto-configuration.
+     */
+    private boolean enabled = true;
+
+    private final Provider provider = new Provider();
+    private final Runtime runtime = new Runtime();
+    private final Permissions permissions = new Permissions();
+    private final Session session = new Session();
+    private final Tools tools = new Tools();
+    private final Otel otel = new Otel();
+    private final Agui agui = new Agui();
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    public Provider getProvider() {
+        return provider;
+    }
+
+    public Runtime getRuntime() {
+        return runtime;
+    }
+
+    public Permissions getPermissions() {
+        return permissions;
+    }
+
+    public Session getSession() {
+        return session;
+    }
+
+    public Tools getTools() {
+        return tools;
+    }
+
+    public Otel getOtel() {
+        return otel;
+    }
+
+    public Agui getAgui() {
+        return agui;
+    }
+
+    public static class Provider {
+        /**
+         * Wire provider type: openai | openai-responses | anthropic | gemini | deepseek |
+         * qwen | zhipu | mistral | openrouter | ollama | litellm.
+         */
+        private String type;
+
+        /**
+         * API key for the configured LLM provider.
+         */
+        private String apiKey = "";
+
+        /**
+         * Optional custom base URL overriding the provider default endpoint.
+         */
+        private String baseUrl;
+
+        /**
+         * Model identifier looked up in ModelCatalog.defaults(), or created as custom ModelSpec if unknown.
+         */
+        private String model = "gpt-4.1";
+
+        /**
+         * Optional explicit context window override (defaults to 128000 for unknown custom models).
+         */
+        private Integer contextWindow;
+
+        /**
+         * Optional explicit max output tokens override (defaults to 8192 for unknown custom models).
+         */
+        private Integer maxOutputTokens;
+
+        /**
+         * Whether to wrap LlmProvider in LlmClient with RetryInterceptor.defaults().
+         */
+        private boolean retryEnabled = true;
+
+        public String getType() {
+            return type;
+        }
+
+        public void setType(String type) {
+            this.type = type;
+        }
+
+        public String getApiKey() {
+            return apiKey;
+        }
+
+        public void setApiKey(String apiKey) {
+            this.apiKey = apiKey;
+        }
+
+        public String getBaseUrl() {
+            return baseUrl;
+        }
+
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
+        }
+
+        public String getModel() {
+            return model;
+        }
+
+        public void setModel(String model) {
+            this.model = model;
+        }
+
+        public Integer getContextWindow() {
+            return contextWindow;
+        }
+
+        public void setContextWindow(Integer contextWindow) {
+            this.contextWindow = contextWindow;
+        }
+
+        public Integer getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        public void setMaxOutputTokens(Integer maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        public boolean isRetryEnabled() {
+            return retryEnabled;
+        }
+
+        public void setRetryEnabled(boolean retryEnabled) {
+            this.retryEnabled = retryEnabled;
+        }
+    }
+
+    public static class Runtime {
+        /**
+         * Default system prompt applied to sessions unless overridden.
+         */
+        private String systemPrompt = "";
+
+        /**
+         * Optional sampling temperature.
+         */
+        private Double temperature;
+
+        /**
+         * Optional per-step max output tokens.
+         */
+        private Integer maxOutputTokens;
+
+        /**
+         * Maximum agent loop steps per user turn.
+         */
+        private int maxStepsPerTurn = 32;
+
+        /**
+         * Reasoning effort level for thinking-capable models.
+         */
+        private ReasoningEffort reasoningEffort = ReasoningEffort.NONE;
+
+        /**
+         * Prompt cache retention preference.
+         */
+        private CacheRetention cacheRetention = CacheRetention.SHORT;
+
+        /**
+         * Optional prompt cache key.
+         */
+        private String cacheKey;
+
+        /**
+         * Per-tool execution timeout.
+         */
+        private Duration toolTimeout = Duration.ofMinutes(2);
+
+        /**
+         * Optional runtime-level timeout waiting for HITL approvals.
+         */
+        private Duration approvalTimeout;
+
+        /**
+         * Optional total token budget per run (0 disables the limit).
+         */
+        private int maxTotalTokensPerRun = 0;
+
+        /**
+         * Optional maximum wall-clock duration per run.
+         */
+        private Duration maxRunDuration;
+
+        /**
+         * Multi-tenant and principal isolation policy.
+         */
+        private SessionAccessPolicy sessionAccessPolicy = SessionAccessPolicy.TENANT_ISOLATED;
+
+        /**
+         * Enables DoomLoopGuardInterceptor.defaults().
+         */
+        private boolean doomLoopGuardEnabled = true;
+
+        /**
+         * Inline tool output character threshold for OutputOffloadToolInterceptor (<= 0 disables).
+         */
+        private int outputOffloadMaxBytes = 32_768;
+
+        public String getSystemPrompt() {
+            return systemPrompt;
+        }
+
+        public void setSystemPrompt(String systemPrompt) {
+            this.systemPrompt = systemPrompt;
+        }
+
+        public Double getTemperature() {
+            return temperature;
+        }
+
+        public void setTemperature(Double temperature) {
+            this.temperature = temperature;
+        }
+
+        public Integer getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        public void setMaxOutputTokens(Integer maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        public int getMaxStepsPerTurn() {
+            return maxStepsPerTurn;
+        }
+
+        public void setMaxStepsPerTurn(int maxStepsPerTurn) {
+            this.maxStepsPerTurn = maxStepsPerTurn;
+        }
+
+        public ReasoningEffort getReasoningEffort() {
+            return reasoningEffort;
+        }
+
+        public void setReasoningEffort(ReasoningEffort reasoningEffort) {
+            this.reasoningEffort = reasoningEffort;
+        }
+
+        public CacheRetention getCacheRetention() {
+            return cacheRetention;
+        }
+
+        public void setCacheRetention(CacheRetention cacheRetention) {
+            this.cacheRetention = cacheRetention;
+        }
+
+        public String getCacheKey() {
+            return cacheKey;
+        }
+
+        public void setCacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+        }
+
+        public Duration getToolTimeout() {
+            return toolTimeout;
+        }
+
+        public void setToolTimeout(Duration toolTimeout) {
+            this.toolTimeout = toolTimeout;
+        }
+
+        public Duration getApprovalTimeout() {
+            return approvalTimeout;
+        }
+
+        public void setApprovalTimeout(Duration approvalTimeout) {
+            this.approvalTimeout = approvalTimeout;
+        }
+
+        public int getMaxTotalTokensPerRun() {
+            return maxTotalTokensPerRun;
+        }
+
+        public void setMaxTotalTokensPerRun(int maxTotalTokensPerRun) {
+            this.maxTotalTokensPerRun = maxTotalTokensPerRun;
+        }
+
+        public Duration getMaxRunDuration() {
+            return maxRunDuration;
+        }
+
+        public void setMaxRunDuration(Duration maxRunDuration) {
+            this.maxRunDuration = maxRunDuration;
+        }
+
+        public SessionAccessPolicy getSessionAccessPolicy() {
+            return sessionAccessPolicy;
+        }
+
+        public void setSessionAccessPolicy(SessionAccessPolicy sessionAccessPolicy) {
+            this.sessionAccessPolicy = sessionAccessPolicy;
+        }
+
+        public boolean isDoomLoopGuardEnabled() {
+            return doomLoopGuardEnabled;
+        }
+
+        public void setDoomLoopGuardEnabled(boolean doomLoopGuardEnabled) {
+            this.doomLoopGuardEnabled = doomLoopGuardEnabled;
+        }
+
+        public int getOutputOffloadMaxBytes() {
+            return outputOffloadMaxBytes;
+        }
+
+        public void setOutputOffloadMaxBytes(int outputOffloadMaxBytes) {
+            this.outputOffloadMaxBytes = outputOffloadMaxBytes;
+        }
+    }
+
+    public static class Permissions {
+        public enum Mode {
+            FAIL_CLOSED,
+            READ_ONLY,
+            REQUIRE_APPROVAL_FOR_WRITES,
+            ALLOW_ALL
+        }
+
+        /**
+         * Base tool permission preset (defaults to FAIL_CLOSED).
+         */
+        private Mode mode = Mode.FAIL_CLOSED;
+
+        /**
+         * When mode=FAIL_CLOSED, whether readOnly=true tools are permitted without explicit allow patterns.
+         */
+        private boolean allowReadOnlyTools = false;
+
+        /**
+         * Tool names or prefix wildcards explicitly allowed.
+         */
+        private List<String> allow = new ArrayList<>();
+
+        /**
+         * Tool names or prefix wildcards requiring HITL approval.
+         */
+        private List<String> requireApproval = new ArrayList<>();
+
+        /**
+         * Tool names or prefix wildcards explicitly denied.
+         */
+        private List<String> deny = new ArrayList<>();
+
+        public Mode getMode() {
+            return mode;
+        }
+
+        public void setMode(Mode mode) {
+            this.mode = mode;
+        }
+
+        public boolean isAllowReadOnlyTools() {
+            return allowReadOnlyTools;
+        }
+
+        public void setAllowReadOnlyTools(boolean allowReadOnlyTools) {
+            this.allowReadOnlyTools = allowReadOnlyTools;
+        }
+
+        public List<String> getAllow() {
+            return allow;
+        }
+
+        public void setAllow(List<String> allow) {
+            this.allow = allow == null ? new ArrayList<>() : allow;
+        }
+
+        public List<String> getRequireApproval() {
+            return requireApproval;
+        }
+
+        public void setRequireApproval(List<String> requireApproval) {
+            this.requireApproval = requireApproval == null ? new ArrayList<>() : requireApproval;
+        }
+
+        public List<String> getDeny() {
+            return deny;
+        }
+
+        public void setDeny(List<String> deny) {
+            this.deny = deny == null ? new ArrayList<>() : deny;
+        }
+    }
+
+    public static class Session {
+        public enum StoreType {
+            IN_MEMORY,
+            JSONL,
+            SQLITE
+        }
+
+        /**
+         * SessionStore backend type.
+         */
+        private StoreType store = StoreType.IN_MEMORY;
+
+        /**
+         * Directory path (for JSONL) or database file path (for SQLITE).
+         */
+        private String path;
+
+        public StoreType getStore() {
+            return store;
+        }
+
+        public void setStore(StoreType store) {
+            this.store = store;
+        }
+
+        public String getPath() {
+            return path;
+        }
+
+        public void setPath(String path) {
+            this.path = path;
+        }
+    }
+
+    public static class Tools {
+        /**
+         * Whether to auto-register @OpenHuskyTools beans and AgentTool beans into AgentRuntime.
+         */
+        private boolean autoScan = true;
+
+        public boolean isAutoScan() {
+            return autoScan;
+        }
+
+        public void setAutoScan(boolean autoScan) {
+            this.autoScan = autoScan;
+        }
+    }
+
+    public static class Otel {
+        /**
+         * Enables OpenTelemetry GenAI instrumentation when OpenTelemetry and openhusky-otel are present.
+         */
+        private boolean enabled = true;
+
+        /**
+         * Reported gen_ai.agent.name attribute on root spans.
+         */
+        private String agentName = "openhusky-agent";
+
+        /**
+         * Whether to capture prompt/tool argument/result text in span attributes.
+         */
+        private boolean captureContent = false;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getAgentName() {
+            return agentName;
+        }
+
+        public void setAgentName(String agentName) {
+            this.agentName = agentName;
+        }
+
+        public boolean isCaptureContent() {
+            return captureContent;
+        }
+
+        public void setCaptureContent(boolean captureContent) {
+            this.captureContent = captureContent;
+        }
+    }
+
+    public static class Agui {
+        /**
+         * Enables AG-UI runner and approval broker auto-configuration when openhusky-agui is present.
+         */
+        private boolean enabled = true;
+
+        /**
+         * Maximum time AgUiApprovalBroker waits for a human approval callback.
+         */
+        private Duration approvalTimeout = Duration.ofMinutes(5);
+
+        /**
+         * Whether AgUiRunner emits an initial STATE_SNAPSHOT after RUN_STARTED when projected state exists.
+         */
+        private boolean emitInitialStateSnapshot = true;
+
+        private final Mvc mvc = new Mvc();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Duration getApprovalTimeout() {
+            return approvalTimeout;
+        }
+
+        public void setApprovalTimeout(Duration approvalTimeout) {
+            this.approvalTimeout = approvalTimeout;
+        }
+
+        public boolean isEmitInitialStateSnapshot() {
+            return emitInitialStateSnapshot;
+        }
+
+        public void setEmitInitialStateSnapshot(boolean emitInitialStateSnapshot) {
+            this.emitInitialStateSnapshot = emitInitialStateSnapshot;
+        }
+
+        public Mvc getMvc() {
+            return mvc;
+        }
+
+        public static class Mvc {
+            public enum DisconnectPolicy {
+                DETACH,
+                ABORT
+            }
+
+            /**
+             * Enables the Spring MVC AG-UI controller when spring-boot-starter-web is present and auth is configured.
+             */
+            private boolean enabled = true;
+
+            /**
+             * Base request mapping path for the AG-UI endpoints (/run, /steer, /abort, /approve).
+             */
+            private String basePath = "/agui";
+
+            /**
+             * Fail-closed by default: must be explicitly set to true when no SpringAgUiPrincipalResolver bean is present.
+             */
+            private boolean allowAnonymous = false;
+
+            /**
+             * Periodic SSE keepalive comment interval (zero or negative disables heartbeats).
+             */
+            private Duration heartbeatInterval = Duration.ofSeconds(15);
+
+            /**
+             * Behavior when writing to the SSE stream fails due to client disconnect.
+             */
+            private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public String getBasePath() {
+                return basePath;
+            }
+
+            public void setBasePath(String basePath) {
+                this.basePath = basePath;
+            }
+
+            public boolean isAllowAnonymous() {
+                return allowAnonymous;
+            }
+
+            public void setAllowAnonymous(boolean allowAnonymous) {
+                this.allowAnonymous = allowAnonymous;
+            }
+
+            public Duration getHeartbeatInterval() {
+                return heartbeatInterval;
+            }
+
+            public void setHeartbeatInterval(Duration heartbeatInterval) {
+                this.heartbeatInterval = heartbeatInterval;
+            }
+
+            public DisconnectPolicy getDisconnectPolicy() {
+                return disconnectPolicy;
+            }
+
+            public void setDisconnectPolicy(DisconnectPolicy disconnectPolicy) {
+                this.disconnectPolicy = disconnectPolicy;
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+dev.openhusky.spring.OpenHuskySqliteAutoConfiguration
+dev.openhusky.spring.OpenHuskyAutoConfiguration
+dev.openhusky.spring.OpenHuskyOtelAutoConfiguration
+dev.openhusky.spring.OpenHuskyAgUiAutoConfiguration
+dev.openhusky.spring.OpenHuskyAgUiMvcAutoConfiguration
