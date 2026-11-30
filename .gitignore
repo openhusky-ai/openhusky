@@ -47,3 +47,6 @@ website/.vitepress/cache/
 website/.vitepress/dist/
 .wrangler/
 website/.wrangler/
+
+# Local launch & marketing drafts
+docs/launch/

@@ -29,10 +29,25 @@ OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层�
 
 ---
 
+## 基于 OpenHusky 构建的上游应用演示
+
+以下 3 套完全不同形态的应用均基于同一套 `AgentRuntime` 微内核构建（可在仓库一键本地运行，或直接访问 [demo.openhusky.dev](https://demo.openhusky.dev) 体验）：
+
+| 编程智能体工作台（`openhusky-harness`） | C 端电商智能导购（`openhusky-examples`） |
+| :---: | :---: |
+| ![OpenHusky Harness 演示](docs/assets/demos/harness-coding-agent-zh.gif) | ![HuskyGear 电商导购演示](docs/assets/demos/ecommerce-shop-agent-zh.gif) |
+| *读代码 → HITL 编辑审批与彩色 Diff → `javac` 编译验证* | *并行检索库存/评价 → AG-UI `StateDelta` 商城高亮 → HITL 审批下单* |
+
+**B 端多租户电商售后客服台（`openhusky-examples`）** — *租户隔离 → 渐进式 SOP 技能与跨会话记忆 → 主管 HITL 退款审批 → OpenTelemetry 调用链瀑布图*
+
+![TrailPeak 多租户售后客服台演示](docs/assets/demos/ecommerce-support-hitl-zh.gif)
+
+---
+
 ## 核心设计理念
 
-- **手脑分离，外设按需插拔**
-  - `openhusky-core` 保持纯粹“大脑”形态：只负责 Agent 循环、双队列控制、类型化拦截器、Fail-Closed 权限策略、上下文压缩与有界子 Agent，不包含具体 I/O 或业务假设。
+- **控制面与执行面分离，外设按需插拔**
+  - `openhusky-core` 保持无框架微内核形态：只负责 Agent 循环、双队列控制、类型化拦截器、Fail-Closed 权限策略、上下文压缩与有界子 Agent，不包含具体 I/O 或业务假设。
   - 具体执行与外部接入全部解耦在核外：文件读写/编辑与命令行工具通过 `openhusky-sandbox`（L0 内存 / L1 宿主机边界 / L2 OS 沙箱 / L3 Docker）隔离执行；外部工具经 `openhusky-mcp` 桥接；领域知识经 `openhusky-skills` 渐进式披露；流式交互经 `openhusky-agui` 对外暴露。
 - **持久化、可实时介入、默认安全**
   - **只追加可分叉会话树**：每次执行均以事件溯源形式落盘，原生支持分支分叉（`fork`）、回溯（`rewind`）与无损上下文压缩；底层存储通过 `SessionStore` SPI 开放扩展（内置内存、JSONL，可选 SQLite + FTS5，亦可接入任意自有数据库）。

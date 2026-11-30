@@ -29,10 +29,25 @@ Instead of locking you into a single vertical agent or a heavy application stack
 
 ---
 
+## Live Applications Built on OpenHusky
+
+Three end-to-end applications built on the exact same `AgentRuntime` microkernel (runnable locally from this repo or at [demo.openhusky.dev](https://demo.openhusky.dev)):
+
+| Coding Agent Workbench (`openhusky-harness`) | Consumer E-Commerce Copilot (`openhusky-examples`) |
+| :---: | :---: |
+| ![OpenHusky Harness Demo](docs/assets/demos/harness-coding-agent-en.gif) | ![HuskyGear E-Commerce Copilot Demo](docs/assets/demos/ecommerce-shop-agent-en.gif) |
+| *`read_file` → HITL `edit_file` approval + unified diff → `shell_exec` `javac` check* | *Parallel catalog/review tools → AG-UI `StateDelta` storefront highlights → HITL checkout* |
+
+**Enterprise Multi-Tenant Support Desk (`openhusky-examples`)** — *Tenant isolation → SOP Skills & cross-session memory → Supervisor HITL refund approval → OpenTelemetry trace waterfall*
+
+![TrailPeak Multi-Tenant Support Desk Demo](docs/assets/demos/ecommerce-support-hitl-en.gif)
+
+---
+
 ## Core Design Principles
 
-- **Pure Brain, Pluggable Hand (Separation of Concerns)**
-  - `openhusky-core` is a pure agent microkernel: loop orchestration, dual-queue live control, typed interceptors, fail-closed permissions, context compaction, and bounded subagents — with zero hardcoded I/O or domain assumptions.
+- **Control Plane & Execution Plane Separation**
+  - `openhusky-core` is a zero-framework agent microkernel: loop orchestration, dual-queue live control, typed interceptors, fail-closed permissions, context compaction, and bounded subagents — with zero hardcoded I/O or domain assumptions.
   - Concrete execution lives outside the core: file & shell primitives run through `openhusky-sandbox` (L0 in-memory, L1 host jail, L2 OS sandbox, L3 Docker), external tools connect via `openhusky-mcp`, domain instructions load progressively via `openhusky-skills`, and streaming clients connect via `openhusky-agui`.
 - **Durable, Steerable & Safe by Default**
   - **Append-Only Tree Sessions**: Every run persists to an event-sourced session tree supporting `fork`, `rewind`, and non-destructive context compaction. Storage is an open `SessionStore` SPI (In-Memory, JSONL, optional SQLite + FTS5, or your own database).
@@ -116,7 +131,7 @@ Pick only the modules your agent needs (`dev.openhusky:0.3.0` on Maven Central, 
 
 > **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.3.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
 
-### 2. Embed an Agent in Pure Java
+### 2. Embed an Agent in Java
 
 ```java
 try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
