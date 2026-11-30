@@ -475,7 +475,7 @@ final class ToolInvocationRunner {
                 return completion.getNow(ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage()));
             }
             workerFutureRef.set(submitted);
-            if (done.get() || parentSignal.isAborted()) {
+            if (parentSignal.isAborted() || toolAbort.signal().isAborted()) {
                 submitted.cancel(true);
             }
             long graceNanos = TimeUnit.SECONDS.toNanos(2);

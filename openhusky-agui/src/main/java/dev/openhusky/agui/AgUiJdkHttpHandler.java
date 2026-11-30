@@ -186,8 +186,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 if (disconnectPolicy == DisconnectPolicy.ABORT) {
                     controller.abort("Client disconnected: " + ioe.getMessage());
                 } else {
-                    log.debug("Client disconnected for threadId={} ({}); detaching SSE stream while run continues",
-                            input.threadId(), ioe.getMessage());
+                    log.debug("Client disconnected for threadId={} ({}: {}); detaching SSE stream while run continues",
+                            input.threadId(), ioe.getClass().getSimpleName(), ioe.getMessage());
                 }
             };
 

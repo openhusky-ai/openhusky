@@ -385,7 +385,7 @@ final class ToolBatchExecutor {
                 }
                 workerFutureRef.set(submitted);
                 workerFutures.add(submitted);
-                if (done.get() || signal.isAborted()) {
+                if (signal.isAborted() || toolAbort.signal().isAborted()) {
                     submitted.cancel(true);
                 }
             }
