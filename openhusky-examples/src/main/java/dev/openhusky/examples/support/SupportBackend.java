@@ -421,6 +421,7 @@ public final class SupportBackend implements AutoCloseable {
 
     @Override
     public void close() {
+        runner.abortAll("Server shutting down");
         runtimes.values().forEach(AgentRuntime::close);
         otelCollector.close();
     }

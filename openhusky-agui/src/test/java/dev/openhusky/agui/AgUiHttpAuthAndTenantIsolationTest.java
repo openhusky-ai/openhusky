@@ -111,20 +111,23 @@ class AgUiHttpAuthAndTenantIsolationTest {
                 String path = entry.getKey();
                 String body = entry.getValue();
 
-                // Missing header -> 401 JSON
+                // Missing header -> 401 JSON with Connection: close (body unread)
                 HttpResponse<String> missing = post(baseUri.resolve(path), body, null);
                 assertEquals(401, missing.statusCode(), "Expected 401 for missing auth on " + path);
                 assertTrue(missing.headers().firstValue("Content-Type").orElse("").startsWith("application/json"));
+                assertEquals("close", missing.headers().firstValue("Connection").orElse(""));
                 assertTrue(missing.body().contains("Missing Authorization header"));
 
-                // Forbidden -> 403 JSON
+                // Forbidden -> 403 JSON with Connection: close (body unread)
                 HttpResponse<String> forbidden = post(baseUri.resolve(path), body, "Bearer token-forbidden");
                 assertEquals(403, forbidden.statusCode(), "Expected 403 for forbidden auth on " + path);
+                assertEquals("close", forbidden.headers().firstValue("Connection").orElse(""));
                 assertTrue(forbidden.body().contains("Suspended account"));
 
-                // Resolver returning null -> fail-closed 401 JSON
+                // Resolver returning null -> fail-closed 401 JSON with Connection: close
                 HttpResponse<String> nullPrincipal = post(baseUri.resolve(path), body, "Bearer token-null");
                 assertEquals(401, nullPrincipal.statusCode(), "Expected fail-closed 401 for null principal on " + path);
+                assertEquals("close", nullPrincipal.headers().firstValue("Connection").orElse(""));
                 assertTrue(nullPrincipal.body().contains("Unauthorized"));
             }
         }

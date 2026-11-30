@@ -85,6 +85,7 @@ public final class HttpJsonSupport {
     }
 
     public static void sendError(HttpExchange exchange, int status, String message) throws IOException {
+        exchange.getResponseHeaders().set("Connection", "close");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("error", (message == null || message.isBlank()) ? "Request failed" : message);
         body.put("status", status);

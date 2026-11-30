@@ -188,6 +188,7 @@ public final class HarnessServer implements AutoCloseable {
 
     @Override
     public void close() {
+        agUiRunner.abortAll("Server shutting down");
         try {
             httpServer.stop(0);
         } finally {

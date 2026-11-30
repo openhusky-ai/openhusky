@@ -110,13 +110,27 @@ final class ToolInvocationRunner {
             }
             String approvalId = UUID.randomUUID().toString();
             String reason = "Tool '" + toolName + "' requires user confirmation";
-            AgentLoop.emit(emitter, new AgentEvent.ApprovalRequested(
-                    sessionId, runId, approvalId, call.id(), toolName, call.argumentsJson(), reason, Instant.now()));
-            signal.throwIfAborted();
-
             ApprovalDecision.Request approvalReq = new ApprovalDecision.Request(
                     approvalId, sessionId, runId, call.id(), toolName, parsedArgs, reason);
-            ApprovalDecision approval = invokeApprovalWithTimeout(handler, approvalReq, signal);
+
+            // Register pending approval synchronously BEFORE emitting ApprovalRequested so external
+            // callers responding immediately to the event can never race ahead of broker registration.
+            handler.prepareApproval(approvalReq);
+            boolean completed = false;
+            final ApprovalDecision approval;
+            try {
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalRequested(
+                        sessionId, runId, approvalId, call.id(), toolName, call.argumentsJson(), reason, Instant.now()));
+                signal.throwIfAborted();
+
+                approval = invokeApprovalWithTimeout(handler, approvalReq, signal);
+                completed = true;
+            } finally {
+                if (!completed) {
+                    handler.cancelApproval(approvalId,
+                            signal.isAborted() ? signal.reason() : "Approval cancelled");
+                }
+            }
             signal.throwIfAborted();
 
             // Re-verify policy generation after waiting for human approval (fail closed on mid-wait policy switch).

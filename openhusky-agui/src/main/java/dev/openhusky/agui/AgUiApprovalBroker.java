@@ -38,27 +38,47 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
     }
 
     @Override
+    public void prepareApproval(ApprovalDecision.Request request) {
+        Objects.requireNonNull(request, "request");
+        String approvalId = Objects.requireNonNull(request.approvalId(), "approvalId");
+        pending.computeIfAbsent(approvalId, id -> new PendingApproval(request.sessionId(), new CompletableFuture<>()));
+    }
+
+    @Override
+    public void cancelApproval(String approvalId, String reason) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return;
+        }
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason : "Run aborted";
+        PendingApproval entry = pending.remove(approvalId);
+        if (entry != null) {
+            entry.future().complete(ApprovalDecision.reject(effectiveReason));
+        }
+    }
+
+    @Override
     public ApprovalDecision requestApproval(ApprovalDecision.Request request, AbortSignal signal) {
         Objects.requireNonNull(request, "request");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-        effectiveSignal.throwIfAborted();
-
         String approvalId = Objects.requireNonNull(request.approvalId(), "approvalId");
-        CompletableFuture<ApprovalDecision> future = new CompletableFuture<>();
-        PendingApproval entry = new PendingApproval(request.sessionId(), future);
-        pending.put(approvalId, entry);
-        try (AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
-            pending.remove(approvalId, entry);
-            String reason = effectiveSignal.reason();
-            future.complete(ApprovalDecision.reject(
-                    (reason != null && !reason.isBlank()) ? reason : "Run aborted"));
-        })) {
-            if (effectiveSignal.isAborted()) {
-                throw new AbortSignal.AbortedException(effectiveSignal.reason());
-            }
-            ApprovalDecision decision = future.get(approvalTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        PendingApproval entry = pending.computeIfAbsent(
+                approvalId, id -> new PendingApproval(request.sessionId(), new CompletableFuture<>()));
+        CompletableFuture<ApprovalDecision> future = entry.future();
+        try {
             effectiveSignal.throwIfAborted();
-            return decision;
+            try (AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
+                pending.remove(approvalId, entry);
+                String reason = effectiveSignal.reason();
+                future.complete(ApprovalDecision.reject(
+                        (reason != null && !reason.isBlank()) ? reason : "Run aborted"));
+            })) {
+                if (effectiveSignal.isAborted()) {
+                    throw new AbortSignal.AbortedException(effectiveSignal.reason());
+                }
+                ApprovalDecision decision = future.get(approvalTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                effectiveSignal.throwIfAborted();
+                return decision;
+            }
         } catch (AbortSignal.AbortedException aborted) {
             throw aborted;
         } catch (TimeoutException e) {
@@ -85,13 +105,16 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
     /**
      * Completes a pending approval request by {@code approvalId}.
      *
-     * @return {@code true} if a pending request was found and completed, {@code false} otherwise.
+     * <p>Leaves map cleanup to {@link #requestApproval} (or {@link #cancelApproval}) so a decision
+     * that arrives between {@link #prepareApproval} and {@link #requestApproval} is never lost.</p>
+     *
+     * @return {@code true} if an unresolved pending request was found and completed, {@code false} otherwise.
      */
     public boolean resolve(String approvalId, ApprovalDecision decision) {
         if (approvalId == null || decision == null) {
             return false;
         }
-        PendingApproval entry = pending.remove(approvalId);
+        PendingApproval entry = pending.get(approvalId);
         if (entry == null) {
             return false;
         }
@@ -119,8 +142,27 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
         return cancelled;
     }
 
+    /**
+     * Immediately rejects all pending approval requests across all sessions (e.g. on server shutdown).
+     */
+    public int cancelAll(String reason) {
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason : "Server shutting down";
+        int cancelled = 0;
+        for (var entry : pending.entrySet()) {
+            if (pending.remove(entry.getKey(), entry.getValue())
+                    && entry.getValue().future().complete(ApprovalDecision.reject(effectiveReason))) {
+                cancelled++;
+            }
+        }
+        return cancelled;
+    }
+
     public boolean hasPending(String approvalId) {
-        return approvalId != null && pending.containsKey(approvalId);
+        if (approvalId == null) {
+            return false;
+        }
+        PendingApproval entry = pending.get(approvalId);
+        return entry != null && !entry.future().isDone();
     }
 
     /**
@@ -131,10 +173,16 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
             return Optional.empty();
         }
         PendingApproval entry = pending.get(approvalId);
-        return entry == null ? Optional.empty() : Optional.ofNullable(entry.sessionId());
+        return (entry == null || entry.future().isDone()) ? Optional.empty() : Optional.ofNullable(entry.sessionId());
     }
 
     public int pendingCount() {
-        return pending.size();
+        int count = 0;
+        for (PendingApproval entry : pending.values()) {
+            if (!entry.future().isDone()) {
+                count++;
+            }
+        }
+        return count;
     }
 }

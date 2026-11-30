@@ -212,6 +212,22 @@ public final class AgUiRunner {
     }
 
     /**
+     * Cooperatively aborts all active runs and cancels any pending HITL approvals (e.g. during graceful shutdown).
+     */
+    public int abortAll(String reason) {
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason : "Server shutting down";
+        int aborted = 0;
+        for (Map.Entry<String, AgentSession> entry : activeSessions.entrySet()) {
+            entry.getValue().abort(effectiveReason);
+            aborted++;
+        }
+        if (approvalBroker != null) {
+            approvalBroker.cancelAll(effectiveReason);
+        }
+        return aborted;
+    }
+
+    /**
      * Resolves a pending HITL approval request via the configured {@link AgUiApprovalBroker}.
      */
     public boolean approve(String approvalId, ApprovalDecision decision) {

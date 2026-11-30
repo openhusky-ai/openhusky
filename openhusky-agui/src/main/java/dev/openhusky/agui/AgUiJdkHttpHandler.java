@@ -101,12 +101,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         }
 
         if (!isKnownRoute(relPath)) {
+            exchange.getResponseHeaders().set("Connection", "close");
             sendJson(exchange, 404, Map.of("error", "Not Found: " + relPath));
             return;
         }
 
         if (!"POST".equals(method)) {
             exchange.getResponseHeaders().set("Allow", "POST, OPTIONS");
+            exchange.getResponseHeaders().set("Connection", "close");
             sendJson(exchange, 405, Map.of("error", "Method Not Allowed: " + method));
             return;
         }
@@ -129,11 +131,13 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         try {
             Principal resolved = httpPrincipalResolver.resolve(exchange);
             if (resolved == null) {
+                exchange.getResponseHeaders().set("Connection", "close");
                 sendJson(exchange, 401, Map.of("error", "Unauthorized"));
                 return new AuthOutcome(false, null);
             }
             return new AuthOutcome(true, resolved);
         } catch (AgUiAuthException ex) {
+            exchange.getResponseHeaders().set("Connection", "close");
             sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
             return new AuthOutcome(false, null);
         }
@@ -182,8 +186,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 if (disconnectPolicy == DisconnectPolicy.ABORT) {
                     controller.abort("Client disconnected: " + ioe.getMessage());
                 } else {
-                    log.debug("Client disconnected for threadId={}; detaching SSE stream while run continues",
-                            input.threadId());
+                    log.debug("Client disconnected for threadId={} ({}); detaching SSE stream while run continues",
+                            input.threadId(), ioe.getMessage());
                 }
             };
 

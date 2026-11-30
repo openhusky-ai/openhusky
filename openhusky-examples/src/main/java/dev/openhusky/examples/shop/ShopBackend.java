@@ -294,6 +294,7 @@ public final class ShopBackend implements AutoCloseable {
 
     @Override
     public void close() {
+        runner.abortAll("Server shutting down");
         runtime.close();
     }
 }

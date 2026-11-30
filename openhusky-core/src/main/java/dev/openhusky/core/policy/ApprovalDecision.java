@@ -36,10 +36,25 @@ public record ApprovalDecision(
     @FunctionalInterface
     public interface Handler {
         /**
+         * Optional synchronous hook invoked BEFORE {@code AgentEvent.ApprovalRequested} is emitted.
+         * Async brokers (such as AG-UI) should register {@code request.approvalId()} here so a client
+         * responding immediately to the emitted event can never race ahead of {@link #requestApproval}.
+         */
+        default void prepareApproval(Request request) {
+        }
+
+        /**
          * Requests human approval for a tool execution. Implementations should honor {@code signal}
          * promptly (e.g. via {@link AbortSignal#onAbort(Runnable)}) so run cancellation never hangs.
          */
         ApprovalDecision requestApproval(Request request, AbortSignal signal);
+
+        /**
+         * Optional cleanup hook invoked if a run aborts or fails between {@link #prepareApproval}
+         * and {@link #requestApproval}.
+         */
+        default void cancelApproval(String approvalId, String reason) {
+        }
     }
 
     public record Request(
