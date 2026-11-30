@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpHandler;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -14,12 +15,17 @@ import java.util.Objects;
  */
 public final class StaticResourceHandler implements HttpHandler {
 
-    private static final Map<String, String> CONTENT_TYPES = Map.of(
-            ".html", "text/html; charset=utf-8",
-            ".css", "text/css; charset=utf-8",
-            ".js", "application/javascript; charset=utf-8",
-            ".svg", "image/svg+xml",
-            ".json", "application/json; charset=utf-8"
+    private static final Map<String, String> CONTENT_TYPES = Map.ofEntries(
+            Map.entry(".html", "text/html; charset=utf-8"),
+            Map.entry(".css", "text/css; charset=utf-8"),
+            Map.entry(".js", "application/javascript; charset=utf-8"),
+            Map.entry(".svg", "image/svg+xml"),
+            Map.entry(".json", "application/json; charset=utf-8"),
+            Map.entry(".webp", "image/webp"),
+            Map.entry(".png", "image/png"),
+            Map.entry(".jpg", "image/jpeg"),
+            Map.entry(".jpeg", "image/jpeg"),
+            Map.entry(".ico", "image/x-icon")
     );
 
     private final String resourcePrefix;
@@ -57,7 +63,8 @@ public final class StaticResourceHandler implements HttpHandler {
         }
 
         exchange.getResponseHeaders().set("Content-Type", contentTypeFor(target));
-        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.getResponseHeaders().set("Cache-Control",
+                target.startsWith("images/") ? "public, max-age=86400" : "no-store");
         if ("HEAD".equalsIgnoreCase(method)) {
             exchange.sendResponseHeaders(200, -1);
         } else {
@@ -72,7 +79,7 @@ public final class StaticResourceHandler implements HttpHandler {
     private static String contentTypeFor(String path) {
         int dot = path.lastIndexOf('.');
         if (dot >= 0) {
-            String ext = path.substring(dot);
+            String ext = path.substring(dot).toLowerCase(Locale.ROOT);
             String mapped = CONTENT_TYPES.get(ext);
             if (mapped != null) {
                 return mapped;

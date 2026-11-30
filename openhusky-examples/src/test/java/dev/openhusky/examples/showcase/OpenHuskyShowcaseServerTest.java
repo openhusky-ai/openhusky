@@ -60,6 +60,81 @@ class OpenHuskyShowcaseServerTest {
     }
 
     @Test
+    void servesStudioWebpImagesProductDetailsCartQtyAndSupportTenantFixtures() throws Exception {
+        app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
+        URI base = app.baseUri();
+
+        // 1. Studio WebP product photographs served with image/webp
+        HttpResponse<byte[]> paceImg = http.send(
+                HttpRequest.newBuilder(base.resolve("/images/hg-run-pace.webp")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+        assertEquals(200, paceImg.statusCode());
+        assertEquals("image/webp", paceImg.headers().firstValue("Content-Type").orElse(""));
+        assertTrue(paceImg.body().length > 1000);
+
+        HttpResponse<byte[]> stormImg = http.send(
+                HttpRequest.newBuilder(base.resolve("/images/tp-stormshell.webp")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+        assertEquals(200, stormImg.statusCode());
+        assertEquals("image/webp", stormImg.headers().firstValue("Content-Type").orElse(""));
+        assertTrue(stormImg.body().length > 1000);
+
+        // 2. Product Detail endpoint returns product.imageUrl, reviews, relatedProducts
+        HttpResponse<String> pdpResp = get(base.resolve("/shop/api/products/HG-RUN-PACE"), null);
+        assertEquals(200, pdpResp.statusCode());
+        JsonNode pdp = HttpJsonSupport.mapper().readTree(pdpResp.body());
+        assertEquals("/images/hg-run-pace.webp", pdp.path("product").path("imageUrl").asText());
+        assertTrue(pdp.path("reviews").isArray() && pdp.path("reviews").size() > 0);
+        assertTrue(pdp.path("relatedProducts").isArray() && pdp.path("relatedProducts").size() > 0);
+
+        // 3. POST /shop/api/cart/qty updates quantity and removes item on 0
+        HttpResponse<String> addQtyResp = post(
+                base.resolve("/shop/api/cart/qty"),
+                "{\"sku\":\"HG-RUN-PACE\",\"quantity\":3}",
+                null
+        );
+        assertEquals(200, addQtyResp.statusCode());
+        JsonNode cart3 = HttpJsonSupport.mapper().readTree(addQtyResp.body()).path("cart");
+        assertEquals(3, cart3.path("itemCount").asInt());
+        assertEquals(1, cart3.path("items").size());
+
+        HttpResponse<String> zeroQtyResp = post(
+                base.resolve("/shop/api/cart/qty"),
+                "{\"sku\":\"HG-RUN-PACE\",\"quantity\":0}",
+                null
+        );
+        assertEquals(200, zeroQtyResp.statusCode());
+        JsonNode cart0 = HttpJsonSupport.mapper().readTree(zeroQtyResp.body()).path("cart");
+        assertEquals(0, cart0.path("itemCount").asInt());
+        assertEquals(0, cart0.path("items").size());
+
+        // 4. GET /support/api/tenants returns tickets and orders (with /images/tp-stormshell.webp on ORD-TP-7721)
+        HttpResponse<String> tenantsResp = get(base.resolve("/support/api/tenants"), null);
+        assertEquals(200, tenantsResp.statusCode());
+        JsonNode tenants = HttpJsonSupport.mapper().readTree(tenantsResp.body()).path("tenants");
+        assertTrue(tenants.isArray() && tenants.size() >= 2);
+        JsonNode trailPeak = null;
+        for (JsonNode t : tenants) {
+            assertTrue(t.path("tickets").isArray() && t.path("tickets").size() > 0);
+            assertTrue(t.path("orders").isArray() && t.path("orders").size() > 0);
+            if ("trail-peak".equals(t.path("tenantId").asText())) {
+                trailPeak = t;
+            }
+        }
+        assertNotNull(trailPeak);
+        boolean foundStormShell = false;
+        for (JsonNode o : trailPeak.path("orders")) {
+            if ("ORD-TP-7721".equals(o.path("id").asText())) {
+                assertEquals("/images/tp-stormshell.webp", o.path("imageUrl").asText());
+                foundStormShell = true;
+            }
+        }
+        assertTrue(foundStormShell, "Expected ORD-TP-7721 in TrailPeak orders");
+    }
+
+    @Test
     void demo1RunsParallelToolsStateDeltaHitlCheckoutAndStructuredComparison() throws Exception {
         app = OpenHuskyShowcaseApp.start(0, true, Duration.ZERO);
         URI base = app.baseUri();

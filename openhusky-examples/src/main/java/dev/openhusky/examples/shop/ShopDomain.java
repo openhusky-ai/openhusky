@@ -2,6 +2,7 @@ package dev.openhusky.examples.shop;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Immutable domain models for the HuskyGear Shop Copilot storefront and typed structured comparisons.
@@ -15,16 +16,29 @@ public final class ShopDomain {
             String title,
             String category,
             double price,
+            double originalPrice,
             double rating,
             int reviewCount,
             int stock,
             String badge,
+            String brandLine,
             String description,
             String specs,
-            String iconKey
+            String iconKey,
+            String imageUrl,
+            List<String> colors,
+            List<String> sizes,
+            List<String> highlights,
+            Map<String, String> specTable,
+            String shippingEta,
+            String warranty
     ) {
         public Product withStock(int newStock) {
-            return new Product(sku, title, category, price, rating, reviewCount, newStock, badge, description, specs, iconKey);
+            return new Product(
+                    sku, title, category, price, originalPrice, rating, reviewCount, newStock,
+                    badge, brandLine, description, specs, iconKey, imageUrl,
+                    colors, sizes, highlights, specTable, shippingEta, warranty
+            );
         }
     }
 
@@ -36,12 +50,19 @@ public final class ShopDomain {
             String date
     ) {}
 
+    public record ProductDetail(
+            Product product,
+            List<Review> reviews,
+            List<Product> relatedProducts
+    ) {}
+
     public record CartItem(
             String sku,
             String title,
             double price,
             int quantity,
-            double subtotal
+            double subtotal,
+            String imageUrl
     ) {}
 
     public record CartState(

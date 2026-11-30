@@ -143,6 +143,20 @@ public final class ShopBackend implements AutoCloseable {
         String relPath = HttpJsonSupport.relativePath(exchange);
 
         try {
+            if (relPath.startsWith("/products/")) {
+                if (!"GET".equals(method)) {
+                    HttpJsonSupport.sendError(exchange, 405, "Method Not Allowed");
+                    return;
+                }
+                String sku = relPath.substring("/products/".length()).trim();
+                var detail = store.productDetail(sku);
+                if (detail.isEmpty()) {
+                    HttpJsonSupport.sendError(exchange, 404, "Product not found: " + sku);
+                    return;
+                }
+                HttpJsonSupport.sendJson(exchange, 200, detail.get());
+                return;
+            }
             switch (relPath) {
                 case "/state" -> {
                     if (!"GET".equals(method)) {
@@ -160,6 +174,17 @@ public final class ShopBackend implements AutoCloseable {
                     String sku = text(body, "sku");
                     int qty = body.hasNonNull("quantity") ? body.get("quantity").asInt(1) : 1;
                     store.addToCart(sku, qty);
+                    HttpJsonSupport.sendJson(exchange, 200, store.snapshot());
+                }
+                case "/cart/qty" -> {
+                    if (!"POST".equals(method)) {
+                        HttpJsonSupport.sendError(exchange, 405, "Method Not Allowed");
+                        return;
+                    }
+                    JsonNode body = HttpJsonSupport.readJsonObject(exchange);
+                    String sku = text(body, "sku");
+                    int qty = body.hasNonNull("quantity") ? body.get("quantity").asInt(1) : 1;
+                    store.setCartQuantity(sku, qty);
                     HttpJsonSupport.sendJson(exchange, 200, store.snapshot());
                 }
                 case "/cart/remove" -> {

@@ -29,12 +29,12 @@
 
     <nav class="demo-switcher" aria-label="Showcase Switcher">
         <button id="tab-btn-shop" class="switcher-btn active" data-demo="shop" type="button">
-            <span>🛒</span>
+            <span aria-hidden="true">🛍️</span>
             <span class="nav-label-full" data-i18n="navShop">E-Commerce Copilot</span>
             <span class="nav-label-short" data-i18n="navShopShort">E-Commerce</span>
         </button>
         <button id="tab-btn-support" class="switcher-btn" data-demo="support" type="button">
-            <span>🎧</span>
+            <span aria-hidden="true">🎧</span>
             <span class="nav-label-full" data-i18n="navSupport">Enterprise Support Desk</span>
             <span class="nav-label-short" data-i18n="navSupportShort">Support Desk</span>
         </button>
@@ -54,7 +54,7 @@
 </header>
 
 <main class="workspace">
-    <!-- ==================== DEMO 1: HUSKYGEAR SHOP COPILOT ==================== -->
+    <!-- ==================== DEMO 1: HUSKYGEAR FLAGSHIP STOREFRONT & RUFUS COPILOT ==================== -->
     <section id="demo-shop" class="demo-view active">
         <div id="shop-mobile-pane-bar" class="mobile-pane-bar" role="tablist" aria-label="Shop Panes">
             <button class="mobile-pane-tab active" data-shop-pane="storefront" type="button" role="tab" aria-selected="true">
@@ -68,12 +68,19 @@
                 <span id="mobile-shop-activity-dot" class="mobile-activity-dot hidden" aria-hidden="true"></span>
             </button>
         </div>
+
         <div class="shop-layout">
-            <!-- Left ~60%: Storefront -->
+            <!-- Left ~62%: Flagship Storefront -->
             <div class="shop-storefront mobile-pane-active">
                 <div class="store-toolbar">
                     <div class="store-title-wrap">
-                        <h2 data-i18n="shopStorefrontTitle">HuskyGear Storefront</h2>
+                        <div class="store-brand-heading">
+                            <span class="store-brand-mark" aria-hidden="true">HG</span>
+                            <div>
+                                <h2 data-i18n="shopStorefrontTitle">HuskyGear Flagship Store</h2>
+                                <div class="store-brand-meta" data-i18n="shopStorefrontMeta">Performance Running · Studio Audio · Precision Desk</div>
+                            </div>
+                        </div>
                         <span id="highlight-banner" class="highlight-banner hidden"></span>
                     </div>
                     <div class="store-controls">
@@ -83,16 +90,21 @@
                             <button class="pill-btn" data-cat="Audio" data-i18n="catAudio" type="button">Audio</button>
                             <button class="pill-btn" data-cat="Desk Tech" data-i18n="catDeskTech" type="button">Desk Tech</button>
                         </div>
-                        <input id="shop-search-input" class="search-input" type="search" placeholder="Filter SKUs..." data-i18n-placeholder="shopSearchPlaceholder" />
-                        <button id="btn-compare-selected" class="btn btn-secondary" type="button">
-                            <span data-i18n="btnCompare">Compare</span> (<span id="compare-count">2</span>)
-                        </button>
-                        <button id="btn-toggle-orders" class="btn btn-secondary" type="button">
-                            <span data-i18n="btnOrders">Orders</span> (<span id="orders-count">0</span>)
-                        </button>
-                        <button id="btn-toggle-cart" class="btn btn-primary" type="button">
-                            <span data-i18n="btnCart">Cart</span> (<span id="cart-count">0</span>) · $<span id="cart-total">0.00</span>
-                        </button>
+                        <div class="store-search-wrap">
+                            <input id="shop-search-input" class="search-input" type="search" placeholder="Search gear, SKUs, specs..." data-i18n-placeholder="shopSearchPlaceholder" />
+                        </div>
+                        <div class="store-action-buttons">
+                            <button id="btn-compare-selected" class="btn btn-secondary" type="button">
+                                <span data-i18n="btnCompare">Compare</span> (<span id="compare-count">2</span>)
+                            </button>
+                            <button id="btn-toggle-orders" class="btn btn-secondary" type="button">
+                                <span data-i18n="btnOrders">Orders</span> (<span id="orders-count">0</span>)
+                            </button>
+                            <button id="btn-toggle-cart" class="btn btn-primary" type="button">
+                                <span aria-hidden="true">🛒</span>
+                                <span data-i18n="btnCart">Cart</span> (<span id="cart-count">0</span>) · $<span id="cart-total">0.00</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
 
@@ -105,13 +117,15 @@
                 <!-- Collapsible Cart Drawer -->
                 <div id="shop-cart-drawer" class="drawer-panel hidden">
                     <div class="drawer-header">
-                        <strong data-i18n="cartDrawerTitle">Live Cart (Synced via AG-UI STATE_DELTA)</strong>
+                        <strong data-i18n="cartDrawerTitle">Shopping Bag · Synced Live</strong>
                         <div class="drawer-actions">
                             <button id="btn-cart-clear" class="btn btn-ghost btn-sm" data-i18n="btnClear" type="button">Clear</button>
-                            <button id="btn-cart-checkout" class="btn btn-primary btn-sm" data-i18n="btnManualCheckout" type="button">Manual Checkout</button>
+                            <button id="btn-cart-checkout" class="btn btn-primary btn-sm" data-i18n="btnManualCheckout" type="button">Express Checkout</button>
+                            <button id="btn-close-cart" class="btn btn-ghost btn-sm" data-i18n="btnClose" type="button">Close</button>
                         </div>
                     </div>
                     <div id="shop-cart-items" class="cart-items-list"></div>
+                    <div id="shop-cart-summary" class="cart-summary hidden"></div>
                 </div>
 
                 <!-- Collapsible Orders Panel -->
@@ -126,27 +140,57 @@
                 <!-- Structured Comparison Matrix -->
                 <div id="shop-comparison-panel" class="comparison-panel hidden">
                     <div class="drawer-header">
-                        <div>
-                            <strong data-i18n="comparePanelTitle">Structured Product Comparison</strong>
-                            <span class="tag tag-info">session.promptStructured(ProductComparison.class)</span>
+                        <div class="compare-header-left">
+                            <strong data-i18n="comparePanelTitle">Product Comparison Matrix</strong>
+                            <span class="tag tag-info">ProductComparison</span>
                         </div>
                         <button id="btn-close-compare" class="btn btn-ghost btn-sm" data-i18n="btnClose" type="button">Close</button>
                     </div>
                     <div id="shop-comparison-body"></div>
                 </div>
 
-                <!-- Product Grid -->
-                <div id="shop-catalog-grid" class="catalog-grid"></div>
+                <!-- Scrollable Storefront Body: Compact Hero + Product Grid -->
+                <div class="shop-storefront-scroll">
+                    <div id="shop-hero-banner" class="shop-hero">
+                        <div class="shop-hero-content">
+                            <div class="shop-hero-kicker-row">
+                                <span class="shop-hero-kicker" data-i18n="heroKicker">SPRING PERFORMANCE COLLECTION</span>
+                                <div class="shop-hero-trust">
+                                    <span class="hero-trust-pill" data-i18n="trustShipping">🚚 Free 2-Day Express</span>
+                                    <span class="hero-trust-pill" data-i18n="trustTrial">🔄 30-Day Wear Trial</span>
+                                    <span class="hero-trust-pill" data-i18n="trustWarranty">🛡️ 2-Year Warranty</span>
+                                </div>
+                            </div>
+                            <div class="shop-hero-main">
+                                <div>
+                                    <h3 class="shop-hero-title" data-i18n="heroTitle">Engineered for Speed, Focus &amp; Flow</h3>
+                                    <p class="shop-hero-sub" data-i18n="heroSub">Compare specs side-by-side or ask our Rufus-style AI Copilot for tailored gear picks.</p>
+                                </div>
+                                <div class="shop-hero-ctas">
+                                    <button id="btn-hero-top-picks" class="btn btn-hero-primary btn-sm" data-i18n="heroCtaTopPicks" type="button">Explore Top Picks</button>
+                                    <button id="btn-hero-ask-stylist" class="btn btn-hero-secondary btn-sm" data-i18n="heroCtaAskStylist" type="button">✨ Ask AI Stylist</button>
+                                </div>
+                            </div>
+                        </div>
+                        <button id="btn-dismiss-hero" class="hero-dismiss-btn" type="button" aria-label="Dismiss banner" title="Dismiss">✕</button>
+                    </div>
+
+                    <!-- Product Grid -->
+                    <div id="shop-catalog-grid" class="catalog-grid"></div>
+                </div>
             </div>
 
-            <!-- Right ~40%: Docked Copilot -->
+            <!-- Right ~38%: Rufus-Style Docked Shopping Copilot -->
             <aside class="shop-copilot">
                 <div class="copilot-header">
-                    <div>
-                        <h3 data-i18n="shopCopilotTitle">HuskyGear Shop Copilot</h3>
-                        <div class="copilot-sub" data-i18n="shopCopilotSub">Parallel Tools · Mid-Run Steering · HITL Checkout</div>
+                    <div class="copilot-title-group">
+                        <span class="copilot-avatar" aria-hidden="true">✨</span>
+                        <div>
+                            <h3 data-i18n="shopCopilotTitle">HuskyGear AI Copilot</h3>
+                            <div class="copilot-sub" data-i18n="shopCopilotSub">Grounded Reviews · Live Inventory · Express Checkout</div>
+                        </div>
                     </div>
-                    <button id="btn-shop-new-chat" class="btn btn-ghost btn-sm" data-i18n="btnResetChat" type="button">Reset Chat</button>
+                    <button id="btn-shop-new-chat" class="btn btn-ghost btn-sm" data-i18n="btnResetChat" type="button">New Chat</button>
                 </div>
 
                 <div class="prompt-chips" id="shop-prompt-chips">
@@ -167,7 +211,7 @@
                 <div id="shop-steer-bar" class="steer-bar hidden">
                     <div class="steer-status">
                         <span class="pulse-dot"></span>
-                        <span data-i18n="steerStatusLabel">Agent running — steer mid-flight:</span>
+                        <span data-i18n="steerStatusLabel">Copilot searching — refine mid-run:</span>
                     </div>
                     <div class="steer-actions">
                         <button id="btn-quick-steer" class="btn btn-warning btn-sm" data-i18n="btnQuickSteer" type="button">
@@ -185,15 +229,18 @@
         </div>
     </section>
 
-    <!-- ==================== DEMO 2: ENTERPRISE SUPPORT DESK ==================== -->
-    <section id="demo-support" class="demo-view">
+    <!-- ==================== DEMO 2: ENTERPRISE SUPPORT DESK (ZENDESK + INTERCOM FIN) ==================== -->
+    <section id="demo-support" class="demo-view" data-tenant="nimbus-cloud">
         <div class="support-subbar">
             <div class="support-brand-controls">
-                <span class="subbar-label" data-i18n="labelBrandTenant">Brand Tenant:</span>
+                <div class="support-brand-emblem" id="support-brand-emblem" aria-hidden="true">NC</div>
+                <span class="subbar-label" data-i18n="labelBrandTenant">Workspace:</span>
                 <div id="support-tenant-switcher" class="segmented-sm">
                     <button class="tenant-btn active" data-tenant="nimbus-cloud" type="button">NimbusCloud B2B SaaS</button>
                     <button class="tenant-btn" data-tenant="trail-peak" type="button">TrailPeak Outdoor Retail</button>
                 </div>
+
+                <span id="support-tenant-domain" class="domain-pill">status.nimbuscloud.io</span>
 
                 <span class="subbar-label" data-i18n="labelCustomer">Customer:</span>
                 <select id="support-customer-select" class="select-input"></select>
@@ -204,6 +251,7 @@
             </div>
 
             <div class="support-security-controls">
+                <span class="isolation-badge" data-i18n="badgeTenantIsolated">🔒 Tenant Isolated</span>
                 <span id="support-thread-pill" class="thread-pill">thread: —</span>
                 <button id="btn-probe-403" class="btn btn-danger-outline btn-sm" data-i18n="btnProbe403" type="button">
                     Test Cross-Tenant Access (403)
@@ -216,63 +264,98 @@
         <div id="support-mobile-pane-bar" class="mobile-pane-bar mobile-pane-bar-3" role="tablist" aria-label="Support Panes">
             <button class="mobile-pane-tab active" data-support-pane="chat" type="button" role="tab" aria-selected="true">
                 <span aria-hidden="true">💬</span>
-                <span data-i18n="mobileTabChat">Chat</span>
+                <span data-i18n="mobileTabChat">Conversation</span>
             </button>
             <button class="mobile-pane-tab" data-support-pane="ops" type="button" role="tab" aria-selected="false">
                 <span aria-hidden="true">📊</span>
-                <span data-i18n="mobileTabOps">Ops</span>
+                <span data-i18n="mobileTabOps">CRM &amp; Ops</span>
                 <span id="mobile-ops-approvals-badge" class="count-badge">0</span>
             </button>
             <button class="mobile-pane-tab" data-support-pane="kb" type="button" role="tab" aria-selected="false">
-                <span aria-hidden="true">📚</span>
-                <span data-i18n="mobileTabKb">KB</span>
+                <span aria-hidden="true">📥</span>
+                <span data-i18n="mobileTabKb">Inbox &amp; SOPs</span>
             </button>
         </div>
 
         <div class="support-grid">
-            <!-- Left ~22%: KB & SOP Viewer -->
+            <!-- Left ~24%: Ticket Inbox + Policy SOPs Switcher -->
             <aside class="support-kb-col">
-                <div class="col-header">
-                    <h3 data-i18n="supportKbTitle">Skills &amp; Policy SOPs</h3>
-                    <span class="tag tag-neutral">openhusky-skills</span>
+                <div class="left-rail-tabs" role="tablist">
+                    <button id="btn-left-tab-inbox" class="left-rail-tab active" data-left-tab="inbox" type="button" role="tab" aria-selected="true">
+                        <span data-i18n="tabInbox">Inbox</span>
+                        <span id="inbox-count-badge" class="count-badge">3</span>
+                    </button>
+                    <button id="btn-left-tab-kb" class="left-rail-tab" data-left-tab="kb" type="button" role="tab" aria-selected="false">
+                        <span data-i18n="tabPolicySops">Policy SOPs</span>
+                    </button>
                 </div>
-                <div id="support-kb-viewer" class="kb-viewer"></div>
+
+                <div id="support-inbox-pane" class="left-rail-pane active">
+                    <div class="rail-subhead">
+                        <span data-i18n="inboxQueueLabel">Active Ticket Queue</span>
+                        <span class="tag tag-neutral" id="inbox-tenant-tag">SLA Live</span>
+                    </div>
+                    <div id="support-ticket-list" class="ticket-list"></div>
+                </div>
+
+                <div id="support-kb-pane" class="left-rail-pane">
+                    <div class="rail-subhead">
+                        <span data-i18n="supportKbTitle">Skills &amp; Policy SOPs</span>
+                        <span class="tag tag-neutral">openhusky-skills</span>
+                    </div>
+                    <div id="support-kb-viewer" class="kb-viewer"></div>
+                </div>
             </aside>
 
-            <!-- Center ~42%: Intercom Fin Style Customer Chat -->
+            <!-- Center ~42%: Intercom Fin / Zendesk Agent Conversation -->
             <div class="support-chat-col mobile-pane-active">
                 <div class="col-header">
-                    <div>
-                        <h3 id="support-chat-title">Support Conversation</h3>
-                        <div class="copilot-sub" id="support-chat-subtitle">Tenant-isolated AG-UI SSE · Skill Disclosure · HITL</div>
+                    <div class="support-chat-head-left">
+                        <span id="support-fin-avatar" class="fin-avatar" aria-hidden="true">AI</span>
+                        <div>
+                            <h3 id="support-chat-title">Support Conversation</h3>
+                            <div class="copilot-sub" id="support-chat-subtitle">Tenant-isolated AG-UI SSE · Skill Disclosure · HITL</div>
+                        </div>
                     </div>
                     <button id="support-approval-status-pill" class="status-pill status-pill-btn hidden" type="button" data-i18n="statusAwaitingSupervisor">Awaiting Supervisor</button>
                 </div>
+
+                <!-- Active Ticket Context Strip -->
+                <div id="support-ticket-context" class="ticket-context-strip"></div>
 
                 <div id="support-quick-chips" class="prompt-chips"></div>
 
                 <div id="support-chat-stream" class="chat-stream"></div>
 
                 <form id="support-chat-form" class="chat-composer">
-                    <input id="support-chat-input" type="text" placeholder="Message support desk..." data-i18n-placeholder="supportInputPlaceholder" autocomplete="off" />
+                    <input id="support-chat-input" type="text" placeholder="Reply or test customer inquiry..." data-i18n-placeholder="supportInputPlaceholder" autocomplete="off" />
                     <button id="btn-support-abort" class="btn btn-ghost btn-sm hidden" data-i18n="btnStop" type="button">Stop</button>
                     <button id="btn-support-send" class="btn btn-primary" data-i18n="btnSend" type="submit">Send</button>
                 </form>
             </div>
 
-            <!-- Right ~36%: Agent Intelligence & Ops Panel -->
+            <!-- Right ~34%: Customer 360 CRM & Ops Inspector -->
             <aside class="support-ops-col">
-                <div class="ops-tabs" role="tablist">
-                    <button class="ops-tab active" data-ops="triage" data-i18n="tabTriage" type="button">Triage</button>
+                <div class="ops-tabs ops-tabs-5" role="tablist">
+                    <button class="ops-tab active" data-ops="customer" data-i18n="tabCustomer" type="button">Customer</button>
+                    <button class="ops-tab" data-ops="triage" data-i18n="tabTriage" type="button">Triage</button>
                     <button class="ops-tab" data-ops="approvals" type="button">
                         <span data-i18n="tabApprovals">Approvals</span> <span id="approvals-badge" class="count-badge">0</span>
                     </button>
                     <button class="ops-tab" data-ops="memory" data-i18n="tabMemory" type="button">Memory</button>
-                    <button class="ops-tab" data-ops="traces" data-i18n="tabTraces" type="button">OTel Traces</button>
+                    <button class="ops-tab" data-ops="traces" data-i18n="tabTraces" type="button">OTel</button>
                 </div>
 
                 <div class="ops-body">
-                    <div id="ops-pane-triage" class="ops-pane active">
+                    <div id="ops-pane-customer" class="ops-pane active">
+                        <div class="ops-pane-bar">
+                            <span class="muted-text" data-i18n="customerCrmSub">Customer 360 &amp; Live Order / Invoice State</span>
+                            <span id="crm-tenant-pill" class="tag tag-info">CRM</span>
+                        </div>
+                        <div id="support-customer-crm-view" class="ops-content"></div>
+                    </div>
+
+                    <div id="ops-pane-triage" class="ops-pane">
                         <div class="ops-pane-bar">
                             <span class="muted-text" data-i18n-html="triageSub">Structured Output via <code>TicketTriage</code></span>
                             <button id="btn-run-triage" class="btn btn-primary btn-sm" data-i18n="btnRunTriage" type="button">Run Triage</button>
@@ -308,6 +391,20 @@
         </div>
     </section>
 </main>
+
+<!-- ==================== PRODUCT DETAIL PAGE MODAL (PDP) ==================== -->
+<div id="product-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pdp-modal-title">
+    <div class="modal-card pdp-modal-card">
+        <div class="modal-header pdp-modal-header">
+            <div class="pdp-header-breadcrumb">
+                <span class="tag tag-neutral" id="pdp-breadcrumb-cat">Running</span>
+                <span class="muted-text" id="pdp-breadcrumb-sku">HG-RUN-PACE</span>
+            </div>
+            <button id="btn-pdp-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">✕</button>
+        </div>
+        <div id="pdp-modal-body" class="pdp-modal-body"></div>
+    </div>
+</div>
 
 <!-- ==================== BYOK MODEL & API KEY SETTINGS MODAL ==================== -->
 <div id="llm-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-llm-title">

@@ -277,7 +277,8 @@ public final class SupportBackend implements AutoCloseable {
                     HttpJsonSupport.sendJson(exchange, 200, Map.of(
                             "tenantId", principal.tenantId(),
                             "approvals", list,
-                            "actions", fixture.actionsForTenant(principal.tenantId())
+                            "actions", fixture.actionsForTenant(principal.tenantId()),
+                            "orders", fixture.ordersForTenant(principal.tenantId())
                     ));
                 }
                 case "/memory" -> {
@@ -333,9 +334,13 @@ public final class SupportBackend implements AutoCloseable {
             item.put("displayName", brand.displayName());
             item.put("industry", brand.industry());
             item.put("accentColor", brand.accentColor());
+            item.put("domain", brand.domain());
+            item.put("supportEmail", brand.supportEmail());
             item.put("customers", brand.customers());
             item.put("quickPrompts", brand.quickPrompts());
             item.put("kbArticles", brand.kbArticles());
+            item.put("tickets", brand.tickets());
+            item.put("orders", fixture.ordersForTenant(brand.tenantId()));
             item.put("skills", SupportSkillsFactory.exportViews(skillRegistries.get(brand.tenantId())));
             tenantPayloads.add(item);
         }
