@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OpenHusky
   text: The Durable, Embeddable Agent Runtime for Java
-  tagline: Pure Java 21 virtual-thread microkernel, streaming multi-provider LLM gateway, event-sourced tree sessions, mid-run steering, fail-closed HITL authorization, and open protocol adapters (AG-UI, MCP, Skills, Sandbox, OTel).
+  tagline: Java 21 virtual-thread microkernel, streaming multi-provider LLM gateway, event-sourced tree sessions, mid-run steering, fail-closed HITL authorization, and open protocol adapters (AG-UI, MCP, Skills, Sandbox, OTel).
   image:
     src: /logo.svg
     alt: OpenHusky Emblem
@@ -25,7 +25,7 @@ hero:
 features:
   - icon: ⚡
     title: Agent Runtime Microkernel & Parallel @Tool
-    details: Pure JDK 21 virtual-thread AgentLoop with zero Spring or Reactor lock-in. Declarative @Tool scanning executes PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
+    details: Lightweight JDK 21 virtual-thread AgentLoop with zero Spring or Reactor lock-in. Declarative @Tool scanning executes PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
   - icon: 🌳
     title: Event-Sourced Tree Sessions
     details: Append-only session trees with fork, time-travel rewind, null-preserving state patches, and cut-point-safe context compaction. Pluggable SessionStore SPI (In-Memory, JSONL, SQLite WAL + FTS5).

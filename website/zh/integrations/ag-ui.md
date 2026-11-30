@@ -1,6 +1,6 @@
 # AG-UI v1.0 流式协议 (`openhusky-agui`)
 
-`openhusky-agui` 为 OpenHusky 微内核提供符合 [AG-UI v1.0](https://docs.ag-ui.com) 规范的流式事件映射、线程会话调度、非竞态人工审批（HITL）桥接以及零 Servlet API 的纯 JDK 21 HTTP/SSE 服务端实现。
+`openhusky-agui` 为 OpenHusky 微内核提供符合 [AG-UI v1.0](https://docs.ag-ui.com) 规范的流式事件映射、线程会话调度、非竞态人工审批（HITL）桥接以及零 Servlet API 的原生 JDK 21 HTTP/SSE 服务端实现。
 
 ::: code-group
 
@@ -78,7 +78,7 @@ implementation("dev.openhusky:openhusky-agui:0.3.0")
 
 ---
 
-## 配置 `AgUiJdkHttpHandler` 与纯 JDK `HttpServer`
+## 配置 `AgUiJdkHttpHandler` 与 JDK 内置 `HttpServer`
 
 挂载到 JDK 21 内置 `HttpServer` 时，**务必配置虚拟线程执行器**（`Executors.newVirtualThreadPerTaskExecutor()`），否则在活跃 `/run` 长连接占用线程池期间，并发到达的 `/approve`、`/steer` 或 `/abort` 控制请求将被阻塞，导致人工审批死锁。
 

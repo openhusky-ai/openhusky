@@ -1,6 +1,6 @@
 # 安全权限与多租户隔离
 
-OpenHusky 在工具授权、人工审批、跨租户会话访问与 HTTP 接入层全部贯彻**默认拒绝（Fail-Closed）**设计基线：未经显式允许的操作与未经过校验的身份访问均在内核边界被拒绝。
+OpenHusky 在工具授权、人工审批、跨租户会话访问与 HTTP 接入层全部贯彻 **默认拒绝**（Fail-Closed）设计基线：未经显式允许的操作与未经过校验的身份访问均在内核边界被拒绝。
 
 ---
 
@@ -81,7 +81,7 @@ OpenHusky 在容器无关层与 Spring MVC 层分别提供了默认拒绝的身�
 
 | 层级 | SPI 接口 | 失败映射行为 |
 |---|---|---|
-| 纯 JDK `HttpServer`（`openhusky-agui`） | `AgUiHttpPrincipalResolver`（`resolve(HttpExchange)`） | 返回 `null` 或抛出 `AgUiAuthException.unauthorized(...)` 返回 HTTP `401`；抛出 `AgUiAuthException.forbidden(...)` 返回 HTTP `403`。 |
+| JDK 内置 `HttpServer`（`openhusky-agui`） | `AgUiHttpPrincipalResolver`（`resolve(HttpExchange)`） | 返回 `null` 或抛出 `AgUiAuthException.unauthorized(...)` 返回 HTTP `401`；抛出 `AgUiAuthException.forbidden(...)` 返回 HTTP `403`。 |
 | Spring Boot MVC（`openhusky-spring-boot-starter`） | `SpringAgUiPrincipalResolver`（`resolve(HttpServletRequest)`） | 默认未注册该 Bean 时，Starter **自动拒绝激活 MVC 控制器**（除非显式设置 `openhusky.agui.mvc.allow-anonymous=true`）；鉴权失败在开启 SSE 流之前直接返回 JSON 错误响应 `401` / `403`。 |
 
 此外，`AgUiRunner` 会针对 `/run`、`/steer`、`/abort` 以及 `/approve` 全部控制端点执行 `SessionAccessPolicy` 归属校验：仅持有同一租户（或同一主体）凭证的调用方才能向运行中的 `threadId` 注入纠偏指令或提交 `approvalId` 审批决策，彻底阻断审批伪造与跨租户会话劫持。

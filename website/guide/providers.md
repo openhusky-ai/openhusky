@@ -1,6 +1,6 @@
 # Model Gateway (`openhusky-ai`)
 
-`openhusky-ai` is a pure Java 21 unified LLM wire-protocol and gateway library built directly on `java.net.http.HttpClient`, a shared Jackson `ObjectMapper`, and a linear streaming `SseReader`—with zero Spring, Project Reactor, or third-party HTTP SDK dependencies.
+`openhusky-ai` is a Java 21 unified LLM wire-protocol and gateway library built directly on `java.net.http.HttpClient`, a shared Jackson `ObjectMapper`, and a linear streaming `SseReader`—with zero Spring, Project Reactor, or third-party HTTP SDK dependencies.
 
 ::: code-group
 

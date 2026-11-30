@@ -175,7 +175,7 @@ mockMvc.perform(asyncDispatch(asyncResult))
 
 ### Q3：Spring Boot 引入了 `openhusky-agui` 与 `spring-boot-starter-web`，但 `/agui/run` 返回 404
 
-- **原因**：`OpenHuskyAgUiMvcAutoConfiguration` 采用**默认拒绝（Fail-Closed）**策略：当容器中既不存在 `SpringAgUiPrincipalResolver` Bean，也未显式配置 `openhusky.agui.mvc.allow-anonymous=true` 时，自动装配会主动跳过创建 `OpenHuskyAgUiMvcController`。
+- **原因**：`OpenHuskyAgUiMvcAutoConfiguration` 采用 **默认拒绝**（Fail-Closed）策略：当容器中既不存在 `SpringAgUiPrincipalResolver` Bean，也未显式配置 `openhusky.agui.mvc.allow-anonymous=true` 时，自动装配会主动跳过创建 `OpenHuskyAgUiMvcController`。
 - **解决方案**：生产环境请注册一个 `SpringAgUiPrincipalResolver` Bean 提取已鉴权的用户身份；仅在本地内网调试时显式设置 `openhusky.agui.mvc.allow-anonymous=true`。
 
 ### Q4：调用 `openSession` 或 `POST /agui/steer` 抛出 `SessionAccessDeniedException`（HTTP 403）

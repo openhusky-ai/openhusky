@@ -13,7 +13,7 @@ const copy = computed(() =>
     ? {
         eyebrow: '交互式全栈参考应用 · 支持离线与 BYOK 模式',
         heading: '交互式双场景参考应用',
-        sub: '基于纯 JDK 21 虚拟线程 HTTP 服务运行，支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
+        sub: '基于 JDK 21 虚拟线程 HTTP 服务运行，支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
         cta: '启动在线演示 ↗',
         guideLink: '/zh/guide/examples-and-harness',
         guideLabel: '查看架构解析',
@@ -33,7 +33,7 @@ const copy = computed(() =>
     : {
         eyebrow: 'Live Interactive Portal · Zero-Key Offline & BYOK',
         heading: 'Two Flagship Agents Running Live',
-        sub: 'Hosted on a pure JDK 21 virtual-thread server. Runs deterministically offline with zero API key, or switch to live LLM execution via in-browser BYOK.',
+        sub: 'Hosted on a JDK 21 virtual-thread server. Runs deterministically offline with zero API key, or switch to live LLM execution via in-browser BYOK.',
         cta: 'Launch Live Demo ↗',
         guideLink: '/guide/examples-and-harness',
         guideLabel: 'Read Showcase Guide',

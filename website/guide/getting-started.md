@@ -1,6 +1,6 @@
 # Getting Started
 
-Build and run a durable Java 21 AI agent using either **Pure Java 21** (framework-free) or **Spring Boot 3.4+**.
+Build and run a durable Java 21 AI agent using either **Standard Java 21** (framework-free) or **Spring Boot 3.4+**.
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ tasks.withType<JavaCompile> {
 
 ---
 
-## Path 1: Pure Java 21 (Zero Framework Dependencies)
+## Path 1: Standard Java 21 (Zero Framework Dependencies)
 
 ### 1. Import `openhusky-bom` & Add Modules
 

@@ -1,6 +1,6 @@
 # 模型网关 (`openhusky-ai`)
 
-`openhusky-ai` 是基于纯 JDK 21 `java.net.http.HttpClient` 与线性流式 `SseReader` 实现的多厂商大模型协议与弹性网关层，不依赖任何第三方 HTTP SDK、Spring 或 Reactor。
+`openhusky-ai` 是基于 JDK 21 `java.net.http.HttpClient` 与线性流式 `SseReader` 实现的多厂商大模型协议与弹性网关层，不依赖任何第三方 HTTP SDK、Spring 或 Reactor。
 
 ::: code-group
 

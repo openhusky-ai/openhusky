@@ -1,6 +1,6 @@
 # Execution Sandbox Plane (`openhusky-sandbox`)
 
-`openhusky-sandbox` implements OpenHusky's **Execution Sandbox Plane**, decoupling the Control Plane (`openhusky-core`, `openhusky-skills`) from filesystem and process execution across five isolation tiers (`L0`–`L4`). It uses pure JDK 21 (`ProcessBuilder`, Virtual Threads, `java.nio.file`) with zero `docker-java` or Netty dependencies.
+`openhusky-sandbox` implements OpenHusky's **Execution Sandbox Plane**, decoupling the Control Plane (`openhusky-core`, `openhusky-skills`) from filesystem and process execution across five isolation tiers (`L0`–`L4`). It relies on standard JDK 21 APIs (`ProcessBuilder`, Virtual Threads, `java.nio.file`) with zero `docker-java` or Netty dependencies.
 
 ::: code-group
 

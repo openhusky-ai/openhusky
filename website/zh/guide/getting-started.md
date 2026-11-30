@@ -1,6 +1,6 @@
 # 快速开始
 
-本指南演示如何在 **JDK 21+** 环境下，分别通过**纯 Java 21（`openhusky-bom`）**与 **Spring Boot 3.4+（`openhusky-spring-boot-starter`）**两条路径快速构建并运行持久化 AI Agent。
+本指南演示如何在 **JDK 21+** 环境下，分别通过 **标准 Java 21**（`openhusky-bom`）与 **Spring Boot 3.4+**（`openhusky-spring-boot-starter`）两条路径快速构建并运行持久化 AI Agent。
 
 ## 前置条件
 
@@ -35,7 +35,7 @@ tasks.withType<JavaCompile> {
 
 ---
 
-## 路径一：纯 Java 21 集成（基于 `openhusky-bom` `0.3.0`）
+## 路径一：标准 Java 21 集成（基于 `openhusky-bom` `0.3.0`）
 
 ### 1. 导入 BOM 与核心依赖
 

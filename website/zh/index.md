@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OpenHusky
   text: 面向 Java 的持久化、可嵌入 Agent 运行时基座
-  tagline: 纯净 Java 21 虚拟线程微内核、多厂商流式模型网关、事件溯源会话树、运行中实时纠偏、默认拒绝（Fail-Closed）权限审批，以及开放协议适配（AG-UI、MCP、Skills、沙箱、OTel）。
+  tagline: 基于 Java 21 虚拟线程的轻量 Agent 微内核、多厂商流式模型网关、事件溯源会话树、运行中实时纠偏、默认拒绝（Fail-Closed）权限审批，以及开放协议适配（AG-UI、MCP、Skills、沙箱、OTel）。
   image:
     src: /logo.svg
     alt: OpenHusky 徽标

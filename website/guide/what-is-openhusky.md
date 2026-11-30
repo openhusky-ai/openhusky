@@ -30,8 +30,8 @@ Every pull request runs seven ArchUnit test suites (`ArchitectureGuardrailTest`,
 - **Zero-framework core & protocol modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` never depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
 - **Zero JDBC in core**: Only `openhusky-session-sqlite` imports `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`.
 - **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: Standalone HTTP hosting uses only JDK `com.sun.net.httpserver`.
-- **Zero SnakeYAML or process execution in `openhusky-skills`**: Skills parsing is pure JDK 21; command execution belongs strictly to `openhusky-sandbox`.
-- **Zero `docker-java` in `openhusky-sandbox`**: Container lifecycle uses pure JDK 21 `ProcessBuilder` and the `docker` CLI.
+- **Zero SnakeYAML or process execution in `openhusky-skills`**: Skills parsing relies solely on standard JDK 21 APIs; command execution belongs strictly to `openhusky-sandbox`.
+- **Zero `docker-java` in `openhusky-sandbox`**: Container lifecycle uses standard JDK 21 `ProcessBuilder` and the `docker` CLI.
 - **Unidirectional layering**: `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` never depend on one another in main sources.
 
 ---
@@ -99,7 +99,7 @@ Key capabilities in `0.3.0` include `openhusky-bom`, `openhusky-spring-boot-star
 
 ## Next Steps
 
-- [Getting Started](/guide/getting-started) — Add `openhusky-bom` and build a runnable `@Tool` agent in Pure Java 21 or Spring Boot.
+- [Getting Started](/guide/getting-started) — Add `openhusky-bom` and build a runnable `@Tool` agent in standard Java 21 or Spring Boot.
 - [Model Gateway (`openhusky-ai`)](/guide/providers) — Configure wire protocols, `OpenAiCompat` flags, retries, failover, and cost tracking.
 - [Integrations](/integrations/ag-ui) — Connect AG-UI v1.0, MCP, Agent Skills, Sandboxes, and OpenTelemetry GenAI.
 - [Module Matrix](/reference/modules) — Inspect all 13 modules, coordinates, and Javadoc links.

@@ -27,7 +27,7 @@ const tabs = computed<TabItem[]>(() => {
         id: 'embed',
         title: '嵌入运行时与 @Tool',
         file: 'OrderAgent.java',
-        proves: '零 Spring / 零反射代理框架，纯 JDK 21 声明式 @Tool、SQLite 会话树与 Fail-Closed 审批一步到位。',
+        proves: '零 Spring / 零反射代理依赖，基于 Java 21 声明式 @Tool、SQLite 会话树与 Fail-Closed 审批一步到位。',
         code: `public class OrderTools {
     @Tool(name = "lookup_order", description = "Query order status",
           mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
@@ -270,7 +270,7 @@ const ui = computed(() =>
     ? {
         eyebrow: '真实可运行 Java 21 API',
         heading: '聚焦领域工具逻辑，运行时托管执行生命周期',
-        sub: '无需继承框架基类，零代理耦合。基于纯 Java 21 Builder、Record 与声明式注解构建。',
+        sub: '无需继承框架基类，零代理耦合。基于 Java 21 Builder、Record 与声明式注解构建。',
         provesLabel: '验证能力：',
         copy: '复制代码',
         copied: '已复制',
@@ -278,7 +278,7 @@ const ui = computed(() =>
     : {
         eyebrow: 'Real Java 21 API',
         heading: 'Write your domain tools. Keep full runtime control.',
-        sub: 'No framework inheritance or proxy magic. Pure JDK 21 builders, records, and virtual threads.',
+        sub: 'No framework inheritance or proxy magic. Standard Java 21 builders, records, and virtual threads.',
         provesLabel: 'What this proves:',
         copy: 'Copy',
         copied: 'Copied',

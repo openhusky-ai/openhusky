@@ -1,6 +1,6 @@
 # Agent Skills & `AGENTS.md` (`openhusky-skills`)
 
-`openhusky-skills` implements the open [`agentskills.io`](https://agentskills.io) `SKILL.md` specification and hierarchical `AGENTS.md` instruction loading in pure JDK 21—with **zero SnakeYAML** and **zero process execution** (enforced by ArchUnit).
+`openhusky-skills` implements the open [`agentskills.io`](https://agentskills.io) `SKILL.md` specification and hierarchical `AGENTS.md` instruction loading using standard JDK 21 APIs—with **zero SnakeYAML** and **zero process execution** (enforced by ArchUnit).
 
 ::: code-group
 

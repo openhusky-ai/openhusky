@@ -30,7 +30,7 @@ Java 生态已有 **Spring AI**、**LangChain4j** 与 **Google ADK (Java)** 等�
 1. **长会话、强交互的复杂业务 Agent**：需要在工具执行期间实时介入纠偏（`steer`）、自动续接后续任务（`followUp`）、支持历史分叉（`fork`）或回溯（`rewindTo`）。
 2. **涉及高风险写操作与合规审计**：退款、资金划转、基础设施变更或代码修改必须经过默认拒绝（Fail-Closed）白名单判定与人工审批（HITL），并要求全链路可审计。
 3. **B2B / SaaS 多租户系统**：多个租户共享同一服务进程与数据库存储，必须在运行时内核与 HTTP 边界强制执行租户与主体隔离。
-4. **追求轻量化嵌入与无依赖冲突**：希望将 Agent 运行时直接嵌入现有 Spring Boot、Quarkus、Micronaut、Ktor、Vert.x 或纯 JDK 微服务，而不引入 Reactor、Netty 或重型编排图引擎。
+4. **追求轻量化嵌入与无依赖冲突**：希望将 Agent 运行时直接嵌入现有 Spring Boot、Quarkus、Micronaut、Ktor、Vert.x 或独立 Java 微服务，而不引入 Reactor、Netty 或重型编排图引擎。
 
 ### 适合选择 Spring AI 或 LangChain4j 的场景
 

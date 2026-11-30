@@ -2,7 +2,7 @@ import { defineConfig } from 'vitepress'
 
 const ogTitle = 'OpenHusky — Durable, Embeddable Agent Runtime for Java'
 const ogDescription =
-  'Pure Java 21 virtual-thread Agent Runtime microkernel: streaming multi-provider LLM gateway, append-only tree sessions, live mid-run control, fail-closed HITL permissions, execution sandboxes, MCP, Skills, OTel, and AG-UI.'
+  'Java 21 virtual-thread Agent Runtime microkernel: streaming multi-provider LLM gateway, append-only tree sessions, live mid-run control, fail-closed HITL permissions, execution sandboxes, MCP, Skills, OTel, and AG-UI.'
 
 const enGuideSidebar = [
   {

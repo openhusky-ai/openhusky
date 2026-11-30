@@ -1,6 +1,6 @@
 # AG-UI v1.0 Streaming (`openhusky-agui`)
 
-`openhusky-agui` adapts `openhusky-core` to the open [AG-UI v1.0](https://docs.ag-ui.com) Server-Sent Events (SSE) protocol in pure JDK 21—without Spring, Jakarta Servlet, Netty, or Project Reactor dependencies.
+`openhusky-agui` adapts `openhusky-core` to the open [AG-UI v1.0](https://docs.ag-ui.com) Server-Sent Events (SSE) protocol using standard JDK 21 APIs—without Spring, Jakarta Servlet, Netty, or Project Reactor dependencies.
 
 ::: code-group
 

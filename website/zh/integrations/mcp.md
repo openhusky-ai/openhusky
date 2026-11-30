@@ -1,6 +1,6 @@
 # Model Context Protocol 集成 (`openhusky-mcp`)
 
-`openhusky-mcp` 是基于纯 JDK 21 实现的 **Model Context Protocol（MCP `2025-11-25`）** 客户端模块，无需引入外部 MCP SDK 或响应式框架即可接入任意本地或远程 MCP 工具服务器。
+`openhusky-mcp` 是基于 JDK 21 标准库实现的 **Model Context Protocol（MCP `2025-11-25`）** 客户端模块，无需引入外部 MCP SDK 或响应式框架即可接入任意本地或远程 MCP 工具服务器。
 
 ::: code-group
 

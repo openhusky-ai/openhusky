@@ -36,7 +36,7 @@ openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──
 2. **核心层零 JDBC 依赖**：`openhusky-session-sqlite` 之外的所有核心及协议模块严禁导入 `java.sql.*`、`javax.sql.*` 或 `org.sqlite.*`。
 3. **零 Servlet API 依赖**：`openhusky-agui` 与 `openhusky-harness` 的独立 HTTP 宿主仅使用 JDK 21 内置 `com.sun.net.httpserver`，不依赖 `jakarta.servlet.*`；Spring MVC 桥接严格隔离在 `openhusky-spring-boot-starter` 中。
 4. **领域知识与执行隔离**：`openhusky-skills` 严禁依赖 `org.yaml.snakeyaml.*`、`ProcessBuilder` 或 `Runtime.exec`；进程执行职责严格归属 `openhusky-sandbox`。
-5. **纯 JDK 容器调度**：`openhusky-sandbox` 仅使用 JDK 21 `ProcessBuilder` 与 `docker` CLI，不引入 `docker-java` 或 `zt-exec` 等重型 SDK。
+5. **原生 JDK 容器调度**：`openhusky-sandbox` 仅使用 JDK 21 `ProcessBuilder` 与 `docker` CLI，不引入 `docker-java` 或 `zt-exec` 等重型 SDK。
 
 ## 三轨正交运行时模型
 
@@ -91,7 +91,7 @@ OpenHusky `0.3.0` 已在 **Maven Central** 发布全部 12 个公共制品（`op
 
 ## 下一步
 
-- [快速开始](/zh/guide/getting-started) — 基于纯 Java 21 或 Spring Boot 3.4+ 在 5 分钟内运行首个持久化 Agent。
+- [快速开始](/zh/guide/getting-started) — 基于标准 Java 21 或 Spring Boot 3.4+ 在 5 分钟内运行首个持久化 Agent。
 - [模型网关 (`openhusky-ai`)](/zh/guide/providers) — 深入了解 4 种原生线协议、故障转移路由与跨模型消息归一化。
 - [AG-UI v1.0 流式协议](/zh/integrations/ag-ui) — 接入容器无关的 SSE 事件流、状态增量与 HTTP 人工审批。
 - [13 模块全景矩阵](/zh/reference/modules) — 查阅全部模块的 Maven 坐标、Javadoc 与核心类型。

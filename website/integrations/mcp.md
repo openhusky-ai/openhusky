@@ -1,6 +1,6 @@
 # Model Context Protocol (`openhusky-mcp`)
 
-`openhusky-mcp` implements a pure Java 21 **Model Context Protocol (`2025-11-25`)** client over both **Stdio** and **Streamable HTTP** transports, translating external MCP tools into `openhusky-core` `AgentTool` instances.
+`openhusky-mcp` implements a native Java 21 **Model Context Protocol (`2025-11-25`)** client over both **Stdio** and **Streamable HTTP** transports, translating external MCP tools into `openhusky-core` `AgentTool` instances.
 
 ::: code-group
 
