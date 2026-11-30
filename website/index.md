@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OpenHusky
   text: The Durable, Embeddable Agent Runtime for Java
-  tagline: Pure Java 21 virtual-thread microkernel, streaming multi-provider LLM gateway, append-only tree sessions, steerable loop, fail-closed HITL permissions, and open protocol adapters (MCP, Skills, AG-UI).
+  tagline: Pure Java 21 virtual-thread microkernel, streaming multi-provider LLM gateway, event-sourced tree sessions, mid-run steering, fail-closed HITL authorization, and open protocol adapters (AG-UI, MCP, Skills, Sandbox, OTel).
   image:
     src: /logo.svg
     alt: OpenHusky Emblem
@@ -13,34 +13,34 @@ hero:
       text: Get Started
       link: /guide/getting-started
     - theme: alt
+      text: Integrations
+      link: /integrations/ag-ui
+    - theme: alt
       text: API Reference
       link: /reference/api-core
     - theme: alt
-      text: Try Live Demo ↗
+      text: Live Demo ↗
       link: https://demo.openhusky.dev
-    - theme: alt
-      text: GitHub
-      link: https://github.com/openhusky-ai/openhusky
 
 features:
   - icon: ⚡
-    title: Pure Microkernel & Parallel @Tool
-    details: Pure JDK 21 virtual-thread AgentLoop with zero Spring or Reactor lock-in. Declarative @Tool scanning runs PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
+    title: Agent Runtime Microkernel & Parallel @Tool
+    details: Pure JDK 21 virtual-thread AgentLoop with zero Spring or Reactor lock-in. Declarative @Tool scanning executes PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
   - icon: 🌳
-    title: Durable Tree Sessions
-    details: Event-sourced append-only session trees with fork, time-travel rewind, RFC 6902 state patches, and cut-point-safe compaction. Pluggable SessionStore SPI (In-Memory, JSONL, SQLite WAL + FTS5).
+    title: Event-Sourced Tree Sessions
+    details: Append-only session trees with fork, time-travel rewind, null-preserving state patches, and cut-point-safe context compaction. Pluggable SessionStore SPI (In-Memory, JSONL, SQLite WAL + FTS5).
   - icon: 🎛️
-    title: Live Mid-Run Control
-    details: Dual queues let callers steer() an active run at tool boundaries, queue followUp() turns, switch models/reasoning effort mid-session, or cancel cooperatively via linked AbortSignal.
+    title: Mid-Run Steering & Follow-Up Queues
+    details: Dual queues let callers steer() an active run at tool boundaries, enqueue followUp() turns, hot-switch models or reasoning effort mid-session, and cancel cooperatively via linked AbortSignal.
   - icon: 🛡️
-    title: Fail-Closed HITL & Multi-Tenant
-    details: Tool execution defaults to explicit allowlists and interactive ApprovalHandler decisions. TENANT_ISOLATED and PRINCIPAL_ISOLATED policies enforce strict session boundaries end-to-end.
+    title: Fail-Closed Authorization & Multi-Tenancy
+    details: Tool execution defaults to explicit allowlists and interactive ApprovalDecision.Handler decisions. TENANT_ISOLATED and PRINCIPAL_ISOLATED policies enforce strict session boundaries end-to-end.
   - icon: 🔌
-    title: Open Protocols (MCP, Skills, AG-UI)
-    details: Native MCP 2025-11-25 client (Stdio & Streamable HTTP), progressive agentskills.io + AGENTS.md loading, and full AG-UI v1.0 SSE streaming with RFC 6902 STATE_DELTA sync.
+    title: Open Protocols (AG-UI, MCP, Skills)
+    details: Native AG-UI v1.0 SSE streaming with RFC 6902 STATE_DELTA sync, MCP 2025-11-25 client (Stdio & Streamable HTTP with OAuth 2.1 PKCE), and progressive agentskills.io + AGENTS.md loading.
   - icon: 🧱
-    title: Sandbox Plane (L0–L3) & OTel GenAI
-    details: Decoupled AgentSandbox isolation (In-Memory, Host Jail, Bubblewrap/Seatbelt, Docker) plus OpenTelemetry GenAI spans across virtual-thread tools and nested SubagentTool runs.
+    title: Execution Sandbox Plane & OTel GenAI
+    details: Control Plane & Execution Plane Separation via AgentSandbox (L0 In-Memory, L1 Host Jail, L2 Bubblewrap/Seatbelt, L3 Docker) and OpenTelemetry GenAI spans across virtual threads.
 ---
 
 <HomeCodeShowcase lang="en" />

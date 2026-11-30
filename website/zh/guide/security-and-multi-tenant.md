@@ -1,47 +1,90 @@
 # 安全权限与多租户隔离
 
-OpenHusky 在工具执行与多租户会话访问两个维度均坚持 **Fail-Closed（默认拒绝）** 安全基线。
+OpenHusky 在工具授权、人工审批、跨租户会话访问与 HTTP 接入层全部贯彻**默认拒绝（Fail-Closed）**设计基线：未经显式允许的操作与未经过校验的身份访问均在内核边界被拒绝。
 
-## Fail-Closed 工具权限策略（`PermissionPolicy`）
+---
 
-`AgentRuntime` 在执行任何工具前都会先通过 `PermissionPolicy` 进行判定。启用 `PermissionPolicy.failClosed()` 后，所有未显式放行或要求审批的工具均**默认拒绝**：
+## 默认拒绝（Fail-Closed）工具权限控制（`PermissionPolicy`）
+
+每次工具调用执行前（以及向大模型发送工具清单前），`AgentRuntime` 都会依据当前生效的 `PermissionPolicy` 进行判定。
+
+### 规则求值优先级
+
+`PermissionPolicy.evaluate(tool)` 严格按以下四级顺序求值（命中即返回）：
+
+1. **`deny` 模式列表** → 命中直接返回 `Decision.DENY`（且该工具甚至不会出现在传给大模型的 `ToolSpec` 列表中）。
+2. **`requireApproval` 模式列表** → 命中返回 `Decision.REQUIRE_APPROVAL`（触发 HITL 人工审批流程）。
+3. **`allow` 模式列表** → 命中返回 `Decision.ALLOW`。
+4. **默认回退规则** → 若 `tool.readOnly() == true`，返回 `readOnlyDefault`；否则返回 `writeDefault`。在 `PermissionPolicy.failClosed()` 默认构造下，**二者默认值均为 `Decision.DENY`**。
+
+### 通配符语法与 4 种内置预设
+
+模式字符串支持精确工具名、`*` 全匹配以及末尾前缀通配符（例如 `mcp__github__*` 匹配所有以 `mcp__github__` 开头的 MCP 工具）。
+
+| 工厂预设 | 行为说明 | 适用场景 |
+|---|---|---|
+| `PermissionPolicy.failClosed()` | 构造器起点：`readOnlyDefault = DENY`，`writeDefault = DENY` | 生产环境精细化白名单基线 |
+| `PermissionPolicy.readOnly()` | 放行所有 `readOnly == true` 工具，拒绝其余全部工具 | 只读检索、客服问答、调研子 Agent |
+| `PermissionPolicy.requireApprovalForWrites()` | 放行所有 `readOnly == true` 工具，所有非只读工具均要求人工审批 | 交互式编码工作台、人工复核业务写操作 |
+| `PermissionPolicy.allowAll()` | 等价于 `.allow("*")` | 受控 L2/L3 强隔离容器沙箱或离线测试 |
 
 ```java
 PermissionPolicy policy = PermissionPolicy.failClosed()
-        .allowReadOnlyTools()                 // 自动放行标记了 readOnly = true 的只读工具
-        .allow("remember_customer_fact")      // 显式加入白名单的写工具
-        .requireApproval("issue_refund", "grant_account_credit", "escalate_to_human")
+        .allowReadOnlyTools()
+        .allow("remember_customer_fact")
+        .requireApproval("issue_refund", "grant_account_credit", "mcp__billing__*")
         .deny("shell_exec")
         .build();
 ```
 
-框架同时内置了常见场景预设：
-- `PermissionPolicy.readOnly()` — 仅放行 `readOnly = true` 工具，拒绝所有写入操作
-- `PermissionPolicy.requireApprovalForWrites()` — 只读工具直接放行，写入工具触发 HITL 人工审批
-- `PermissionPolicy.allowAll()` — 允许全部工具（仅建议在受控 L2/L3 沙箱或测试中使用）
+---
 
 ## 人工审批（HITL / `ApprovalDecision.Handler`）
 
-当工具判定为 `REQUIRE_APPROVAL` 时，`AgentLoop` 会发出 `AgentEvent.ApprovalRequested` 并在当前虚拟线程上安全挂起，等待 `ApprovalDecision.Handler` 返回审批结果（全程支持 `AbortSignal` 取消与 `approvalTimeout` 超时）：
+当工具判定为 `Decision.REQUIRE_APPROVAL` 时，`ToolInvocationRunner` 执行标准化的非竞态人工审批协议：
 
-- **进程内服务 / CLI**：实现 `(req, signal) -> ApprovalDecision.approveOnce()`（或 `ApprovalDecision.reject("理由")`）。
-- **Web / SSE 应用**：配合 `openhusky-agui` 的 `AgUiApprovalBroker`，将 `approvalId` 映射为 `CompletableFuture<ApprovalDecision>`，待前端向 `/approve` 提交决策后立即恢复执行。
+1. **预注册钩子（`prepareApproval(Request)`）**：在发射 `AgentEvent.ApprovalRequested` 事件**之前**同步回调。异步协调器（如 `AgUiApprovalBroker`）在此阶段将 `approvalId` 写入等待表，彻底消除前端在收到 SSE 事件后瞬时回传 `/approve` 导致的竞态丢失问题。
+2. **广播审批事件**：发射 `AgentEvent.ApprovalRequested(sessionId, runId, approvalId, toolCallId, toolName, argumentsJson, reason, timestamp)`。
+3. **虚拟线程挂起等待（`requestApproval(Request, AbortSignal)`）**：当前工具所在虚拟线程阻塞等待 `ApprovalDecision` 返回（不占用操作系统内核线程），同时监听 `AbortSignal` 与可选的 `AgentRuntime.Builder.approvalTimeout(Duration)`。
+4. **中断清理（`cancelApproval(approvalId, reason)`）**：若运行在 `prepareApproval` 与 `requestApproval` 之间被取消或异常终止，回调此钩子释放挂起状态。
 
-## 多租户 `Principal` 与 `SessionAccessPolicy`
+### 三种审批决策（`ApprovalDecision.Kind`）
 
-每个 `AgentSession` 都绑定了不可变身份 `Principal`（`Principal.of(userId, tenantId)`）。当多个租户共享同一个 `SessionStore`（例如共用的数据库或 `InMemorySessionStore`）时，`AgentRuntime` 会在每次 `openSession`、`prompt`、`compactNow`、`fork` 和 `rewindTo` 调用时强制校验 `SessionAccessPolicy`（默认值为 **`TENANT_ISOLATED`**）：
+| 工厂方法 | 决策类型 | 运行时效果 |
+|---|---|---|
+| `ApprovalDecision.approveOnce()` | `APPROVE_ONCE` | 仅放行当前这一次工具调用。 |
+| `ApprovalDecision.approveForSession()` | `APPROVE_SESSION` | 放行本次调用，并在当前 `AgentSession` 的同一策略代次内对同名工具免除后续重复审批；当调用 `session.setPermissionPolicy(...)` 时缓存自动清空。 |
+| `ApprovalDecision.reject(String reason)` | `REJECT` | 拒绝执行并返回 `ToolResult.error(...)`，告知模型操作被人工驳回及原因。 |
 
-| 策略枚举 | 隔离规则 |
-|---|---|
-| `TENANT_ISOLATED` *（默认）* | 调用方的 `principal.tenantId()` 必须与 `SessionHeader.tenantId()` 一致。 |
-| `PRINCIPAL_ISOLATED` | `tenantId` 与 `principalId` 必须同时与会话所有者一致。 |
-| `UNRESTRICTED` | 关闭租户与主体校验（适用于单租户嵌入式迁移场景）。 |
+---
 
-跨租户访问会抛出 `SessionAccessDeniedException`（异常消息有意隐藏目标会话所属租户与主体，防止侧信道元数据泄露），并在 `AgUiJdkHttpHandler` 中自动映射为 HTTP `403 Forbidden`。
+## 多租户身份与隔离策略（`Principal` & `SessionAccessPolicy`）
 
-## HTTP 鉴权 SPI（`AgUiHttpPrincipalResolver`）
+每个 `AgentSession` 在创建时即绑定不可变身份 `Principal(id, tenantId)`（默认为 `Principal.anonymous()`，即 `("anonymous", "default")`）。当多个租户共用同一 `SessionStore`（例如单一 SQLite / PostgreSQL 实例）时，所有读写控制入口均执行 `SessionAccessPolicy` 校验：
 
-在 `openhusky-agui` 中，向 `AgUiJdkHttpHandler.builder(runner)` 注入 `AgUiHttpPrincipalResolver`，即可在请求进入 `AgUiRunner` 前统一完成 `/run`、`/steer`、`/abort` 与 `/approve` 的身份解析：
+| `SessionAccessPolicy` 枚举 | 校验逻辑 | 说明 |
+|---|---|---|
+| `TENANT_ISOLATED` *（默认值）* | `Objects.equals(header.tenantId(), caller.tenantId())` | 同租户内各主体可按应用权限协作访问，严格禁止跨租户访问。 |
+| `PRINCIPAL_ISOLATED` | `tenantId` 与 `principalId` 均必须与会话创建者一致 | 严格个人私有会话隔离（例如个人工作台与隐私对话）。 |
+| `UNRESTRICTED` | 跳过租户与主体匹配校验 | 仅限单租户嵌入式工具或内部数据迁移使用。 |
+
+### 防枚举安全设计与租户安全检索
+
+- **抗侧信道错误消息**：越权访问或越权列举会话时抛出 `SessionAccessDeniedException`，其异常信息仅记录 `"Access denied to session '<id>' under policy <policy>"`，**有意隐藏目标会话真实归属的 `tenantId` 与 `principalId`**，防止攻击者探测跨租户数据。
+- **强制作用域查询**：调用 `AgentRuntime.listSessions(principal, query)` 时，运行时会根据当前 `SessionAccessPolicy` 自动校验并覆写 `SessionQuery` 的 `tenantId` / `principalId` 过滤条件；若调用方显式请求其他租户的数据，立即抛出 `SessionAccessDeniedException`。
+
+---
+
+## HTTP 入口鉴权 SPI
+
+OpenHusky 在容器无关层与 Spring MVC 层分别提供了默认拒绝的身份解析 SPI：
+
+| 层级 | SPI 接口 | 失败映射行为 |
+|---|---|---|
+| 纯 JDK `HttpServer`（`openhusky-agui`） | `AgUiHttpPrincipalResolver`（`resolve(HttpExchange)`） | 返回 `null` 或抛出 `AgUiAuthException.unauthorized(...)` 返回 HTTP `401`；抛出 `AgUiAuthException.forbidden(...)` 返回 HTTP `403`。 |
+| Spring Boot MVC（`openhusky-spring-boot-starter`） | `SpringAgUiPrincipalResolver`（`resolve(HttpServletRequest)`） | 默认未注册该 Bean 时，Starter **自动拒绝激活 MVC 控制器**（除非显式设置 `openhusky.agui.mvc.allow-anonymous=true`）；鉴权失败在开启 SSE 流之前直接返回 JSON 错误响应 `401` / `403`。 |
+
+此外，`AgUiRunner` 会针对 `/run`、`/steer`、`/abort` 以及 `/approve` 全部控制端点执行 `SessionAccessPolicy` 归属校验：仅持有同一租户（或同一主体）凭证的调用方才能向运行中的 `threadId` 注入纠偏指令或提交 `approvalId` 审批决策，彻底阻断审批伪造与跨租户会话劫持。
 
 ```java
 AgUiHttpPrincipalResolver resolver = exchange -> {
@@ -51,17 +94,19 @@ AgUiHttpPrincipalResolver resolver = exchange -> {
     }
     JwtClaims claims = jwtVerifier.verify(auth.substring(7).trim());
     if (!tenantRegistry.isActive(claims.tenantId())) {
-        throw AgUiAuthException.forbidden("未知或已停用的租户");
+        throw AgUiAuthException.forbidden("租户不存在或已停用");
     }
     return Principal.of(claims.subject(), claims.tenantId());
 };
-
-AgUiJdkHttpHandler handler = AgUiJdkHttpHandler.builder(runner)
-        .principalResolver(resolver)
-        .heartbeatInterval(Duration.ofSeconds(15))
-        .build();
 ```
 
-- 抛出 `AgUiAuthException.unauthorized(...)` 返回 HTTP `401 Unauthorized`。
-- 抛出 `AgUiAuthException.forbidden(...)` 返回 HTTP `403 Forbidden`。
-- `AgUiRunner` 还会将线程追踪键与 HITL `approvalId` 绑定至当前 `Principal`，从根源上杜绝跨租户会话劫持与审批伪造。
+---
+
+## 生产安全检查清单
+
+1. **显式配置工具权限白名单**：生产环境严禁使用 `PermissionPolicy.allowAll()`，保持 `PermissionPolicy.failClosed()` 并逐项声明 `allow` 与 `requireApproval`。
+2. **确保 `Principal` 来源于可信服务端凭证**：仅从经过签名校验的 JWT、OAuth2 Token 或 Spring Security `Authentication` 提取 `Principal.of(userId, tenantId)`，切勿直接信任未验证的客户端自定义头。
+3. **在业务 `@Tool` 中注入 `Principal`**：对于访问数据库或下游微服务的工具方法，在方法签名中注入 `Principal` 作为数据权限过滤的最终防线。
+4. **保持默认 `SessionAccessPolicy`**：多租户服务保持 `TENANT_ISOLATED` 或升级至 `PRINCIPAL_ISOLATED`，并统一使用 `AgentRuntime.listSessions(principal, query)` 而非绕过运行时直接检索 `SessionStore`。
+5. **在容器/OS 隔离层启用沙箱**：若 Agent 需要访问文件或执行命令，优先选用 `LocalOsSandbox`（默认 `FallbackPolicy.FAIL_CLOSED`）或 `DockerSandbox`（默认 `--network none`、`--cap-drop ALL`、`no-new-privileges`）。
+6. **配置预算与超时护栏**：务必设置 `maxStepsPerTurn`、`maxTotalTokensPerRun`、`maxRunDuration`、`toolTimeout` 与 `approvalTimeout`，防止异常推理循环或挂起审批耗尽资源。

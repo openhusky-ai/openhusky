@@ -1,54 +1,14 @@
-# Production Cookbook & Recipes
+# Production Cookbook
 
-Practical recipes for testing, extending, budgeting, and operating OpenHusky agents in production.
+Implementation patterns for extending, delegating, persisting, budgeting, and operating OpenHusky agents in production services.
 
-## 1. Deterministic Offline Testing (Zero API Keys)
+---
 
-`LlmProvider` is a `@FunctionalInterface`. In JUnit 5 tests, replace live HTTP calls with a scripted provider to verify tool execution order, permissions, HITL approvals, steering, and compaction deterministically in milliseconds:
+## 1. Custom `LlmInterceptor`, `StepInterceptor` & `ToolInterceptor`
 
-```java
-import dev.openhusky.ai.model.*;
-import dev.openhusky.ai.provider.LlmProvider;
-import dev.openhusky.core.policy.PermissionPolicy;
-import dev.openhusky.core.runtime.AgentRuntime;
-import dev.openhusky.core.runtime.AgentSession;
-import dev.openhusky.core.runtime.RunResult;
+All three Extension Track SPIs implement an OkHttp-style synchronous waterfall chain—ideal for rate limiting, audit logging, PII redaction, and policy guardrails:
 
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-
-AtomicInteger step = new AtomicInteger(0);
-LlmProvider scripted = (req, signal, onEvent) -> {
-    if (step.getAndIncrement() == 0) {
-        // Step 1: request a tool call
-        var call = new ContentBlock.ToolCallBlock("tc-1", "lookup_order", Map.of("orderId", "#1042"));
-        var msg = new Message.AssistantMessage(List.of(call), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
-        return new ChatResponse(msg, StopReason.TOOL_USE, TokenUsage.ZERO, "mock", req.model().id());
-    }
-    // Step 2: emit final answer
-    onEvent.accept(new StreamEvent.TextDelta("Order #1042 arrives tomorrow at 14:00."));
-    var msg = Message.AssistantMessage.ofText("Order #1042 arrives tomorrow at 14:00.");
-    return new ChatResponse(msg, StopReason.END_TURN, TokenUsage.ZERO, "mock", req.model().id());
-};
-
-try (AgentRuntime runtime = AgentRuntime.builder()
-        .provider(scripted)
-        .model(ModelSpec.custom("mock-model", 128_000, 4_096))
-        .toolsFrom(new OrderTools())
-        .permissionPolicy(PermissionPolicy.readOnly())
-        .build()) {
-
-    AgentSession session = runtime.openSession();
-    RunResult result = session.prompt("Where is order #1042?");
-    assertEquals("Order #1042 arrives tomorrow at 14:00.", result.finalText());
-    assertEquals(2, result.stepsExecuted());
-}
-```
-
-## 2. Writing Custom `StepInterceptor` & `ToolInterceptor`
-
-Both interceptors follow an OkHttp-style synchronous waterfall chain—ideal for rate limiting, audit logging, PII redaction, or dynamic prompt injection:
+### `ToolInterceptor` (Tool Audit & Payload Redaction)
 
 ```java
 import dev.openhusky.core.interceptor.ToolInterceptor;
@@ -68,15 +28,47 @@ ToolInterceptor auditAndRedact = (invocation, next) -> {
 };
 ```
 
-Register interceptors on `AgentRuntime.builder()` via `.stepInterceptor(...)` and `.toolInterceptor(...)`. Interceptors execute in registration order.
+### `StepInterceptor` (Per-Step Tenant Budget or Dynamic Model Policy)
 
-## 3. Hierarchical Multi-Agent Delegation (`SubagentTool`)
+```java
+import dev.openhusky.core.interceptor.StepInterceptor;
 
-Wrap any specialized `AgentRuntime` inside a `SubagentTool` so a parent agent can delegate focused tasks to a bounded child agent with automatic:
-- **Linked `AbortSignal` cancellation** (aborting the parent immediately cancels child runs)
-- **Recursion depth guard** (`maxDelegationDepth`)
-- **Read-only propagation** (if the child runtime's policy only permits read-only tools, `SubagentTool.readOnly()` automatically evaluates to `true`)
-- **Session lineage & `session_id` resume** (child sessions record `parentSessionId` and `sessionKind=subagent`, strictly verified against tenant and principal)
+StepInterceptor stepAudit = (ctx, next) -> {
+    var response = next.proceed(ctx);
+    metrics.recordStepTokens(ctx.sessionId(), ctx.stepIndex(), response.usage().totalTokens());
+    return response;
+};
+```
+
+### `LlmInterceptor` (Gateway Telemetry & Header Injection)
+
+```java
+import dev.openhusky.ai.provider.LlmInterceptor;
+
+LlmInterceptor correlationHeader = (request, signal, onEvent, next) -> {
+    long start = System.nanoTime();
+    try {
+        return next.proceed(request, signal, onEvent);
+    } finally {
+        long latencyMs = (System.nanoTime() - start) / 1_000_000L;
+        log.debug("model={} latencyMs={}", request.model().id(), latencyMs);
+    }
+};
+```
+
+Register `LlmInterceptor`s on `LlmClient.of(provider).withInterceptor(...)`, and `StepInterceptor` / `ToolInterceptor` on `AgentRuntime.builder()`. Interceptors execute in registration order.
+
+---
+
+## 2. Hierarchical Multi-Agent Delegation (`SubagentTool`)
+
+Wrap any specialized `AgentRuntime` inside a `SubagentTool` (`dev.openhusky.core.subagent.SubagentTool`) so a parent agent can delegate bounded subtasks:
+
+- **Linked `AbortSignal` Cancellation**: Aborting the parent session immediately cancels active child runs.
+- **Recursion Depth Guard (`maxDelegationDepth`)**: Tracks `ToolContext.attributes().get("delegationDepth")` (default `maxDelegationDepth = 3`) and returns a tool error if exceeded.
+- **Automatic `readOnly()` Propagation**: Unless overridden via `.readOnly(boolean)`, `SubagentTool.readOnly()` inspects `childRuntime.tools()` against `childRuntime.permissionPolicy()` and evaluates to `true` when all permitted child tools are read-only—allowing `PermissionPolicy.readOnly()` or `allowReadOnlyTools()` on the parent to permit read-only subagents automatically.
+- **Session Lineage & `session_id` Resume**: Child sessions record `parentSessionId` and metadata `sessionKind=subagent`, `subagentTool=<name>`. A parent model can pass the returned `childSessionId` in the `session_id` argument to resume an existing child conversation; `SubagentTool` verifies that `tenantId`, `principalId`, and `parentSessionId` all match the caller before resuming.
+- **Exclusion from Top-Level Lists**: `SubagentTool.isSubagentSession(SessionHeader)` lets session list UIs filter out internal subagent sessions when desired.
 
 ```java
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -110,49 +102,88 @@ AgentRuntime parentRuntime = AgentRuntime.builder()
         .sessionStore(sharedStore)
         .tool(researchSubagent)
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allowReadOnlyTools() // Allows research_subagent automatically!
+                .allowReadOnlyTools() // Permits research_subagent automatically
                 .build())
         .build();
 ```
 
-## 4. Implementing a Custom `SessionStore` SPI (PostgreSQL / MySQL)
+---
 
-When running stateless multi-replica services behind a load balancer, implement `dev.openhusky.session.SessionStore` over your existing database (PostgreSQL, MySQL, CockroachDB, etc.):
+## 3. Implementing a Custom `SessionStore` SPI (PostgreSQL / MySQL)
 
-**Recommended schema (2 tables):**
-1. `session_headers(id PK, tenant_id, principal_id, agent_id, session_key, parent_session_id, title, active_leaf_id, metadata_json, created_at, updated_at)`
-2. `session_entries(id PK, session_id FK, parent_id, seq BIGSERIAL, entry_type, payload_json, created_at)`
+For horizontally scaled multi-replica deployments behind a load balancer, implement `dev.openhusky.session.SessionStore` over your shared relational database.
 
-**Three critical SPI invariants to preserve:**
-1. **`appendToLeaf(sessionId, entryFactory)` must be atomic**: Lock the session row (`SELECT active_leaf_id FROM session_headers WHERE id = ? FOR UPDATE`), invoke `entryFactory.apply(currentLeafId)`, insert the entry, and update `active_leaf_id` inside one transaction.
-2. **Preserve `null` values in `StatePatchEntry.patch`**: A `null` map value deletes a key in `SessionProjector`—do not strip `null` entries when serializing `payload_json`.
-3. **Honor `SessionQuery` filters**: Filter by `tenantId`, `principalId`, `agentId`, `sessionKey`, `includeForkedChildren`, `limit`, and `offset` so `AgentRuntime.listSessions(principal, query)` remains tenant-safe.
+### Recommended Relational Schema (Modeled on `SqliteSessionStore`)
 
-## 5. Budgets, Timeouts & Graceful Shutdown
+```sql
+CREATE TABLE sessions (
+    id                VARCHAR(128) PRIMARY KEY,
+    version           INT NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL,
+    tenant_id         VARCHAR(128) NOT NULL,
+    principal_id      VARCHAR(128) NOT NULL,
+    agent_id          VARCHAR(128),
+    session_key       VARCHAR(256),
+    parent_session_id VARCHAR(128),
+    parent_entry_id   VARCHAR(128),
+    metadata_json     TEXT NOT NULL,
+    title             TEXT,
+    leaf_entry_id     VARCHAR(128),
+    entry_count       INT NOT NULL DEFAULT 0
+);
 
-Always configure explicit safety bounds on production `AgentRuntime` instances so runaway prompts cannot exhaust spend or hang threads:
+CREATE TABLE session_entries (
+    seq          BIGSERIAL PRIMARY KEY,
+    session_id   VARCHAR(128) NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    entry_id     VARCHAR(128) NOT NULL UNIQUE,
+    parent_id    VARCHAR(128),
+    entry_type   VARCHAR(32) NOT NULL,
+    timestamp    TIMESTAMPTZ NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX idx_sessions_tenant_updated ON sessions (tenant_id, updated_at DESC);
+CREATE INDEX idx_entries_session_seq ON session_entries (session_id, seq);
+```
+
+### Critical SPI Invariants
+
+1. **Transactional `appendToLeaf(sessionId, entryFactory)`**: Lock the session row inside a single database transaction (`SELECT leaf_entry_id, entry_count FROM sessions WHERE id = ? FOR UPDATE`), invoke `entryFactory.apply(currentLeafId)`, insert into `session_entries`, update `leaf_entry_id` / `updated_at` / `entry_count` (plus `title` on `SessionInfoEntry`), and commit. Never split read-leaf and write-entry across separate transactions, or concurrent writes can create unintended sibling forks.
+2. **Null-Preserving `StatePatchEntry.patch` Serialization**: `SessionJsonCodec.encodeEntry(entry)` preserves `null` map values (used by `SessionProjector` to delete keys). Do not configure your database JSON codec or PostgreSQL `jsonb_strip_nulls` to drop `null` entries.
+3. **Tenant-Safe `SessionQuery` Filtering**: Honor `tenantId`, `principalId`, `agentId`, `sessionKey`, `textQuery`, `includeForkedChildren` (filtering `parent_session_id IS NULL` when `false`), `limit`, and `offset` so `AgentRuntime.listSessions(principal, query)` stays strictly isolated.
+4. **Session ID & Format Version Validation**: Call `SessionHeader.requireSafeSessionId(id)` on creation/lookup (throwing `SessionCorruptionException` on unsafe IDs) and throw `SessionFormatException` if `version > SessionHeader.CURRENT_FORMAT_VERSION`.
+
+---
+
+## 4. Budgets, Timeouts & Graceful Shutdown
+
+Configure explicit safety bounds on every production `AgentRuntime` so runaway tool loops or stalled upstream models cannot exhaust token spend or virtual threads:
 
 ```java
 AgentRuntime runtime = AgentRuntime.builder()
         .llmClient(llmClient)
         .model(model)
-        .maxStepsPerTurn(20)                           // Max LLM+tool cycles per turn (default: 32)
-        .maxTotalTokensPerRun(200_000)                 // Token budget per run (default: 0 = unlimited)
-        .maxRunDuration(Duration.ofMinutes(5))         // Wall-clock deadline per run
-        .toolTimeout(Duration.ofSeconds(45))           // Per-tool execution timeout (default: 2m)
-        .approvalTimeout(Duration.ofMinutes(5))        // Max wait for HITL approval
+        .maxStepsPerTurn(20)                           // Default: 32
+        .maxTotalTokensPerRun(200_000)                 // Default: 0 (unlimited)
+        .maxRunDuration(Duration.ofMinutes(5))         // Default: null (unlimited)
+        .toolTimeout(Duration.ofSeconds(45))           // Default: 2m
+        .approvalTimeout(Duration.ofMinutes(5))        // Default: null
         .stepInterceptor(DoomLoopGuardInterceptor.defaults())
         .toolInterceptor(OutputOffloadToolInterceptor.inMemory(32_768))
         .build();
 ```
 
-On JVM shutdown, abort active runs first, then close `AgentRuntime`, external toolkits (`McpToolkit`), and your `SessionStore`:
+On JVM shutdown, abort active AG-UI runs and pending approvals first, then close `AgentRuntime`, external toolkits (`McpToolkit`), sandboxes (`AgentSandbox`), and `SessionStore`:
 
 ```java
 Runtime.getRuntime().addShutdownHook(new Thread(() -> {
     agUiRunner.abortAll("JVM shutting down");
     runtime.close();
     mcpToolkit.close();
+    sandbox.close();
     sessionStore.close();
-}));
+}, "openhusky-shutdown"));
 ```
+
+For deterministic offline unit tests, Spring Boot testing (`ApplicationContextRunner` / `MockMvc`), complete exception diagnostics, and troubleshooting, continue to [Testing, Errors & Troubleshooting](/manual/testing-and-troubleshooting).

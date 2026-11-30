@@ -1,115 +1,65 @@
-# AG-UI、Skills、MCP、沙箱与 OTel
+# 协议与扩展体系概览
 
-OpenHusky 外圈能力层全部基于纯 JDK 21 构建，用于将微内核接入流式前端协议、领域知识规范、外部工具生态、隔离执行平面与分布式可观测体系。
+OpenHusky 的外围能力层全部构建在纯 **JDK 21** 之上，将 `openhusky-core` 微内核连接至标准化前端流式协议、外部工具生态、渐进式技能知识规范、隔离沙箱执行层与分布式可观测体系。各模块之间彼此解耦，按实际业务边界按需引入。
 
-## 1. AG-UI v1.0 流式协议适配（`openhusky-agui`）
+## 5 大集成与扩展模块导航
 
-`openhusky-agui` 将 `openhusky-core` 原生适配至开放协议 [AG-UI v1.0](https://docs.ag-ui.com)，零 Spring、零 Servlet API、零 Netty 与 Reactor。
+| 模块 | Maven 坐标 | 核心能力与规范 | 专题文档 |
+|---|---|---|---|
+| **`openhusky-agui`** | `dev.openhusky:openhusky-agui:0.3.0` | **AG-UI v1.0 流式协议**：21 种密封事件映射、RFC 6902 `STATE_DELTA` 状态增量、`AgUiRunner`、`AgUiApprovalBroker` 与纯 JDK `AgUiJdkHttpHandler`。 | [AG-UI v1.0 流式协议](/zh/integrations/ag-ui) |
+| **`openhusky-mcp`** | `dev.openhusky:openhusky-mcp:0.3.0` | **Model Context Protocol (`2025-11-25`)**：`StdioMcpTransport` 与 `StreamableHttpMcpTransport`（SSE、`Mcp-Session-Id`、HTTP 404 会话重建与 OAuth 2.1 PKCE）、`McpToolkit` 与 `McpToolAdapter`。 | [MCP 客户端集成](/zh/integrations/mcp) |
+| **`openhusky-skills`** | `dev.openhusky:openhusky-skills:0.3.0` | **渐进式 Agent Skills 与 `AGENTS.md`**：零 SnakeYAML 解析、`agentskills.io` 三阶段按需披露（`<available_skills>` → `load_skill` → `read_skill_resource`）、`Directory`/`Classpath`/`InMemory` 技能源与层级化 `InstructionLoader`。 | [Agent Skills 与 AGENTS.md](/zh/integrations/skills) |
+| **`openhusky-sandbox`** | `dev.openhusky:openhusky-sandbox:0.3.0` | **沙箱执行层**：L0–L4 分级隔离（`InMemorySandbox`、`LocalHostSandbox`、`LocalOsSandbox` `bwrap`/Seatbelt、`DockerSandbox`）与 6 项 `SandboxToolkit` 标准原语。 | [沙箱执行层](/zh/integrations/sandbox) |
+| **`openhusky-otel`** | `dev.openhusky:openhusky-otel:0.3.0` | **OpenTelemetry GenAI 可观测性**：`invoke_agent` / `chat` / `execute_tool` 标准 Span 树、跨虚拟线程与 `SubagentTool` 上下文穿透、PII 内容脱敏默认开关与生命周期 Span Events。 | [OpenTelemetry 可观测性](/zh/integrations/otel) |
 
-::: code-group
-```xml [Maven]
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-agui</artifactId>
-    <version>0.3.0</version>
-</dependency>
-```
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.3.0")
-```
-:::
+## 典型的企业级组合装配模式
 
-- **完整 21 种事件模型（`AgUiEvent`）**：涵盖 `RUN_*`、`STEP_*`、`TEXT_MESSAGE_*`、`REASONING_*`、`TOOL_CALL_*`、`STATE_SNAPSHOT`、RFC 6902 `STATE_DELTA`、`MESSAGES_SNAPSHOT` 与 `CUSTOM`（包括 `openhusky:tool_progress` 与审批事件）。
-- **容器无关 `AgUiRunner` + `AgUiApprovalBroker`**：统一管理按线程索引的会话状态、运行中 `steer()` / `abort()` 以及基于 `CompletableFuture` 的 HITL 审批恢复。
-- **内置 `AgUiJdkHttpHandler`**：可直接挂载至 JDK 内置 `com.sun.net.httpserver.HttpServer`（提供 `POST /run`、`/steer`、`/abort`、`/approve`），支持心跳保活与客户端断连 `AbortSignal` 级联取消。
-
-## 2. 渐进式技能与 `AGENTS.md`（`openhusky-skills`）
-
-`openhusky-skills` 以纯 JDK 21（零 SnakeYAML 依赖）实现了 [`agentskills.io`](https://agentskills.io) `SKILL.md` 规范与层级化 `AGENTS.md` 指令加载。
-
-::: code-group
-```xml [Maven]
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-skills</artifactId>
-    <version>0.3.0</version>
-</dependency>
-```
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.3.0")
-```
-:::
-
-**三阶段渐进式披露**在保持 Prompt Cache 命中的同时避免一次性塞入过长系统提示词：
-1. 通过 `SkillContextComposer` 注入精简 `<available_skills>` XML 目录
-2. 调用 `load_skill`（`readOnly = true`、`PARALLEL_SAFE`）获取完整 `SKILL.md` 正文与资源清单
-3. 调用 `read_skill_resource`（`readOnly = true`、`PARALLEL_SAFE`）按需读取受路径穿越与符号链接防护保护的 `references/*.md`
-
-支持 `DirectorySkillSource`、`ClasspathSkillSource` 与 `InMemorySkillSource`（非常适合多租户 SaaS 动态加载租户 SOP）。
-
-## 3. MCP 客户端与工具桥接（`openhusky-mcp`）
-
-`openhusky-mcp` 完整实现 **MCP (`2025-11-25`)** 客户端，覆盖 **Stdio**（`StdioMcpTransport`）与 **Streamable HTTP**（`StreamableHttpMcpTransport`，支持 SSE、`Mcp-Session-Id`、HTTP `404` 会话失效重连与 OAuth 2.1 PKCE）。
+在生产系统中，外围集成模块通过 `AgentRuntime.Builder` 与微内核进行统一装配：
 
 ```java
-try (McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
-    AgentRuntime runtime = AgentRuntime.builder()
-            .provider(provider)
-            .model(model)
+try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("data/sessions.db"));
+     AgentSandbox sandbox = LocalOsSandbox.of(workspaceDir);
+     McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
+
+    SkillRegistry skills = SkillRegistry.builder()
+            .addDirectory(workspaceDir.resolve(".skills"))
+            .build();
+
+    AgentRuntime.Builder runtimeBuilder = AgentRuntime.builder()
+            .llmClient(LlmClient.of(Providers.openai(apiKey))
+                    .withInterceptor(RetryInterceptor.defaults()))
+            .model(ModelCatalog.defaults().require("gpt-4.1"))
+            .sessionStore(store)
+            .systemPromptSupplier(SkillContextComposer.builder()
+                    .baseSystemPrompt("你是一位严格遵循项目规范的工程助手。")
+                    .instructionLoader(InstructionLoader.builder()
+                            .rootDir(workspaceDir)
+                            .workingDir(workspaceDir)
+                            .build())
+                    .skillRegistry(skills)
+                    .build())
+            .tools(SandboxToolkit.tools(sandbox))
+            .tools(SkillToolkit.tools(skills))
             .tools(mcp.tools())
             .permissionPolicy(PermissionPolicy.failClosed()
-                    .allow("mcp__weather__*")
-                    .build())
-            .build();
+                    .allowReadOnlyTools()
+                    .requireApproval("write_file", "edit_file", "shell_exec")
+                    .build());
+
+    OpenHuskyOtel.install(runtimeBuilder, GlobalOpenTelemetry.get(),
+            OpenHuskyOtelConfig.builder()
+                    .agentName("engineering-agent")
+                    .captureContent(false)
+                    .build());
+
+    try (AgentRuntime runtime = runtimeBuilder.build()) {
+        AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));
+        AgUiRunner runner = AgUiRunner.builder(runtime)
+                .approvalBroker(broker)
+                .build();
+        // 挂载至 AgUiJdkHttpHandler 或 Spring MVC OpenHuskyAgUiMvcController
+    }
 }
 ```
 
-`McpToolAdapter` 完整保留多模态 `ImageBlock`、`structuredContent`、进度通知以及 `readOnlyHint -> ToolExecutionMode.PARALLEL_SAFE` 并发映射。
-
-## 4. 统一执行沙箱平面（`openhusky-sandbox`）
-
-通过 `AgentSandbox` 抽象将 Agent 的文件与命令执行能力（“手”）解耦为 5 个安全隔离等级：
-
-| 等级 | 实现类 | 隔离机制 | `supportsExec()` |
-|---|---|---|---|
-| **L0** | `InMemorySandbox` | 基于 `ConcurrentHashMap<String, byte[]>` 的纯内存虚拟工作区 | `false` |
-| **L1** | `LocalHostSandbox` | 宿主机目录（`toRealPath()` 越界防护）+ JDK 21 `ProcessBuilder` | `true` |
-| **L2** | `LocalOsSandbox` | Linux `bubblewrap` (`bwrap`) / macOS Seatbelt (`sandbox-exec`)，默认 Fail-Closed | `true` |
-| **L3** | `DockerSandbox` | 纯 JDK 21 驱动 `docker` CLI 生命周期（无需 `docker-java`/Netty） | `true` |
-| **L4** | 自定义 `AgentSandbox` | 云端沙箱（E2B、Modal、Daytona、Kubernetes Pods） | 由实现决定 |
-
-`SandboxToolkit.tools(sandbox)` 提供 6 个标准工具原语：`read_file`、`glob_files`、`grep_files`（`PARALLEL_SAFE`）以及 `write_file`、`edit_file`、`shell_exec`（`SEQUENTIAL`）。
-
-## 5. OpenTelemetry GenAI 追踪（`openhusky-otel`）
-
-::: code-group
-```xml [Maven]
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-otel</artifactId>
-    <version>0.3.0</version>
-</dependency>
-```
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-otel:0.3.0")
-```
-:::
-
-只需一行配置即可接入 OpenTelemetry 追踪，同时保持 `openhusky-core` 本身零 OTel 依赖污染：
-
-```java
-AgentRuntime.Builder builder = AgentRuntime.builder()
-        .provider(myProvider)
-        .model(myModel)
-        .toolsFrom(myTools);
-
-OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
-        OpenHuskyOtelConfig.builder()
-                .agentName("support-desk")
-                .captureContent(false)
-                .build());
-
-AgentRuntime runtime = builder.build();
-```
-
-`OpenHuskyOtel.install(...)` 自动采集 `invoke_agent`、`chat <model>` 与 `execute_tool <tool>` Span——完整打通虚拟线程并发工具与嵌套 `SubagentTool` 的父子上下文传播——并记录生命周期 Span Events（`CompactionApplied`、`SteeringApplied`、`ApprovalRequested`、`ApprovalResolved`、`DoomLoopDetected`、`ModelRetryScheduled`）。
+请点击上方矩阵中的任意专题链接，查阅对应模块的架构原理、完整代码示例、安全模型与配置参数。

@@ -1,59 +1,85 @@
-# Live Showcase & Coding Harness
+# Showcase & Coding Harness
 
-OpenHusky ships with two first-party reference applications (`openhusky-examples` and `openhusky-harness`) that prove the runtime end-to-end across e-commerce, multi-tenant enterprise SaaS, and coding agent workbenches.
-
-## Unified Interactive Showcase (`https://demo.openhusky.dev`)
-
-The **OpenHusky Unified Showcase** (`OpenHuskyShowcaseApp`) runs on a single pure JDK 21 virtual-thread `HttpServer` with zero Spring, Netty, or frontend build tooling required.
-
-- **Zero-Key Offline Mode**: Starts immediately with deterministic scripted providers so every tool, state patch, HITL flow, and trace works offline with zero API keys.
-- **In-Browser BYOK Live LLM**: Paste an OpenAI, Anthropic, Gemini, DeepSeek, or LiteLLM key directly in the Showcase settings drawer to switch any conversation to live model execution (headers never persist to disk).
-
-### Demo 1: HuskyGear Shop Copilot (`/shop/*`)
-
-An interactive 10-SKU storefront demonstrating consumer-facing agent UX:
-- **Parallel Tool Execution**: `search_catalog`, `get_product_reviews`, and `check_inventory` run concurrently on Virtual Threads with `openhusky:tool_progress` updates.
-- **Live `STATE_DELTA` Storefront Sync**: `highlight_products` and `add_to_cart` emit `ToolResult.okWithState(...)` deltas mapped to RFC 6902 JSON Patches under `/storefront/*`.
-- **Mid-Run Steering & Abort**: Redirect the agent via `POST /shop/agui/steer` or cancel via `POST /shop/agui/abort`.
-- **Fail-Closed HITL Checkout**: `place_order` pauses for user confirmation via `AgUiApprovalBroker` (`POST /shop/agui/approve`).
-- **Typed Comparison Matrix**: `POST /shop/api/compare` invokes `session.promptStructured(..., ProductComparison.class)`.
-
-### Demo 2: Multi-Tenant Enterprise Support Desk (`/support/*`)
-
-A multi-tenant B2B + Retail support workbench sharing a single `InMemorySessionStore`:
-- **Tenant Switcher**: Flip live between **NimbusCloud B2B SaaS** (`Bearer nimbus-cloud:alice`) and **TrailPeak Outdoor Retail** (`Bearer trail-peak:bob`).
-- **Strict 401 / 403 Isolation**: `AgUiHttpPrincipalResolver` + `SessionAccessPolicy.TENANT_ISOLATED` block missing tokens (`401`) and cross-tenant session access (`403`).
-- **Progressive Skills SOPs**: Per-tenant `SkillRegistry` (`InMemorySkillSource`) loads refund/SLA playbooks via `load_skill` and `read_skill_resource`.
-- **Cross-Session Memory Sidecar**: `CustomerMemorySidecar` combines `eventListener`, `systemPromptSupplier`, and `@Tool` (`remember_customer_fact`).
-- **Typed Ticket Triage**: `POST /support/api/triage` invokes `session.promptStructured(..., TicketTriage.class)`.
-- **Live OTel Waterfall**: In-memory `SpanProcessor` streams tenant-filtered `invoke_agent`, `chat`, and `execute_tool` spans to the UI.
-
-### Run the Showcase Locally
-
-```bash
-# Offline demo mode (http://localhost:8080)
-./mvnw -B -ntp -pl openhusky-examples -am compile exec:java
-
-# Custom port or zero simulated tool delay
-./mvnw -B -ntp -pl openhusky-examples -am compile exec:java -Dexec.args="--port=9090 --delay-ms=0"
-```
-
-Setting `OPENHUSKY_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, or `GEMINI_API_KEY` automatically switches the backend default from Offline Demo mode to live LLM execution.
+OpenHusky includes two first-party reference applications—`openhusky-examples` and `openhusky-harness`—demonstrating end-to-end runtime behavior across e-commerce copilots, multi-tenant B2B support portals, and coding agent workbenches.
 
 ---
 
-## Coding Agent Harness (`openhusky-harness`)
+## 1. Unified Interactive Showcase (`openhusky-examples`)
 
-`openhusky-harness` is a first-party coding workbench pairing a pure JDK 21 HTTP daemon (`HarnessMain`, SQLite + FTS5, AG-UI v1.0) with a React 19 + TypeScript + Tailwind CSS UI:
+`OpenHuskyShowcaseApp` hosts two full-stack interactive agents on a single pure JDK 21 virtual-thread `HttpServer` (`Executors.newVirtualThreadPerTaskExecutor()`) with zero external web frameworks:
 
-- Sandboxed workspace tools (`LocalOsSandbox` / `LocalHostSandbox` + `SandboxToolkit`)
-- `AGENTS.md` + `.skills/` mounting into the execution plane
-- Read-only `SubagentTool` (`research_subagent`), optional `mcp.json` / OAuth 2.1 MCP bridge
-- 4-mode `PermissionPolicy` switcher (`read-only`, `approval-required`, `auto-accept-edits`, `full-access`)
-- Tree fork, time-travel rewind, FTS5 session search, and live model/reasoning-effort switching
+- **Offline Deterministic Mode (Default)**: Starts with scripted `LlmProvider` implementations (`ScriptedShopLlmProvider`, `ScriptedSupportLlmProvider`) so every tool call, state patch, HITL approval, and OpenTelemetry trace runs deterministically with zero API keys.
+- **Live LLM & In-Browser BYOK**: Automatically switches to live execution when environment variables are present, or accepts per-request BYOK headers (`X-OpenHusky-Provider`, `X-OpenHusky-Base-Url`, `X-OpenHusky-Model`, `X-OpenHusky-Api-Key`) without persisting credentials to disk.
+
+### Application 1: HuskyGear Shop Copilot (`/shop/agui/*`, `/shop/api/*`)
+
+- **Parallel Virtual-Thread Tools**: `search_catalog`, `get_product_reviews`, and `check_inventory` run concurrently (`PARALLEL_SAFE`), emitting `openhusky:tool_progress` updates.
+- **Live `STATE_DELTA` Storefront Sync**: `highlight_products` and `add_to_cart` emit `ToolResult.okWithState(...)` deltas mapped to RFC 6902 JSON Patches under `/storefront/*`.
+- **Mid-Run Steering & Abort**: Dispatches `POST /shop/agui/steer` and `POST /shop/agui/abort`.
+- **Fail-Closed HITL Checkout**: `place_order` pauses for user confirmation via `AgUiApprovalBroker` (`POST /shop/agui/approve`).
+- **Typed Comparison Matrix**: `POST /shop/api/compare` invokes `session.promptStructured(..., ProductComparison.class)`.
+
+### Application 2: Multi-Tenant Enterprise Support Desk (`/support/agui/*`, `/support/api/*`)
+
+- **Live Tenant Switching**: Switches between **NimbusCloud B2B SaaS** (`Bearer nimbus-cloud:alice`) and **TrailPeak Outdoor Retail** (`Bearer trail-peak:bob`) sharing one `InMemorySessionStore`.
+- **Pre-Stream `401` / `403` Enforcement**: `AgUiHttpPrincipalResolver` and `SessionAccessPolicy.TENANT_ISOLATED` reject unauthenticated calls (`401`) and cross-tenant session requests (`403`).
+- **Per-Tenant Progressive Skills**: `SupportSkillsFactory` provisions tenant-isolated `SkillRegistry` (`InMemorySkillSource`) playbooks loaded via `load_skill` and `read_skill_resource`.
+- **Cross-Session Memory Sidecar**: `CustomerMemorySidecar` pairs `eventListener`, `systemPromptSupplier`, and `@Tool` (`remember_customer_fact`).
+- **Typed Ticket Triage**: `POST /support/api/triage` invokes `session.promptStructured(..., TicketTriage.class)`.
+- **Live OTel Trace Waterfall**: `InMemoryOtelCollector` captures `invoke_agent`, `chat`, and `execute_tool` spans filtered by tenant.
+
+### Running the Showcase Locally
 
 ```bash
-./mvnw -pl openhusky-harness -am test-compile exec:java \
-  -Dexec.mainClass="dev.openhusky.harness.HarnessMain" \
-  -Dexec.args="--port 3080 --workspace /tmp/openhusky-harness-ws"
+# Default offline demo mode (http://127.0.0.1:8080, simulatedToolDelay=550ms)
+./mvnw -B -ntp -pl openhusky-examples -am compile exec:java
+
+# Custom port, forced mock mode, and zero simulated tool delay
+./mvnw -B -ntp -pl openhusky-examples -am compile exec:java \
+  -Dexec.args="--port=9090 --mock --delay-ms=0"
 ```
+
+**Supported CLI flags (`OpenHuskyShowcaseApp.main`)**:
+- `--port=<port>` / `--port <port>` (default `8080`)
+- `--delay-ms=<ms>` / `--delay-ms <ms>` (default `550`)
+- `--mock` (forces deterministic scripted mode even if API keys are set in the environment)
+
+**Supported Environment Variables (`DemoProviderFactory`)**:
+- Unified override: `OPENHUSKY_API_KEY` + optional `OPENHUSKY_PROVIDER` (`openai`, `anthropic`, `deepseek`, `google`/`gemini`), `OPENHUSKY_MODEL`, `OPENHUSKY_BASE_URL`
+- Provider-specific fallback order: `OPENAI_API_KEY` (`OPENAI_MODEL`, `OPENAI_BASE_URL`), `ANTHROPIC_API_KEY` (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`), `DEEPSEEK_API_KEY` (`DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL`), `GEMINI_API_KEY` (`GEMINI_MODEL`, `GEMINI_BASE_URL`)
+
+---
+
+## 2. Coding Agent Harness (`openhusky-harness`)
+
+`openhusky-harness` is a published (`dev.openhusky:openhusky-harness:0.3.0`) coding agent workbench combining a pure JDK 21 HTTP daemon (`HarnessMain` / `HarnessServer`, SQLite WAL + FTS5, AG-UI v1.0) with a React 19 + TypeScript + Tailwind CSS web UI:
+
+- **Sandboxed Workspace Tools**: `LocalHostSandbox` or `LocalOsSandbox` (`--os-sandbox`) paired with `SandboxToolkit` (`read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`).
+- **Skills & `AGENTS.md` Mounting**: Discovers `.skills/` and `AGENTS.md` files via `openhusky-skills` and mounts bundled skill resources into the execution plane.
+- **Read-Only Delegation**: Exposes a bounded `SubagentTool` (`research_subagent`) using `PermissionPolicy.readOnly()`.
+- **Optional MCP & OAuth 2.1 Bridge**: Loads external tools from `mcp.json` (`--mcp-config`) with interactive OAuth 2.1 PKCE support (`HarnessMcpOAuthHandler`).
+- **4-Mode `PermissionPolicy` Switcher**: Switches live between `read-only`, `approval-required`, `auto-accept-edits`, and `full-access` (`HarnessPermissionMode`).
+- **Session Tree Operations**: Supports `fork()`, `rewindTo()`, FTS5 full-text session search, and mid-session model / `ReasoningEffort` switching.
+
+### Running the Coding Harness
+
+```bash
+./mvnw -B -ntp -pl openhusky-harness -am test-compile exec:java \
+  -Dexec.mainClass="dev.openhusky.harness.HarnessMain" \
+  -Dexec.args="--port 3080 --workspace /tmp/openhusky-harness-ws --os-sandbox"
+```
+
+### `HarnessConfig` CLI Flags & Environment Variables
+
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--host <host>` | `OPENHUSKY_HARNESS_HOST` | `127.0.0.1` | Bind address for `HttpServer`. |
+| `--port <port>` | `OPENHUSKY_HARNESS_PORT` | `3080` | HTTP port (`0`–`65535`). |
+| `--workspace <dir>` | `OPENHUSKY_HARNESS_WORKSPACE` | Temporary directory | Target workspace root directory. |
+| `--db <path>` | `OPENHUSKY_HARNESS_DB` | `<workspace>/.openhusky/studio.db` | SQLite database path. |
+| `--skills-dir <dir>` | `OPENHUSKY_HARNESS_SKILLS_DIR` | *(none)* | Additional skill directory (env supports comma-separated paths). |
+| `--mcp-config <file>` | `OPENHUSKY_HARNESS_MCP_CONFIG` | *(none)* | Path to `mcp.json` configuration file. |
+| `--web-dir <dir>` | `OPENHUSKY_HARNESS_WEB_DIR` | Bundled static assets | Override directory for frontend assets. |
+| `--os-sandbox` | `OPENHUSKY_HARNESS_OS_SANDBOX` | `false` | Enables `LocalOsSandbox` (`bwrap` / `sandbox-exec`). |
+| `--config-mode <mode>` / `--readonly-config` | `OPENHUSKY_HARNESS_CONFIG_MODE` | `EDITABLE` | `EDITABLE` or `READONLY` UI settings mode. |
+| `--settings-file <path>` | `OPENHUSKY_HARNESS_SETTINGS_FILE` | `<workspace>/.openhusky/studio-settings.json` | Persisted provider/model settings file path. |

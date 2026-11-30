@@ -1,6 +1,6 @@
-# 核心运行时与模型网关 API 文档
+# 核心运行时与模型网关 API 参考
 
-本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.0`** 版本的公开契约与默认值速查。完整类/方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
+本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.0`** 版本的公开契约、默认值与枚举值。完整类与方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
 
 ---
 
@@ -8,19 +8,19 @@
 
 包路径：`dev.openhusky.core.runtime` · 实现 `AutoCloseable`（线程安全、不可变；每个 Agent 画像创建一次并在全应用复用）。
 
-### Builder 全部配置项
+### `Builder` 全部配置项
 
 | 配置方法 | 必填 / 默认值 | 说明 |
 |---|---|---|
-| `llmClient(LlmClient)` / `provider(LlmProvider)` | **必填** | 模型网关客户端（或传入 `LlmProvider` 自动包装为 `LlmClient.of(...)`）。 |
+| `llmClient(LlmClient)` / `provider(LlmProvider)` | **必填** | 模型网关客户端（传入 `LlmProvider` 时自动包装为 `LlmClient.of(...)`）。 |
 | `model(ModelSpec)` | **必填** | 默认模型规格（`ModelCatalog.defaults().require(...)` 或 `ModelSpec.custom(...)`）。 |
 | `systemPrompt(String)` | `""` | 静态系统提示词。 |
-| `systemPromptSupplier(Function<SessionContext, String>)` | `null` | 动态系统提示词构建函数，入参为 `(sessionId, principal, model, state)`。 |
+| `systemPromptSupplier(Function<SessionContext, String>)` | `null` | 动态系统提示词构建函数，入参 `SessionContext(sessionId, principal, model, state)`。 |
 | `temperature(Double)` | `null`（厂商默认） | 采样温度。 |
 | `maxOutputTokens(Integer)` | `null`（模型默认） | 单步最大输出 Token 数。 |
 | `maxStepsPerTurn(int)` | `32` | 单轮对话最大「推理 + 工具」循环步数（必须 `> 0`）。 |
-| `reasoningEffort(ReasoningEffort)` | `ReasoningEffort.NONE` | 思考 / 推理深度（`NONE`、`LOW`、`MEDIUM`、`HIGH`）。 |
-| `cacheRetention(CacheRetention)` | `CacheRetention.SHORT` | Prompt 缓存策略（`NONE`、`SHORT`、`LONG`）。 |
+| `reasoningEffort(ReasoningEffort)` | `ReasoningEffort.NONE` | 推理深度（`NONE`、`MINIMAL`、`LOW`、`MEDIUM`、`HIGH`、`XHIGH`）。 |
+| `cacheRetention(CacheRetention)` | `CacheRetention.SHORT` | Prompt 缓存保留策略（`NONE`、`SHORT`、`LONG`）。 |
 | `cacheKey(String)` | `null` | 可选的 Prompt 缓存路由键。 |
 | `toolTimeout(Duration)` | `Duration.ofMinutes(2)` | 默认单工具执行超时（若 `AgentTool.timeout()` 非空则以工具级为准）。 |
 | `approvalTimeout(Duration)` | `null`（等待直至审批或取消） | HITL 审批处理器最长等待时长。 |
@@ -29,11 +29,11 @@
 | `tool(AgentTool)` / `tools(...)` | 空 | 注册编程式 `AgentTool`（MCP、Sandbox、Skills、Subagent 或自定义工具）。 |
 | `toolsFrom(Object... beans)` | 空 | 通过 `AnnotatedToolScanner` 扫描普通 Java 对象上的 `@Tool` 方法。 |
 | `removeTool(String)` / `clearTools()` | — | 配合 `runtime.toBuilder()` 克隆派生配置时剔除工具。 |
-| `permissionPolicy(PermissionPolicy)` | `PermissionPolicy.failClosed().build()` | Fail-Closed 默认拒绝权限策略。 |
+| `permissionPolicy(PermissionPolicy)` | `PermissionPolicy.failClosed().build()` | 默认拒绝（Fail-Closed）权限策略。 |
 | `approvalHandler(ApprovalDecision.Handler)` | `null` | 当策略判定为 `REQUIRE_APPROVAL` 时回调的人工审批处理器。 |
 | `sessionStore(SessionStore)` | `new InMemorySessionStore()` | 底层只追加会话树存储实现。 |
 | `sessionAccessPolicy(SessionAccessPolicy)` | `TENANT_ISOLATED` | 多租户访问隔离策略（`TENANT_ISOLATED`、`PRINCIPAL_ISOLATED`、`UNRESTRICTED`）。 |
-| `contextPipeline(ContextPipeline)` | `ContextPipeline.withDefaultCompactor()` | 会话分支投影与自动压缩管线。 |
+| `contextPipeline(ContextPipeline)` | `ContextPipeline.withDefaultCompactor()` | 会话分支投影与切点安全自动压缩管线。 |
 | `stepInterceptor(StepInterceptor)` | 空 | 追加推理步拦截器（如 `DoomLoopGuardInterceptor`）。 |
 | `toolInterceptor(ToolInterceptor)` | 空 | 追加工具执行拦截器（如 `OutputOffloadToolInterceptor`）。 |
 | `eventListener(Consumer<AgentEvent>)` / `BiConsumer<EventContext, AgentEvent>` | 空 | 运行时全局事件监听器（`openhusky-otel` 与旁路记忆模块均基于此构建）。 |
@@ -46,7 +46,7 @@
 | `AgentSession openSession()` | 使用随机 UUID 与 `Principal.anonymous()` 打开新会话。 |
 | `AgentSession openSession(String sessionId, Principal principal)` | 打开或恢复 `sessionId`；若会话已存在则立即校验 `SessionAccessPolicy`。 |
 | `List<SessionSummary> listSessions(Principal principal)` | 按当前 `SessionAccessPolicy` 列出 `principal` 可见的会话列表。 |
-| `List<SessionSummary> listSessions(Principal principal, SessionQuery query)` | 带过滤条件的租户安全查询（越权查询其他租户/主体时抛出 `SessionAccessDeniedException`）。 |
+| `List<SessionSummary> listSessions(Principal principal, SessionQuery query)` | 带过滤条件的租户安全查询（越权查询其他租户或主体时抛出 `SessionAccessDeniedException`）。 |
 | `Builder toBuilder()` | 基于当前不可变 Runtime 复制出新的 `Builder`。 |
 | `void close()` | 关闭 Runtime 内部创建的虚拟线程工具执行器。 |
 
@@ -54,9 +54,9 @@
 
 ## `AgentSession`（控制轨 API）
 
-包路径：`dev.openhusky.core.runtime` · 每个 `sessionId` 同时仅允许一个活跃 Run 租约。
+包路径：`dev.openhusky.core.runtime` · 每个 `(SessionStore, sessionId)` 同时仅允许一个活跃执行租约（由 `SessionExecutionCoordinator` 强制保证）。
 
-### 执行与结构化输出
+### 执行与强类型结构化输出
 
 | 方法 | 返回值 | 说明 |
 |---|---|---|
@@ -72,15 +72,15 @@
 |---|---|
 | `void steer(String instruction)` | 向运行中会话投递纠偏指令，在下一个工具边界立即生效并优雅跳过剩余待执行工具。 |
 | `void followUp(String nextPrompt)` | 排队追加下一轮指令，当前轮结束后自动无缝执行。 |
-| `void abort(String reason)` | 通过级联 `AbortSignal` 协作式取消当前运行。 |
-| `boolean compactNow()` / `compactNow(AbortSignal)` | 手动触发无损上下文压缩，写入 `CompactionEntry`（保证不拆断 `ToolCall`/`ToolResult` 成对关系）。 |
+| `void abort(String reason)` | 通过联动 `AbortSignal` 协作式取消当前运行。 |
+| `boolean compactNow()` / `compactNow(AbortSignal)` | 手动触发切点安全上下文压缩，写入 `CompactionEntry`（保证不拆断 `ToolCall`/`ToolResult` 成对关系）。 |
 | `AgentSession fork(String fromEntryId, String newSessionId)` | 从指定节点 `fromEntryId` 分叉出独立新会话。 |
-| `void rewindTo(String entryId)` | 将当前活跃叶子指针回退到历史节点 `entryId`（不删除任何历史节点）。 |
+| `void rewindTo(String entryId)` | 将当前活跃叶子指针回溯到历史节点 `entryId`（不删除任何历史节点）。 |
 | `List<SessionEntry> history()` | 返回从根节点到当前活跃叶子的有序历史条目。 |
 | `Map<String, Map<String, Object>> projectedState()` | 折叠活跃分支上的全部 `StatePatchEntry`，返回当前命名空间状态快照。 |
-| `void setModel(ModelSpec)` / `setModel(ModelSpec, LlmClient)` / `setModel(ModelSpec, LlmClient, ReasoningEffort)` | 原子切换模型/客户端/推理深度，并持久化一条 `ModelChangeEntry`。 |
+| `void setModel(ModelSpec)` / `setModel(ModelSpec, LlmClient)` / `setModel(ModelSpec, LlmClient, ReasoningEffort)` | 原子切换模型、客户端与推理深度，并持久化一条 `ModelChangeEntry`。 |
 | `void restoreModelBinding(ModelSpec, LlmClient, ReasoningEffort)` | 服务重启或回放恢复会话句柄时仅恢复内存绑定，**不写入**冗余 `ModelChangeEntry`。 |
-| `void setReasoningEffort(ReasoningEffort)` | 动态调整思考深度并写入 `ModelChangeEntry`。 |
+| `void setReasoningEffort(ReasoningEffort)` | 动态调整推理深度并写入 `ModelChangeEntry`。 |
 | `void setPermissionPolicy(PermissionPolicy, String modeName)` | 运行时切换权限模式并清空此前 `APPROVE_SESSION` 授权缓存。 |
 | `AutoCloseable subscribe(Consumer<AgentEvent>)` | 订阅会话级事件流；关闭返回的句柄即可取消订阅。 |
 
@@ -128,6 +128,7 @@
 ## 工具、权限与拦截器 SPI
 
 ### `AgentTool` 与 `ToolResult`（`dev.openhusky.core.tool`）
+
 - `AgentTool`：实现 `spec()` 与 `execute(ToolContext, Map<String, Object>)`，按需重写 `executionMode()`（默认 `SEQUENTIAL`，只读无副作用可设 `PARALLEL_SAFE`）、`readOnly()`（默认 `false`）与 `timeout()`（默认 `null` 继承运行时配置）。
 - `ToolResult` 工厂方法：
   - `ToolResult.ok(String text)` / `ok(List<ContentBlock>)` / `ok(List<ContentBlock>, Map<String, Object> details)`
@@ -136,12 +137,14 @@
   - `ToolResult.error(String message)` / `error(String message, Map<String, Object> details)`
 
 ### `PermissionPolicy` 与 `ApprovalDecision`（`dev.openhusky.core.policy`）
-- 判定优先级（默认拒绝）：**`deny`** → **`requireApproval`** → **`allow`** → **`readOnlyDefault` / `writeDefault`**（默认均为 `DENY`）。支持精确工具名与前缀通配符（如 `"mcp__docs__*"`）。
+
+- 判定优先级（默认拒绝）：**`deny`** → **`requireApproval`** → **`allow`** → **`readOnlyDefault` / `writeDefault`**（默认均为 `DENY`）。支持精确工具名、`*` 与末尾前缀通配符（如 `"mcp__docs__*"`）。
 - 预设策略：`PermissionPolicy.failClosed()`、`readOnly()`、`requireApprovalForWrites()`、`allowAll()`。
 - `ApprovalDecision` 工厂：`approveOnce()`、`approveForSession()`、`reject(String reason)`。
-- `ApprovalDecision.Handler`：实现 `requestApproval(Request, AbortSignal)`；异步审批协调器还可重写 `prepareApproval(Request)` 与 `cancelApproval(String approvalId, String reason)` 以彻底消除事件发送与注册竞态。
+- `ApprovalDecision.Handler`：实现 `requestApproval(Request, AbortSignal)`；异步审批协调器还可重写 `prepareApproval(Request)` 与 `cancelApproval(String approvalId, String reason)` 以消除事件发送与注册竞态。
 
 ### 三轨拦截器接口
+
 - `LlmInterceptor`（`dev.openhusky.ai.provider`）：`ChatResponse intercept(ChatRequest, AbortSignal, Consumer<StreamEvent>, Chain)`
 - `StepInterceptor`（`dev.openhusky.core.interceptor`）：`ChatResponse intercept(Context, Chain)`
 - `ToolInterceptor`（`dev.openhusky.core.interceptor`）：`ToolResult intercept(Invocation, Chain)`

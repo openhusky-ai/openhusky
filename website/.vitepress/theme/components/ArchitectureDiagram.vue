@@ -15,12 +15,12 @@ const baseRef = computed(() =>
 const copy = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '手脑分离 · 严守 ArchUnit 边界',
+        eyebrow: '运行时内核与执行面解耦 · 严守 ArchUnit 边界',
         heading: '四层模块化微内核架构',
         sub: '所有底层模块均独立发布至 Maven Central，可按需组合引入。上层应用不会反向污染核心运行时。',
-        appsTitle: 'L4 · 参考应用（第一方消费者）',
-        outerTitle: 'L3 · 外圈能力面（可插拔“手”与开放协议）',
-        coreTitle: 'L2 · 纯净微内核（大脑）',
+        appsTitle: 'L4 · 参考应用（第一方示例与工作台）',
+        outerTitle: 'L3 · 协议与沙箱执行扩展层（外圈适配层）',
+        coreTitle: 'L2 · Agent 运行时微内核',
         foundTitle: 'L1 · 底层底座（多模型网关与事件溯源存储）',
         apps: [
           {
@@ -75,12 +75,12 @@ const copy = computed(() =>
         ],
       }
     : {
-        eyebrow: 'Pure Brain, Pluggable Hand · ArchUnit Enforced',
+        eyebrow: 'Control Plane & Execution Plane Separation · ArchUnit Enforced',
         heading: 'Layered Microkernel Architecture',
         sub: 'Every layer below the reference apps is independently consumable from Maven Central. Click any module to inspect its coordinates and APIs.',
         appsTitle: 'L4 · Reference Applications (First-Party Consumers)',
-        outerTitle: 'L3 · Outer Ring — Capabilities, Sandbox Hand & Open Protocols',
-        coreTitle: 'L2 · Brain — Pure Agent Runtime Microkernel',
+        outerTitle: 'L3 · Protocol & Execution Adapters',
+        coreTitle: 'L2 · Agent Runtime Microkernel',
         foundTitle: 'L1 · Foundation — Multi-Provider Gateway & Durable Storage',
         apps: [
           {

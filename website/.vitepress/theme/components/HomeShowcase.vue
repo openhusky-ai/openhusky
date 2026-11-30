@@ -11,9 +11,9 @@ const props = withDefaults(
 const copy = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '交互式全栈展示 · 零 API Key 可离线体验',
-        heading: '开箱即用的双场景旗舰 Showcase',
-        sub: '内置纯 JDK 21 虚拟线程 Web 门户，支持零 API Key 离线剧本模式，也支持在浏览器中填入你的 API Key（BYOK）直连真实大模型。',
+        eyebrow: '交互式全栈参考应用 · 支持离线与 BYOK 模式',
+        heading: '交互式双场景参考应用',
+        sub: '基于纯 JDK 21 虚拟线程 HTTP 服务运行，支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
         cta: '启动在线演示 ↗',
         guideLink: '/zh/guide/examples-and-harness',
         guideLabel: '查看架构解析',

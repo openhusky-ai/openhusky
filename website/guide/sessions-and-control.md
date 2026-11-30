@@ -1,80 +1,116 @@
-# Tree Sessions & Live Control
+# Sessions, State & Live Control
 
-Every OpenHusky session is backed by an **append-only, event-sourced tree** rather than a mutable flat message list. Combined with a dual-queue virtual-thread `AgentLoop`, callers can branch, time-travel, compact context safely, steer active runs mid-flight, and intercept every step.
+Every OpenHusky session is backed by an **append-only, event-sourced tree** rather than a mutable flat message list. Combined with a dual-queue virtual-thread `AgentLoop` and three interceptor chains, callers can fork branches, time-travel, compact context safely, steer active runs mid-flight, and hot-switch models without losing state.
 
-## Append-Only Tree Sessions (`openhusky-session`)
+---
 
-`openhusky-session` models history as immutable `SessionEntry` nodes linked by `(id, parentId, timestamp)`:
+## Event-Sourced Tree Sessions (`openhusky-session`)
 
-- `MessageEntry` — lossless `openhusky-ai` `Message` (`ThinkingBlock`, `ImageBlock`, `ToolCallBlock`, `ToolResultBlock`, `TokenUsage`, `StopReason`)
-- `CompactionEntry` — non-destructive summary anchor pointing to `firstKeptEntryId`
-- `StatePatchEntry` — durable domain/UI state delta (AG-UI `STATE_DELTA` semantics; `null` removes a key)
-- `ModelChangeEntry` — provider, model, and `ReasoningEffort` switch record
-- `SessionInfoEntry` — append-only title and metadata updates
-- `CustomEntry` — extension state or branch summary (`modelVisible = true` projects as a `UserMessage`)
+`openhusky-session` models history as immutable `SessionEntry` records linked by `(id, parentId, timestamp)`:
 
-`SessionProjector.project(branch)` folds the active branch in a single pass into `SessionProjection(messages, state, title, activeModel)`.
+| `SessionEntry` Sealed Type | Purpose |
+|---|---|
+| `MessageEntry` | Lossless `openhusky-ai` `Message` (`UserMessage`, `AssistantMessage`, `ToolMessage`) preserving `ThinkingBlock`, `ImageBlock`, `ToolCallBlock`, `ToolResultBlock`, `TokenUsage`, and `StopReason`. |
+| `CompactionEntry` | Non-destructive summary anchor pointing to `firstKeptEntryId` and recording `messagesBefore`. |
+| `StatePatchEntry` | Durable domain/UI state delta (`namespace`, `patch`); `null` map values delete keys. |
+| `ModelChangeEntry` | Records `providerId`, `modelId`, and `ReasoningEffort` switches along the branch. |
+| `SessionInfoEntry` | Append-only session title and metadata updates. |
+| `CustomEntry` | Extension payload; when `modelVisible = true`, projects as a `UserMessage` into the LLM prompt. |
 
-### Pluggable Storage (`SessionStore` SPI)
+`SessionProjector.project(branch)` folds the root-to-leaf entry list in a single pass into `SessionProjection(messages, state, title, activeModel)`.
 
-| Store | Module | Best For |
+### Built-In `SessionStore` Implementations & `SessionQuery`
+
+| Store | Module | Persistence & Features |
 |---|---|---|
-| `InMemorySessionStore` | `openhusky-session` | Unit tests, ephemeral sessions, high-throughput stateless gateways |
-| `JsonlSessionStore` | `openhusky-session` | Zero-JDBC single-file `<baseDir>/<sessionId>.jsonl` persistence with atomic `create`/`fork` and `lenientTrailingLine` crash recovery |
-| `SqliteSessionStore` | `openhusky-session-sqlite` | Production single-node or shared `DataSource` persistence with SQLite WAL mode and transactional FTS5 (`unicode61`) search |
+| `InMemorySessionStore` | `openhusky-session` | Lock-free / concurrent in-memory store for tests, ephemeral tasks, and stateless gateways. |
+| `JsonlSessionStore` | `openhusky-session` | Zero-JDBC `<baseDir>/<sessionId>.jsonl` files with atomic `create`/`fork` and `lenientTrailingLine` crash recovery. |
+| `SqliteSessionStore` | `openhusky-session-sqlite` | Production WAL-mode SQLite (`sessions`, `session_entries`, `session_entries_fts` with `tokenize='unicode61'`), `ReentrantLock` write serialization, and `SqliteSessionStore.fromDataSource(DataSource)`. |
+
+Filter and paginate sessions with `SessionQuery` (default `limit = 50`, `offset = 0`, `includeForkedChildren = true`):
 
 ```java
 try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("data/sessions.db"))) {
     List<SessionSummary> hits = store.list(
-            SessionQuery.builder().textQuery("running").build()
+            SessionQuery.builder()
+                    .tenantId("nimbus-cloud")
+                    .textQuery("SAML rotation")
+                    .includeForkedChildren(false)
+                    .limit(20)
+                    .build()
     );
 }
 ```
 
-### `fork`, `rewindTo`, and Cut-Point-Safe Compaction
+### Tree Operations: `fork()`, `rewindTo()`, `history()`, `projectedState()`
 
-Because entries are never mutated in place, branching and time-travel are non-destructive:
+Because entries are immutable and never overwritten, branching and time-travel are non-destructive:
 
 ```java
-// Branch a new independent session from a specific entry ID
-AgentSession branched = session.fork(entryId, "session-branch-2");
+// Inspect ordered entries along the active branch from root to leaf
+List<SessionEntry> entries = session.history();
+String checkpointId = entries.get(2).id();
 
-// Move the active leaf back to an earlier entry without deleting history
-session.rewindTo(entryId);
+// Fork a new independent session sharing ancestry up to checkpointId
+AgentSession branched = session.fork(checkpointId, "order-1042-alt");
 
-// Non-destructive context compaction (never splits ToolCall / ToolResult pairs)
-boolean compacted = session.compactNow();
+// Move the active leaf pointer back to checkpointId without deleting later branches
+session.rewindTo(checkpointId);
+
+// Read the folded namespace state map along the active branch
+Map<String, Map<String, Object>> state = session.projectedState();
 ```
 
-`CompactionCutPoint`, `ToolPairSanitizer`, and `StructuredCompactor` ensure compaction never orphans a `ToolCallBlock` without its matching `ToolResultBlock`, producing structured Goal / Constraints / Progress / Artifacts / Next-Steps summaries. When a provider still signals context overflow (`ContextOverflowException`), `AgentLoop` triggers emergency compaction and performs a clean single-retry recovery.
+---
 
-## Live Mid-Run Control
+## Cut-Point-Safe Context Compaction
 
-While `session.prompt(...)` is running on one virtual thread, another thread (or an HTTP endpoint like AG-UI `/steer` and `/abort`) can control the active run safely:
+Long-running agents accumulate tool outputs and reasoning steps that approach model context limits. OpenHusky protects context integrity through a three-stage `ContextPipeline`:
+
+1. **L1 `ToolPairSanitizer`**: Ensures every `ToolCallBlock` in an `AssistantMessage` is paired with its corresponding `ToolResultBlock`, preventing malformed protocol payloads.
+2. **L2 Micro-Pruning**: Trims oversized older tool outputs beyond `maxOldToolResultChars` while preserving recent messages and never stripping `ToolCallBlock`s.
+3. **L3 Cut-Point-Safe Compaction (`CompactionCutPoint` + `StructuredCompactor`)**:
+   - `CompactionCutPoint.findCutPoint(...)` walks backward from the active leaf until `protectedTailMessages` and `keepRecentTokens` (default `8_000`) are satisfied, then **never splits** a `ToolMessage` from its preceding `AssistantMessage`.
+   - `StructuredCompactor` summarizes the older prefix (incrementally merging any `previousSummary`) into five structured Markdown sections: **Goal**, **Constraints & Preferences**, **Progress**, **Key Findings & Artifacts**, and **Next Steps** (with `DEFAULT_MAX_SUMMARY_TOKENS = 1500` and deterministic fallback if the summarization call fails for non-abort reasons).
+   - **Manual & Automatic Recovery**: Invoke `session.compactNow()` explicitly, or rely on `AgentLoop` to run `PROACTIVE` compaction before each model step and `EMERGENCY` compaction (relaxing tail protection down to 1 message + 1 retry) if a provider throws `ContextOverflowException`.
+
+---
+
+## Live Mid-Run Control & Hot Switching
+
+`AgentSession` enforces a **single-active-run lease** per `sessionId`. While `session.prompt(...)` runs on one virtual thread, another thread (or an AG-UI `/steer` or `/abort` request) can safely control execution:
 
 ```java
-// Interrupt at the next tool boundary, synthesizing skipped ToolResultBlocks cleanly
-session.steer("Skip heavyweight fleece jackets and only show ultralight trail shells.");
+// 1. Mid-run steering: drained at the next tool boundary (synthesizing skipped ToolResultBlocks)
+session.steer("Skip heavyweight fleece jackets and show only ultralight trail shells.");
 
-// Queue a continuation turn to run automatically right after the current turn completes
+// 2. Follow-up queue: automatically runs as a new turn after the current turn completes
 session.followUp("Summarize the top pick in 2 bullet points.");
 
-// Cooperatively cancel via linked AbortSignal
-session.abort("User clicked stop");
+// 3. Cooperative cancellation via linked AbortSignal
+session.abort("User cancelled run");
 
-// Live model & reasoning effort switching mid-session
+// 4. Mid-session model & reasoning effort hot-switching (atomically snapshotted per step)
 session.setModel(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"));
 session.setReasoningEffort(ReasoningEffort.HIGH);
+
+// 5. Cold-reload binding restoration (updates in-memory binding WITHOUT writing a phantom ModelChangeEntry)
+session.restoreModelBinding(rehydratedModel, llmClient, ReasoningEffort.MEDIUM);
+
+// 6. Dynamic permission policy switch (clears prior APPROVE_SESSION grants)
+session.setPermissionPolicy(PermissionPolicy.readOnly(), "read-only");
 ```
 
-## Interceptors & Runtime Listeners
+---
 
-OpenHusky exposes three synchronous waterfall interceptor contracts plus runtime-level event listeners:
+## Extension Track: Interceptors & Runtime Listeners
 
-- **`LlmInterceptor`** (`openhusky-ai`): `RetryInterceptor`, `CostTrackerInterceptor`, custom header/guardrail hooks.
-- **`StepInterceptor`** (`openhusky-core`): `DoomLoopGuardInterceptor` (stateless detection of repeated identical tool calls with `nudgeThreshold = 3` and `breakThreshold = 5`).
-- **`ToolInterceptor`** (`openhusky-core`): `OutputOffloadToolInterceptor` (in-memory or disk spill for large tool outputs while preserving `ImageBlock`s and `details`).
-- **Runtime `eventListener(...)`**: Subscribe once on `AgentRuntime.Builder` to receive `(EventContext, AgentEvent)` across all sessions (used by `openhusky-otel` and sidecar memory modules):
+OpenHusky exposes three synchronous waterfall interceptor SPIs plus runtime-wide event listeners:
+
+- **`LlmInterceptor`** (`openhusky-ai`): `RetryInterceptor`, `CostTrackerInterceptor`, `OtelLlmInterceptor`, or custom request/response hooks.
+- **`StepInterceptor`** (`openhusky-core`): Wraps each LLM step. Built-in `DoomLoopGuardInterceptor` detects both single-tool repeats (`A, A, A`) and periodic cycles (`A, B, A, B` up to `maxCyclePeriod = 4`), injecting a corrective nudge at `nudgeThreshold = 3` and halting cleanly at `breakThreshold = 5` while emitting `AgentEvent.DoomLoopDetected`.
+- **`ToolInterceptor`** (`openhusky-core`): Wraps each tool invocation. Built-in `OutputOffloadToolInterceptor` truncates oversized text outputs in-memory or spills them to disk (`spillingTo(Path, int)`).
+- **Runtime `eventListener(...)`**: Subscribes to `(EventContext, AgentEvent)` across all sessions in the runtime—used by `openhusky-otel` and sidecar memory/audit sinks:
 
 ```java
 AgentRuntime runtime = AgentRuntime.builder()

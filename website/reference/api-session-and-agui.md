@@ -23,7 +23,7 @@ Implement `SessionStore` to persist OpenHusky's append-only tree sessions in any
 | `boolean delete(String sessionId)` | Deletes a session and its entries. |
 
 ### `SessionEntry` Sealed Types
-1. `MessageEntry` — lossless `openhusky-ai` `Message` (`UserMessage`, `AssistantMessage`, `ToolResultMessage`)
+1. `MessageEntry` — lossless `openhusky-ai` `Message` (`UserMessage`, `AssistantMessage`, `ToolMessage`)
 2. `CompactionEntry` — summary + `firstKeptEntryId` anchor + `messagesBefore`
 3. `StatePatchEntry` — namespace + null-preserving state patch (`null` value deletes a key)
 4. `ModelChangeEntry` — `providerId`, `modelId`, `reasoningEffort`
@@ -57,7 +57,7 @@ Package: `dev.openhusky.agui` · Container-agnostic bridge between `AgentRuntime
 
 ## `AgUiJdkHttpHandler` HTTP Protocol Specification
 
-When mounted on `com.sun.net.httpserver.HttpServer` (e.g. `server.createContext("/agui", handler)` with `Executors.newVirtualThreadPerTaskExecutor()`), `AgUiJdkHttpHandler` serves 4 `POST` routes (plus `OPTIONS` CORS preflight):
+When mounted on `com.sun.net.httpserver.HttpServer` (e.g., `server.createContext("/agui", handler)` with `Executors.newVirtualThreadPerTaskExecutor()`), `AgUiJdkHttpHandler` serves 4 `POST` routes (plus `OPTIONS` CORS preflight):
 
 ### Builder Options
 
@@ -89,9 +89,9 @@ data: {"type":"RUN_STARTED","threadId":"order-1042","runId":"run-001","timestamp
 
 data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"...","delta":"Order #1042 is in transit."}
 
-data: {"type":"STATE_DELTA","delta":[{"op":"replace","path":"/storefront/cart","value":{...}}]}
+data: {"type":"STATE_DELTA","delta":[{"op":"add","path":"/storefront/cart","value":{...}}]}
 
-data: {"type":"RUN_FINISHED","threadId":"order-1042","runId":"run-001","timestamp":1764480002400}
+data: {"type":"RUN_FINISHED","threadId":"order-1042","runId":"run-001","outcome":"success","timestamp":1764480002400}
 ```
 
 ### 2. `POST /steer` — Mid-Run Steering

@@ -269,8 +269,8 @@ const ui = computed(() =>
   props.lang === 'zh'
     ? {
         eyebrow: '真实可运行 Java 21 API',
-        heading: '写业务工具，剩下的交给运行时',
-        sub: '无需继承基类，无需 Spring 注解魔法。纯 Java 21 Builder 与注解驱动，开箱即用。',
+        heading: '聚焦领域工具逻辑，运行时托管执行生命周期',
+        sub: '无需继承框架基类，零代理耦合。基于纯 Java 21 Builder、Record 与声明式注解构建。',
         provesLabel: '验证能力：',
         copy: '复制代码',
         copied: '已复制',

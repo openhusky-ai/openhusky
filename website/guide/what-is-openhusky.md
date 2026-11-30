@@ -1,45 +1,105 @@
-# What is OpenHusky?
+# Overview & Architecture
 
-**OpenHusky** is a durable, embeddable **Agent Runtime foundation for Java 21+**.
+**OpenHusky** is a durable, embeddable **Agent Runtime foundation for Java 21+**. Rather than coupling application logic to a single vertical agent pattern or a monolithic web framework, OpenHusky provides a modular runtime microkernel for building production AI agents—support automation, e-commerce copilots, coding workbenches, operational triage, and workflow orchestration—directly inside existing JVM services.
 
-Rather than locking teams into a single vertical agent or a heavyweight web framework, OpenHusky provides the modular runtime primitives needed to build **any** production AI agent—customer support, e-commerce copilots, coding assistants, operations triage, data analysis, or internal workflow automation—directly inside your existing JVM services.
+## Architectural Positioning: Control Plane & Execution Plane Separation
 
-## Core Philosophy: Pure Brain, Pluggable Hand
+Conventional agent frameworks frequently combine LLM orchestration, prompt state, storage, and operating-system side effects into a single dependency tree. OpenHusky enforces strict **Control Plane & Execution Plane Separation** verified at build time by ArchUnit architecture tests:
 
-Most agent frameworks tightly couple LLM orchestration, prompt conventions, persistence, and shell/file execution into one monolith. OpenHusky separates them cleanly and enforces module boundaries with ArchUnit:
+1. **Foundation Layer (`openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`)**:
+   - `openhusky-ai` implements a unified 4-protocol streaming LLM gateway directly over `java.net.http.HttpClient` with retries, failover, cost accounting, and cross-provider message normalization.
+   - `openhusky-session` models conversation history as an immutable, append-only event-sourced tree (`SessionStore` SPI) with `InMemorySessionStore` and `JsonlSessionStore`. `openhusky-session-sqlite` adds WAL-mode SQLite persistence and FTS5 (`unicode61`) full-text search.
+2. **Agent Runtime Microkernel (`openhusky-core`)**:
+   - Hosts `AgentRuntime`, `AgentSession`, the virtual-thread `AgentLoop`, declarative `@Tool` scanning, parallel/sequential tool scheduling, fail-closed `PermissionPolicy` & HITL approval gating, cut-point-safe context compaction, typed `promptStructured(...)`, and bounded `SubagentTool` delegation.
+   - Has zero Spring, Reactor, Netty, JDBC, or OS-process assumptions.
+3. **Protocol & Execution Adapters (Outer Ring)**:
+   - `openhusky-agui`: AG-UI v1.0 SSE streaming, RFC 6902 `STATE_DELTA` synchronization, `AgUiRunner`, `AgUiApprovalBroker`, and `AgUiJdkHttpHandler`.
+   - `openhusky-mcp`: Model Context Protocol (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, `Mcp-Session-Id`, OAuth 2.1 PKCE).
+   - `openhusky-skills`: Progressive `agentskills.io` `SKILL.md` discovery and hierarchical `AGENTS.md` instruction loading (zero SnakeYAML, zero process execution).
+   - `openhusky-sandbox`: **Execution Sandbox Plane** (`AgentSandbox` L0–L4) isolating file and shell operations across `InMemorySandbox`, `LocalHostSandbox`, `LocalOsSandbox` (`bwrap`/Seatbelt), `DockerSandbox`, and custom remote backends.
+   - `openhusky-otel`: OpenTelemetry GenAI semantic-convention tracing across virtual threads.
+4. **Spring Boot Integration Layer (`openhusky-spring-boot-starter`, `openhusky-bom`)**:
+   - Thin auto-configuration for Spring Boot 3.4+ providing AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer`, optional SQLite/OTel wiring, and fail-closed AG-UI Spring MVC SSE endpoints.
+5. **Reference Applications (`openhusky-examples`, `openhusky-harness`)**:
+   - First-party consumers demonstrating the runtime end-to-end without reverse dependencies into core or protocol modules.
 
-- **Brain (`openhusky-core`)**: A pure Java 21 virtual-thread microkernel responsible for the execution loop (`AgentLoop`), dual-queue live steering (`steer` / `followUp`), typed interceptors, fail-closed `PermissionPolicy` & HITL approval gating, cut-point-safe context compaction, typed structured outputs, and bounded `SubagentTool` delegation. It has **zero hardcoded I/O or domain assumptions**.
-- **Foundation (`openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`)**: A unified 4-protocol streaming LLM gateway paired with an append-only tree-structured `SessionStore` SPI (In-Memory, JSONL, SQLite WAL + FTS5, or your own database).
-- **Pluggable Hand & Protocols**: Attach only what your agent requires:
-  - `openhusky-sandbox` for isolated file & shell primitives (L0 In-Memory → L3 Docker)
-  - `openhusky-mcp` for external MCP (`2025-11-25`) servers over Stdio & Streamable HTTP
-  - `openhusky-skills` for progressive [`agentskills.io`](https://agentskills.io) `SKILL.md` and `AGENTS.md` loading
-  - `openhusky-agui` for AG-UI v1.0 SSE streaming, RFC 6902 state deltas, and HITL over HTTP
-  - `openhusky-otel` for OpenTelemetry GenAI semantic-convention tracing
-  - `openhusky-spring-boot-starter` <VersionBadge /> & `openhusky-bom` <VersionBadge /> for thin Spring Boot 3.4+ auto-configuration and unified dependency management
+### ArchUnit Dependency Invariants
+
+Every pull request runs seven ArchUnit test suites (`ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, `HarnessArchitectureGuardrailTest`, and `SpringStarterArchitectureGuardrailTest`) enforcing:
+
+- **Zero-framework core & protocol modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` never depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`.
+- **Zero JDBC in core**: Only `openhusky-session-sqlite` imports `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`.
+- **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: Standalone HTTP hosting uses only JDK `com.sun.net.httpserver`.
+- **Zero SnakeYAML or process execution in `openhusky-skills`**: Skills parsing is pure JDK 21; command execution belongs strictly to `openhusky-sandbox`.
+- **Zero `docker-java` in `openhusky-sandbox`**: Container lifecycle uses pure JDK 21 `ProcessBuilder` and the `docker` CLI.
+- **Unidirectional layering**: `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` never depend on one another in main sources.
+
+---
 
 ## The Three-Track Runtime
 
-`openhusky-core` structures every agent session around three orthogonal tracks:
+`openhusky-core` organizes every active session around three orthogonal execution tracks:
 
-1. **Control Track (`AgentSession`)**: Single-active-run lease per session, cooperative `AbortSignal` cancellation, mid-run `steer(...)`, queued `followUp(...)`, live `setModel(...)` / `setReasoningEffort(...)`, and `compactNow()`.
-2. **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Synchronous waterfall interception chains around every LLM call, reasoning step, and tool execution—powering retries, cost tracking, doom-loop detection, output offloading, and audit logging.
-3. **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: A unified `sealed interface` of runtime events broadcast to callers and runtime-level `eventListener`s, persisted to an append-only event-sourced session tree supporting `fork` and `rewind`.
+1. **Control Track (`AgentSession`)**: Enforces a single-active-run lease per `sessionId`, cooperative `AbortSignal` cancellation, mid-run `steer(...)` redirection, queued `followUp(...)` turns, live `setModel(...)` / `setReasoningEffort(...)` switching, `fork()`, `rewindTo()`, and `compactNow()`.
+2. **Extension Track (`LlmInterceptor`, `StepInterceptor`, `ToolInterceptor`)**: Synchronous OkHttp-style waterfall chains wrapping every LLM transport call, reasoning step, and tool invocation—powering retries, USD cost tracking, doom-loop detection, output offloading, and audit logging.
+3. **Event & Persistence Track (`AgentEvent` + `SessionStore`)**: A unified 22-type `sealed interface` of runtime events delivered to per-run listeners, session subscribers, and runtime-level `eventListener`s, backed by an append-only event-sourced session tree.
 
-## Why Standard-Library-First?
+---
 
-OpenHusky builds directly on **JDK 21** primitives—Virtual Threads, `java.net.http.HttpClient`, `jdk.httpserver`, and `sealed` records/interfaces—with minimal third-party dependencies (Jackson for JSON, optional `sqlite-jdbc`, optional OpenTelemetry API). You can embed it inside Spring Boot, Quarkus, Micronaut, Ktor, Vert.x, or a bare `main()` method without dependency conflicts.
+## `AgentLoop` Step Execution Lifecycle
 
-## Release Lineup (`0.3.0`)
+Each call to `session.prompt(...)` or `session.promptStructured(...)` executes inside `AgentLoop` on the calling thread (typically a JDK 21 virtual thread) following a deterministic state sequence:
+
+```text
+1. Acquire single-active-run lease on AgentSession (rejects concurrent runs on same sessionId)
+2. Emit RunStarted ─▶ For each turn (initial prompt + queued followUp() turns):
+   ├─ Emit TurnStarted & append UserMessage to SessionStore (atomic appendToLeaf)
+   └─ Step loop (while stepInTurn <= maxStepsPerTurn and budgets not exhausted):
+       ├─ a. Emit StepStarted
+       ├─ b. Atomically snapshot ModelBinding (ModelSpec, LlmClient, ReasoningEffort)
+       ├─ c. Load active branch from SessionStore ─▶ SessionProjector.project(branch)
+       ├─ d. ContextPipeline.prepareBranch(..., PROACTIVE):
+       │     ToolPairSanitizer ─▶ micro-prune old tool outputs ─▶ CompactionCutPoint if over threshold
+       ├─ e. Build ChatRequest (systemPrompt / systemPromptSupplier + visible non-DENY tools + ResponseFormat)
+       ├─ f. Execute StepInterceptor chain ─▶ LlmClient.stream(...) (on ContextOverflowException: EMERGENCY compaction + 1 retry)
+       ├─ g. Append AssistantMessage to SessionStore & emit StepFinished
+       ├─ h. If no ToolCallBlocks:
+       │     ├─ Drain steeringQueue ─▶ if present, emit SteeringApplied, append UserMessage, continue step loop
+       │     ├─ Else if structuredTask & followUpQueue empty ─▶ decode & validate JSON (up to maxValidationRetries)
+       │     └─ Else break turn
+       └─ i. ToolBatchExecutor.executeToolBatch(...):
+             ├─ Partition calls: PARALLEL_SAFE & ALLOW (if >1) vs SEQUENTIAL / REQUIRE_APPROVAL
+             ├─ Execute parallel batch on virtual-thread toolExecutor; serialize SEQUENTIAL & HITL approvals
+             ├─ Evaluate PermissionPolicy ─▶ if REQUIRE_APPROVAL, prepareApproval -> emit ApprovalRequested -> suspend on Handler
+             ├─ Run ToolInterceptor chain ─▶ invoke AgentTool.execute(ToolContext, args)
+             ├─ Commit ToolMessage & StatePatchEntry atomically via BatchResultLedger
+             └─ Drain steeringQueue at tool boundary ─▶ synthesize skipped ToolResultBlocks if steered, emit SteeringApplied
+3. Emit TurnFinished ─▶ Poll followUpQueue for next turn ─▶ Emit RunFinished (or RunError) & release lease
+```
+
+---
+
+## JDK 21 Virtual Threads & Concurrency Guarantees
+
+OpenHusky is designed for JDK 21 Virtual Threads (`Executors.newVirtualThreadPerTaskExecutor()`):
+
+- **Zero carrier-thread pinning**: Every lock spanning blocking network, subprocess, database, or file I/O (including `SqliteSessionStore`, `AgUiEventMapper`, `AgUiJdkHttpHandler`, `OpenHuskyAgUiMvcController`, `StdioMcpTransport`, `StreamableHttpMcpTransport`, and `DockerSandbox`) uses `ReentrantLock` rather than `synchronized`.
+- **Explicit context propagation**: Instead of `ThreadLocal` or `TransmittableThreadLocal`, runtime identity and cancellation flow explicitly via `ToolContext` (`sessionId`, `runId`, `toolCallId`, `Principal`, `AbortSignal`, `attributes`) and `EventContext`.
+- **Cooperative cancellation**: `AbortSignal` supports parent-to-child linking (`SubagentTool`, `AgUiRunner`), immediate interruption of `RetryInterceptor` backoff waits, HTTP stream closure in `StreamableHttpMcpTransport`, and subprocess termination in `ProcessRunner`.
+
+---
+
+## `0.3.0` Release Lineup
 
 ::: info Maven Central (`dev.openhusky:0.3.0`)
-All 12 published artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.3.0`**.
-
-Badges marked <VersionBadge /> highlight new capabilities introduced in `0.3.0`, including `openhusky-bom`, `openhusky-spring-boot-starter` (AOP-safe `@OpenHuskyTools`, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming).
+Twelve runtime, integration, BOM, and application artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.3.0`**.
 :::
+
+Key capabilities in `0.3.0` include `openhusky-bom`, `openhusky-spring-boot-starter` (AOP-safe `@OpenHuskyTools`, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming), `StructuredCompactor`, `OutputOffloadToolInterceptor` disk spill, and full `SubagentTool` session lineage and resume support.
 
 ## Next Steps
 
-- [Getting Started](/guide/getting-started) — Add `openhusky-core` and run your first `@Tool` agent in 5 minutes.
-- [Embedding in Spring Boot](/manual/spring-boot-integration) — Auto-configure OpenHusky with `openhusky-spring-boot-starter`.
-- [Module Matrix](/reference/modules) — Inspect all 13 modules and their coordinates.
+- [Getting Started](/guide/getting-started) — Add `openhusky-bom` and build a runnable `@Tool` agent in Pure Java 21 or Spring Boot.
+- [Model Gateway (`openhusky-ai`)](/guide/providers) — Configure wire protocols, `OpenAiCompat` flags, retries, failover, and cost tracking.
+- [Integrations](/integrations/ag-ui) — Connect AG-UI v1.0, MCP, Agent Skills, Sandboxes, and OpenTelemetry GenAI.
+- [Module Matrix](/reference/modules) — Inspect all 13 modules, coordinates, and Javadoc links.

@@ -1,6 +1,6 @@
 # Core Runtime & AI API Reference
 
-Concise contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.3.0`**. For exhaustive method-level docs, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
+Contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.3.0`**. For exhaustive method-level signatures, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
 
 ---
 
@@ -15,11 +15,11 @@ Package: `dev.openhusky.core.runtime` · Implements `AutoCloseable` (thread-safe
 | `llmClient(LlmClient)` / `provider(LlmProvider)` | **Required** | Model gateway client (or raw `LlmProvider` wrapped in `LlmClient.of(...)`). |
 | `model(ModelSpec)` | **Required** | Default model spec (`ModelCatalog.defaults().require(...)` or `ModelSpec.custom(...)`). |
 | `systemPrompt(String)` | `""` | Static system prompt prepended to every session. |
-| `systemPromptSupplier(Function<SessionContext, String>)` | `null` | Dynamic per-step system prompt builder receiving `(sessionId, principal, model, state)`. |
+| `systemPromptSupplier(Function<SessionContext, String>)` | `null` | Dynamic per-step system prompt builder receiving `SessionContext(sessionId, principal, model, state)`. |
 | `temperature(Double)` | `null` (provider default) | Sampling temperature. |
 | `maxOutputTokens(Integer)` | `null` (model default) | Maximum completion tokens per LLM step. |
 | `maxStepsPerTurn(int)` | `32` | Maximum LLM + tool cycles allowed in one turn (`> 0`). |
-| `reasoningEffort(ReasoningEffort)` | `ReasoningEffort.NONE` | Thinking / reasoning effort (`NONE`, `LOW`, `MEDIUM`, `HIGH`). |
+| `reasoningEffort(ReasoningEffort)` | `ReasoningEffort.NONE` | Thinking / reasoning effort (`NONE`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`). |
 | `cacheRetention(CacheRetention)` | `CacheRetention.SHORT` | Prompt caching hint (`NONE`, `SHORT`, `LONG`). |
 | `cacheKey(String)` | `null` | Optional prompt cache routing key. |
 | `toolTimeout(Duration)` | `Duration.ofMinutes(2)` | Default per-tool timeout unless overridden by `AgentTool.timeout()`. |
@@ -34,8 +34,8 @@ Package: `dev.openhusky.core.runtime` · Implements `AutoCloseable` (thread-safe
 | `sessionStore(SessionStore)` | `new InMemorySessionStore()` | Backing append-only tree store. |
 | `sessionAccessPolicy(SessionAccessPolicy)` | `TENANT_ISOLATED` | Multi-tenant access enforcement (`TENANT_ISOLATED`, `PRINCIPAL_ISOLATED`, `UNRESTRICTED`). |
 | `contextPipeline(ContextPipeline)` | `ContextPipeline.withDefaultCompactor()` | Branch projection and compaction pipeline. |
-| `stepInterceptor(StepInterceptor)` | empty | Appends a reasoning-step waterfall interceptor (e.g. `DoomLoopGuardInterceptor`). |
-| `toolInterceptor(ToolInterceptor)` | empty | Appends a tool execution waterfall interceptor (e.g. `OutputOffloadToolInterceptor`). |
+| `stepInterceptor(StepInterceptor)` | empty | Appends a reasoning-step waterfall interceptor (e.g., `DoomLoopGuardInterceptor`). |
+| `toolInterceptor(ToolInterceptor)` | empty | Appends a tool execution waterfall interceptor (e.g., `OutputOffloadToolInterceptor`). |
 | `eventListener(Consumer<AgentEvent>)` / `BiConsumer<EventContext, AgentEvent>` | empty | Runtime-wide observer across all sessions (used by `openhusky-otel` and sidecars). |
 | `toolExecutor(ExecutorService)` | Virtual-thread-per-task | Custom executor (externally supplied executors are **not** closed by `runtime.close()`). |
 
@@ -64,7 +64,7 @@ Package: `dev.openhusky.core.runtime` · Single-active-run lease per `sessionId`
 | `prompt(Message.UserMessage)` / `prompt(Message.UserMessage, Consumer<AgentEvent>)` | `RunResult` | Multimodal user turn (text + `ImageBlock`). |
 | `promptStructured(String, Class<T>)` | `StructuredRunResult<T>` | Generates JSON Schema from `Class<T>`, enforces `ResponseFormat`, validates & retries (`StructuredOutputOptions.defaults()`). |
 | `promptStructured(String, Class<T>, StructuredOutputOptions, Consumer<AgentEvent>)` | `StructuredRunResult<T>` | Full overload supporting custom schema name, strictness, retry count (`maxValidationRetries`), and event listener. |
-| `promptStructured(String, TypeReference<T>, ...)` | `StructuredRunResult<T>` | Generic type overload (e.g. `List<Item>`). |
+| `promptStructured(String, TypeReference<T>, ...)` | `StructuredRunResult<T>` | Generic type overload (e.g., `List<Item>`). |
 
 ### Live Mid-Run Control, Tree Operations & Hot Switching
 
@@ -86,9 +86,10 @@ Package: `dev.openhusky.core.runtime` · Single-active-run lease per `sessionId`
 
 ---
 
-## `RunResult`, `StructuredRunResult<T>` & `StructuredOutputOptions`
+## `RunResult`, `StructuredRunResult<T>`, `RunTerminationReason` & `StructuredOutputOptions`
 
 - **`RunResult`**: `record(String sessionId, String runId, Message.AssistantMessage finalMessage, StopReason stopReason, RunTerminationReason terminationReason, TokenUsage totalUsage, int turnsExecuted, int stepsExecuted)` with helpers `finalText()` and `finalMessageOptional()`.
+- **`RunTerminationReason`**: `COMPLETED`, `MAX_STEPS`, `TOKEN_BUDGET_EXHAUSTED`, `DURATION_BUDGET_EXHAUSTED`, `MODEL_MAX_TOKENS`, `ABORTED`, `ERROR`.
 - **`StructuredRunResult<T>`**: `record(T value, RunResult runResult)` with convenience accessors `sessionId()`, `runId()`, `totalUsage()`, `stepsExecuted()`, `turnsExecuted()`, and `rawText()`.
 - **`StructuredOutputOptions`**: `StructuredOutputOptions.builder().schemaName(...).schemaDescription(...).strict(true).maxValidationRetries(2).build()`. On exhaustion or early termination, `promptStructured` throws `StructuredOutputException` containing `rawText()` and `runResult()`.
 
@@ -127,8 +128,9 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
 
 ## Tools, Permissions & Interceptors SPI
 
-### `AgentTool` & `ToolResult` (`dev.openhusky.core.tool`)
+### `AgentTool`, `ToolContext` & `ToolResult` (`dev.openhusky.core.tool`)
 - `AgentTool`: implement `spec()`, `execute(ToolContext, Map<String, Object>)`, and optionally override `executionMode()` (`SEQUENTIAL` default or `PARALLEL_SAFE`), `readOnly()` (`false` default), and `timeout()` (`null` inherits runtime timeout).
+- `ToolContext`: `record(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes)` with `emitProgress(String)`.
 - `ToolResult` factories:
   - `ToolResult.ok(String text)` / `ok(List<ContentBlock>)` / `ok(List<ContentBlock>, Map<String, Object> details)`
   - `ToolResult.okWithDetails(String text, Map<String, Object> details)`
@@ -139,7 +141,7 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
 - Evaluation precedence (fail-closed): **`deny`** → **`requireApproval`** → **`allow`** → **`readOnlyDefault` / `writeDefault`** (both default to `DENY`). Supports exact names and prefix wildcards (`"mcp__docs__*"`).
 - Presets: `PermissionPolicy.failClosed()`, `readOnly()`, `requireApprovalForWrites()`, `allowAll()`.
 - `ApprovalDecision` factories: `approveOnce()`, `approveForSession()`, `reject(String reason)`.
-- `ApprovalDecision.Handler`: implement `requestApproval(Request, AbortSignal)`; async brokers can also override `prepareApproval(Request)` and `cancelApproval(String approvalId, String reason)` to prevent event-vs-registration races.
+- `ApprovalDecision.Handler`: implement `requestApproval(Request, AbortSignal)`; async brokers can also override `prepareApproval(Request)` and `cancelApproval(String approvalId, String reason)`.
 
 ### Interceptors
 - `LlmInterceptor` (`dev.openhusky.ai.provider`): `ChatResponse intercept(ChatRequest, AbortSignal, Consumer<StreamEvent>, Chain)`
