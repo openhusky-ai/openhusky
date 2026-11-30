@@ -890,7 +890,25 @@
                 `<button class="cite-pill" type="button" data-cite="${esc(c)}">[${esc(c)}]</button>`);
         }
 
+        function isTableStart(idx) {
+            return idx + 1 < lines.length
+                && lines[idx].trim().startsWith("|")
+                && /^\s*\|?[\s:-]+\|/.test(lines[idx + 1]);
+        }
+
+        function isBlockStart(idx) {
+            const cur = lines[idx].trim();
+            return !cur
+                || isTableStart(idx)
+                || /^```/.test(cur)
+                || /^#{1,6}(?:\s+|$)/.test(cur)
+                || /^([-*_])\1{2,}$/.test(cur)
+                || /^[-*]\s+/.test(cur)
+                || /^\d+\.\s+/.test(cur);
+        }
+
         while (i < lines.length) {
+            const startIdx = i;
             const line = lines[i];
             const trimmed = line.trim();
 
@@ -899,8 +917,23 @@
                 continue;
             }
 
-            // GFM Table
-            if (trimmed.startsWith("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
+            // Fenced code block
+            if (/^```/.test(trimmed)) {
+                i++;
+                const codeLines = [];
+                while (i < lines.length && !/^```/.test(lines[i].trim())) {
+                    codeLines.push(lines[i]);
+                    i++;
+                }
+                if (i < lines.length && /^```/.test(lines[i].trim())) {
+                    i++;
+                }
+                out.push(`<pre class="md-code-block"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+                continue;
+            }
+
+            // GFM Table (requires header + separator row)
+            if (isTableStart(i)) {
                 const parseRow = row => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
                 const headers = parseRow(trimmed);
                 i += 2; // skip header & separator
@@ -917,11 +950,21 @@
                 continue;
             }
 
-            // Heading
-            const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+            // Horizontal rule
+            if (/^([-*_])\1{2,}$/.test(trimmed)) {
+                out.push(`<hr class="md-hr" />`);
+                i++;
+                continue;
+            }
+
+            // Heading (tolerates streaming prefix like "## " before title arrives)
+            const hMatch = trimmed.match(/^(#{1,6})(?:\s+(.*))?$/);
             if (hMatch) {
-                const level = hMatch[1].length;
-                out.push(`<h${level}>${withCitations(renderInlineMd(esc(hMatch[2])))}</h${level}>`);
+                const level = Math.min(4, hMatch[1].length);
+                const headingBody = (hMatch[2] || "").trim();
+                if (headingBody) {
+                    out.push(`<h${level}>${withCitations(renderInlineMd(esc(headingBody)))}</h${level}>`);
+                }
                 i++;
                 continue;
             }
@@ -950,17 +993,23 @@
                 continue;
             }
 
-            // Paragraph
+            // Paragraph (always consumes at least the current line so partial streaming tokens like "|" never stall)
             const pLines = [];
             while (i < lines.length) {
-                const cur = lines[i].trim();
-                if (!cur || cur.startsWith("|") || /^#{1,4}\s+/.test(cur) || /^[-*]\s+/.test(cur) || /^\d+\.\s+/.test(cur)) {
+                if (pLines.length > 0 && isBlockStart(i)) {
                     break;
                 }
                 pLines.push(withCitations(renderInlineMd(esc(lines[i]))));
                 i++;
             }
-            out.push(`<p>${pLines.join("<br/>")}</p>`);
+            if (pLines.length) {
+                out.push(`<p>${pLines.join("<br/>")}</p>`);
+            }
+
+            // Hard termination invariant
+            if (i === startIdx) {
+                i++;
+            }
         }
 
         return `<div class="md-doc">${out.join("")}</div>`;
@@ -2101,6 +2150,9 @@
 
     function handleShopAgUiEvent(ev, ctx) {
         switch (ev.type) {
+            case "TEXT_MESSAGE_START":
+                ctx.separateMessageSegment();
+                break;
             case "TEXT_MESSAGE_CONTENT":
                 ctx.appendText(ev.delta || "");
                 break;
@@ -2721,6 +2773,11 @@
                 messages: [{ role: "user", content: text }]
             }, supportAuthHeaders(), ev => {
                 switch (ev.type) {
+                    case "TEXT_MESSAGE_START":
+                        if (turnRecord.text && !turnRecord.text.endsWith("\n")) {
+                            turnRecord.text += "\n\n";
+                        }
+                        break;
                     case "TEXT_MESSAGE_CONTENT":
                         turnRecord.text += (ev.delta || "");
                         assistantCtx.setHtmlWithCitations(turnRecord.text);
@@ -3231,6 +3288,11 @@
                 note.className = "msg-system-note";
                 note.textContent = msg;
                 wrap.insertBefore(note, textEl);
+            },
+            separateMessageSegment() {
+                if (rawText && !rawText.endsWith("\n")) {
+                    rawText += "\n\n";
+                }
             },
             appendText(delta) {
                 rawText += delta;
