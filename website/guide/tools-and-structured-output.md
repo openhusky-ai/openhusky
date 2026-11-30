@@ -73,8 +73,8 @@ When a model issues multiple `PARALLEL_SAFE` tool calls in one step (for example
 
 ## Typed Structured Output (`promptStructured`) <VersionBadge />
 
-::: info Availability
-`session.promptStructured(...)` is available on `main` and in the upcoming **`0.2.0`** release.
+::: info Published in `0.2.0`
+`session.promptStructured(...)` is included in `dev.openhusky:openhusky-core:0.2.0` on Maven Central.
 :::
 
 When your backend needs validated, strongly typed Java objects instead of free-form prose—such as product comparison matrices or support ticket triage—use `session.promptStructured(...)` with any Java `record`, POJO, or Jackson `TypeReference<T>`:

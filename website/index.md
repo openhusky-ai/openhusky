@@ -13,6 +13,9 @@ hero:
       text: Get Started
       link: /guide/getting-started
     - theme: alt
+      text: API Reference
+      link: /reference/api-core
+    - theme: alt
       text: Try Live Demo ↗
       link: https://demo.openhusky.dev
     - theme: alt

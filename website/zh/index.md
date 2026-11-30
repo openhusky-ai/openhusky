@@ -13,6 +13,9 @@ hero:
       text: 快速开始
       link: /zh/guide/getting-started
     - theme: alt
+      text: 接口文档
+      link: /zh/reference/api-core
+    - theme: alt
       text: 体验在线演示 ↗
       link: https://demo.openhusky.dev
     - theme: alt

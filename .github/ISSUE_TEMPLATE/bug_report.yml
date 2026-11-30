@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in OpenHusky
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected Module
+      options:
+        - openhusky-core
+        - openhusky-ai
+        - openhusky-session / openhusky-session-sqlite
+        - openhusky-agui
+        - openhusky-mcp
+        - openhusky-skills
+        - openhusky-sandbox
+        - openhusky-otel
+        - openhusky-harness
+        - openhusky-examples
+        - website / docs
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OpenHusky & JDK Version
+      placeholder: "e.g. OpenHusky 0.2.0, Temurin JDK 21.0.5, Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug, expected behavior, and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Code snippet, configuration, or steps to reproduce (please redact any API keys or secrets).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Stack Trace / Logs
+      render: text

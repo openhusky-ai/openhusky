@@ -82,8 +82,8 @@ Decouple your agent's file and shell primitives ("Hand") across 5 isolation tier
 
 ## 5. OpenTelemetry GenAI Tracing (`openhusky-otel`) <VersionBadge />
 
-::: info Availability
-`openhusky-otel` is available on `main` and in the upcoming **`0.2.0`** release.
+::: info Published in `0.2.0`
+`openhusky-otel` is available on Maven Central at `dev.openhusky:openhusky-otel:0.2.0`.
 :::
 
 Instrument `AgentRuntime` in one call with zero OpenTelemetry contamination inside `openhusky-core`:

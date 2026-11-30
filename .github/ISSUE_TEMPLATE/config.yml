@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & API Reference
+    url: https://openhusky.dev
+    about: Read the Quickstart, Spring Boot Manual, Production Cookbook, and API Reference.
+  - name: Interactive Live Showcase
+    url: https://demo.openhusky.dev
+    about: Try OpenHusky's E-Commerce Copilot & Multi-Tenant Support Desk directly in your browser.

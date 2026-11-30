@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://openhusky.dev/zh/">中文文档</a> · <a href="https://demo.openhusky.dev">在线交互演示</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://openhusky.dev/zh/guide/getting-started">快速开始</a> · <a href="https://openhusky.dev/zh/manual/spring-boot-integration">Spring Boot 手册</a> · <a href="https://openhusky.dev/zh/reference/api-core">接口文档</a> · <a href="https://demo.openhusky.dev">在线演示</a>
 </p>
 
 OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI 开放协议适配层。
@@ -114,6 +114,8 @@ flowchart TD
 <!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui -->
 ```
 
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 在 `main` 分支（`0.2.1-SNAPSHOT` / 即将发布的 `0.3.0`）已新增 `openhusky-bom`（统一管理所有已发布模块版本）与超薄 `openhusky-spring-boot-starter`（提供自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接）。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
+
 ### 2. 在 Java 应用中嵌入 Agent 运行时
 
 ```java
@@ -171,6 +173,8 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
 | **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
+| **Spring 集成** | **`openhusky-spring-boot-starter`** | *（`main` 新增 / 即将随 `0.3.0` 发布）* 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 | [README](openhusky-spring-boot-starter/README.md) |
+| **依赖管理 BOM** | **`openhusky-bom`** | *（`main` 新增 / 即将随 `0.3.0` 发布）* 统一管理全部 11 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
 | **参考应用** | **`openhusky-examples`** | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**，串联多租户 403、Skills、HITL 审批、旁路记忆、结构化输出与实时 OTel Trace）及精简 CLI 样例（不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
@@ -191,7 +195,8 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 - [RFC-009: Universal Permission Modes & `openhusky-skills`](docs/rfc/009-openhusky-skills-spec.md)
 - [RFC-010: `openhusky-sandbox` Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
 - [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
-- [RFC-011: `openhusky-studio` Reference Web Workbench](docs/rfc/011-openhusky-studio-spec.md)
+- [RFC-011: `openhusky-harness` 参考 Web 工作台（原 `openhusky-studio`）](docs/rfc/011-openhusky-studio-spec.md)
+- [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 
 ---
 

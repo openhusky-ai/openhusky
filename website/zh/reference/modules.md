@@ -2,8 +2,8 @@
 
 OpenHusky 在 `groupId = dev.openhusky` 下划分为 11 个职责清晰的 Maven 模块（统一要求 **JDK 21+**），并由 ArchUnit 测试强制守护模块间依赖方向，确保底层基座轻量无侵入。
 
-::: info Maven Central 已发布坐标（`0.2.0`）
-除仓库样例模块 `openhusky-examples` 外，其余全部 10 个运行时与参考应用模块（含新增的 `openhusky-otel`）及父 POM 均已发布至 **Maven Central**（版本 **`0.2.0`**）。
+::: info Maven Central 已发布坐标（`0.2.0`）与即将发布的 `0.3.0`
+除仓库样例模块 `openhusky-examples` 外，其余全部 10 个运行时与参考应用模块（含新增的 `openhusky-otel`）及父 POM 均已发布至 **Maven Central**（版本 **`0.2.0`**）。`openhusky-bom` 与 `openhusky-spring-boot-starter` 已合入 `main`（`0.2.1-SNAPSHOT`），将随即将发布的 `0.3.0` 正式上线。
 :::
 
 ## 模块总览表
@@ -19,6 +19,8 @@ OpenHusky 在 `groupId = dev.openhusky` 下划分为 11 个职责清晰的 Maven
 | **外部工具** | [`openhusky-mcp`](#openhusky-mcp) | `0.2.0` | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP、SSE、OAuth 2.1 PKCE）及 `McpToolkit`。 |
 | **领域知识** | [`openhusky-skills`](#openhusky-skills) | `0.2.0` | 渐进式 `agentskills.io` `SKILL.md` 发现（`Directory`、`Classpath`、`InMemory`）与 `AGENTS.md` 加载。 |
 | **协议适配** | [`openhusky-agui`](#openhusky-agui) | `0.2.0` | AG-UI v1.0 SSE 编解码、RFC 6902 `STATE_DELTA`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver` <VersionBadge />。 |
+| **Spring 集成** | [`openhusky-spring-boot-starter`](#openhusky-spring-boot-starter) | *`main` / `0.3.0`* | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`、`SpringAnnotatedToolScanner`（支持 AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 |
+| **依赖管理 BOM** | [`openhusky-bom`](#openhusky-bom) | *`main` / `0.3.0`* | Maven BOM，统一管理全部 11 个可发布 `dev.openhusky` 模块版本。 |
 | **参考应用** | [`openhusky-harness`](#openhusky-harness) | `0.2.0` | 编程智能体工作台（JDK 21 HTTP 守护进程 + React 19 UI + SQLite FTS5）。 |
 | **参考应用** | [`openhusky-examples`](#openhusky-examples) | *仅源码仓库* | 统一交互式 Showcase（`demo.openhusky.dev`：HuskyGear 电商导购 + 多租户企业客服台）与 CLI 样例。 |
 
@@ -48,6 +50,7 @@ OpenHusky 在 `groupId = dev.openhusky` 下划分为 11 个职责清晰的 Maven
 
 ### `openhusky-otel`
 - **Maven 坐标**：`dev.openhusky:openhusky-otel:0.2.0` <VersionBadge />
+- **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-otel](https://javadoc.io/doc/dev.openhusky/openhusky-otel)
 - **核心类**：`OpenHuskyOtel`、`OpenHuskyOtelConfig`。
 
 ### `openhusky-sandbox`
@@ -69,6 +72,14 @@ OpenHusky 在 `groupId = dev.openhusky` 下划分为 11 个职责清晰的 Maven
 - **Maven 坐标**：`dev.openhusky:openhusky-agui:0.2.0`
 - **Javadoc**：[javadoc.io/doc/dev.openhusky/openhusky-agui](https://javadoc.io/doc/dev.openhusky/openhusky-agui)
 - **核心类**：`AgUiEvent`、`AgUiEventMapper`、`AgUiSseCodec`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver` <VersionBadge />、`AgUiAuthException` <VersionBadge />。
+
+### `openhusky-spring-boot-starter`
+- **Maven 坐标**：`dev.openhusky:openhusky-spring-boot-starter:0.2.1-SNAPSHOT` *（`main` 新增 / 即将随 `0.3.0` 发布）*
+- **核心类**：`@OpenHuskyTools`、`AgentRuntimeCustomizer`、`SpringAgUiPrincipalResolver`、`SpringAnnotatedToolScanner`、`OpenHuskyProperties`、`OpenHuskyAutoConfiguration`、`OpenHuskySqliteAutoConfiguration`、`OpenHuskyOtelAutoConfiguration`、`OpenHuskyAgUiAutoConfiguration`、`OpenHuskyAgUiMvcAutoConfiguration`、`OpenHuskyAgUiMvcController`。
+
+### `openhusky-bom`
+- **Maven 坐标**：`dev.openhusky:openhusky-bom:0.2.1-SNAPSHOT` *（`main` 新增 / 即将随 `0.3.0` 发布）*
+- **职责**：可通过 `<type>pom</type><scope>import</scope>` 导入的 Maven BOM，统一锁定全部 11 个可发布 `dev.openhusky` 模块版本。
 
 ### `openhusky-harness`
 - **Maven 坐标**：`dev.openhusky:openhusky-harness:0.2.0`

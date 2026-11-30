@@ -24,13 +24,13 @@ Built-in presets are also available for common environments:
 
 When a tool evaluates to `REQUIRE_APPROVAL`, `AgentLoop` emits `AgentEvent.ApprovalRequested`, suspends cleanly on its virtual thread, and waits for an `ApprovalDecision` from your `ApprovalDecision.Handler` (with cooperative `AbortSignal` and `approvalTimeout` support):
 
-- **Embedded CLI / Service**: implement `(req, signal) -> ApprovalDecision.approveOnce()` (or `deny("reason")`).
+- **Embedded CLI / Service**: implement `(req, signal) -> ApprovalDecision.approveOnce()` (or `ApprovalDecision.reject("reason")`).
 - **Web / SSE Apps**: wire `AgUiApprovalBroker` from `openhusky-agui`, which maps `approvalId` to a `CompletableFuture<ApprovalDecision>` resolved when the frontend `POST`s to `/approve`.
 
 ## Multi-Tenant `Principal` & `SessionAccessPolicy` <VersionBadge />
 
-::: info Availability
-`SessionAccessPolicy` and `AgUiHttpPrincipalResolver` are available on `main` and in the upcoming **`0.2.0`** release.
+::: info Published in `0.2.0`
+`SessionAccessPolicy` and `AgUiHttpPrincipalResolver` are included in `dev.openhusky:0.2.0` on Maven Central.
 :::
 
 Every `AgentSession` carries a `Principal` (`Principal.of(userId, tenantId)`). When multiple tenants share one `SessionStore` (for example a shared PostgreSQL/SQLite database or `InMemorySessionStore`), `AgentRuntime` enforces `SessionAccessPolicy` (default: **`TENANT_ISOLATED`**) on every `openSession`, `prompt`, `compactNow`, `fork`, and `rewindTo` call:

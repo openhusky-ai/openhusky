@@ -73,8 +73,8 @@ public final class ShopTools {
 
 ## 强类型结构化输出（`promptStructured`） <VersionBadge />
 
-::: info 版本说明
-`session.promptStructured(...)` 已合入 `main` 分支，将在即将发布的 **`0.2.0`** 中提供。
+::: info 已在 `0.2.0` 发布
+`session.promptStructured(...)` 已包含在 Maven Central 的 `dev.openhusky:openhusky-core:0.2.0` 中。
 :::
 
 当业务后端需要直接获取可反序列化、经 Schema 校验的 Java 对象（如商品对比矩阵或工单分诊结论）而非自由文本时，只需传入任意 Java `record`、POJO 或 Jackson `TypeReference<T>`：

@@ -82,8 +82,8 @@ try (McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
 
 ## 5. OpenTelemetry GenAI 追踪（`openhusky-otel`） <VersionBadge />
 
-::: info 版本说明
-`openhusky-otel` 已合入 `main` 分支，将在即将发布的 **`0.2.0`** 中发布。
+::: info 已在 `0.2.0` 发布
+`openhusky-otel` 已正式发布至 Maven Central（坐标：`dev.openhusky:openhusky-otel:0.2.0`）。
 :::
 
 只需一行配置即可接入 OpenTelemetry 追踪，同时保持 `openhusky-core` 本身零 OTel 依赖污染：

@@ -24,13 +24,13 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 
 当工具判定为 `REQUIRE_APPROVAL` 时，`AgentLoop` 会发出 `AgentEvent.ApprovalRequested` 并在当前虚拟线程上安全挂起，等待 `ApprovalDecision.Handler` 返回审批结果（全程支持 `AbortSignal` 取消与 `approvalTimeout` 超时）：
 
-- **进程内服务 / CLI**：实现 `(req, signal) -> ApprovalDecision.approveOnce()`（或 `deny("理由")`）。
+- **进程内服务 / CLI**：实现 `(req, signal) -> ApprovalDecision.approveOnce()`（或 `ApprovalDecision.reject("理由")`）。
 - **Web / SSE 应用**：配合 `openhusky-agui` 的 `AgUiApprovalBroker`，将 `approvalId` 映射为 `CompletableFuture<ApprovalDecision>`，待前端向 `/approve` 提交决策后立即恢复执行。
 
 ## 多租户 `Principal` 与 `SessionAccessPolicy` <VersionBadge />
 
-::: info 版本说明
-`SessionAccessPolicy` 与 `AgUiHttpPrincipalResolver` 已合入 `main` 分支，将在即将发布的 **`0.2.0`** 中提供。
+::: info 已在 `0.2.0` 发布
+`SessionAccessPolicy` 与 `AgUiHttpPrincipalResolver` 已包含在 Maven Central 的 `dev.openhusky:0.2.0` 中。
 :::
 
 每个 `AgentSession` 都绑定了不可变身份 `Principal`（`Principal.of(userId, tenantId)`）。当多个租户共享同一个 `SessionStore`（例如共用的数据库或 `InMemorySessionStore`）时，`AgentRuntime` 会在每次 `openSession`、`prompt`、`compactNow`、`fork` 和 `rewindTo` 调用时强制校验 `SessionAccessPolicy`（默认值为 **`TENANT_ISOLATED`**）：
