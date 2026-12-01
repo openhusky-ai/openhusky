@@ -79,9 +79,9 @@ Each call to `session.prompt(...)` or `session.promptStructured(...)` executes i
 
 ---
 
-## JDK 21 Virtual Threads & Concurrency Guarantees
+## JDK 17+ Compatibility & Automatic JDK 21+ Virtual Threads
 
-OpenHusky is designed for JDK 21 Virtual Threads (`Executors.newVirtualThreadPerTaskExecutor()`):
+OpenHusky compiles against **Java 17** (`class version 61.0`) and automatically activates native **JDK 21+ Virtual Threads** at runtime via `HuskyExecutors` (one-time `MethodHandle` detection at class load; zero hot-path overhead, graceful fallback to named daemon thread pools on JDK 17):
 
 - **Zero carrier-thread pinning**: Every lock spanning blocking network, subprocess, database, or file I/O (including `SqliteSessionStore`, `AgUiEventMapper`, `AgUiJdkHttpHandler`, `OpenHuskyAgUiMvcController`, `StdioMcpTransport`, `StreamableHttpMcpTransport`, and `DockerSandbox`) uses `ReentrantLock` rather than `synchronized`.
 - **Explicit context propagation**: Instead of `ThreadLocal` or `TransmittableThreadLocal`, runtime identity and cancellation flow explicitly via `ToolContext` (`sessionId`, `runId`, `toolCallId`, `Principal`, `AbortSignal`, `attributes`) and `EventContext`.

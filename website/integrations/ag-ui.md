@@ -101,7 +101,7 @@ AgUiJdkHttpHandler handler = AgUiJdkHttpHandler.builder(runner)
         .build();
 
 HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 8080), 0);
-server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
 server.createContext("/agui", handler);
 server.start();
 ```

@@ -80,7 +80,7 @@ implementation("dev.openhusky:openhusky-agui:0.3.0")
 
 ## 配置 `AgUiJdkHttpHandler` 与 JDK 内置 `HttpServer`
 
-挂载到 JDK 21 内置 `HttpServer` 时，**务必配置虚拟线程执行器**（`Executors.newVirtualThreadPerTaskExecutor()`），否则在活跃 `/run` 长连接占用线程池期间，并发到达的 `/approve`、`/steer` 或 `/abort` 控制请求将被阻塞，导致人工审批死锁。
+挂载到 JDK 内置 `HttpServer` 时，**务必配置非阻塞并发执行器**（推荐 `HuskyExecutors.newVirtualOrCachedExecutor()`——在 JDK 21+ 自动启用虚拟线程，在 JDK 17 自动降级为命名守护缓存线程池），否则在活跃 `/run` 长连接占用线程池期间，并发到达的 `/approve`、`/steer` 或 `/abort` 控制请求将被阻塞，导致人工审批死锁。
 
 ```java
 import com.sun.net.httpserver.HttpServer;
@@ -93,9 +93,10 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.tool.Principal;
 
+import dev.openhusky.ai.util.HuskyExecutors;
+
 import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.concurrent.Executors;
 
 AgUiApprovalBroker approvalBroker = new AgUiApprovalBroker(Duration.ofMinutes(5));
 
@@ -132,7 +133,7 @@ AgUiJdkHttpHandler aguiHandler = AgUiJdkHttpHandler.builder(runner)
         .build();
 
 HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 8080), 0);
-server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
 server.createContext("/agui", aguiHandler);
 server.start();
 ```

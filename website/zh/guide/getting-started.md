@@ -1,10 +1,10 @@
 # 快速开始
 
-本指南演示如何在 **JDK 21+** 环境下，分别通过 **标准 Java 21**（`openhusky-bom`）与 **Spring Boot 3.4+**（`openhusky-spring-boot-starter`）两条路径快速构建并运行持久化 AI Agent。
+本指南演示如何在 **JDK 17+** 环境下，分别通过 **标准 Java 17+**（`openhusky-bom`）与 **Spring Boot 3.4+**（`openhusky-spring-boot-starter`）两条路径快速构建并运行持久化 AI Agent。
 
 ## 前置条件
 
-- **JDK 21 LTS 或更高版本**（运行期依赖虚拟线程、`sealed` 接口与 `switch` 模式匹配）。
+- **JDK 17 LTS 或更高版本**（自 `0.3.1+` 起统一以 Java 17 字节码 `61.0` 发布；运行在 **JDK 21+** 时通过 `HuskyExecutors` 自动启用原生**虚拟线程**，运行在 **JDK 17** 时自动降级为命名守护线程池，零配置切换）。
 - **Maven 3.9+** 或 **Gradle 8+**。
 - **编译器参数 `-parameters`（推荐）**：当 `@Tool` 方法参数未显式指定 `@ToolParam(name = ...)` 时，`AnnotatedToolScanner` 与 `SpringAnnotatedToolScanner` 会通过反射读取 Java 参数名。若未开启 `-parameters`，编译器会将参数名擦除为 `arg0`、`arg1` 并导致启动扫描失败（详见[测试、异常体系与故障排查](/zh/manual/testing-and-troubleshooting)）。
 
@@ -16,7 +16,7 @@
     <artifactId>maven-compiler-plugin</artifactId>
     <version>3.14.0</version>
     <configuration>
-        <release>21</release>
+        <release>17</release>
         <parameters>true</parameters>
     </configuration>
 </plugin>
@@ -24,7 +24,7 @@
 
 ```kotlin [Gradle 编译器配置 (build.gradle.kts)]
 tasks.withType<JavaCompile> {
-    options.release.set(21)
+    options.release.set(17)
     options.compilerArgs.add("-parameters")
 }
 ```
@@ -35,7 +35,7 @@ tasks.withType<JavaCompile> {
 
 ---
 
-## 路径一：标准 Java 21 集成（基于 `openhusky-bom` `0.3.0`）
+## 路径一：标准 Java 17+ 集成（基于 `openhusky-bom`）
 
 ### 1. 导入 BOM 与核心依赖
 

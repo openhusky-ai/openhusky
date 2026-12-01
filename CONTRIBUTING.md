@@ -4,12 +4,12 @@ Thank you for your interest in contributing to **OpenHusky**!
 
 ## Prerequisites
 
-- **JDK 21 LTS** (Temurin / OpenJDK 21+)
+- **JDK 17 LTS or newer** (Temurin / OpenJDK 17+; JDK 21+ automatically enables native Virtual Threads via `HuskyExecutors`)
 - **Node.js 22+ & pnpm 9+** *(only needed when editing `openhusky-harness/web` or `website/`)*
 
 ## Local Build & Verification
 
-The default Maven build is **100% offline, deterministic, and pure JDK 21** (it never invokes external LLM endpoints or Node/pnpm):
+The default Maven build is **100% offline, deterministic, and pure JDK 17+** (it never invokes external LLM endpoints or Node/pnpm):
 
 ```bash
 # Run unit tests and ArchUnit guardrails across all 11 modules

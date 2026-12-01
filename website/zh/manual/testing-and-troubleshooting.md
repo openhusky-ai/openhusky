@@ -168,10 +168,10 @@ mockMvc.perform(asyncDispatch(asyncResult))
 - **原因**：业务 `@Tool` 方法参数未显式填写 `@ToolParam(name = "...")`，且编译期未向 `javac` 传递 `-parameters` 标志，导致参数名被擦除为 `arg0`。
 - **解决方案**：在 Maven `maven-compiler-plugin` 中配置 `<parameters>true</parameters>`（或 Gradle 添加 `-parameters`），或者为每个参数显式注解 `@ToolParam(name = "...")`。
 
-### Q2：`UnsupportedClassVersionError: class file version 65.0`
+### Q2：`UnsupportedClassVersionError: class file version 61.0`（或 `0.3.0` 的 `65.0`）
 
-- **原因**：OpenHusky `0.3.0` 全量字节码以 JDK 21（Class Version `65.0`）编译，当前运行环境使用了 JDK 17 或更低版本。
-- **解决方案**：升级运行时与构建环境的 `JAVA_HOME` 至 **JDK 21 LTS** 或更高版本。
+- **原因**：OpenHusky 自 `0.3.1+` 起统一以 **JDK 17（Class Version `61.0`）** 编译并兼容 JDK 17 / JDK 21+（`0.3.0` 及更早版本为 JDK 21 / `65.0`），当前运行环境版本低于最低要求。
+- **解决方案**：确保运行时与构建环境的 `JAVA_HOME` 至少为 **JDK 17 LTS**（推荐 **JDK 21 LTS** 以自动开启原生虚拟线程）；若此前在 JDK 17 上使用了 `0.3.0`，请升级至 `0.3.1+`。
 
 ### Q3：Spring Boot 引入了 `openhusky-agui` 与 `spring-boot-starter-web`，但 `/agui/run` 返回 404
 

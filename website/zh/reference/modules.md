@@ -1,6 +1,6 @@
 # 13 模块全景矩阵
 
-OpenHusky 在 `groupId = dev.openhusky` 下划分为 13 个职责清晰的 Maven 模块（统一要求 **JDK 21+**），并由 ArchUnit 自动化测试守护模块间依赖方向，确保底层基座轻量无侵入。
+OpenHusky 在 `groupId = dev.openhusky` 下划分为 13 个职责清晰的 Maven 模块（自 `0.3.1+` 起统一兼容 **JDK 17+**，并在 **JDK 21+** 上自动启用原生虚拟线程），并由 ArchUnit 自动化测试守护模块间依赖方向，确保底层基座轻量无侵入。
 
 ::: info Maven Central 已发布坐标（`0.3.0`）
 除仓库参考应用模块 `openhusky-examples` 外，其余全部 12 个运行时、BOM、Spring 集成与参考工作台模块（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）以及父 POM 均已发布至 **Maven Central**（版本 **`0.3.0`**）。

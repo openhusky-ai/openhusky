@@ -2,7 +2,7 @@
 
 OpenHusky's core and protocol modules are intentionally **framework-free** so they never introduce conflicting Spring, Jakarta Servlet, Reactor, Netty, or Jackson transitive dependencies.
 
-You can integrate OpenHusky into **Spring Boot 3.4+ (JDK 21)** in two ways:
+You can integrate OpenHusky into **Spring Boot 3.4+ (JDK 17+; native Virtual Threads auto-enabled on JDK 21+)** in two ways:
 1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.3.0`) and add `openhusky-spring-boot-starter` (`0.3.0`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, and fail-closed AG-UI Spring MVC streaming.
 2. **Manual Bean Wiring**: Construct `AgentRuntime`, `AgUiRunner`, and `SseEmitter` endpoints explicitly without the starter when full manual control over bean wiring is preferred.
 
@@ -63,7 +63,7 @@ dependencies {
 
 ### 2. Configuration (`application.yml`)
 
-Enable JDK 21 virtual threads and configure `openhusky.*` properties (permissions default to `FAIL_CLOSED` and session isolation defaults to `TENANT_ISOLATED`; see the complete [Spring Boot Configuration Properties Reference](/reference/configuration)):
+Configure `openhusky.*` properties (and optionally enable `spring.threads.virtual.enabled=true` when running on JDK 21+; permissions default to `FAIL_CLOSED` and session isolation defaults to `TENANT_ISOLATED`; see the complete [Spring Boot Configuration Properties Reference](/reference/configuration)):
 
 ```yaml
 spring:
@@ -263,7 +263,7 @@ public class AgentController {
         emitter.onTimeout(() -> signal.abort("SSE timeout"));
         emitter.onError(ex -> signal.abort("SSE client disconnected"));
 
-        Thread.ofVirtual().name("agui-run-" + input.effectiveThreadId()).start(() -> {
+        HuskyExecutors.startThread("agui-run-" + input.effectiveThreadId(), () -> {
             try (signal) {
                 runner.run(input, authenticatedPrincipal, signal.signal(), event -> {
                     try {

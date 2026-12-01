@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml"><img src="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://central.sonatype.com/search?q=g:dev.openhusky"><img src="https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central" alt="Maven Central" /></a>
-  <a href="https://openjdk.org/projects/jdk/21/"><img src="https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white" alt="JDK 21+" /></a>
+  <a href="https://openjdk.org/projects/jdk/17/"><img src="https://img.shields.io/badge/JDK-17%2B%20(21%2B%20Virtual%20Threads)-ED8B00?logo=openjdk&logoColor=white" alt="JDK 17+ (21+ Virtual Threads)" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="License: MIT" /></a>
   <a href="https://openhusky.dev"><img src="https://img.shields.io/badge/Website-openhusky.dev-2563eb.svg" alt="Website" /></a>
   <a href="https://demo.openhusky.dev"><img src="https://img.shields.io/badge/Live%20Demo-demo.openhusky.dev-0ea5e9.svg" alt="Live Demo" /></a>
@@ -109,7 +109,7 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.3.0` on Maven Central, requires **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.3.0` on Maven Central; **JDK 17+** compatible from `0.3.1+`, with native Virtual Threads automatically enabled on **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
@@ -162,7 +162,7 @@ Need isolated file/command execution or a streaming HTTP endpoint? Compose them 
 ### 3. Build Locally or Try the Interactive Demos
 
 ```bash
-# Run the full offline test suite across all modules (requires JDK 21+)
+# Run the full offline test suite across all modules (requires JDK 17+; JDK 21+ enables native Virtual Threads)
 ./mvnw -B -ntp verify
 
 # Launch the Unified Interactive Showcase (E-Commerce Copilot + Multi-Tenant Enterprise Support Desk on http://localhost:8080)

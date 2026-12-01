@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml"><img src="https://github.com/openhusky-ai/openhusky/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://central.sonatype.com/search?q=g:dev.openhusky"><img src="https://img.shields.io/maven-central/v/dev.openhusky/openhusky-core.svg?label=Maven%20Central" alt="Maven Central" /></a>
-  <a href="https://openjdk.org/projects/jdk/21/"><img src="https://img.shields.io/badge/JDK-21%2B-ED8B00?logo=openjdk&logoColor=white" alt="JDK 21+" /></a>
+  <a href="https://openjdk.org/projects/jdk/17/"><img src="https://img.shields.io/badge/JDK-17%2B%20(21%2B%20Virtual%20Threads)-ED8B00?logo=openjdk&logoColor=white" alt="JDK 17+ (21+ Virtual Threads)" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="License: MIT" /></a>
   <a href="https://openhusky.dev/zh/"><img src="https://img.shields.io/badge/Website-openhusky.dev-2563eb.svg" alt="Website" /></a>
   <a href="https://demo.openhusky.dev"><img src="https://img.shields.io/badge/Live%20Demo-demo.openhusky.dev-0ea5e9.svg" alt="Live Demo" /></a>
@@ -109,7 +109,7 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.3.0`，运行环境要求 **JDK 21+**）：
+按需引入所需模块（Maven Central `dev.openhusky:0.3.0`；自 `0.3.1+` 起支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
@@ -162,7 +162,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 ### 3. 本地构建测试或启动交互式演示
 
 ```bash
-# 运行全量离线测试套件（需要 JDK 21+）
+# 运行全量离线测试套件（支持 JDK 17+；在 JDK 21+ 上自动启用原生虚拟线程）
 ./mvnw -B -ntp verify
 
 # 一键启动统一交互式 Showcase（集成「电商导购助手」与「多租户企业客服台」，访问 http://localhost:8080）

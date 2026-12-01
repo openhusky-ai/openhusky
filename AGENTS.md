@@ -17,15 +17,15 @@ openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──
 Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, `HarnessArchitectureGuardrailTest`, and `SpringStarterArchitectureGuardrailTest`):
 1. **Zero-framework across all core & protocol modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`. Optional Spring Boot integration lives strictly in `openhusky-spring-boot-starter` (which MUST also never depend on Reactor, Netty, Spring AI, LangGraph4j, TTL, or `openhusky-harness`, and has zero reverse contamination into core/protocol modules).
 2. **Zero JDBC in core layers**: `openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `openhusky-session-sqlite` (composed at the top layer in `openhusky-harness`).
-3. **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: `openhusky-agui` and `openhusky-harness` MUST use only JDK 21's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
+3. **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: `openhusky-agui` and `openhusky-harness` MUST use only the JDK's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
 4. **Zero SnakeYAML or process execution in `openhusky-skills`**: `openhusky-skills` MUST NEVER depend on `org.yaml.snakeyaml.*`, `ProcessBuilder`, or `Runtime.exec`. Execution belongs strictly to the Execution Plane (`openhusky-sandbox`).
-5. **Zero `docker-java` or `zt-exec` in `openhusky-sandbox`**: `openhusky-sandbox` uses pure JDK 21 `ProcessBuilder` / Virtual Threads / `docker` CLI — NEVER pull in heavy container SDKs.
+5. **Zero `docker-java` or `zt-exec` in `openhusky-sandbox`**: `openhusky-sandbox` uses pure JDK `ProcessBuilder` / `HuskyExecutors` / `docker` CLI — NEVER pull in heavy container SDKs.
 6. **Strict layer direction**:
    - `openhusky-ai` MUST NOT depend on `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
    - `openhusky-session` and `openhusky-session-sqlite` MUST NOT depend on `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
    - `openhusky-core` MUST NOT depend on `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`, or `openhusky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
    - `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NOT depend on each other or `openhusky-harness` in main sources (`openhusky-sandbox` may reference `openhusky-skills` in `test` scope only for end-to-end mount verification).
-   - `openhusky-harness` is the top-level composition & Coding Agent Harness workbench module; nothing else may depend on `openhusky-harness`. Default `./mvnw test` MUST stay 100% offline pure JDK 21 (never invoking Node/pnpm during Maven build/test).
+   - `openhusky-harness` is the top-level composition & Coding Agent Harness workbench module; nothing else may depend on `openhusky-harness`. Default `./mvnw test` MUST stay 100% offline pure JDK (never invoking Node/pnpm during Maven build/test).
 7. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
    - [openhusky-ai/AGENTS.md](openhusky-ai/AGENTS.md)
    - [openhusky-session/AGENTS.md](openhusky-session/AGENTS.md)
@@ -36,9 +36,12 @@ Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchi
    - [openhusky-sandbox/AGENTS.md](openhusky-sandbox/AGENTS.md)
    - [openhusky-harness/AGENTS.md](openhusky-harness/AGENTS.md)
 
-## 2. JDK 21 Minimalist & High-Performance Style
+## 2. JDK 17+ Compatibility & JDK 21+ Virtual-Thread Style
 
-- Prefer **flat `final` classes**, `record`s, and `sealed interface`s with exhaustive `switch` pattern matching.
+- **Compilation baseline is Java 17 (`<maven.compiler.release>17</maven.compiler.release>`)** with **automatic native Virtual Threads on JDK 21+** via `dev.openhusky.ai.util.HuskyExecutors`:
+  - **NEVER** directly call JDK 18–21+ APIs (`Executors.newVirtualThreadPerTaskExecutor()`, `Thread.ofVirtual()`, `Thread.startVirtualThread()`, `Thread.isVirtual()`, `ExecutorService.close()`, `Thread.join(Duration)`, `List.getFirst()`/`getLast()`/`removeFirst()`/`removeLast()`, or JDK 21 `switch` type-pattern matching `case Foo f ->`).
+  - Always route concurrency through `HuskyExecutors` (`newVirtualOrCachedExecutor`, `newThreadFactory`, `startThread`, `isVirtual`, `close`) so JDK 21+ runs genuine Virtual Threads and JDK 17 cleanly falls back to named daemon platform threads.
+  - Prefer **flat `final` classes**, `record`s, and `sealed interface`s dispatched via `if (x instanceof Sub s) ... else { throw new IllegalStateException(...); }` (Java 17 compatible).
 - **No Enterprise Java over-abstraction**: Do NOT create `FooService` + `DefaultFooServiceImpl` + `AbstractFooManager` pairs for pure algorithms or registries. Only introduce interfaces for genuine polymorphic seams (`LlmProvider`, `LlmInterceptor`, `SessionStore`, `AgentTool`, `StepInterceptor`, `ToolInterceptor`, `McpTransport`).
 - **Virtual-thread safe**: NEVER hold `synchronized` locks across blocking network, subprocess, database, or file I/O — always use `ReentrantLock`.
 - **Low-allocation hot paths**: Reuse shared `ObjectMapper` (`ProviderConfig.sharedObjectMapper()`, or a dedicated `.copy()` when custom serialization inclusion is needed without mutating the shared instance), shared `HttpClient` (`ProviderConfig.effectiveHttpClient()`), and pre-compiled `static final Pattern`s.
@@ -46,10 +49,10 @@ Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchi
 
 ## 3. Build & Test Commands
 
-Requires **JDK 21 LTS**. On machines whose default `java` is older, point `JAVA_HOME` to JDK 21:
+Requires **JDK 17 LTS or newer** (JDK 21+ automatically enables native Virtual Threads). CI verifies both **JDK 17** and **JDK 21**; locally test against both whenever changing concurrency or JDK APIs:
 
 ```bash
-# Default offline test suite across all 11 reactor projects (MUST stay 100% offline & deterministic; excludes @Tag("live"))
+# Default offline test suite across all reactor projects (MUST stay 100% offline & deterministic; excludes @Tag("live"))
 ./mvnw -B -ntp test
 
 # Live integration tests (requires env vars: GOOGLE_AI_STUDIO_API_KEY, LITELLM_BASE_URL, LITELLM_API_KEY)

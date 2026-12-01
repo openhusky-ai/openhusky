@@ -1,6 +1,6 @@
 # `openhusky-spring-boot-starter`
 
-Thin Spring Boot 3.4+ auto-configuration starter for OpenHusky (`dev.openhusky:openhusky-spring-boot-starter`, JDK 21+).
+Thin Spring Boot 3.4+ auto-configuration starter for OpenHusky (`dev.openhusky:openhusky-spring-boot-starter`, JDK 17+ compatible; native Virtual Threads auto-enabled on JDK 21+).
 
 `openhusky-core` and all protocol/runtime modules stay 100% framework-free; this starter sits strictly at the outer integration layer and exposes OpenHusky's native types (`AgentRuntime`, `LlmClient`, `ModelSpec`, `SessionStore`, `PermissionPolicy`, `AgUiRunner`, `AgUiApprovalBroker`) directly as Spring beans with zero proprietary wrapper abstractions.
 

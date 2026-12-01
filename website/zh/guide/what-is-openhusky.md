@@ -74,9 +74,9 @@ openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──
    └─► 释放租约并清理队列
 ```
 
-## JDK 21 虚拟线程与并发安全保证
+## JDK 17+ 兼容与 JDK 21+ 自动虚拟线程保证
 
-OpenHusky 针对 JDK 21 虚拟线程模型进行了工程级适配：
+OpenHusky 以 **JDK 17（`class version 61.0`）** 为编译基线，并通过 `HuskyExecutors` 在类加载期做一次性 `MethodHandle` 探测：**在 JDK 21+ 上自动满血启用原生虚拟线程，在 JDK 17 上自动降级为命名守护线程池**，同一份 JAR 无缝适配两个 LTS 版本，同时满足以下并发安全保证：
 
 - **零载体线程固定（Zero Pinning）**：所有涉及网络 I/O、数据库事务、子进程读写或文件落盘的临界区（如 `SqliteSessionStore`、`JsonlSessionStore`、`StdioMcpTransport`、`StreamableHttpMcpTransport`、`AgUiEventMapper`、`AgUiJdkHttpHandler`）均采用 `ReentrantLock` 或无锁并发结构，严禁在 `synchronized` 块内执行阻塞操作。
 - **确定性协作取消**：`AbortSignal` 支持父子级联注册（`AbortSignal.createLinked(parent)`），在 HTTP 断连、用户中止或父 Agent 终止时同步关闭活跃 SSE 流、终止子进程并释放挂起的审批等待。

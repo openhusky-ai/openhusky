@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OpenHusky
   text: The Durable, Embeddable Agent Runtime for Java
-  tagline: Java 21 virtual-thread microkernel, streaming multi-provider LLM gateway, event-sourced tree sessions, mid-run steering, fail-closed HITL authorization, and open protocol adapters (AG-UI, MCP, Skills, Sandbox, OTel).
+  tagline: Java 17+ embeddable agent microkernel (auto-enabling native JDK 21+ Virtual Threads), streaming multi-provider LLM gateway, event-sourced tree sessions, mid-run steering, fail-closed HITL authorization, and open protocol adapters (AG-UI, MCP, Skills, Sandbox, OTel).
   image:
     src: /logo.svg
     alt: OpenHusky Emblem

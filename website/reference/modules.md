@@ -1,6 +1,6 @@
 # 13-Module Matrix
 
-OpenHusky is organized into 13 focused Maven modules under `groupId = dev.openhusky` (requires **JDK 21 LTS+**). Seven ArchUnit test suites verify dependency direction so lower-level modules remain lightweight and framework-free.
+OpenHusky is organized into 13 focused Maven modules under `groupId = dev.openhusky` (compatible with **JDK 17 LTS+**, automatically enabling native Virtual Threads on **JDK 21+** from `0.3.1+`). Eight ArchUnit test suites verify dependency direction so lower-level modules remain lightweight and framework-free.
 
 ::: info Published Coordinates (`0.3.0`)
 Twelve runtime, integration, BOM, and application artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.3.0`**. `openhusky-examples` is a repository-only reference application module.

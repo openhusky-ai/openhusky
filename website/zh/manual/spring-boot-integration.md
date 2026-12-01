@@ -2,7 +2,7 @@
 
 OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免与项目现有的 Spring Boot、Jakarta Servlet、Reactor 或 Jackson 版本产生冲突。
 
-在 **Spring Boot 3.4+（JDK 21）** 中，官方提供两种集成模式：
+在 **Spring Boot 3.4+（JDK 17+；JDK 21+ 自动启用原生虚拟线程）** 中，官方提供两种集成模式：
 1. **自动装配模式（推荐）**：通过 `openhusky-bom` + `openhusky-spring-boot-starter`（`0.3.0`）获得完整的自动装配、AOP 代理安全的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 与默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。全部配置属性详情参见[配置属性参考](/zh/reference/configuration)。
 2. **手动装配模式**：仅引入 `openhusky-core`（及按需模块），通过自定义 `@Configuration` 与控制器显式托管 `AgentRuntime` 与 `AgUiRunner`。
 
@@ -282,7 +282,7 @@ public class AgentController {
         emitter.onTimeout(() -> signal.abort("SSE timeout"));
         emitter.onError(ex -> signal.abort("SSE client disconnected"));
 
-        Thread.ofVirtual().name("agui-run-" + input.effectiveThreadId()).start(() -> {
+        HuskyExecutors.startThread("agui-run-" + input.effectiveThreadId(), () -> {
             try (signal) {
                 runner.run(input, principal, signal.signal(), event -> {
                     try {

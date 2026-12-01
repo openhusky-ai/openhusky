@@ -1,10 +1,10 @@
 # Getting Started
 
-Build and run a durable Java 21 AI agent using either **Standard Java 21** (framework-free) or **Spring Boot 3.4+**.
+Build and run a durable Java AI agent using either **Standard Java 17+** (framework-free) or **Spring Boot 3.4+**.
 
 ## Prerequisites
 
-- **JDK 21 LTS** or newer (required for Virtual Threads, `sealed` interfaces, and pattern matching; compiled class version `65.0`).
+- **JDK 17 LTS** or newer (compiled class version `61.0` from `0.3.1+`; automatically enables native **Virtual Threads** on **JDK 21+** via `HuskyExecutors`, and falls back to named daemon thread pools on JDK 17).
 - **Maven 3.9+** or **Gradle 8+**.
 - **Compiler `-parameters` flag**: Recommended when omitting explicit `@ToolParam(name = "...")` attributes so `AnnotatedToolScanner` can read Java parameter names at runtime via reflection.
 - An API key for OpenAI, Anthropic, Google Gemini, DeepSeek, or a local Ollama / LiteLLM endpoint (or a scripted `LlmProvider` for offline testing).
@@ -17,7 +17,7 @@ Build and run a durable Java 21 AI agent using either **Standard Java 21** (fram
     <artifactId>maven-compiler-plugin</artifactId>
     <version>3.14.0</version>
     <configuration>
-        <release>21</release>
+        <release>17</release>
         <parameters>true</parameters>
     </configuration>
 </plugin>
@@ -25,7 +25,7 @@ Build and run a durable Java 21 AI agent using either **Standard Java 21** (fram
 
 ```kotlin [Gradle Compiler Configuration (build.gradle.kts)]
 tasks.withType<JavaCompile> {
-    options.release.set(21)
+    options.release.set(17)
     options.compilerArgs.add("-parameters")
 }
 ```
@@ -34,7 +34,7 @@ tasks.withType<JavaCompile> {
 
 ---
 
-## Path 1: Standard Java 21 (Zero Framework Dependencies)
+## Path 1: Standard Java 17+ (Zero Framework Dependencies)
 
 ### 1. Import `openhusky-bom` & Add Modules
 

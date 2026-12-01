@@ -158,9 +158,9 @@ All OpenHusky runtime exceptions are unchecked (`RuntimeException`) and organize
 - **Cause**: `AnnotatedToolScanner` / `SpringAnnotatedToolScanner` uses `Parameter.isNamePresent()` when `@ToolParam(name = "...")` is omitted. By default, `javac` strips method parameter names into `arg0`, `arg1`.
 - **Fix**: Enable `<parameters>true</parameters>` in `maven-compiler-plugin` (or `-parameters` in Gradle `JavaCompile`), **or** specify `@ToolParam(name = "explicitName")` on every parameter.
 
-### `UnsupportedClassVersionError: class file version 65.0`
-- **Cause**: Running an application compiled with JDK 21 on an older JRE (e.g., JDK 17 = class version `61.0`).
-- **Fix**: Ensure runtime `java -version` and `JAVA_HOME` point to **JDK 21 LTS** or newer.
+### `UnsupportedClassVersionError: class file version 61.0` (or `65.0` on `0.3.0`)
+- **Cause**: Running an application compiled with JDK 17+ (`61.0`, starting from `0.3.1+`) or JDK 21 (`65.0`, `0.3.0` and earlier) on an older JRE (e.g., JDK 8/11, or JDK 17 with `0.3.0`).
+- **Fix**: Upgrade to `0.3.1+` for **JDK 17 LTS+** compatibility (with automatic native Virtual Threads on JDK 21+), and ensure runtime `java -version` and `JAVA_HOME` are at least **JDK 17 LTS**.
 
 ### Spring MVC `/agui/run` Returns `404` or Bean Missing on Startup
 - **Cause**: `OpenHuskyAgUiMvcAutoConfiguration` is fail-closed and activates `OpenHuskyAgUiMvcController` only when a `SpringAgUiPrincipalResolver` bean is registered **or** `openhusky.agui.mvc.allow-anonymous=true` is explicitly configured.
