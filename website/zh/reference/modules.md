@@ -21,7 +21,7 @@ OpenHusky 在 `groupId = dev.openhusky` 下划分为 13 个职责清晰的 Maven
 | **领域知识** | [`openhusky-skills`](#openhusky-skills) | `0.3.1` | 渐进式 `agentskills.io` `SKILL.md` 发现（`Directory`、`Classpath`、`InMemory`）与层级化 `AGENTS.md` 加载。 |
 | **协议适配** | [`openhusky-agui`](#openhusky-agui) | `0.3.1` | AG-UI v1.0 SSE 编解码、RFC 6902 `STATE_DELTA`、`AgUiRunner`、`AgUiApprovalBroker`、`AgUiJdkHttpHandler`、`AgUiHttpPrincipalResolver`。 |
 | **Spring 集成** | [`openhusky-spring-boot-starter`](#openhusky-spring-boot-starter) | `0.3.1` <VersionBadge /> | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`、`SpringAnnotatedToolScanner`（支持 AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 |
-| **参考工作台** | [`openhusky-harness`](#openhusky-harness) | `0.3.1` | 独立编程智能体工作台（JDK 21 HTTP 守护进程 + React 19 UI + SQLite FTS5 + 沙箱）。 |
+| **参考工作台** | [`openhusky-harness`](#openhusky-harness) | `0.3.1` | 独立编程智能体工作台（JDK 17+ HTTP 守护进程 + React 19 UI + SQLite FTS5 + 沙箱）。 |
 | **参考应用** | [`openhusky-examples`](#openhusky-examples) | *仅源码仓库* | 统一交互式 Showcase（`demo.openhusky.dev`：HuskyGear 电商导购 + 多租户企业客服台）与 CLI 样例。 |
 
 ---

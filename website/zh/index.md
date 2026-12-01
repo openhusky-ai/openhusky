@@ -25,7 +25,7 @@ hero:
 features:
   - icon: ⚡
     title: Agent 运行时微内核与并发 @Tool
-    details: 基于 JDK 21 虚拟线程的 AgentLoop，零 Spring 与零 Reactor 强制依赖。声明式 @Tool 扫描支持 PARALLEL_SAFE 工具并发调度与 SEQUENTIAL 工具串行隔离。
+    details: 兼容 Java 17+（JDK 21+ 自动启用原生虚拟线程）的轻量 AgentLoop，零 Spring 与零 Reactor 强制依赖。声明式 @Tool 扫描支持 PARALLEL_SAFE 工具并发调度与 SEQUENTIAL 工具串行隔离。
   - icon: 🌳
     title: 事件溯源会话树
     details: 只追加会话树原生支持 fork 分叉、时间回溯 rewindTo、保留 null 语义的状态增量补丁与切点安全上下文压缩；SessionStore SPI 内置内存、JSONL 与 SQLite WAL + FTS5。

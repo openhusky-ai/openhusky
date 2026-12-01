@@ -34,7 +34,7 @@ const snippet = computed(() => {
 const inlinePreview = computed(() => {
   const art = selectedModule.value
   return buildTool.value === 'maven'
-    ? `dev.openhusky:${art}:0.3.1  (Maven Central · JDK 21+)`
+    ? `dev.openhusky:${art}:0.3.1  (Maven Central · JDK 17+ / 21+ Virtual Threads)`
     : `implementation("dev.openhusky:${art}:0.3.1")`
 })
 
@@ -57,14 +57,14 @@ const labels = computed(() =>
         gradle: 'Gradle (Kotlin)',
         copy: '复制依赖',
         copied: '已复制',
-        meta: 'JDK 21+ · MIT 协议 · 零 Spring 强制依赖',
+        meta: 'JDK 17+（JDK 21+ 自动虚拟线程）· MIT 协议 · 零 Spring 强制依赖',
       }
     : {
         maven: 'Maven',
         gradle: 'Gradle (Kotlin)',
         copy: 'Copy',
         copied: 'Copied',
-        meta: 'JDK 21+ · MIT License · Zero Spring lock-in',
+        meta: 'JDK 17+ (JDK 21+ Virtual Threads) · MIT License · Zero Spring lock-in',
       }
 )
 </script>

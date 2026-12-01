@@ -1,6 +1,6 @@
 # AG-UI v1.0 流式协议 (`openhusky-agui`)
 
-`openhusky-agui` 为 OpenHusky 微内核提供符合 [AG-UI v1.0](https://docs.ag-ui.com) 规范的流式事件映射、线程会话调度、非竞态人工审批（HITL）桥接以及零 Servlet API 的原生 JDK 21 HTTP/SSE 服务端实现。
+`openhusky-agui` 为 OpenHusky 微内核提供符合 [AG-UI v1.0](https://docs.ag-ui.com) 规范的流式事件映射、线程会话调度、非竞态人工审批（HITL）桥接以及零 Servlet API 的原生 JDK 17+ HTTP/SSE 服务端实现（JDK 21+ 自动虚拟线程）。
 
 ::: code-group
 
@@ -26,7 +26,7 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 
 1. **事件与编解码层（`AgUiEvent`、`AgUiEventMapper`、`AgUiSseCodec`）**：将 `AgentEvent` 有状态地映射为 21 种符合 AG-UI v1.0 规范的密封事件，并在整个流生命周期内强制维持 `START` / `END` 成对闭合不变量。
 2. **容器无关执行桥接层（`AgUiRunner`、`AgUiApprovalBroker`）**：管理按 `threadId` 索引的活跃会话、单一活跃运行互斥保护、多租户归属鉴权以及基于 `CompletableFuture` 的审批挂起与恢复。
-3. **HTTP/SSE 传输层（`AgUiJdkHttpHandler`）**：基于 JDK 21 `com.sun.net.httpserver.HttpHandler` 直接暴露标准 POST 与 SSE 接口；Spring Boot Web 应用也可通过 `openhusky-spring-boot-starter` 的 `OpenHuskyAgUiMvcController` 无缝桥接至 `SseEmitter`。
+3. **HTTP/SSE 传输层（`AgUiJdkHttpHandler`）**：基于标准 JDK `com.sun.net.httpserver.HttpHandler` 直接暴露标准 POST 与 SSE 接口；Spring Boot Web 应用也可通过 `openhusky-spring-boot-starter` 的 `OpenHuskyAgUiMvcController` 无缝桥接至 `SseEmitter`。
 
 ---
 

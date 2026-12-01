@@ -21,7 +21,7 @@ Twelve runtime, integration, BOM, and application artifacts (`openhusky-bom`, `o
 | **Domain Knowledge** | [`openhusky-skills`](#openhusky-skills) | `0.3.1` | Progressive `agentskills.io` `SKILL.md` discovery (`Directory`, `Classpath`, `InMemory`) + `AGENTS.md` loader. |
 | **Protocol Adapter** | [`openhusky-agui`](#openhusky-agui) | `0.3.1` | AG-UI v1.0 SSE codec, RFC 6902 `STATE_DELTA`, `AgUiRunner`, `AgUiApprovalBroker`, `AgUiJdkHttpHandler`, `AgUiHttpPrincipalResolver`. |
 | **Spring Integration** | [`openhusky-spring-boot-starter`](#openhusky-spring-boot-starter) | `0.3.1` | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools`, `SpringAnnotatedToolScanner` (AOP-safe), `AgentRuntimeCustomizer`, optional OTel/SQLite/AG-UI MVC SSE bridge. |
-| **Reference App** | [`openhusky-harness`](#openhusky-harness) | `0.3.1` | Coding Agent Harness workbench (JDK 21 HTTP daemon + React 19 UI + SQLite FTS5). |
+| **Reference App** | [`openhusky-harness`](#openhusky-harness) | `0.3.1` | Coding Agent Harness workbench (JDK 17+ HTTP daemon + React 19 UI + SQLite FTS5). |
 | **Reference App** | [`openhusky-examples`](#openhusky-examples) | *Repo only* | Unified Interactive Showcase (`demo.openhusky.dev`: HuskyGear Shop Copilot + Enterprise Support Desk) & CLI examples. |
 
 ---

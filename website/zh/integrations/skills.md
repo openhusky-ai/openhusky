@@ -1,6 +1,6 @@
 # Agent Skills 与 `AGENTS.md` (`openhusky-skills`)
 
-`openhusky-skills` 基于 JDK 21 标准库（零 `snakeyaml` 依赖、零进程执行）完整实现了 [`agentskills.io`](https://agentskills.io) 规范与层级化 `AGENTS.md` 工程指令加载，通过三阶段渐进式披露机制在不膨胀系统提示词的前提下为 Agent 注入复杂领域知识与标准操作流程（SOP）。
+`openhusky-skills` 基于 JDK 17+ 标准库（零 `snakeyaml` 依赖、零进程执行）完整实现了 [`agentskills.io`](https://agentskills.io) 规范与层级化 `AGENTS.md` 工程指令加载，通过三阶段渐进式披露机制在不膨胀系统提示词的前提下为 Agent 注入复杂领域知识与标准操作流程（SOP）。
 
 ::: code-group
 

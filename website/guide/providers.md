@@ -1,6 +1,6 @@
 # Model Gateway (`openhusky-ai`)
 
-`openhusky-ai` is a Java 21 unified LLM wire-protocol and gateway library built directly on `java.net.http.HttpClient`, a shared Jackson `ObjectMapper`, and a linear streaming `SseReader`—with zero Spring, Project Reactor, or third-party HTTP SDK dependencies.
+`openhusky-ai` is a Java 17+ unified LLM wire-protocol and gateway library built directly on `java.net.http.HttpClient`, a shared Jackson `ObjectMapper`, and a linear streaming `SseReader`—with zero Spring, Project Reactor, or third-party HTTP SDK dependencies.
 
 ::: code-group
 
@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-ai</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-ai:0.3.0")
+implementation("dev.openhusky:openhusky-ai:0.3.1")
 ```
 
 :::

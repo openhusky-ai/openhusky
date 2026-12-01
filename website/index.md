@@ -25,7 +25,7 @@ hero:
 features:
   - icon: ⚡
     title: Agent Runtime Microkernel & Parallel @Tool
-    details: Lightweight JDK 21 virtual-thread AgentLoop with zero Spring or Reactor lock-in. Declarative @Tool scanning executes PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
+    details: Lightweight Java 17+ AgentLoop (auto-enabling native JDK 21+ Virtual Threads) with zero Spring or Reactor lock-in. Declarative @Tool scanning executes PARALLEL_SAFE lookups concurrently while serializing state-mutating calls.
   - icon: 🌳
     title: Event-Sourced Tree Sessions
     details: Append-only session trees with fork, time-travel rewind, null-preserving state patches, and cut-point-safe context compaction. Pluggable SessionStore SPI (In-Memory, JSONL, SQLite WAL + FTS5).

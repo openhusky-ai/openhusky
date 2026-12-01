@@ -1,6 +1,6 @@
 # AG-UI v1.0 Streaming (`openhusky-agui`)
 
-`openhusky-agui` adapts `openhusky-core` to the open [AG-UI v1.0](https://docs.ag-ui.com) Server-Sent Events (SSE) protocol using standard JDK 21 APIs—without Spring, Jakarta Servlet, Netty, or Project Reactor dependencies.
+`openhusky-agui` adapts `openhusky-core` to the open [AG-UI v1.0](https://docs.ag-ui.com) Server-Sent Events (SSE) protocol using standard JDK 17+ APIs (with automatic JDK 21+ Virtual Threads)—without Spring, Jakarta Servlet, Netty, or Project Reactor dependencies.
 
 ::: code-group
 
@@ -61,9 +61,9 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 
 ---
 
-## `AgUiJdkHttpHandler` (Standalone JDK 21 HTTP Server)
+## `AgUiJdkHttpHandler` (Standalone JDK HTTP Server)
 
-Mount `AgUiJdkHttpHandler` directly onto JDK 21's built-in `com.sun.net.httpserver.HttpServer`. Always configure a virtual-thread executor so concurrent `/steer`, `/abort`, and `/approve` requests never queue behind active SSE runs:
+Mount `AgUiJdkHttpHandler` directly onto the JDK's built-in `com.sun.net.httpserver.HttpServer`. Always configure a non-blocking concurrent executor (recommended: `HuskyExecutors.newVirtualOrCachedExecutor()`, which uses Virtual Threads on JDK 21+ and a named daemon cached pool on JDK 17) so concurrent `/steer`, `/abort`, and `/approve` requests never queue behind active SSE runs:
 
 ```java
 AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));

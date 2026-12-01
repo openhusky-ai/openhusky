@@ -1,6 +1,6 @@
 # Execution Sandbox Plane (`openhusky-sandbox`)
 
-`openhusky-sandbox` implements OpenHusky's **Execution Sandbox Plane**, decoupling the Control Plane (`openhusky-core`, `openhusky-skills`) from filesystem and process execution across five isolation tiers (`L0`–`L4`). It relies on standard JDK 21 APIs (`ProcessBuilder`, Virtual Threads, `java.nio.file`) with zero `docker-java` or Netty dependencies.
+`openhusky-sandbox` implements OpenHusky's **Execution Sandbox Plane**, decoupling the Control Plane (`openhusky-core`, `openhusky-skills`) from filesystem and process execution across five isolation tiers (`L0`–`L4`). It relies on standard JDK 17+ APIs (`ProcessBuilder`, `HuskyExecutors`, `java.nio.file`) with zero `docker-java` or Netty dependencies.
 
 ::: code-group
 
@@ -25,9 +25,9 @@ implementation("dev.openhusky:openhusky-sandbox:0.3.1")
 | Tier | Implementation | Isolation Mechanism | `supportsExec()` | Typical Use Case |
 |---|---|---|---|---|
 | **L0** | `InMemorySandbox` | `ConcurrentHashMap<String, byte[]>` virtual workspace | `false` | Fast unit tests, stateless text/artifact generation without disk I/O |
-| **L1** | `LocalHostSandbox` | Host directory with `toRealPath()` jail, atomic temp+move writes, JDK 21 `ProcessBuilder` | `true` | Local developer tools and trusted CI runners |
+| **L1** | `LocalHostSandbox` | Host directory with `toRealPath()` jail, atomic temp+move writes, standard JDK `ProcessBuilder` | `true` | Local developer tools and trusted CI runners |
 | **L2** | `LocalOsSandbox` | Linux `bubblewrap` (`bwrap` with `--unshare-net`, `--ro-bind / /`, `--die-with-parent`) or macOS `sandbox-exec` (Seatbelt SBPL), **`FAIL_CLOSED` by default** | `true` | Coding agents and untrusted workspace inspection on Linux/macOS hosts |
-| **L3** | `DockerSandbox` | Ephemeral container via JDK 21 `docker` CLI (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none` default, memory/CPU/PID limits) | `true` | Multi-tenant code execution and untrusted build/test workloads |
+| **L3** | `DockerSandbox` | Ephemeral container via standard JDK `docker` CLI (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none` default, memory/CPU/PID limits) | `true` | Multi-tenant code execution and untrusted build/test workloads |
 | **L4** | Custom `AgentSandbox` | Implement `dev.openhusky.sandbox.AgentSandbox` SPI | Implementation-defined | Cloud micro-VMs & remote sandboxes (Kubernetes Pods, Firecracker, E2B, Modal, Daytona) |
 
 ---

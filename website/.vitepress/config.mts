@@ -2,7 +2,7 @@ import { defineConfig } from 'vitepress'
 
 const ogTitle = 'OpenHusky — Durable, Embeddable Agent Runtime for Java'
 const ogDescription =
-  'Java 21 virtual-thread Agent Runtime microkernel: streaming multi-provider LLM gateway, append-only tree sessions, live mid-run control, fail-closed HITL permissions, execution sandboxes, MCP, Skills, OTel, and AG-UI.'
+  'Java 17+ Agent Runtime microkernel (with automatic JDK 21+ Virtual Threads): streaming multi-provider LLM gateway, append-only tree sessions, live mid-run control, fail-closed HITL permissions, execution sandboxes, MCP, Skills, OTel, and AG-UI.'
 
 const enGuideSidebar = [
   {
@@ -285,7 +285,7 @@ export default defineConfig({
           '/reference/': enReferenceSidebar,
         },
         footer: {
-          message: 'Released under the MIT License. Built with Java 21 Virtual Threads.',
+          message: 'Released under the MIT License. Java 17+ compatible · Native JDK 21+ Virtual Threads.',
           copyright: 'Copyright © 2025-2026 OpenHusky Contributors',
         },
       },
@@ -332,7 +332,7 @@ export default defineConfig({
         returnToTopLabel: '回到顶部',
         langMenuLabel: '切换语言',
         footer: {
-          message: '基于 MIT License 开源 · 原生 Java 21 虚拟线程驱动',
+          message: '基于 MIT License 开源 · 兼容 Java 17+ · JDK 21+ 自动启用原生虚拟线程',
           copyright: 'Copyright © 2025-2026 OpenHusky Contributors',
         },
       },

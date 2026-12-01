@@ -65,7 +65,7 @@ AgentRuntime runtime = builder.build();
 
 ## Span 层级结构与虚拟线程上下文穿透
 
-`OtelRunState` 通过 `runId` 显式维护活跃运行上下文映射（从不在回调之间悬空持有 `Scope`），确保以下三层 Span 树在 JDK 21 虚拟线程并发工具扇出与 `SubagentTool` 嵌套委派下依然保持严格的父子 Trace 关联：
+`OtelRunState` 通过 `runId` 显式维护活跃运行上下文映射（从不在回调之间悬空持有 `Scope`），确保以下三层 Span 树在 JDK 17+ / JDK 21+ 虚拟线程并发工具扇出与 `SubagentTool` 嵌套委派下依然保持严格的父子 Trace 关联：
 
 ```text
 invoke_agent <agentName>                 (SpanKind.INTERNAL)

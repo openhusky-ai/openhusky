@@ -27,9 +27,9 @@ implementation("dev.openhusky:openhusky-sandbox:0.3.1")
 | 隔离等级 | 实现类 | 底层隔离机制 | `supportsExec()` | 适用场景 |
 |---|---|---|---|---|
 | **L0** | `InMemorySandbox` | 基于 `ConcurrentHashMap<String, byte[]>` 的纯内存虚拟工作区 | `false` | 单元测试、无磁盘状态文档草拟、高并发轻量级文本工作区 |
-| **L1** | `LocalHostSandbox` | 宿主机目录，通过 `toRealPath()` 强制边界校验、原子临时文件替换写入，并使用 JDK 21 `ProcessBuilder` 执行命令 | `true` | 本地开发调试、受信任内网 CI/CD 构建机 |
+| **L1** | `LocalHostSandbox` | 宿主机目录，通过 `toRealPath()` 强制边界校验、原子临时文件替换写入，并使用 标准 JDK `ProcessBuilder` 执行命令 | `true` | 本地开发调试、受信任内网 CI/CD 构建机 |
 | **L2** | `LocalOsSandbox` | Linux 下探测并使用 `bubblewrap` (`bwrap`) 只读系统挂载 + 隔离工作区绑定 + 可选 `--unshare-net`；macOS 下探测并使用 `/usr/bin/sandbox-exec`（Seatbelt SBPL Profile） | `true` | 生产单机编程工作台、本机不可信命令防护 |
-| **L3** | `DockerSandbox` | 基于 JDK 21 `ProcessBuilder` 调用 `docker` CLI 管理临时容器生命周期（零 `docker-java` / Netty 依赖），默认开启 `--network none`、`--cap-drop ALL`、`--security-opt no-new-privileges`、内存/CPU/PIDs 限制 | `true` | 多租户 SaaS 代码运行环境、强隔离不可信代码验证 |
+| **L3** | `DockerSandbox` | 基于 标准 JDK `ProcessBuilder` 调用 `docker` CLI 管理临时容器生命周期（零 `docker-java` / Netty 依赖），默认开启 `--network none`、`--cap-drop ALL`、`--security-opt no-new-privileges`、内存/CPU/PIDs 限制 | `true` | 多租户 SaaS 代码运行环境、强隔离不可信代码验证 |
 | **L4** | 自定义 `AgentSandbox` | 业务实现的远程微虚拟机 / 云沙箱适配器（如 Firecracker、Kubernetes Pod、E2B 等） | 由实现决定 | 超大规模云原生多租户隔离执行池 |
 
 ::: warning L2 `LocalOsSandbox` 默认 Fail-Closed 策略

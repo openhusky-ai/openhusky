@@ -1,6 +1,6 @@
 # 什么是 OpenHusky？
 
-**OpenHusky** 是面向 **Java 21+** 的持久化、可嵌入 **AI Agent 运行时基座**。
+**OpenHusky** 是面向 **Java 17+** 的持久化、可嵌入 **AI Agent 运行时基座**（在 **JDK 21+** 上自动启用原生虚拟线程）。
 
 OpenHusky 不绑定单一垂直场景，也不强制捆绑特定 Web 或响应式框架，而是提供构建生产级 AI Agent（企业客服、导购助手、研发工作台、运维诊断、数据分析与业务流程自动化）所需的底层运行时原语，支持以低侵入方式嵌入任意现有 JVM 服务。
 
@@ -8,7 +8,7 @@ OpenHusky 不绑定单一垂直场景，也不强制捆绑特定 Web 或响应�
 
 传统 Agent 框架常将模型调用、提示词工程、会话持久化以及本地文件或命令执行耦合在单一执行链中。OpenHusky 采用严格分层的微内核架构，并通过 ArchUnit 自动化测试守护全部模块间的依赖方向：
 
-- **Agent 运行时微内核（`openhusky-core`）**：基于 JDK 21 虚拟线程的纯执行内核，负责 `AgentLoop` 推理步与工具调度循环、运行中实时纠偏（Steering）与后续指令队列（Follow-Up）、同步拦截器责任链、默认拒绝（Fail-Closed）权限控制与人工审批（HITL）、切点安全上下文压缩、强类型结构化输出以及有界子 Agent 委派（`SubagentTool`）。微内核本身不包含任何硬编码的本地 I/O 或业务假设。
+- **Agent 运行时微内核（`openhusky-core`）**：兼容 JDK 17+ 且在 JDK 21+ 自动启用虚拟线程的纯执行内核，负责 `AgentLoop` 推理步与工具调度循环、运行中实时纠偏（Steering）与后续指令队列（Follow-Up）、同步拦截器责任链、默认拒绝（Fail-Closed）权限控制与人工审批（HITL）、切点安全上下文压缩、强类型结构化输出以及有界子 Agent 委派（`SubagentTool`）。微内核本身不包含任何硬编码的本地 I/O 或业务假设。
 - **基础能力底座（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`）**：覆盖 4 种原生线协议的统一流式模型网关，以及只追加、事件溯源会话树 `SessionStore` SPI（内置内存、`JsonlSessionStore` 与 SQLite WAL + FTS5 实现，并可接入任意关系型数据库）。
 - **可插拔协议与沙箱执行层**：按业务边界按需引入独立适配器模块：
   - `openhusky-agui`：AG-UI v1.0 标准 SSE 流式协议、RFC 6902 `STATE_DELTA` 状态增量与 HTTP 审批协调器
@@ -34,9 +34,9 @@ openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──
 
 1. **核心与协议模块零框架依赖**：`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox` 与 `openhusky-harness` 严禁依赖 Spring、`reactor.*`、`io.netty.*`、LangGraph4j 或 `TransmittableThreadLocal`。
 2. **核心层零 JDBC 依赖**：`openhusky-session-sqlite` 之外的所有核心及协议模块严禁导入 `java.sql.*`、`javax.sql.*` 或 `org.sqlite.*`。
-3. **零 Servlet API 依赖**：`openhusky-agui` 与 `openhusky-harness` 的独立 HTTP 宿主仅使用 JDK 21 内置 `com.sun.net.httpserver`，不依赖 `jakarta.servlet.*`；Spring MVC 桥接严格隔离在 `openhusky-spring-boot-starter` 中。
+3. **零 Servlet API 依赖**：`openhusky-agui` 与 `openhusky-harness` 的独立 HTTP 宿主仅使用标准 JDK 内置 `com.sun.net.httpserver`，不依赖 `jakarta.servlet.*`；Spring MVC 桥接严格隔离在 `openhusky-spring-boot-starter` 中。
 4. **领域知识与执行隔离**：`openhusky-skills` 严禁依赖 `org.yaml.snakeyaml.*`、`ProcessBuilder` 或 `Runtime.exec`；进程执行职责严格归属 `openhusky-sandbox`。
-5. **原生 JDK 容器调度**：`openhusky-sandbox` 仅使用 JDK 21 `ProcessBuilder` 与 `docker` CLI，不引入 `docker-java` 或 `zt-exec` 等重型 SDK。
+5. **原生 JDK 容器调度**：`openhusky-sandbox` 仅使用标准 JDK `ProcessBuilder` 与 `docker` CLI，不引入 `docker-java` 或 `zt-exec` 等重型 SDK。
 
 ## 三轨正交运行时模型
 
@@ -81,17 +81,17 @@ OpenHusky 以 **JDK 17（`class version 61.0`）** 为编译基线，并通过 `
 - **零载体线程固定（Zero Pinning）**：所有涉及网络 I/O、数据库事务、子进程读写或文件落盘的临界区（如 `SqliteSessionStore`、`JsonlSessionStore`、`StdioMcpTransport`、`StreamableHttpMcpTransport`、`AgUiEventMapper`、`AgUiJdkHttpHandler`）均采用 `ReentrantLock` 或无锁并发结构，严禁在 `synchronized` 块内执行阻塞操作。
 - **确定性协作取消**：`AbortSignal` 支持父子级联注册（`AbortSignal.createLinked(parent)`），在 HTTP 断连、用户中止或父 Agent 终止时同步关闭活跃 SSE 流、终止子进程并释放挂起的审批等待。
 
-## `0.3.0` 发布矩阵概览
+## `0.3.1` 发布矩阵概览
 
-::: info Maven Central 坐标（`dev.openhusky:0.3.0`）
-OpenHusky `0.3.0` 已在 **Maven Central** 发布全部 12 个公共制品（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）及父 POM；仓库内另包含参考样例模块 `openhusky-examples`。
+::: info Maven Central 坐标（`dev.openhusky:0.3.1`）
+OpenHusky `0.3.1` 已在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程） 发布全部 12 个公共制品（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）及父 POM；仓库内另包含参考样例模块 `openhusky-examples`。
 
 标注 <VersionBadge /> 的能力为 `0.3.0` 版本新增特性，涵盖 `openhusky-bom`、支持 Spring AOP 代理的 `@OpenHuskyTools`、`AgentRuntimeCustomizer` 与默认拒绝的 AG-UI Spring MVC 流式控制器。
 :::
 
 ## 下一步
 
-- [快速开始](/zh/guide/getting-started) — 基于标准 Java 21 或 Spring Boot 3.4+ 在 5 分钟内运行首个持久化 Agent。
+- [快速开始](/zh/guide/getting-started) — 基于标准 Java 17+ 或 Spring Boot 3.4+ 在 5 分钟内运行首个持久化 Agent。
 - [模型网关 (`openhusky-ai`)](/zh/guide/providers) — 深入了解 4 种原生线协议、故障转移路由与跨模型消息归一化。
 - [AG-UI v1.0 流式协议](/zh/integrations/ag-ui) — 接入容器无关的 SSE 事件流、状态增量与 HTTP 人工审批。
 - [13 模块全景矩阵](/zh/reference/modules) — 查阅全部模块的 Maven 坐标、Javadoc 与核心类型。

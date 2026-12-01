@@ -1,12 +1,12 @@
 # Tools & Structured Output
 
-OpenHusky combines declarative Java 21 `@Tool` authoring, programmatic `AgentTool` registration, virtual-thread concurrency scheduling, null-preserving state delta emission, and type-safe `promptStructured(...)` execution.
+OpenHusky combines declarative Java 17+ `@Tool` authoring, programmatic `AgentTool` registration, virtual-thread concurrency scheduling, null-preserving state delta emission, and type-safe `promptStructured(...)` execution.
 
 ---
 
 ## Declarative `@Tool` & `@ToolParam`
 
-Annotate public methods on any plain Java object and register instances via `AgentRuntime.Builder.toolsFrom(Object... beans)` (or `@OpenHuskyTools` in Spring Boot). `AnnotatedToolScanner` inspects method signatures using JDK 21 reflection and builds Jackson JSON Schemas via `JsonSchemaGenerator`.
+Annotate public methods on any plain Java object and register instances via `AgentRuntime.Builder.toolsFrom(Object... beans)` (or `@OpenHuskyTools` in Spring Boot). `AnnotatedToolScanner` inspects method signatures using standard JDK reflection and builds Jackson JSON Schemas via `JsonSchemaGenerator`.
 
 ### `@Tool` Attributes (`dev.openhusky.core.tool.Tool`)
 

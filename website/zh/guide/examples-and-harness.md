@@ -6,7 +6,7 @@ OpenHusky 仓库包含两个端到端参考应用模块——`openhusky-examples
 
 ## 1. 统一交互式 Showcase（`openhusky-examples`）
 
-`OpenHuskyShowcaseApp` 构建于单个 JDK 21 虚拟线程 `com.sun.net.httpserver.HttpServer` 之上，同时托管两个完整业务演示场景与静态前端资源，零 Spring、零 Netty、零前端打包依赖。
+`OpenHuskyShowcaseApp` 构建于单个纯 JDK 17+ `com.sun.net.httpserver.HttpServer`（JDK 21+ 自动启用虚拟线程）之上，同时托管两个完整业务演示场景与静态前端资源，零 Spring、零 Netty、零前端打包依赖。
 
 ### 核心运行特性
 
@@ -53,7 +53,7 @@ OpenHusky 仓库包含两个端到端参考应用模块——`openhusky-examples
 
 ## 2. 编程智能体工作台（`openhusky-harness`）
 
-`openhusky-harness` 是构建在 OpenHusky 全套运行时与扩展模块之上的编程智能体工作台，后端为基于 JDK 21 的 HTTP 守护进程（`HarnessMain` / `HarnessServer`），内置 SQLite WAL + FTS5 持久化、AG-UI v1.0 流式服务以及预编译前端静态界面：
+`openhusky-harness` 是构建在 OpenHusky 全套运行时与扩展模块之上的编程智能体工作台，后端为基于纯 JDK 17+（JDK 21+ 自动虚拟线程）的 HTTP 守护进程（`HarnessMain` / `HarnessServer`），内置 SQLite WAL + FTS5 持久化、AG-UI v1.0 流式服务以及预编译前端静态界面：
 
 - **沙箱化工作区工具**：集成 `LocalHostSandbox` 或 `--os-sandbox` 启用的 `LocalOsSandbox`（Linux `bwrap` / macOS Seatbelt），暴露 `SandboxToolkit` 全部 6 项文件与命令原语。
 - **上下文工程与技能**：通过 `InstructionLoader` 加载工作区层级 `AGENTS.md`，并将 `.skills/` 挂载至执行平面供 `SkillToolkit` 与脚本执行协同使用。

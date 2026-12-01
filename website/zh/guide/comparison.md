@@ -6,11 +6,11 @@ Java 生态已有 **Spring AI**、**LangChain4j** 与 **Google ADK (Java)** 等�
 
 ## 横向架构能力对比
 
-| 能力维度 | OpenHusky (`0.3.0`) | Spring AI | LangChain4j | Google ADK (Java) |
+| 能力维度 | OpenHusky (`0.3.1`) | Spring AI | LangChain4j | Google ADK (Java) |
 |---|---|---|---|---|
 | **核心架构定位** | 可嵌入 **Agent 运行时微内核**（循环调度、实时控制、HITL 审批、会话树、沙箱、协议适配） | Spring 生态 AI 集成层（`ChatClient`、Advisor、VectorStore、Starter） | 通用大模型 / RAG / `AiServices` 开发工具箱 | 面向多 Agent 编排与 Gemini 生态的 Java ADK |
 | **框架耦合度** | 核心与协议模块 **零 Spring / 零 Reactor / 零 Netty**（ArchUnit 守卫）；可选超薄 `openhusky-spring-boot-starter` | 深度绑定 Spring Framework / Spring Boot | 核心模块较轻，提供独立 Spring Boot Starter | 依赖 RxJava / Jackson 等特定生态栈 |
-| **并发模型** | 原生 **JDK 21 虚拟线程** + `ReentrantLock` 零固定并发控制 | 兼顾阻塞式与 Reactor 响应式流 | 以同步阻塞与异步回调流为主 | 基于 RxJava 响应式事件流 |
+| **并发模型** | **JDK 17+ 兼容**且在 **JDK 21+ 自动启用原生虚拟线程**（`HuskyExecutors`）+ `ReentrantLock` 零固定并发控制 | 兼顾阻塞式与 Reactor 响应式流 | 以同步阻塞与异步回调流为主 | 基于 RxJava 响应式事件流 |
 | **会话持久化模型** | **事件溯源会话树**（原生 `fork`、`rewindTo`、`StatePatchEntry`、切点安全压缩） | 扁平 `ChatMemory` 消息队列 | 扁平 `ChatMemory` 消息列表 | Session 事件列表与状态键值 |
 | **运行中实时控制** | **一等公民原语**：`steer()` 边界纠偏、`followUp()` 排队、`abort()` 联动取消与热切换模型 | 需业务自行实现队列与状态协调 | 需业务自行实现 | 支持运行中事件流控制，缺少双队列工具边界跳过合成 |
 | **权限与 HITL 审批** | **默认拒绝（Fail-Closed）`PermissionPolicy`** + 虚拟线程挂起审批 + 非竞态 `AgUiApprovalBroker` | 需通过自定义 Advisor 实现 | 需通过拦截器自行封装 | 提供工具确认回调机制 |

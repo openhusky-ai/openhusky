@@ -27,7 +27,7 @@ const tabs = computed<TabItem[]>(() => {
         id: 'embed',
         title: '嵌入运行时与 @Tool',
         file: 'OrderAgent.java',
-        proves: '零 Spring / 零反射代理依赖，基于 Java 21 声明式 @Tool、SQLite 会话树与 Fail-Closed 审批一步到位。',
+        proves: '零 Spring / 零反射代理依赖，基于 Java 17+ 声明式 @Tool、SQLite 会话树与 Fail-Closed 审批一步到位（JDK 21+ 自动虚拟线程）。',
         code: `public class OrderTools {
     @Tool(name = "lookup_order", description = "Query order status",
           mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
@@ -110,7 +110,7 @@ OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
 
 AgUiRunner runner = AgUiRunner.builder(builder.build()).approvalBroker(broker).build();
 HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
-server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
 server.createContext("/agui", AgUiJdkHttpHandler.builder(runner)
         .principalResolver(bearerJwtToPrincipalResolver)
         .build());
@@ -124,7 +124,7 @@ server.start();`,
       id: 'embed',
       title: 'Embed & @Tool',
       file: 'OrderAgent.java',
-      proves: 'Declarative Java 21 @Tool methods, SQLite WAL+FTS5 persistence, and fail-closed HITL approvals with zero framework lock-in.',
+      proves: 'Declarative Java 17+ @Tool methods, SQLite WAL+FTS5 persistence, and fail-closed HITL approvals with zero framework lock-in (auto Virtual Threads on JDK 21+).',
       code: `public class OrderTools {
     @Tool(name = "lookup_order", description = "Query order status",
           mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
@@ -207,7 +207,7 @@ OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
 
 AgUiRunner runner = AgUiRunner.builder(builder.build()).approvalBroker(broker).build();
 HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
-server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
 server.createContext("/agui", AgUiJdkHttpHandler.builder(runner)
         .principalResolver(bearerJwtToPrincipalResolver)
         .build());
@@ -268,17 +268,17 @@ async function copyCode() {
 const ui = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '真实可运行 Java 21 API',
+        eyebrow: '真实可运行 Java 17+ API',
         heading: '聚焦领域工具逻辑，运行时托管执行生命周期',
-        sub: '无需继承框架基类，零代理耦合。基于 Java 21 Builder、Record 与声明式注解构建。',
+        sub: '无需继承框架基类，零代理耦合。基于 Java 17+ Builder、Record 与声明式注解构建（JDK 21+ 自动启用原生虚拟线程）。',
         provesLabel: '验证能力：',
         copy: '复制代码',
         copied: '已复制',
       }
     : {
-        eyebrow: 'Real Java 21 API',
+        eyebrow: 'Real Java 17+ API',
         heading: 'Write your domain tools. Keep full runtime control.',
-        sub: 'No framework inheritance or proxy magic. Standard Java 21 builders, records, and virtual threads.',
+        sub: 'No framework inheritance or proxy magic. Standard Java 17+ builders, records, and automatic JDK 21+ virtual threads.',
         provesLabel: 'What this proves:',
         copy: 'Copy',
         copied: 'Copied',

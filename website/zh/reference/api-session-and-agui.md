@@ -1,6 +1,6 @@
 # 会话存储 SPI 与 AG-UI HTTP 协议参考
 
-本文档汇总 `openhusky-session`（`dev.openhusky.session.*`）与 `openhusky-agui`（`dev.openhusky.agui.*`）在 **`0.3.0`** 版本的存储 SPI 契约与 HTTP/SSE 线协议规范。
+本文档汇总 `openhusky-session`（`dev.openhusky.session.*`）与 `openhusky-agui`（`dev.openhusky.agui.*`）在 **`0.3.1`** 版本的存储 SPI 契约与 HTTP/SSE 线协议规范。
 
 ---
 
@@ -59,7 +59,7 @@
 
 ## `AgUiJdkHttpHandler` HTTP 接口规范
 
-挂载到 JDK `HttpServer`（必须配置 `server.setExecutor(Executors.newVirtualThreadPerTaskExecutor())`）后，自动暴露以下 4 个 `POST` 路由及 `OPTIONS` CORS 预检；Spring Boot Web 环境下由 `OpenHuskyAgUiMvcController` 暴露相同契约的接口（默认前缀 `/agui`）。
+挂载到 JDK `HttpServer`（必须配置 `server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor())`）后，自动暴露以下 4 个 `POST` 路由及 `OPTIONS` CORS 预检；Spring Boot Web 环境下由 `OpenHuskyAgUiMvcController` 暴露相同契约的接口（默认前缀 `/agui`）。
 
 ### `Builder` 配置项
 

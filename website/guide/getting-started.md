@@ -297,7 +297,7 @@ Clone the repository to execute the full offline test suite or launch the Intera
 git clone https://github.com/openhusky-ai/openhusky.git
 cd openhusky
 
-# Run the offline test suite and ArchUnit guardrails across all 13 modules (JDK 21+)
+# Run the offline test suite and ArchUnit guardrails across all 13 modules (JDK 17+; JDK 21+ enables native Virtual Threads)
 ./mvnw -B -ntp test
 
 # Launch the Unified Interactive Showcase (http://127.0.0.1:8080, zero API key required)

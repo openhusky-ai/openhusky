@@ -1,6 +1,6 @@
 # Session SPI & AG-UI HTTP API Reference
 
-Contract reference for `openhusky-session` (`dev.openhusky.session.*`) and `openhusky-agui` (`dev.openhusky.agui.*`) at **`0.3.0`**.
+Contract reference for `openhusky-session` (`dev.openhusky.session.*`) and `openhusky-agui` (`dev.openhusky.agui.*`) at **`0.3.1`**.
 
 ---
 
@@ -57,7 +57,7 @@ Package: `dev.openhusky.agui` · Container-agnostic bridge between `AgentRuntime
 
 ## `AgUiJdkHttpHandler` HTTP Protocol Specification
 
-When mounted on `com.sun.net.httpserver.HttpServer` (e.g., `server.createContext("/agui", handler)` with `Executors.newVirtualThreadPerTaskExecutor()`), `AgUiJdkHttpHandler` serves 4 `POST` routes (plus `OPTIONS` CORS preflight):
+When mounted on `com.sun.net.httpserver.HttpServer` (e.g., `server.createContext("/agui", handler)` with `HuskyExecutors.newVirtualOrCachedExecutor()`), `AgUiJdkHttpHandler` serves 4 `POST` routes (plus `OPTIONS` CORS preflight):
 
 ### Builder Options
 

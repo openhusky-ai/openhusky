@@ -1,6 +1,6 @@
 # 核心运行时与模型网关 API 参考
 
-本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.0`** 版本的公开契约、默认值与枚举值。完整类与方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
+本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.1`** 版本的公开契约（兼容 JDK 17+，在 JDK 21+ 自动经由 `dev.openhusky.ai.util.HuskyExecutors` 启用原生虚拟线程）、默认值与枚举值。完整类与方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
 
 ---
 
@@ -96,7 +96,7 @@
 
 ## `AgentEvent`（全部 22 种密封事件类型）
 
-包路径：`dev.openhusky.core.event` · `sealed interface AgentEvent`，支持 Java 21 穷尽 `switch` 模式匹配；所有事件均携带 `sessionId()` 与 `timestamp()`。
+包路径：`dev.openhusky.core.event` · `sealed interface AgentEvent`，支持 Java 17 `instanceof` 模式匹配与 Java 21 穷尽 `switch` 模式匹配；所有事件均携带 `sessionId()` 与 `timestamp()`。
 
 | 分类 | 事件记录类型 | 核心字段 |
 |---|---|---|

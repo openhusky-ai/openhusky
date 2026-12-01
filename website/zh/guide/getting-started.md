@@ -342,7 +342,7 @@ public class SupportAgentService {
 git clone https://github.com/openhusky-ai/openhusky.git
 cd openhusky
 
-# 运行全部 13 个模块的离线测试与 ArchUnit 架构守卫（需 JDK 21+）
+# 运行全部 13 个模块的离线测试与 ArchUnit 架构守卫（支持 JDK 17+；JDK 21+ 自动启用虚拟线程）
 ./mvnw -B -ntp test
 
 # 启动统一交互式 Showcase（http://localhost:8080，默认离线剧本模式；设置任意厂商 API Key 后自动切换真实模型）

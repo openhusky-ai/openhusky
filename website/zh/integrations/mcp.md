@@ -1,6 +1,6 @@
 # Model Context Protocol 集成 (`openhusky-mcp`)
 
-`openhusky-mcp` 是基于 JDK 21 标准库实现的 **Model Context Protocol（MCP `2025-11-25`）** 客户端模块，无需引入外部 MCP SDK 或响应式框架即可接入任意本地或远程 MCP 工具服务器。
+`openhusky-mcp` 是基于 JDK 17+ 标准库实现的 **Model Context Protocol（MCP `2025-11-25`）** 客户端模块，无需引入外部 MCP SDK 或响应式框架即可接入任意本地或远程 MCP 工具服务器。
 
 ::: code-group
 
@@ -24,7 +24,7 @@ implementation("dev.openhusky:openhusky-mcp:0.3.1")
 
 | 特性维度 | `StdioMcpTransport` | `StreamableHttpMcpTransport` |
 |---|---|---|
-| **通信机制** | 启动本地子进程，通过 `stdin` / `stdout` 传输换行分隔的 JSON-RPC 2.0 消息（`stderr` 写入 64 行环形缓冲区用于异常诊断） | 基于 JDK 21 `HttpClient` + `SseReader`，支持 `application/json` 单次响应与 `text/event-stream` 流式推送 |
+| **通信机制** | 启动本地子进程，通过 `stdin` / `stdout` 传输换行分隔的 JSON-RPC 2.0 消息（`stderr` 写入 64 行环形缓冲区用于异常诊断） | 基于标准 JDK `HttpClient` + `SseReader`，支持 `application/json` 单次响应与 `text/event-stream` 流式推送 |
 | **会话管理** | 进程生命周期即会话 | 自动捕获并携带 `Mcp-Session-Id` 与 `MCP-Protocol-Version`（`2025-11-25`）；收到服务端 HTTP `404` 会话过期响应时，在 `ReentrantLock` 保护下自动重新执行 `initialize` 握手并重试一次 |
 | **认证支持** | 通过进程环境变量 `env` 传递凭据 | 支持静态自定义请求头及动态 `McpAuthProvider`（内置 `OAuthMcpAuthProvider`，支持 **OAuth 2.1 + PKCE**、RFC 9728 / RFC 8414 元数据发现、RFC 7591 动态客户端注册与 HTTP `401` 刷新重放） |
 | **进度与取消** | 监听 `notifications/progress` 回调 `ToolContext.emitProgress(...)`；支持 `AbortSignal` 中断等待 | 解析 SSE 流中的 `notifications/progress` 通知；`AbortSignal` 触发时立即取消异步请求并关闭底层响应流 |
