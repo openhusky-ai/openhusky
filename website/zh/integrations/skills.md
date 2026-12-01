@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-skills</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.3.0")
+implementation("dev.openhusky:openhusky-skills:0.3.1")
 ```
 
 :::
@@ -54,7 +54,7 @@ implementation("dev.openhusky:openhusky-skills:0.3.0")
 name: refund-policy
 description: 企业 B2B 退款资格评估、SLA 违约赔付计算与升级审批规范。
 license: Apache-2.0
-compatibility: openhusky >= 0.3.0
+compatibility: openhusky >= 0.3.1
 allowed-tools:
   - lookup_order
   - issue_refund

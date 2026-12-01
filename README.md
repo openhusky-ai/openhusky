@@ -109,27 +109,27 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.3.0` on Maven Central; **JDK 17+** compatible from `0.3.1+`, with native Virtual Threads automatically enabled on **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.3.1` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- Optional: SQLite WAL + FTS5 persistence -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, openhusky-agui, or openhusky-spring-boot-starter as needed -->
 ```
 
-> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.3.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
+> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.3.1` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
 
 ### 2. Embed an Agent in Java
 

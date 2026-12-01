@@ -3,6 +3,22 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.3.1] - 2026-12-01
+
+### Added
+- **Java 17+ Compatibility with Automatic JDK 21+ Virtual Threads**:
+  - Lowered compilation baseline across all 13 modules to **Java 17** (`<maven.compiler.release>17</maven.compiler.release>`, bytecode major version `61.0`), enabling seamless adoption in both JDK 17 LTS and JDK 21+ projects from the same Maven Central artifacts.
+  - Added zero-dependency `dev.openhusky.ai.util.HuskyExecutors` using one-time `MethodHandles.publicLookup()` detection at class load to automatically run native **JDK 21+ Virtual Threads** when on JDK 21+ while cleanly falling back to named daemon thread pools on JDK 17.
+  - Updated GitHub Actions CI to verify every change across a **JDK 17 + JDK 21** matrix.
+
+### Fixed
+- **`openhusky-mcp`**: Avoided child-exit reaping and stderr race conditions on stdio EOF (`StdioMcpTransport`).
+- **`openhusky-harness`**: Preserved strict reverse resource-closing order (`executor` inside `batchController`) in `DeepSeekWebClient`.
+
+### Docs
+- Added bilingual live product demo GIFs to `README.md` and `README.zh-CN.md`.
+- Overhauled bilingual website documentation (`openhusky.dev`) with dedicated integration chapters, configuration reference, testing/troubleshooting guide, and updated JDK 17+ / JDK 21+ virtual-thread guidance.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

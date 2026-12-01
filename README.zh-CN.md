@@ -109,27 +109,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.3.0`；自 `0.3.1+` 起支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
+按需引入所需模块（Maven Central `dev.openhusky:0.3.1`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件 -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.3.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.3.1` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入 Agent 运行时
 
