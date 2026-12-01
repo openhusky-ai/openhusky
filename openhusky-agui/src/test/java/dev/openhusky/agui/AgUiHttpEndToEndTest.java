@@ -14,6 +14,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.tool.AgentTool;
@@ -34,7 +35,6 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -55,12 +55,12 @@ class AgUiHttpEndToEndTest {
             server.stop(0);
         }
         if (serverExecutor != null) {
-            serverExecutor.close();
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
     private URI startServer(AgUiRunner runner) throws Exception {
-        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(serverExecutor);
         server.createContext("/ag-ui", AgUiJdkHttpHandler.of(runner));
@@ -161,7 +161,7 @@ class AgUiHttpEndToEndTest {
         assertEquals("RUN_STARTED", turn2Events.get(0).get("type").asText());
         assertEquals("STATE_SNAPSHOT", turn2Events.get(1).get("type").asText());
         assertEquals("coffee", turn2Events.get(1).get("snapshot").get("cart").get("lastItem").asText());
-        assertEquals("RUN_FINISHED", turn2Events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", turn2Events.get(turn2Events.size() - 1).get("type").asText());
     }
 
     @Test
@@ -212,7 +212,7 @@ class AgUiHttpEndToEndTest {
         CountDownLatch approvalSeen = new CountDownLatch(1);
         StringBuilder approvalIdHolder = new StringBuilder();
 
-        Thread clientThread = Thread.ofVirtual().start(() -> {
+        Thread clientThread = HuskyExecutors.startThread(() -> {
             try {
                 HttpRequest req = HttpRequest.newBuilder(baseUri.resolve("/ag-ui/run"))
                         .header("Content-Type", "application/json")
@@ -252,7 +252,7 @@ class AgUiHttpEndToEndTest {
         assertTrue(events.stream().anyMatch(n ->
                 "TOOL_CALL_RESULT".equals(n.get("type").asText())
                         && "File removed".equals(n.get("content").asText())));
-        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", events.get(events.size() - 1).get("type").asText());
     }
 
     @Test
@@ -310,7 +310,7 @@ class AgUiHttpEndToEndTest {
         URI baseUri = startServer(AgUiRunner.builder(runtime).build());
 
         List<JsonNode> steerEvents = new CopyOnWriteArrayList<>();
-        Thread steerClient = Thread.ofVirtual().start(() -> {
+        Thread steerClient = HuskyExecutors.startThread(() -> {
             try {
                 steerEvents.addAll(postSse(baseUri.resolve("/ag-ui/run"),
                         "{\"threadId\":\"thread-steer\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}"));
@@ -334,7 +334,7 @@ class AgUiHttpEndToEndTest {
 
         // Now test mid-run /abort
         server.stop(0);
-        serverExecutor.close();
+        HuskyExecutors.close(serverExecutor);
 
         CountDownLatch abortRunEntered = new CountDownLatch(1);
         LlmProvider blockingProvider = (ChatRequest req, AbortSignal signal, Consumer<StreamEvent> onEvent) -> {
@@ -354,7 +354,7 @@ class AgUiHttpEndToEndTest {
         URI abortUri = startServer(AgUiRunner.builder(abortRuntime).build());
 
         List<JsonNode> abortEvents = new CopyOnWriteArrayList<>();
-        Thread abortClient = Thread.ofVirtual().start(() -> {
+        Thread abortClient = HuskyExecutors.startThread(() -> {
             try {
                 abortEvents.addAll(postSse(abortUri.resolve("/ag-ui/run"),
                         "{\"threadId\":\"thread-abort\",\"messages\":[{\"role\":\"user\",\"content\":\"wait\"}]}"));
@@ -370,7 +370,7 @@ class AgUiHttpEndToEndTest {
         assertTrue(abortResp.body().contains("\"aborted\":true"));
 
         abortClient.join(5000);
-        JsonNode last = abortEvents.getLast();
+        JsonNode last = abortEvents.get(abortEvents.size() - 1);
         assertEquals("RUN_FINISHED", last.get("type").asText());
         assertEquals("aborted", last.get("outcome").asText());
 
@@ -422,7 +422,7 @@ class AgUiHttpEndToEndTest {
 
         URI baseUri = startServer(runner);
         List<JsonNode> events = new CopyOnWriteArrayList<>();
-        Thread client = Thread.ofVirtual().start(() -> {
+        Thread client = HuskyExecutors.startThread(() -> {
             try {
                 events.addAll(postSse(baseUri.resolve("/ag-ui/run"),
                         "{\"threadId\":\"custom-thread-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
@@ -436,7 +436,7 @@ class AgUiHttpEndToEndTest {
         release.countDown();
         client.join(5000);
         assertFalse(runner.isRunning("custom-thread-1"));
-        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", events.get(events.size() - 1).get("type").asText());
         assertFalse(customSession.history().isEmpty());
     }
 
@@ -456,7 +456,7 @@ class AgUiHttpEndToEndTest {
         assertThrows(IllegalArgumentException.class,
                 () -> AgUiJdkHttpHandler.builder(runner).maxRequestBodyBytes(-1));
 
-        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(serverExecutor);
         server.createContext("/ag-ui", AgUiJdkHttpHandler.builder(runner).maxRequestBodyBytes(128).build());
@@ -487,7 +487,7 @@ class AgUiHttpEndToEndTest {
         // Valid payload within the 128-byte limit succeeds
         List<JsonNode> events = postSse(baseUri.resolve("/ag-ui/run"),
                 "{\"threadId\":\"t1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
-        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", events.get(events.size() - 1).get("type").asText());
         assertEquals(1, providerCalls.get());
     }
 

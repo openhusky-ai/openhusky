@@ -340,11 +340,9 @@ public final class GoogleGeminiProvider implements LlmProvider {
 
         for (int i = 0; i < messages.size(); i++) {
             Message msg = messages.get(i);
-            switch (msg) {
-                case Message.SystemMessage ignored -> {
-                    // Folded into top-level systemInstruction.
-                }
-                case Message.UserMessage um -> {
+            if (msg instanceof Message.SystemMessage) {
+                // Folded into top-level systemInstruction.
+            } else if (msg instanceof Message.UserMessage um) {
                     ArrayNode parts = mapper.createArrayNode();
                     for (ContentBlock block : um.content()) {
                         if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
@@ -358,8 +356,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
                         userNode.put("role", "user");
                         userNode.set("parts", parts);
                     }
-                }
-                case Message.AssistantMessage am -> {
+            } else if (msg instanceof Message.AssistantMessage am) {
                     ArrayNode parts = mapper.createArrayNode();
                     for (ContentBlock block : am.content()) {
                         if (block instanceof ContentBlock.ThinkingBlock th) {
@@ -396,8 +393,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
                         modelNode.put("role", "model");
                         modelNode.set("parts", parts);
                     }
-                }
-                case Message.ToolMessage tm -> {
+            } else if (msg instanceof Message.ToolMessage) {
                     ArrayNode parts = mapper.createArrayNode();
                     int j = i;
                     while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
@@ -434,7 +430,8 @@ public final class GoogleGeminiProvider implements LlmProvider {
                         userNode.put("role", "user");
                         userNode.set("parts", parts);
                     }
-                }
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
     }

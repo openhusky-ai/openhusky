@@ -209,8 +209,8 @@ public final class SupportBackend implements AutoCloseable {
     }
 
     private void trackApprovalLifecycle(EventContext ctx, AgentEvent event) {
-        switch (event) {
-            case AgentEvent.ApprovalRequested req -> pendingApprovals.put(
+        if (event instanceof AgentEvent.ApprovalRequested req) {
+            pendingApprovals.put(
                     req.approvalId(),
                     new PendingApprovalView(
                             req.approvalId(),
@@ -224,8 +224,8 @@ public final class SupportBackend implements AutoCloseable {
                             req.timestamp()
                     )
             );
-            case AgentEvent.ApprovalResolved res -> pendingApprovals.remove(res.approvalId());
-            default -> {}
+        } else if (event instanceof AgentEvent.ApprovalResolved res) {
+            pendingApprovals.remove(res.approvalId());
         }
     }
 

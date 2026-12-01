@@ -1,6 +1,7 @@
 package dev.openhusky.sandbox;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -106,7 +107,7 @@ final class ProcessRunner {
         try {
             process = pb.start();
         } catch (IOException e) {
-            throw new SandboxException("Failed to start process " + command.getFirst() + ": " + e.getMessage(), e);
+            throw new SandboxException("Failed to start process " + command.get(0) + ": " + e.getMessage(), e);
         }
 
         Thread stdinThread = startStdinWriter(process.getOutputStream(), stdinBytes);
@@ -115,9 +116,9 @@ final class ProcessRunner {
         StreamSink stderrSink = keepTail ? new TailStreamSink(effectiveMaxOutput) : new HeadStreamSink(effectiveMaxOutput);
         AtomicBoolean truncated = new AtomicBoolean(false);
 
-        Thread stdoutThread = Thread.startVirtualThread(
+        Thread stdoutThread = HuskyExecutors.startThread(
                 () -> drainStream(process.getInputStream(), stdoutSink, truncated, onOutputLine));
-        Thread stderrThread = Thread.startVirtualThread(
+        Thread stderrThread = HuskyExecutors.startThread(
                 () -> drainStream(process.getErrorStream(), stderrSink, truncated, onOutputLine));
 
         AtomicBoolean abortedBySignal = new AtomicBoolean(false);
@@ -179,7 +180,7 @@ final class ProcessRunner {
             }
             return null;
         }
-        return Thread.startVirtualThread(() -> {
+        return HuskyExecutors.startThread(() -> {
             try (OutputStream out = stdin) {
                 out.write(stdinBytes);
                 out.flush();
@@ -372,7 +373,7 @@ final class ProcessRunner {
             return;
         }
         try {
-            thread.join(STREAM_JOIN_TIMEOUT);
+            thread.join(STREAM_JOIN_TIMEOUT.toMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

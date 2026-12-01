@@ -95,12 +95,12 @@ class InMemorySandboxTest {
             // Grep with fileGlob filter
             List<GrepMatch> javaMatches = sandbox.grep("needle", ".", "*.java", 50);
             assertEquals(1, javaMatches.size());
-            assertEquals("src/App.java", javaMatches.getFirst().relativePath());
+            assertEquals("src/App.java", javaMatches.get(0).relativePath());
 
             // Grep targeting a single file directly
             List<GrepMatch> singleMatches = sandbox.grep("echo", ".skills/pricing/scripts/calc.sh", null, 50);
             assertEquals(1, singleMatches.size());
-            assertEquals(2, singleMatches.getFirst().lineNumber());
+            assertEquals(2, singleMatches.get(0).lineNumber());
         }
     }
 

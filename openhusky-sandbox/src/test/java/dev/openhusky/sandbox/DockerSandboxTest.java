@@ -46,12 +46,12 @@ class DockerSandboxTest {
                     return new ProcessRunner.RawResult(0, binaryPayload, new byte[0], 1, false, false);
                 }
                 if (cmd.contains("test") && cmd.contains("-e")) {
-                    String target = cmd.getLast();
+                    String target = cmd.get(cmd.size() - 1);
                     int code = target.endsWith("/exists.txt") ? 0 : 1;
                     return new ProcessRunner.RawResult(code, new byte[0], new byte[0], 1, false, false);
                 }
                 if (joined.contains("rm -rf -- \"$1\"")) {
-                    String target = cmd.getLast();
+                    String target = cmd.get(cmd.size() - 1);
                     int code = target.endsWith("/old.txt") ? 0 : 44;
                     return new ProcessRunner.RawResult(code, new byte[0], new byte[0], 1, false, false);
                 }
@@ -99,7 +99,7 @@ class DockerSandboxTest {
         // Verify binary-safe writeBytes stdin payload and target arg
         RecordedCall writeCall = calls.get(2);
         assertTrue(writeCall.command().contains("-i"));
-        assertEquals("/workspace/bin/data.bin", writeCall.command().getLast());
+        assertEquals("/workspace/bin/data.bin", writeCall.command().get(writeCall.command().size() - 1));
         assertArrayEquals(binaryPayload, writeCall.stdin());
 
         // Binary-safe readBytes + missing (44) + maxBytes exceeded
@@ -128,7 +128,7 @@ class DockerSandboxTest {
                 .build());
         assertEquals(0, execRes.exitCode());
         assertEquals("hello-docker\n", execRes.stdout());
-        List<String> execCmd = calls.getLast().command();
+        List<String> execCmd = calls.get(calls.size() - 1).command();
         assertTrue(Arrays.asList("-w", "/workspace/src").stream().allMatch(execCmd::contains));
         assertTrue(execCmd.contains("FOO=bar"));
         assertTrue(execCmd.contains("echo hello"));
@@ -156,7 +156,7 @@ class DockerSandboxTest {
                 .build();
 
         List<String> cmd = custom.buildRunCommand();
-        assertEquals("/usr/local/bin/docker", cmd.getFirst());
+        assertEquals("/usr/local/bin/docker", cmd.get(0));
         assertFalse(cmd.contains("--network"));
         assertTrue(cmd.contains("--read-only"));
         assertTrue(cmd.contains("/app"));

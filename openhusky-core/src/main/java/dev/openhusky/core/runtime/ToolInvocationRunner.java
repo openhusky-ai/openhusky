@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -48,7 +49,7 @@ final class ToolInvocationRunner {
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
     private static final ThreadFactory APPROVAL_THREAD_FACTORY =
-            Thread.ofVirtual().name("openhusky-approval-", 0).factory();
+            HuskyExecutors.newThreadFactory("openhusky-approval-", 0);
 
     private final AgentRuntime runtime;
     private final String sessionId;

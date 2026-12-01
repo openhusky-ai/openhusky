@@ -3,6 +3,7 @@ package dev.openhusky.mcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.tool.AgentTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,7 +155,7 @@ public final class McpClient implements AutoCloseable {
         };
 
         AutoCloseable abortReg = effectiveSignal.onAbort(() ->
-                Thread.startVirtualThread(() -> sendCancelledBestEffort(requestId, effectiveSignal.reason())));
+                HuskyExecutors.startThread(() -> sendCancelledBestEffort(requestId, effectiveSignal.reason())));
         try {
             McpTransport.Response response = transport.sendRequest(
                     requestId, "tools/call", params, effectiveTimeout, effectiveSignal, notifConsumer);

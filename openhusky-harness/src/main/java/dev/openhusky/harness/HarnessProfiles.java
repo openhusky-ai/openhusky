@@ -1,6 +1,7 @@
 package dev.openhusky.harness;
 
 import dev.openhusky.agui.AgUiApprovalBroker;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.StructuredCompactor;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
@@ -30,7 +31,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -187,7 +187,7 @@ public final class HarnessProfiles implements AutoCloseable {
         SkillRegistry codingSkills = HarnessBuiltInSkills.buildCodingSkills(config);
         codingSandbox.mountBundles(".skills", codingSkills.exportAllFiles());
 
-        ExecutorService sharedToolExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        ExecutorService sharedToolExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
         SubagentTool researchSubagent = buildResearchSubagent(
                 modelRegistry, sessionStore, codingSandbox, codingSkills, sharedToolExecutor, effectiveMaxSteps);
 

@@ -7,6 +7,7 @@ import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.examples.common.DemoProviderFactory;
 import dev.openhusky.examples.common.DemoProviderFactory.ProviderSelection;
 import dev.openhusky.examples.common.HttpJsonSupport;
@@ -25,7 +26,6 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -98,7 +98,7 @@ public final class OpenHuskyShowcaseApp implements AutoCloseable {
         ShopBackend shopBackend = new ShopBackend(forceMock, effectiveDelay);
         SupportBackend supportBackend = new SupportBackend(forceMock);
 
-        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        ExecutorService executor = HuskyExecutors.newVirtualOrCachedExecutor();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         server.setExecutor(executor);
 
@@ -262,6 +262,6 @@ public final class OpenHuskyShowcaseApp implements AutoCloseable {
         server.stop(0);
         shopBackend.close();
         supportBackend.close();
-        executor.close();
+        HuskyExecutors.close(executor);
     }
 }

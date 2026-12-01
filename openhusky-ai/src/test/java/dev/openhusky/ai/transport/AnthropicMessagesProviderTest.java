@@ -15,6 +15,7 @@ import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transform.MessageTransformer;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,7 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -37,12 +38,14 @@ class AnthropicMessagesProviderTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -50,6 +53,7 @@ class AnthropicMessagesProviderTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+        HuskyExecutors.close(serverExecutor);
     }
 
     @Test
@@ -229,7 +233,7 @@ class AnthropicMessagesProviderTest {
         AnthropicMessagesProvider provider = Providers.anthropic("sk-ant-test", baseUrl);
         AbortSignal.Controller ctrl = AbortSignal.create();
 
-        Thread aborter = Thread.ofVirtual().start(() -> {
+        Thread aborter = HuskyExecutors.startThread(() -> {
             try {
                 assertTrue(sentFirst.await(3, TimeUnit.SECONDS));
                 ctrl.abort("stop");

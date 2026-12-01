@@ -10,7 +10,7 @@
     <packaging>pom</packaging>
 
     <name>OpenHusky</name>
-    <description>Modern Java 21 Agent Runtime — Virtual-Thread microkernel, event-sourced tree sessions, Steering/Follow-up, MCP &amp; AG-UI ready.</description>
+    <description>Modern Java 17+ Agent Runtime — Virtual-Thread microkernel (auto-enabled on JDK 21+), event-sourced tree sessions, Steering/Follow-up, MCP &amp; AG-UI ready.</description>
     <url>https://openhusky.dev</url>
 
     <licenses>
@@ -56,7 +56,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-        <maven.compiler.release>21</maven.compiler.release>
+        <maven.compiler.release>17</maven.compiler.release>
 
         <jackson.version>2.18.3</jackson.version>
         <sqlite-jdbc.version>3.49.1.0</sqlite-jdbc.version>

@@ -32,14 +32,14 @@ final class HarnessSessionEventRecorder {
 
     void subscribe(HarnessSessionManager.ManagedSession managed) {
         managed.agentSession.subscribe(event -> {
-            switch (event) {
-                case AgentEvent.RunStarted ignored -> managed.pendingApprovals.clear();
-                case AgentEvent.TurnStarted ts -> {
-                    if (managed.lastUserPrompt == null && ts.userPrompt() != null && !ts.userPrompt().isBlank()) {
-                        managed.lastUserPrompt = ts.userPrompt().trim();
-                    }
+            if (event instanceof AgentEvent.RunStarted) {
+                managed.pendingApprovals.clear();
+            } else if (event instanceof AgentEvent.TurnStarted ts) {
+                if (managed.lastUserPrompt == null && ts.userPrompt() != null && !ts.userPrompt().isBlank()) {
+                    managed.lastUserPrompt = ts.userPrompt().trim();
                 }
-                case AgentEvent.ApprovalRequested ar -> managed.pendingApprovals.put(
+            } else if (event instanceof AgentEvent.ApprovalRequested ar) {
+                managed.pendingApprovals.put(
                         ar.approvalId(),
                         new HarnessSessionManager.PendingApprovalDto(
                                 ar.approvalId(),
@@ -50,58 +50,55 @@ final class HarnessSessionEventRecorder {
                                 ar.timestamp() != null ? ar.timestamp().toString() : Instant.now().toString()
                         )
                 );
-                case AgentEvent.ApprovalResolved ar -> managed.pendingApprovals.remove(ar.approvalId());
-                case AgentEvent.ModelChanged mc -> {
-                    if (mc.modelId() != null && !mc.modelId().isBlank()) {
-                        managed.modelId = mc.modelId();
-                    }
-                    if (mc.reasoningEffort() != null && !mc.reasoningEffort().isBlank()) {
-                        managed.reasoningEffort = HarnessSessionViewMapper.parseEffort(
-                                mc.reasoningEffort(), managed.reasoningEffort);
-                    }
+            } else if (event instanceof AgentEvent.ApprovalResolved ar) {
+                managed.pendingApprovals.remove(ar.approvalId());
+            } else if (event instanceof AgentEvent.ModelChanged mc) {
+                if (mc.modelId() != null && !mc.modelId().isBlank()) {
+                    managed.modelId = mc.modelId();
                 }
-                case AgentEvent.PermissionPolicyChanged ppc -> {
-                    if (ppc.modeName() != null && !ppc.modeName().isBlank()) {
-                        try {
-                            managed.permissionMode = HarnessPermissionMode.fromId(ppc.modeName());
-                        } catch (IllegalArgumentException ignored) {
-                            // Ignore custom mode names not in HarnessPermissionMode
-                        }
-                    }
+                if (mc.reasoningEffort() != null && !mc.reasoningEffort().isBlank()) {
+                    managed.reasoningEffort = HarnessSessionViewMapper.parseEffort(
+                            mc.reasoningEffort(), managed.reasoningEffort);
                 }
-                case AgentEvent.RunFinished rf -> {
-                    managed.pendingApprovals.clear();
-                    autoTitleIfBlank(managed);
-                    RunTerminationReason reason = rf.terminationReason();
-                    if (reason != null) {
-                        switch (reason) {
-                            case MAX_STEPS -> recordRunError(
-                                    managed.id,
-                                    "Stopped: reached maximum steps per turn (" + profiles.maxStepsPerTurn()
-                                            + "). Send \"continue\" or raise Max Steps in Settings to keep going."
-                            );
-                            case TOKEN_BUDGET_EXHAUSTED -> recordRunError(
-                                    managed.id,
-                                    "Stopped: reached token budget limit for this run."
-                            );
-                            case DURATION_BUDGET_EXHAUSTED -> recordRunError(
-                                    managed.id,
-                                    "Stopped: reached maximum duration limit for this run."
-                            );
-                            case MODEL_MAX_TOKENS -> recordRunError(
-                                    managed.id,
-                                    "Response truncated: model reached its maximum output token limit."
-                            );
-                            default -> {}
-                        }
+            } else if (event instanceof AgentEvent.PermissionPolicyChanged ppc) {
+                if (ppc.modeName() != null && !ppc.modeName().isBlank()) {
+                    try {
+                        managed.permissionMode = HarnessPermissionMode.fromId(ppc.modeName());
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore custom mode names not in HarnessPermissionMode
                     }
                 }
-                case AgentEvent.ModelRetryScheduled mrs -> recordModelRetry(managed.id, mrs);
-                case AgentEvent.RunError re -> {
-                    managed.pendingApprovals.clear();
-                    recordRunError(managed.id, re.message());
+            } else if (event instanceof AgentEvent.RunFinished rf) {
+                managed.pendingApprovals.clear();
+                autoTitleIfBlank(managed);
+                RunTerminationReason reason = rf.terminationReason();
+                if (reason != null) {
+                    switch (reason) {
+                        case MAX_STEPS -> recordRunError(
+                                managed.id,
+                                "Stopped: reached maximum steps per turn (" + profiles.maxStepsPerTurn()
+                                        + "). Send \"continue\" or raise Max Steps in Settings to keep going."
+                        );
+                        case TOKEN_BUDGET_EXHAUSTED -> recordRunError(
+                                managed.id,
+                                "Stopped: reached token budget limit for this run."
+                        );
+                        case DURATION_BUDGET_EXHAUSTED -> recordRunError(
+                                managed.id,
+                                "Stopped: reached maximum duration limit for this run."
+                        );
+                        case MODEL_MAX_TOKENS -> recordRunError(
+                                managed.id,
+                                "Response truncated: model reached its maximum output token limit."
+                        );
+                        default -> {}
+                    }
                 }
-                default -> {}
+            } else if (event instanceof AgentEvent.ModelRetryScheduled mrs) {
+                recordModelRetry(managed.id, mrs);
+            } else if (event instanceof AgentEvent.RunError re) {
+                managed.pendingApprovals.clear();
+                recordRunError(managed.id, re.message());
             }
         });
     }

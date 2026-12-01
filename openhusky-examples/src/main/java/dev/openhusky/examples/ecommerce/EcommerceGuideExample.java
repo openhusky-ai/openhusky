@@ -50,12 +50,14 @@ public final class EcommerceGuideExample {
             System.out.printf("[HITL APPROVAL] Confirm %s with args=%s -> APPROVED%n", req.toolName(), req.arguments());
             return ApprovalDecision.approveOnce();
         }, event -> {
-            switch (event) {
-                case AgentEvent.TextDelta td -> System.out.print(td.delta());
-                case AgentEvent.ToolCallStarted ts -> System.out.printf("%n[TOOL START] %s(%s)%n", ts.toolName(), ts.argumentsJson());
-                case AgentEvent.StateDelta sd -> System.out.printf("[STATE DELTA:%s] %s%n", sd.namespace(), sd.patch());
-                case AgentEvent.ToolCallFinished tf -> System.out.printf("[TOOL DONE] %s (%dms)%n", tf.toolName(), tf.durationMs());
-                default -> {}
+            if (event instanceof AgentEvent.TextDelta td) {
+                System.out.print(td.delta());
+            } else if (event instanceof AgentEvent.ToolCallStarted ts) {
+                System.out.printf("%n[TOOL START] %s(%s)%n", ts.toolName(), ts.argumentsJson());
+            } else if (event instanceof AgentEvent.StateDelta sd) {
+                System.out.printf("[STATE DELTA:%s] %s%n", sd.namespace(), sd.patch());
+            } else if (event instanceof AgentEvent.ToolCallFinished tf) {
+                System.out.printf("[TOOL DONE] %s (%dms)%n", tf.toolName(), tf.durationMs());
             }
         });
         System.out.printf("%n%nDone! turns=%d, steps=%d, stop=%s%n",

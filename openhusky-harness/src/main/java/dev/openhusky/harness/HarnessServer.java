@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.agui.AgUiApprovalBroker;
 import dev.openhusky.agui.AgUiJdkHttpHandler;
 import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.mcp.McpServerConfig;
 import dev.openhusky.session.SessionException;
 import dev.openhusky.session.sqlite.SqliteSessionStore;
@@ -22,7 +23,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * Pure JDK 21 HTTP + Virtual-Thread coding harness workbench daemon serving:
@@ -133,7 +133,7 @@ public final class HarnessServer implements AutoCloseable {
                 .build();
         sessionManager.attachRunner(runner);
 
-        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        ExecutorService executor = HuskyExecutors.newVirtualOrCachedExecutor();
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(config.host(), config.port()), 0);
         httpServer.setExecutor(executor);
         httpServer.createContext("/ag-ui", AgUiJdkHttpHandler.builder(runner).corsAllowOrigin("*").build());
@@ -198,7 +198,7 @@ public final class HarnessServer implements AutoCloseable {
                 try {
                     sessionStore.close();
                 } finally {
-                    executor.close();
+                    HuskyExecutors.close(executor);
                 }
             }
         }

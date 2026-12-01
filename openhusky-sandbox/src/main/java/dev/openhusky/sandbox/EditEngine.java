@@ -133,7 +133,7 @@ public final class EditEngine {
         String normalizedContent = normalizeToLF(content);
 
         AppliedEditsResult applied = replaceAll
-                ? applySingleEditReplaceAll(normalizedContent, edits.getFirst(), path)
+                ? applySingleEditReplaceAll(normalizedContent, edits.get(0), path)
                 : applyEditsToNormalizedContent(normalizedContent, edits, path);
 
         EditDiff editDiff = generateEditDiff(applied.baseContent(), applied.newContent(), applied.replacements(), DEFAULT_CONTEXT_LINES);
@@ -337,7 +337,7 @@ public final class EditEngine {
             int startLine = range[0];
             int endLine = range[1];
             if (!groups.isEmpty()) {
-                LineGroup current = groups.getLast();
+                LineGroup current = groups.get(groups.size() - 1);
                 if (startLine < current.endLine()) {
                     current.items().add(rep);
                     groups.set(groups.size() - 1,

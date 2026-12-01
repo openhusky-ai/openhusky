@@ -826,14 +826,21 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     }
 
     private static String entryTypeName(SessionEntry entry) {
-        return switch (entry) {
-            case SessionEntry.MessageEntry ignored -> "message";
-            case SessionEntry.CompactionEntry ignored -> "compaction";
-            case SessionEntry.StatePatchEntry ignored -> "state_patch";
-            case SessionEntry.ModelChangeEntry ignored -> "model_change";
-            case SessionEntry.SessionInfoEntry ignored -> "session_info";
-            case SessionEntry.CustomEntry ignored -> "custom";
-        };
+        if (entry instanceof SessionEntry.MessageEntry) {
+            return "message";
+        } else if (entry instanceof SessionEntry.CompactionEntry) {
+            return "compaction";
+        } else if (entry instanceof SessionEntry.StatePatchEntry) {
+            return "state_patch";
+        } else if (entry instanceof SessionEntry.ModelChangeEntry) {
+            return "model_change";
+        } else if (entry instanceof SessionEntry.SessionInfoEntry) {
+            return "session_info";
+        } else if (entry instanceof SessionEntry.CustomEntry) {
+            return "custom";
+        } else {
+            throw new IllegalStateException("Unhandled SessionEntry: " + entry);
+        }
     }
 
     private static String formatTimestamp(Instant instant) {

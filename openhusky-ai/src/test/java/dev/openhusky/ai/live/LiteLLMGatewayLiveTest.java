@@ -164,7 +164,7 @@ class LiteLLMGatewayLiveTest {
 
         assertTrue(textDeltaCount >= 2, "Expected multiple TextDelta chunks, got " + textDeltaCount);
         assertEquals(1, usageDeltaCount, "Expected UsageDelta event");
-        assertInstanceOf(StreamEvent.Done.class, events.getLast());
+        assertInstanceOf(StreamEvent.Done.class, events.get(events.size() - 1));
         assertEquals(streamedText.toString(), response.message().plainText());
         assertEquals(StopReason.END_TURN, response.stopReason());
         assertTrue(response.usage().inputTokens() > 0);
@@ -197,7 +197,7 @@ class LiteLLMGatewayLiveTest {
                     modelId, completeMs, completeThinking.size(), nonStreamResp.usage(), nonStreamResp.message().plainText().trim());
 
             assertFalse(completeThinking.isEmpty(), "Expected ThinkingBlock in complete() for " + modelId);
-            assertFalse(completeThinking.getFirst().thinking().isBlank());
+            assertFalse(completeThinking.get(0).thinking().isBlank());
             assertTrue(nonStreamResp.message().plainText().contains("437"),
                     "Expected 437 for 23*19, got: " + nonStreamResp.message().plainText());
 
@@ -289,7 +289,7 @@ class LiteLLMGatewayLiveTest {
 
         assertEquals(StopReason.TOOL_USE, nonStreamResp.stopReason());
         assertFalse(nonStreamResp.message().toolCalls().isEmpty(), "Expected tool call in complete()");
-        ContentBlock.ToolCallBlock tcComplete = nonStreamResp.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock tcComplete = nonStreamResp.message().toolCalls().get(0);
         assertEquals("calculate_discount", tcComplete.name());
         JsonNode argsComplete = MAPPER.readTree(tcComplete.argumentsJson());
         assertEquals(200.0, argsComplete.path("original_price").asDouble(), 0.01);
@@ -314,10 +314,10 @@ class LiteLLMGatewayLiveTest {
         assertTrue(streamEvents.stream().anyMatch(StreamEvent.ToolCallDelta.class::isInstance));
         assertTrue(streamEvents.stream().anyMatch(StreamEvent.ToolCallEnd.class::isInstance));
         assertFalse(parsedFragments.isEmpty(), "Expected ToolCallDelta fragments");
-        assertTrue(parsedFragments.getLast().isPresent(), "Expected PartialJsonParser to parse final args");
+        assertTrue(parsedFragments.get(parsedFragments.size() - 1).isPresent(), "Expected PartialJsonParser to parse final args");
         assertEquals(StopReason.TOOL_USE, turn1.stopReason());
 
-        ContentBlock.ToolCallBlock tcStream = turn1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock tcStream = turn1.message().toolCalls().get(0);
         assertEquals("calculate_discount", tcStream.name());
         JsonNode argsStream = MAPPER.readTree(tcStream.argumentsJson());
         assertEquals(200.0, argsStream.path("original_price").asDouble(), 0.01);
@@ -392,7 +392,7 @@ class LiteLLMGatewayLiveTest {
                     streamResp.usage(), streamResp.message().plainText().trim());
             assertTrue(streamResp.message().plainText().toLowerCase(Locale.ROOT).contains("red"),
                     "Expected 'red' in stream() vision response for " + modelId + ", got: " + streamResp.message().plainText());
-            assertInstanceOf(StreamEvent.Done.class, streamEvents.getLast());
+            assertInstanceOf(StreamEvent.Done.class, streamEvents.get(streamEvents.size() - 1));
         }
     }
 
@@ -428,7 +428,7 @@ class LiteLLMGatewayLiveTest {
                 textEvents.stream().filter(StreamEvent.TextDelta.class::isInstance).count(),
                 textStream.usage());
         assertTrue(textStream.message().plainText().contains("ANTHROPIC_WIRE_OK"));
-        assertInstanceOf(StreamEvent.Done.class, textEvents.getLast());
+        assertInstanceOf(StreamEvent.Done.class, textEvents.get(textEvents.size() - 1));
 
         // 2. Multi-turn Tool Calling via /v1/messages (non-streaming + streaming)
         ToolSpec weatherTool = new ToolSpec(
@@ -461,7 +461,7 @@ class LiteLLMGatewayLiveTest {
                 toolComplete.message().toolCalls().size(), toolComplete.usage());
         assertEquals(StopReason.TOOL_USE, toolComplete.stopReason());
         assertFalse(toolComplete.message().toolCalls().isEmpty(), "Expected tool call in Anthropic complete()");
-        assertEquals("get_city_weather", toolComplete.message().toolCalls().getFirst().name());
+        assertEquals("get_city_weather", toolComplete.message().toolCalls().get(0).name());
 
         List<StreamEvent> toolEvents = new ArrayList<>();
         long t2 = System.nanoTime();
@@ -473,7 +473,7 @@ class LiteLLMGatewayLiveTest {
         assertTrue(toolEvents.stream().anyMatch(StreamEvent.ToolCallStart.class::isInstance));
         assertTrue(toolEvents.stream().anyMatch(StreamEvent.ToolCallEnd.class::isInstance));
 
-        ContentBlock.ToolCallBlock tc = toolTurn1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock tc = toolTurn1.message().toolCalls().get(0);
         assertEquals("get_city_weather", tc.name());
         JsonNode args = MAPPER.readTree(tc.argumentsJson());
         assertTrue(args.path("city").asText().toLowerCase(Locale.ROOT).contains("kyoto"));

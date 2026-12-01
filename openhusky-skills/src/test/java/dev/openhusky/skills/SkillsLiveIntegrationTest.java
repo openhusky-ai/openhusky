@@ -147,7 +147,7 @@ class SkillsLiveIntegrationTest {
         assertTrue(approvalRequestedTools.contains("issue_refund"),
                 "Write tool must trigger ApprovalHandler under requireApprovalForWrites()");
         assertEquals(1, refundService.executedRefunds.size());
-        assertTrue(refundService.executedRefunds.getFirst().contains("ORD-8899"));
-        assertTrue(refundService.executedRefunds.getFirst().contains("VIP-GOLD-30D-CODE99"));
+        assertTrue(refundService.executedRefunds.get(0).contains("ORD-8899"));
+        assertTrue(refundService.executedRefunds.get(0).contains("VIP-GOLD-30D-CODE99"));
     }
 }

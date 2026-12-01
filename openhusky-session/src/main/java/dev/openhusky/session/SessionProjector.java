@@ -34,17 +34,20 @@ public final class SessionProjector {
 
         for (int i = 0; i < branch.size(); i++) {
             SessionEntry entry = branch.get(i);
-            switch (entry) {
-                case SessionEntry.CompactionEntry ignored -> lastCompactionIdx = i;
-                case SessionEntry.StatePatchEntry sp -> applyStatePatch(state, sp);
-                case SessionEntry.SessionInfoEntry si -> {
-                    if (si.title() != null) {
-                        title = si.title();
-                    }
+            if (entry instanceof SessionEntry.CompactionEntry) {
+                lastCompactionIdx = i;
+            } else if (entry instanceof SessionEntry.StatePatchEntry sp) {
+                applyStatePatch(state, sp);
+            } else if (entry instanceof SessionEntry.SessionInfoEntry si) {
+                if (si.title() != null) {
+                    title = si.title();
                 }
-                case SessionEntry.ModelChangeEntry mc -> activeModel = mc;
-                case SessionEntry.MessageEntry ignored -> {}
-                case SessionEntry.CustomEntry ignored -> {}
+            } else if (entry instanceof SessionEntry.ModelChangeEntry mc) {
+                activeModel = mc;
+            } else if (entry instanceof SessionEntry.MessageEntry || entry instanceof SessionEntry.CustomEntry) {
+                // Handled in message projection below.
+            } else {
+                throw new IllegalStateException("Unhandled SessionEntry: " + entry);
             }
         }
 
@@ -81,39 +84,40 @@ public final class SessionProjector {
         if (entry == null) {
             return "";
         }
-        return switch (entry) {
-            case SessionEntry.MessageEntry me -> extractMessageText(me.message());
-            case SessionEntry.CompactionEntry ce -> ce.summary();
-            case SessionEntry.StatePatchEntry sp -> {
-                StringBuilder sb = new StringBuilder(sp.namespace());
-                for (Map.Entry<String, Object> kv : sp.patch().entrySet()) {
-                    sb.append(' ').append(kv.getKey());
-                    if (kv.getValue() != null) {
-                        sb.append(' ').append(kv.getValue());
-                    }
+        if (entry instanceof SessionEntry.MessageEntry me) {
+            return extractMessageText(me.message());
+        } else if (entry instanceof SessionEntry.CompactionEntry ce) {
+            return ce.summary();
+        } else if (entry instanceof SessionEntry.StatePatchEntry sp) {
+            StringBuilder sb = new StringBuilder(sp.namespace());
+            for (Map.Entry<String, Object> kv : sp.patch().entrySet()) {
+                sb.append(' ').append(kv.getKey());
+                if (kv.getValue() != null) {
+                    sb.append(' ').append(kv.getValue());
                 }
-                yield sb.toString();
             }
-            case SessionEntry.ModelChangeEntry mc -> {
-                StringBuilder sb = new StringBuilder();
-                if (mc.providerId() != null) {
-                    sb.append(mc.providerId()).append(' ');
-                }
-                sb.append(mc.modelId());
-                if (mc.reasoningEffort() != null) {
-                    sb.append(' ').append(mc.reasoningEffort());
-                }
-                yield sb.toString();
+            return sb.toString();
+        } else if (entry instanceof SessionEntry.ModelChangeEntry mc) {
+            StringBuilder sb = new StringBuilder();
+            if (mc.providerId() != null) {
+                sb.append(mc.providerId()).append(' ');
             }
-            case SessionEntry.SessionInfoEntry si -> si.title() != null ? si.title() : "";
-            case SessionEntry.CustomEntry ce -> {
-                StringBuilder sb = new StringBuilder(ce.type());
-                if (!ce.payload().isEmpty()) {
-                    sb.append(' ').append(SessionJsonCodec.writeValueAsString(ce.payload()));
-                }
-                yield sb.toString();
+            sb.append(mc.modelId());
+            if (mc.reasoningEffort() != null) {
+                sb.append(' ').append(mc.reasoningEffort());
             }
-        };
+            return sb.toString();
+        } else if (entry instanceof SessionEntry.SessionInfoEntry si) {
+            return si.title() != null ? si.title() : "";
+        } else if (entry instanceof SessionEntry.CustomEntry ce) {
+            StringBuilder sb = new StringBuilder(ce.type());
+            if (!ce.payload().isEmpty()) {
+                sb.append(' ').append(SessionJsonCodec.writeValueAsString(ce.payload()));
+            }
+            return sb.toString();
+        } else {
+            throw new IllegalStateException("Unhandled SessionEntry: " + entry);
+        }
     }
 
     private static void applyStatePatch(Map<String, Map<String, Object>> state, SessionEntry.StatePatchEntry sp) {
@@ -128,14 +132,12 @@ public final class SessionProjector {
     }
 
     private static void appendModelVisibleMessage(List<Message> messages, SessionEntry entry) {
-        switch (entry) {
-            case SessionEntry.MessageEntry me -> messages.add(me.message());
-            case SessionEntry.CustomEntry ce -> {
-                if (ce.modelVisible()) {
-                    messages.add(projectCustomEntry(ce));
-                }
+        if (entry instanceof SessionEntry.MessageEntry me) {
+            messages.add(me.message());
+        } else if (entry instanceof SessionEntry.CustomEntry ce) {
+            if (ce.modelVisible()) {
+                messages.add(projectCustomEntry(ce));
             }
-            default -> {}
         }
     }
 
@@ -165,18 +167,20 @@ public final class SessionProjector {
         }
         StringBuilder sb = new StringBuilder();
         for (ContentBlock block : message.content()) {
-            switch (block) {
-                case ContentBlock.TextBlock tb -> appendToken(sb, tb.text());
-                case ContentBlock.ThinkingBlock th -> appendToken(sb, th.thinking());
-                case ContentBlock.ToolCallBlock tc -> {
-                    appendToken(sb, tc.name());
-                    appendToken(sb, tc.argumentsJson());
-                }
-                case ContentBlock.ToolResultBlock tr -> {
-                    appendToken(sb, tr.toolName());
-                    appendToken(sb, tr.plainText());
-                }
-                case ContentBlock.ImageBlock ignored -> {}
+            if (block instanceof ContentBlock.TextBlock tb) {
+                appendToken(sb, tb.text());
+            } else if (block instanceof ContentBlock.ThinkingBlock th) {
+                appendToken(sb, th.thinking());
+            } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                appendToken(sb, tc.name());
+                appendToken(sb, tc.argumentsJson());
+            } else if (block instanceof ContentBlock.ToolResultBlock tr) {
+                appendToken(sb, tr.toolName());
+                appendToken(sb, tr.plainText());
+            } else if (block instanceof ContentBlock.ImageBlock) {
+                // Images have no searchable text.
+            } else {
+                throw new IllegalStateException("Unhandled ContentBlock: " + block);
             }
         }
         return sb.toString();

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.util.HuskyExecutors;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -61,7 +62,7 @@ public final class MockStdioMcpServer {
                 if (idNode == null || idNode.isNull()) {
                     handleNotification(method, msg.path("params"));
                 } else {
-                    Thread.startVirtualThread(() -> handleRequest(idNode, method, msg.path("params")));
+                    HuskyExecutors.startThread(() -> handleRequest(idNode, method, msg.path("params")));
                 }
             }
         }

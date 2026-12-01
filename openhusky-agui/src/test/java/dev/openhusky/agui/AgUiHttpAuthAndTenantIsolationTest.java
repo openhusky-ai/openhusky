@@ -14,6 +14,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.tool.AgentTool;
@@ -37,7 +38,6 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -59,12 +59,12 @@ class AgUiHttpAuthAndTenantIsolationTest {
             server.stop(0);
         }
         if (serverExecutor != null) {
-            serverExecutor.close();
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
     private URI startServer(AgUiRunner runner, AgUiHttpPrincipalResolver authResolver) throws Exception {
-        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(serverExecutor);
         AgUiJdkHttpHandler handler = AgUiJdkHttpHandler.builder(runner)
@@ -205,7 +205,7 @@ class AgUiHttpAuthAndTenantIsolationTest {
         AtomicInteger approvalStep = new AtomicInteger();
 
         LlmProvider provider = (ChatRequest req, AbortSignal signal, Consumer<StreamEvent> onEvent) -> {
-            String prompt = req.messages().getLast().plainText();
+            String prompt = req.messages().get(req.messages().size() - 1).plainText();
             if (prompt.contains("need-approval")) {
                 if (approvalStep.incrementAndGet() == 1) {
                     return new ChatResponse(new Message.AssistantMessage(
@@ -277,7 +277,7 @@ class AgUiHttpAuthAndTenantIsolationTest {
             assertFalse(crossTenantRun.body().contains("acme"), "403 payload must not leak owning tenantId");
 
             // 2. Start active acme slow run, verify cross-tenant /steer & /abort return 403, while same-tenant /steer & /abort succeed
-            Thread slowClient = Thread.ofVirtual().start(() -> {
+            Thread slowClient = HuskyExecutors.startThread(() -> {
                 try {
                     post(baseUri.resolve("/ag-ui/run"),
                             "{\"threadId\":\"acme-slow-thread\",\"messages\":[{\"role\":\"user\",\"content\":\"wait\"}]}",
@@ -318,7 +318,7 @@ class AgUiHttpAuthAndTenantIsolationTest {
             CountDownLatch approvalSeen = new CountDownLatch(1);
             StringBuilder approvalId = new StringBuilder();
 
-            Thread hitlClient = Thread.ofVirtual().start(() -> {
+            Thread hitlClient = HuskyExecutors.startThread(() -> {
                 try {
                     HttpRequest req = HttpRequest.newBuilder(baseUri.resolve("/ag-ui/run"))
                             .header("Content-Type", "application/json")
@@ -374,7 +374,7 @@ class AgUiHttpAuthAndTenantIsolationTest {
             assertTrue(hitlEvents.stream().anyMatch(n ->
                     "TOOL_CALL_RESULT".equals(n.get("type").asText())
                             && "executed-for-acme".equals(n.get("content").asText())));
-            assertEquals("RUN_FINISHED", hitlEvents.getLast().get("type").asText());
+            assertEquals("RUN_FINISHED", hitlEvents.get(hitlEvents.size() - 1).get("type").asText());
         }
     }
 

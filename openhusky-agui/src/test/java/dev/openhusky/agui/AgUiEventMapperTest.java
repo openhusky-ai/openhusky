@@ -24,7 +24,7 @@ class AgUiEventMapperTest {
 
         List<AgUiEvent> runStart = mapper.map(new AgentEvent.RunStarted("thread-1", "run-42", T0));
         assertEquals(1, runStart.size());
-        AgUiEvent.RunStarted rs = assertInstanceOf(AgUiEvent.RunStarted.class, runStart.getFirst());
+        AgUiEvent.RunStarted rs = assertInstanceOf(AgUiEvent.RunStarted.class, runStart.get(0));
         assertEquals("thread-1", rs.threadId());
         assertEquals("run-42", rs.runId());
 
@@ -33,7 +33,7 @@ class AgUiEventMapperTest {
 
         List<AgUiEvent> step1 = mapper.map(new AgentEvent.StepStarted("thread-1", "run-42", 1, T0));
         assertEquals(List.of(AgUiEventType.STEP_STARTED), types(step1));
-        assertEquals("step-1", ((AgUiEvent.StepStarted) step1.getFirst()).stepName());
+        assertEquals("step-1", ((AgUiEvent.StepStarted) step1.get(0)).stepName());
 
         // ThinkingDelta opens REASONING_START + REASONING_MESSAGE_START + REASONING_MESSAGE_CONTENT
         List<AgUiEvent> think1 = mapper.map(new AgentEvent.ThinkingDelta("thread-1", "run-42", "hmm ", T0));
@@ -42,12 +42,12 @@ class AgUiEventMapperTest {
                 AgUiEventType.REASONING_MESSAGE_START,
                 AgUiEventType.REASONING_MESSAGE_CONTENT
         ), types(think1));
-        String reasoningId = ((AgUiEvent.ReasoningStart) think1.getFirst()).messageId();
+        String reasoningId = ((AgUiEvent.ReasoningStart) think1.get(0)).messageId();
         assertEquals("reasoning", ((AgUiEvent.ReasoningMessageStart) think1.get(1)).role());
 
         List<AgUiEvent> think2 = mapper.map(new AgentEvent.ThinkingDelta("thread-1", "run-42", "ok", T0));
         assertEquals(List.of(AgUiEventType.REASONING_MESSAGE_CONTENT), types(think2));
-        assertEquals(reasoningId, ((AgUiEvent.ReasoningMessageContent) think2.getFirst()).messageId());
+        assertEquals(reasoningId, ((AgUiEvent.ReasoningMessageContent) think2.get(0)).messageId());
 
         // TextDelta closes reasoning and opens text message
         List<AgUiEvent> text1 = mapper.map(new AgentEvent.TextDelta("thread-1", "run-42", "Checking ", T0));
@@ -82,7 +82,7 @@ class AgUiEventMapperTest {
         List<AgUiEvent> tcFinished = mapper.map(new AgentEvent.ToolCallFinished(
                 "thread-1", "run-42", "call-1", "weather", "72F sunny", false, 15L, Map.of("unit", "F"), T0));
         assertEquals(List.of(AgUiEventType.TOOL_CALL_RESULT), types(tcFinished));
-        AgUiEvent.ToolCallResult result = (AgUiEvent.ToolCallResult) tcFinished.getFirst();
+        AgUiEvent.ToolCallResult result = (AgUiEvent.ToolCallResult) tcFinished.get(0);
         assertEquals("call-1", result.toolCallId());
         assertEquals("72F sunny", result.content());
         assertEquals("tool", result.role());
@@ -132,7 +132,7 @@ class AgUiEventMapperTest {
                 AgUiEventType.TOOL_CALL_ARGS,
                 AgUiEventType.TOOL_CALL_END
         ), types(started));
-        AgUiEvent.ToolCallStart tcs = (AgUiEvent.ToolCallStart) started.getFirst();
+        AgUiEvent.ToolCallStart tcs = (AgUiEvent.ToolCallStart) started.get(0);
         assertNull(tcs.parentMessageId());
         assertEquals("{\"x\":1}", ((AgUiEvent.ToolCallArgs) started.get(1)).delta());
     }
@@ -146,7 +146,7 @@ class AgUiEventMapperTest {
 
         List<AgUiEvent> events = mapper.map(new AgentEvent.StateDelta("t1", "r1", "ns/1~2", patch, T0));
         assertEquals(1, events.size());
-        AgUiEvent.StateDelta sd = assertInstanceOf(AgUiEvent.StateDelta.class, events.getFirst());
+        AgUiEvent.StateDelta sd = assertInstanceOf(AgUiEvent.StateDelta.class, events.get(0));
         assertEquals(List.of(
                 JsonPatchOp.add("/ns~11~02/a~1b~0c", "val1"),
                 JsonPatchOp.remove("/ns~11~02/removedKey")
@@ -173,7 +173,7 @@ class AgUiEventMapperTest {
 
         List<AgUiEvent> abortedFinish = mapper.map(new AgentEvent.RunFinished(
                 "t1", "r1", StopReason.ABORTED, RunTerminationReason.ABORTED, TokenUsage.ZERO, T0));
-        assertEquals("aborted", ((AgUiEvent.RunFinished) abortedFinish.getFirst()).outcome());
+        assertEquals("aborted", ((AgUiEvent.RunFinished) abortedFinish.get(0)).outcome());
 
         // Custom Husky events
         assertCustom(mapper.map(new AgentEvent.ApprovalRequested("t1", "r1", "a1", "c1", "rm", "{}", "unsafe", T0)),
@@ -191,14 +191,14 @@ class AgUiEventMapperTest {
         List<AgUiEvent> policyChanged = mapper.map(
                 new AgentEvent.PermissionPolicyChanged("t1", "r1", "read_only", T0));
         assertCustom(policyChanged, "openhusky:permission_policy_changed");
-        assertEquals(Map.of("modeName", "read_only"), ((AgUiEvent.Custom) policyChanged.getFirst()).value());
+        assertEquals(Map.of("modeName", "read_only"), ((AgUiEvent.Custom) policyChanged.get(0)).value());
         assertCustom(mapper.map(new AgentEvent.DoomLoopDetected("t1", "r1", "search", 3, "BREAK", T0)),
                 "openhusky:doom_loop_detected");
     }
 
     private static void assertCustom(List<AgUiEvent> events, String expectedName) {
         assertEquals(1, events.size());
-        AgUiEvent.Custom custom = assertInstanceOf(AgUiEvent.Custom.class, events.getFirst());
+        AgUiEvent.Custom custom = assertInstanceOf(AgUiEvent.Custom.class, events.get(0));
         assertEquals(expectedName, custom.name());
     }
 

@@ -1,6 +1,7 @@
 package dev.openhusky.session.sqlite;
 
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionFormatException;
 import dev.openhusky.session.SessionHeader;
@@ -24,7 +25,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -136,7 +136,8 @@ class SqliteSessionStoreTest extends SessionStoreContractTest {
         externalDs.setUrl("jdbc:sqlite:" + dbPath);
 
         try (SqliteSessionStore store = SqliteSessionStore.fromDataSource(externalDs)) {
-            try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            ExecutorService executor = HuskyExecutors.newVirtualOrCachedExecutor();
+            try {
                 List<Future<?>> futures = new ArrayList<>();
                 for (int i = 0; i < 10; i++) {
                     final String sid = "ds-session-" + i;
@@ -150,6 +151,8 @@ class SqliteSessionStoreTest extends SessionStoreContractTest {
                 for (Future<?> f : futures) {
                     f.get();
                 }
+            } finally {
+                HuskyExecutors.close(executor);
             }
 
             assertEquals(10, store.list(SessionQuery.all()).size());

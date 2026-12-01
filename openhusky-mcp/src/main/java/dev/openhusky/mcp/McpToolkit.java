@@ -125,39 +125,38 @@ public final class McpToolkit implements AutoCloseable {
             McpServerConfig config,
             Function<McpServerConfig.StreamableHttp, McpAuthProvider> authProviderFactory
     ) {
-        return switch (config) {
-            case McpServerConfig.Stdio stdio -> {
-                StdioMcpTransport transport = StdioMcpTransport.builder(stdio.command())
-                        .environment(stdio.env())
-                        .workingDirectory(stdio.workingDirectory())
-                        .build();
-                McpClient.Builder cb = McpClient.builder(stdio.name(), transport)
-                        .trustReadOnlyHint(stdio.trustReadOnlyHint());
-                if (stdio.timeout() != null) {
-                    cb.defaultTimeout(stdio.timeout());
-                }
-                yield cb.build();
+        if (config instanceof McpServerConfig.Stdio stdio) {
+            StdioMcpTransport transport = StdioMcpTransport.builder(stdio.command())
+                    .environment(stdio.env())
+                    .workingDirectory(stdio.workingDirectory())
+                    .build();
+            McpClient.Builder cb = McpClient.builder(stdio.name(), transport)
+                    .trustReadOnlyHint(stdio.trustReadOnlyHint());
+            if (stdio.timeout() != null) {
+                cb.defaultTimeout(stdio.timeout());
             }
-            case McpServerConfig.StreamableHttp http -> {
-                StreamableHttpMcpTransport.Builder tb = StreamableHttpMcpTransport.builder(http.url())
-                        .headers(http.headers());
-                if (authProviderFactory != null) {
-                    McpAuthProvider authProvider = authProviderFactory.apply(http);
-                    if (authProvider != null) {
-                        tb.authProvider(authProvider);
-                    }
+            return cb.build();
+        } else if (config instanceof McpServerConfig.StreamableHttp http) {
+            StreamableHttpMcpTransport.Builder tb = StreamableHttpMcpTransport.builder(http.url())
+                    .headers(http.headers());
+            if (authProviderFactory != null) {
+                McpAuthProvider authProvider = authProviderFactory.apply(http);
+                if (authProvider != null) {
+                    tb.authProvider(authProvider);
                 }
-                if (http.timeout() != null) {
-                    tb.requestTimeout(http.timeout());
-                }
-                McpClient.Builder cb = McpClient.builder(http.name(), tb.build())
-                        .trustReadOnlyHint(http.trustReadOnlyHint());
-                if (http.timeout() != null) {
-                    cb.defaultTimeout(http.timeout());
-                }
-                yield cb.build();
             }
-        };
+            if (http.timeout() != null) {
+                tb.requestTimeout(http.timeout());
+            }
+            McpClient.Builder cb = McpClient.builder(http.name(), tb.build())
+                    .trustReadOnlyHint(http.trustReadOnlyHint());
+            if (http.timeout() != null) {
+                cb.defaultTimeout(http.timeout());
+            }
+            return cb.build();
+        } else {
+            throw new IllegalStateException("Unhandled McpServerConfig: " + config);
+        }
     }
 
     private static void closeQuietly(McpClient client) {

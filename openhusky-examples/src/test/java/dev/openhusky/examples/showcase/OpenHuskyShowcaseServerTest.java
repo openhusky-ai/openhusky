@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.examples.common.HttpJsonSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -143,7 +144,7 @@ class OpenHuskyShowcaseServerTest {
         CountDownLatch approvalSeen = new CountDownLatch(1);
         StringBuilder approvalId = new StringBuilder();
 
-        Thread sseClient = Thread.ofVirtual().start(() -> {
+        Thread sseClient = HuskyExecutors.startThread(() -> {
             try {
                 HttpRequest req = HttpRequest.newBuilder(base.resolve("/shop/agui/run"))
                         .header("Content-Type", "application/json")
@@ -194,7 +195,7 @@ class OpenHuskyShowcaseServerTest {
                 && e.path("delta").toString().contains("/storefront/cart")));
         assertTrue(events.stream().anyMatch(e -> "STATE_DELTA".equals(e.path("type").asText())
                 && e.path("delta").toString().contains("/storefront/orders")));
-        assertEquals("RUN_FINISHED", events.getLast().path("type").asText());
+        assertEquals("RUN_FINISHED", events.get(events.size() - 1).path("type").asText());
 
         HttpResponse<String> snapResp = get(base.resolve("/shop/api/state"), null);
         JsonNode snap = HttpJsonSupport.mapper().readTree(snapResp.body());
@@ -220,7 +221,7 @@ class OpenHuskyShowcaseServerTest {
         List<JsonNode> events = new CopyOnWriteArrayList<>();
         CountDownLatch parallelToolsStarted = new CountDownLatch(1);
 
-        Thread sseClient = Thread.ofVirtual().start(() -> {
+        Thread sseClient = HuskyExecutors.startThread(() -> {
             try {
                 HttpRequest req = HttpRequest.newBuilder(base.resolve("/shop/agui/run"))
                         .header("Content-Type", "application/json")
@@ -297,7 +298,7 @@ class OpenHuskyShowcaseServerTest {
         CountDownLatch tpApprovalSeen = new CountDownLatch(1);
         StringBuilder tpApprovalId = new StringBuilder();
 
-        Thread tpClient = Thread.ofVirtual().start(() -> {
+        Thread tpClient = HuskyExecutors.startThread(() -> {
             try {
                 HttpRequest req = HttpRequest.newBuilder(base.resolve("/support/agui/run"))
                         .header("Content-Type", "application/json")
@@ -366,7 +367,7 @@ class OpenHuskyShowcaseServerTest {
                 && "read_skill_resource".equals(e.path("toolCallName").asText())));
         assertTrue(tpEvents.stream().anyMatch(e -> "TOOL_CALL_START".equals(e.path("type").asText())
                 && "remember_customer_fact".equals(e.path("toolCallName").asText())));
-        assertEquals("RUN_FINISHED", tpEvents.getLast().path("type").asText());
+        assertEquals("RUN_FINISHED", tpEvents.get(tpEvents.size() - 1).path("type").asText());
 
         // 4. Structured TicketTriage via /support/api/triage
         HttpResponse<String> triageResp = post(

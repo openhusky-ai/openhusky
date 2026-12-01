@@ -313,7 +313,7 @@ final class HarnessSettingsCodec {
         }
         List<Map<String, Object>> list = new ArrayList<>();
         for (Map.Entry<String, List<HarnessModelRegistry.RegisteredModel>> e : grouped.entrySet()) {
-            HarnessModelRegistry.RegisteredModel first = e.getValue().getFirst();
+            HarnessModelRegistry.RegisteredModel first = e.getValue().get(0);
             String providerKey = first.spec().provider();
             String displayName = switch (providerKey) {
                 case "litellm" -> "LiteLLM";
@@ -454,7 +454,7 @@ final class HarnessSettingsCodec {
 
         if (cfg instanceof McpServerConfig.Stdio stdio) {
             dto.put("transport", "stdio");
-            dto.put("command", stdio.command().getFirst());
+            dto.put("command", stdio.command().get(0));
             dto.put("args", stdio.command().size() > 1
                     ? stdio.command().subList(1, stdio.command().size())
                     : List.of());

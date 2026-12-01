@@ -89,7 +89,7 @@ final class ToolBatchExecutor {
 
         // Single-call fast path: execute directly on the sequential path with zero outer parallel wrapper.
         if (parallelSafe.size() == 1) {
-            sequential.addFirst(parallelSafe.removeFirst());
+            sequential.add(0, parallelSafe.remove(0));
         }
 
         try {

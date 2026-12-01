@@ -13,6 +13,7 @@ import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.Tool;
@@ -346,7 +347,7 @@ class OpenHuskyAgUiMvcAutoConfigurationTest {
                 .withBean(LlmProvider.class, () -> blockingProvider)
                 .run(context -> {
                     AgUiRunner runner = context.getBean(AgUiRunner.class);
-                    Thread.ofVirtual().start(() -> {
+                    HuskyExecutors.startThread(() -> {
                         try {
                             runner.run(
                                     dev.openhusky.agui.AgUiRunInput.fromJson(

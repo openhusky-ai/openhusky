@@ -9,6 +9,7 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -35,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,7 +48,7 @@ class MultiTenantSessionSafetyTest {
 
     private static LlmProvider echoProvider() {
         return (req, sig, onEvent) -> new ChatResponse(
-                Message.AssistantMessage.text("ack:" + req.messages().getLast().plainText()),
+                Message.AssistantMessage.text("ack:" + req.messages().get(req.messages().size() - 1).plainText()),
                 StopReason.END_TURN,
                 TokenUsage.ZERO,
                 MODEL.id()
@@ -103,12 +103,12 @@ class MultiTenantSessionSafetyTest {
     @Test
     void concurrentFirstWriteRaceBetweenTwoTenantsAllowsOneAndRejectsOther() throws Exception {
         InMemorySessionStore store = new InMemorySessionStore();
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(echoProvider())
                 .model(MODEL)
                 .sessionStore(store)
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
 
             Principal tenantA = Principal.of("user-a", "secret-tenant-alpha");
             Principal tenantB = Principal.of("user-b", "secret-tenant-beta");
@@ -147,6 +147,8 @@ class MultiTenantSessionSafetyTest {
             assertEquals(SessionAccessPolicy.TENANT_ISOLATED, denied.policy());
             assertFalse(denied.getMessage().contains("secret-tenant-alpha"));
             assertFalse(denied.getMessage().contains("secret-tenant-beta"));
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -252,7 +254,7 @@ class MultiTenantSessionSafetyTest {
             // listSessions(principal) scopes to both tenant and principal
             List<SessionSummary> aliceList = principalIsolated.listSessions(acmeAlice);
             assertEquals(1, aliceList.size());
-            assertEquals("sid-1", aliceList.getFirst().id());
+            assertEquals("sid-1", aliceList.get(0).id());
 
             // Explicit mismatch in query throws SessionAccessDeniedException
             assertThrows(SessionAccessDeniedException.class,
@@ -313,7 +315,7 @@ class MultiTenantSessionSafetyTest {
 
             List<SessionSummary> listed = runtime.listSessions(Principal.of("u1"));
             assertEquals(1, listed.size());
-            assertEquals("default", listed.getFirst().tenantId());
+            assertEquals("default", listed.get(0).tenantId());
         }
     }
 

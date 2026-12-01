@@ -72,7 +72,7 @@ public final class ScriptedShopLlmProvider implements LlmProvider {
     }
 
     private ChatResponse handleStructuredComparison(ChatRequest request, boolean zh, Consumer<StreamEvent> onEvent) {
-        String prompt = request.messages().isEmpty() ? "" : request.messages().getLast().plainText();
+        String prompt = request.messages().isEmpty() ? "" : request.messages().get(request.messages().size() - 1).plainText();
         List<String> skus = new ArrayList<>();
         Matcher matcher = SKU_PATTERN.matcher(prompt.toUpperCase(Locale.ROOT));
         while (matcher.find()) {
@@ -108,7 +108,7 @@ public final class ScriptedShopLlmProvider implements LlmProvider {
                     p.badge() + " · " + p.category()
             ));
         }
-        String winnerSku = winner != null ? winner.sku() : skus.getFirst();
+        String winnerSku = winner != null ? winner.sku() : skus.get(0);
         String winnerReason;
         if (winner != null) {
             winnerReason = zh
@@ -143,7 +143,7 @@ public final class ScriptedShopLlmProvider implements LlmProvider {
             boolean zh,
             Consumer<StreamEvent> onEvent
     ) {
-        String steeredText = steeringMsgs.getLast().plainText();
+        String steeredText = steeringMsgs.get(steeringMsgs.size() - 1).plainText();
         boolean alreadyResearchedUnder200 = hasToolCallNamed(turnMessages, "highlight_products")
                 && hasToolArgContaining(turnMessages, "200");
         if (!alreadyResearchedUnder200) {

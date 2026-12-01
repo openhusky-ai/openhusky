@@ -1,6 +1,7 @@
 package dev.openhusky.sandbox;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
@@ -350,7 +351,7 @@ class LocalHostSandboxTest {
 
             // AbortSignal kills process tree (parent + descendant) and throws AbortedException
             AbortSignal.Controller controller = AbortSignal.create();
-            Thread aborter = Thread.startVirtualThread(() -> {
+            Thread aborter = HuskyExecutors.startThread(() -> {
                 try {
                     Thread.sleep(200);
                 } catch (InterruptedException ignored) {

@@ -175,26 +175,20 @@ public final class RetryInterceptor implements LlmInterceptor {
             return true;
         }
         for (ContentBlock block : response.message().content()) {
-            switch (block) {
-                case ContentBlock.TextBlock tb -> {
-                    if (!tb.text().isBlank()) {
-                        return false;
-                    }
-                }
-                case ContentBlock.ThinkingBlock th -> {
-                    if (!th.thinking().isBlank()) {
-                        return false;
-                    }
-                }
-                case ContentBlock.ToolCallBlock ignored -> {
+            if (block instanceof ContentBlock.TextBlock tb) {
+                if (!tb.text().isBlank()) {
                     return false;
                 }
-                case ContentBlock.ImageBlock ignored -> {
+            } else if (block instanceof ContentBlock.ThinkingBlock th) {
+                if (!th.thinking().isBlank()) {
                     return false;
                 }
-                case ContentBlock.ToolResultBlock ignored -> {
-                    return false;
-                }
+            } else if (block instanceof ContentBlock.ToolCallBlock
+                    || block instanceof ContentBlock.ImageBlock
+                    || block instanceof ContentBlock.ToolResultBlock) {
+                return false;
+            } else {
+                throw new IllegalStateException("Unhandled ContentBlock: " + block);
             }
         }
         return true;

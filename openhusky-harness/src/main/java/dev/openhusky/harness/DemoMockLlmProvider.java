@@ -167,7 +167,7 @@ final class DemoMockLlmProvider implements LlmProvider {
             );
         }
 
-        ContentBlock.ToolResultBlock lastResult = ctx.toolResults().getLast();
+        ContentBlock.ToolResultBlock lastResult = ctx.toolResults().get(ctx.toolResults().size() - 1);
         if ("edit_file".equals(lastResult.toolName()) && lastResult.isError() && availableTools.contains("write_file")) {
             return emitSingleToolCall(
                     signal,

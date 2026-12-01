@@ -62,8 +62,8 @@ final class EditDiffGenerator {
                 firstChangedLine = shown.firstChangedLine();
             }
             List<String> shownLines = shown.output();
-            if (!output.isEmpty() && output.getLast().equals(skipMarker)
-                    && !shownLines.isEmpty() && shownLines.getFirst().equals(skipMarker)) {
+            if (!output.isEmpty() && output.get(output.size() - 1).equals(skipMarker)
+                    && !shownLines.isEmpty() && shownLines.get(0).equals(skipMarker)) {
                 shownLines = shownLines.subList(1, shownLines.size());
             }
             output.addAll(shownLines);
@@ -202,8 +202,8 @@ final class EditDiffGenerator {
             int replacementLineDelta = countLineFeeds(replacement.newText(), 0, replacement.newText().length())
                     - countLineFeeds(baseContent, replacement.matchIndex(), matchEnd);
 
-            if (!windows.isEmpty() && start <= windows.getLast().oldEnd()) {
-                DiffWindow prev = windows.getLast();
+            if (!windows.isEmpty() && start <= windows.get(windows.size() - 1).oldEnd()) {
+                DiffWindow prev = windows.get(windows.size() - 1);
                 int mergedOldEnd = Math.max(prev.oldEnd(), end);
                 int mergedNewEnd = mergedOldEnd + offsetDelta + replacementOffsetDelta;
                 windows.set(windows.size() - 1, new DiffWindow(
@@ -294,8 +294,8 @@ final class EditDiffGenerator {
 
         List<DiffPart> parts = new ArrayList<>();
         for (Op op : ops) {
-            if (!parts.isEmpty() && parts.getLast().kind() == op.kind()) {
-                parts.getLast().lines().add(op.line());
+            if (!parts.isEmpty() && parts.get(parts.size() - 1).kind() == op.kind()) {
+                parts.get(parts.size() - 1).lines().add(op.line());
             } else {
                 List<String> lines = new ArrayList<>();
                 lines.add(op.line());

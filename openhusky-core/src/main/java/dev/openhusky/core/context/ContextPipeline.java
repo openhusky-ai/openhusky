@@ -192,12 +192,18 @@ public final class ContextPipeline {
         int chars = 0;
         for (Message m : messages) {
             for (ContentBlock block : m.content()) {
-                switch (block) {
-                    case ContentBlock.TextBlock tb -> chars += tb.text().length();
-                    case ContentBlock.ThinkingBlock th -> chars += th.thinking().length();
-                    case ContentBlock.ToolCallBlock tc -> chars += tc.name().length() + tc.argumentsJson().length();
-                    case ContentBlock.ToolResultBlock tr -> chars += tr.plainText().length() + tr.toolName().length();
-                    case ContentBlock.ImageBlock ignored -> chars += 1000;
+                if (block instanceof ContentBlock.TextBlock tb) {
+                    chars += tb.text().length();
+                } else if (block instanceof ContentBlock.ThinkingBlock th) {
+                    chars += th.thinking().length();
+                } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                    chars += tc.name().length() + tc.argumentsJson().length();
+                } else if (block instanceof ContentBlock.ToolResultBlock tr) {
+                    chars += tr.plainText().length() + tr.toolName().length();
+                } else if (block instanceof ContentBlock.ImageBlock) {
+                    chars += 1000;
+                } else {
+                    throw new IllegalStateException("Unhandled ContentBlock: " + block);
                 }
             }
         }

@@ -401,19 +401,18 @@ public final class OpenAiResponsesProvider implements LlmProvider {
             return;
         }
         ObjectNode format = root.putObject("text").putObject("format");
-        switch (responseFormat) {
-            case ResponseFormat.Text ignored -> {
+        if (responseFormat instanceof ResponseFormat.JsonObject) {
+            format.put("type", "json_object");
+        } else if (responseFormat instanceof ResponseFormat.JsonSchema js) {
+            format.put("type", "json_schema");
+            format.put("name", TransportSupport.sanitizeSchemaName(js.name()));
+            if (!js.description().isEmpty()) {
+                format.put("description", UnicodeSanitizer.sanitizeSurrogates(js.description()));
             }
-            case ResponseFormat.JsonObject ignored -> format.put("type", "json_object");
-            case ResponseFormat.JsonSchema js -> {
-                format.put("type", "json_schema");
-                format.put("name", TransportSupport.sanitizeSchemaName(js.name()));
-                if (!js.description().isEmpty()) {
-                    format.put("description", UnicodeSanitizer.sanitizeSurrogates(js.description()));
-                }
-                format.set("schema", js.schemaNode());
-                format.put("strict", js.strict());
-            }
+            format.set("schema", js.schemaNode());
+            format.put("strict", js.strict());
+        } else {
+            throw new IllegalStateException("Unhandled ResponseFormat: " + responseFormat);
         }
     }
 
@@ -423,14 +422,12 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         int msgCounter = 0;
 
         for (Message msg : messages) {
-            switch (msg) {
-                case Message.SystemMessage sm -> {
-                    String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
-                    if (!text.isEmpty()) {
-                        out.addObject().put("role", instructionRole).put("content", text);
-                    }
+            if (msg instanceof Message.SystemMessage sm) {
+                String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
+                if (!text.isEmpty()) {
+                    out.addObject().put("role", instructionRole).put("content", text);
                 }
-                case Message.UserMessage um -> {
+            } else if (msg instanceof Message.UserMessage um) {
                     ObjectNode userItem = out.addObject();
                     userItem.put("role", "user");
                     ArrayNode content = userItem.putArray("content");
@@ -448,8 +445,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                     if (content.isEmpty()) {
                         out.remove(out.size() - 1);
                     }
-                }
-                case Message.AssistantMessage am -> {
+            } else if (msg instanceof Message.AssistantMessage am) {
                     int textIdx = 0;
                     for (ContentBlock block : am.content()) {
                         if (block instanceof ContentBlock.ThinkingBlock th) {
@@ -484,8 +480,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                             fnCall.put("status", "completed");
                         }
                     }
-                }
-                case Message.ToolMessage tm -> {
+            } else if (msg instanceof Message.ToolMessage tm) {
                     for (ContentBlock.ToolResultBlock tr : tm.toolResults()) {
                         String callId = splitToolCallId(tr.toolCallId())[0];
                         ObjectNode outItem = out.addObject();
@@ -512,7 +507,8 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                             }
                         }
                     }
-                }
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + msg);
             }
             msgCounter++;
         }

@@ -50,208 +50,185 @@ public final class AgUiEventMapper {
         lock.lock();
         try {
             List<AgUiEvent> out = new ArrayList<>(4);
-            switch (event) {
-                case AgentEvent.RunStarted rs -> {
-                    String effRunId = resolveRunId(rs.runId());
-                    out.add(new AgUiEvent.RunStarted(threadId, effRunId, ts, Map.of()));
+            if (event instanceof AgentEvent.RunStarted rs) {
+                String effRunId = resolveRunId(rs.runId());
+                out.add(new AgUiEvent.RunStarted(threadId, effRunId, ts, Map.of()));
+            } else if (event instanceof AgentEvent.StepStarted ss) {
+                closeReasoning(out, ts);
+                closeText(out, ts);
+                closeOpenToolCalls(out, ts);
+                closeStep(out, ts);
+                lastAssistantMessageId = null;
+                openStepName = "step-" + ss.stepIndex();
+                out.add(new AgUiEvent.StepStarted(openStepName, ts, Map.of()));
+            } else if (event instanceof AgentEvent.StepFinished sf) {
+                if (sf.usage() != null) {
+                    openStepUsage = sf.usage();
+                    int ctxTokens = sf.usage().totalTokens();
+                    if (ctxTokens > 0) {
+                        lastStepContextTokens = ctxTokens;
+                    }
                 }
-                case AgentEvent.StepStarted ss -> {
-                    closeReasoning(out, ts);
-                    closeText(out, ts);
-                    closeOpenToolCalls(out, ts);
-                    closeStep(out, ts);
-                    lastAssistantMessageId = null;
-                    openStepName = "step-" + ss.stepIndex();
-                    out.add(new AgUiEvent.StepStarted(openStepName, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ThinkingDelta td) {
+                if (td.delta() == null || td.delta().isEmpty()) {
+                    return List.of();
                 }
-                case AgentEvent.StepFinished sf -> {
-                    if (sf.usage() != null) {
-                        openStepUsage = sf.usage();
-                        int ctxTokens = sf.usage().totalTokens();
-                        if (ctxTokens > 0) {
-                            lastStepContextTokens = ctxTokens;
+                closeText(out, ts);
+                if (openReasoningId == null) {
+                    openReasoningId = UUID.randomUUID().toString();
+                    out.add(new AgUiEvent.ReasoningStart(openReasoningId, ts, Map.of()));
+                    out.add(new AgUiEvent.ReasoningMessageStart(openReasoningId, "reasoning", ts, Map.of()));
+                }
+                out.add(new AgUiEvent.ReasoningMessageContent(openReasoningId, td.delta(), ts, Map.of()));
+            } else if (event instanceof AgentEvent.TextDelta td) {
+                if (td.delta() == null || td.delta().isEmpty()) {
+                    return List.of();
+                }
+                closeReasoning(out, ts);
+                if (openTextMessageId == null) {
+                    openTextMessageId = UUID.randomUUID().toString();
+                    lastAssistantMessageId = openTextMessageId;
+                    out.add(new AgUiEvent.TextMessageStart(openTextMessageId, "assistant", ts, Map.of()));
+                }
+                out.add(new AgUiEvent.TextMessageContent(openTextMessageId, td.delta(), ts, Map.of()));
+            } else if (event instanceof AgentEvent.ToolCallDelta tcd) {
+                closeReasoning(out, ts);
+                closeText(out, ts);
+                String callId = tcd.toolCallId();
+                if (!openToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
+                    openToolCalls.add(callId);
+                    streamedToolCalls.add(callId);
+                    out.add(new AgUiEvent.ToolCallStart(callId, tcd.toolName(), lastAssistantMessageId, ts, Map.of()));
+                }
+                if (tcd.argumentsDelta() != null && !tcd.argumentsDelta().isEmpty()) {
+                    out.add(new AgUiEvent.ToolCallArgs(callId, tcd.argumentsDelta(), ts, Map.of()));
+                }
+            } else if (event instanceof AgentEvent.ToolCallStarted tcs) {
+                closeReasoning(out, ts);
+                closeText(out, ts);
+                String callId = tcs.toolCallId();
+                if (!streamedToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
+                    out.add(new AgUiEvent.ToolCallStart(callId, tcs.toolName(), lastAssistantMessageId, ts, Map.of()));
+                    if (tcs.argumentsJson() != null && !tcs.argumentsJson().isEmpty()) {
+                        out.add(new AgUiEvent.ToolCallArgs(callId, tcs.argumentsJson(), ts, Map.of()));
+                    }
+                }
+                if (closedToolCalls.add(callId)) {
+                    openToolCalls.remove(callId);
+                    out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
+                }
+            } else if (event instanceof AgentEvent.ToolCallFinished tcf) {
+                String callId = tcf.toolCallId();
+                if (closedToolCalls.add(callId)) {
+                    if (!openToolCalls.remove(callId) && !streamedToolCalls.contains(callId)) {
+                        out.add(new AgUiEvent.ToolCallStart(callId, tcf.toolName(), lastAssistantMessageId, ts, Map.of()));
+                    }
+                    out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
+                }
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("isError", tcf.isError());
+                meta.put("durationMs", tcf.durationMs());
+                if (tcf.details() != null && !tcf.details().isEmpty()) {
+                    meta.put("details", tcf.details());
+                }
+                out.add(new AgUiEvent.ToolCallResult(
+                        UUID.randomUUID().toString(),
+                        callId,
+                        tcf.outputPreview() != null ? tcf.outputPreview() : "",
+                        "tool",
+                        ts,
+                        meta
+                ));
+            } else if (event instanceof AgentEvent.StateDelta sd) {
+                String ns = (sd.namespace() == null || sd.namespace().isBlank()) ? "default" : sd.namespace();
+                List<JsonPatchOp> ops = new ArrayList<>();
+                if (sd.patch() != null) {
+                    for (Map.Entry<String, Object> entry : sd.patch().entrySet()) {
+                        String path = JsonPatchOp.pointer(ns, entry.getKey());
+                        if (entry.getValue() == null) {
+                            ops.add(JsonPatchOp.remove(path));
+                        } else {
+                            ops.add(JsonPatchOp.add(path, entry.getValue()));
                         }
                     }
                 }
-                case AgentEvent.ThinkingDelta td -> {
-                    if (td.delta() == null || td.delta().isEmpty()) {
-                        return List.of();
-                    }
-                    closeText(out, ts);
-                    if (openReasoningId == null) {
-                        openReasoningId = UUID.randomUUID().toString();
-                        out.add(new AgUiEvent.ReasoningStart(openReasoningId, ts, Map.of()));
-                        out.add(new AgUiEvent.ReasoningMessageStart(openReasoningId, "reasoning", ts, Map.of()));
-                    }
-                    out.add(new AgUiEvent.ReasoningMessageContent(openReasoningId, td.delta(), ts, Map.of()));
+                out.add(new AgUiEvent.StateDelta(ops, ts, Map.of()));
+            } else if (event instanceof AgentEvent.RunError re) {
+                closeAllOpen(out, ts);
+                String code = re.cause() != null ? re.cause().getClass().getName() : null;
+                out.add(new AgUiEvent.RunError(re.message(), code, ts, Map.of()));
+            } else if (event instanceof AgentEvent.RunFinished rf) {
+                closeAllOpen(out, ts);
+                String effRunId = resolveRunId(rf.runId());
+                String outcome = mapOutcome(rf.stopReason());
+                Map<String, Object> usageMap = mapUsage(rf.totalUsage());
+                Map<String, Object> meta = new LinkedHashMap<>();
+                if (rf.terminationReason() != null) {
+                    meta.put("terminationReason", rf.terminationReason().name());
                 }
-                case AgentEvent.TextDelta td -> {
-                    if (td.delta() == null || td.delta().isEmpty()) {
-                        return List.of();
-                    }
-                    closeReasoning(out, ts);
-                    if (openTextMessageId == null) {
-                        openTextMessageId = UUID.randomUUID().toString();
-                        lastAssistantMessageId = openTextMessageId;
-                        out.add(new AgUiEvent.TextMessageStart(openTextMessageId, "assistant", ts, Map.of()));
-                    }
-                    out.add(new AgUiEvent.TextMessageContent(openTextMessageId, td.delta(), ts, Map.of()));
+                if (lastStepContextTokens > 0) {
+                    meta.put("contextTokens", lastStepContextTokens);
                 }
-                case AgentEvent.ToolCallDelta tcd -> {
-                    closeReasoning(out, ts);
-                    closeText(out, ts);
-                    String callId = tcd.toolCallId();
-                    if (!openToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
-                        openToolCalls.add(callId);
-                        streamedToolCalls.add(callId);
-                        out.add(new AgUiEvent.ToolCallStart(callId, tcd.toolName(), lastAssistantMessageId, ts, Map.of()));
-                    }
-                    if (tcd.argumentsDelta() != null && !tcd.argumentsDelta().isEmpty()) {
-                        out.add(new AgUiEvent.ToolCallArgs(callId, tcd.argumentsDelta(), ts, Map.of()));
-                    }
-                }
-                case AgentEvent.ToolCallStarted tcs -> {
-                    closeReasoning(out, ts);
-                    closeText(out, ts);
-                    String callId = tcs.toolCallId();
-                    if (!streamedToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
-                        out.add(new AgUiEvent.ToolCallStart(callId, tcs.toolName(), lastAssistantMessageId, ts, Map.of()));
-                        if (tcs.argumentsJson() != null && !tcs.argumentsJson().isEmpty()) {
-                            out.add(new AgUiEvent.ToolCallArgs(callId, tcs.argumentsJson(), ts, Map.of()));
-                        }
-                    }
-                    if (closedToolCalls.add(callId)) {
-                        openToolCalls.remove(callId);
-                        out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
-                    }
-                }
-                case AgentEvent.ToolCallFinished tcf -> {
-                    String callId = tcf.toolCallId();
-                    if (closedToolCalls.add(callId)) {
-                        if (!openToolCalls.remove(callId) && !streamedToolCalls.contains(callId)) {
-                            out.add(new AgUiEvent.ToolCallStart(callId, tcf.toolName(), lastAssistantMessageId, ts, Map.of()));
-                        }
-                        out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
-                    }
-                    Map<String, Object> meta = new LinkedHashMap<>();
-                    meta.put("isError", tcf.isError());
-                    meta.put("durationMs", tcf.durationMs());
-                    if (tcf.details() != null && !tcf.details().isEmpty()) {
-                        meta.put("details", tcf.details());
-                    }
-                    out.add(new AgUiEvent.ToolCallResult(
-                            UUID.randomUUID().toString(),
-                            callId,
-                            tcf.outputPreview() != null ? tcf.outputPreview() : "",
-                            "tool",
-                            ts,
-                            meta
-                    ));
-                }
-                case AgentEvent.StateDelta sd -> {
-                    String ns = (sd.namespace() == null || sd.namespace().isBlank()) ? "default" : sd.namespace();
-                    List<JsonPatchOp> ops = new ArrayList<>();
-                    if (sd.patch() != null) {
-                        for (Map.Entry<String, Object> entry : sd.patch().entrySet()) {
-                            String path = JsonPatchOp.pointer(ns, entry.getKey());
-                            if (entry.getValue() == null) {
-                                ops.add(JsonPatchOp.remove(path));
-                            } else {
-                                ops.add(JsonPatchOp.add(path, entry.getValue()));
-                            }
-                        }
-                    }
-                    out.add(new AgUiEvent.StateDelta(ops, ts, Map.of()));
-                }
-                case AgentEvent.RunError re -> {
-                    closeAllOpen(out, ts);
-                    String code = re.cause() != null ? re.cause().getClass().getName() : null;
-                    out.add(new AgUiEvent.RunError(re.message(), code, ts, Map.of()));
-                }
-                case AgentEvent.RunFinished rf -> {
-                    closeAllOpen(out, ts);
-                    String effRunId = resolveRunId(rf.runId());
-                    String outcome = mapOutcome(rf.stopReason());
-                    Map<String, Object> usageMap = mapUsage(rf.totalUsage());
-                    Map<String, Object> meta = new LinkedHashMap<>();
-                    if (rf.terminationReason() != null) {
-                        meta.put("terminationReason", rf.terminationReason().name());
-                    }
-                    if (lastStepContextTokens > 0) {
-                        meta.put("contextTokens", lastStepContextTokens);
-                    }
-                    out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
-                }
-                case AgentEvent.ApprovalRequested ar -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("approvalId", ar.approvalId());
-                    v.put("toolCallId", ar.toolCallId());
-                    v.put("toolName", ar.toolName());
-                    v.put("argumentsJson", ar.argumentsJson());
-                    v.put("reason", ar.reason());
-                    out.add(new AgUiEvent.Custom("openhusky:approval_requested", v, ts, Map.of()));
-                }
-                case AgentEvent.ApprovalResolved ar -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("approvalId", ar.approvalId());
-                    v.put("toolName", ar.toolName());
-                    v.put("approved", ar.approved());
-                    v.put("reason", ar.reason());
-                    out.add(new AgUiEvent.Custom("openhusky:approval_resolved", v, ts, Map.of()));
-                }
-                case AgentEvent.ToolCallProgress tcp -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("toolCallId", tcp.toolCallId());
-                    v.put("toolName", tcp.toolName());
-                    v.put("message", tcp.message());
-                    out.add(new AgUiEvent.Custom("openhusky:tool_progress", v, ts, Map.of()));
-                }
-                case AgentEvent.SteeringApplied sa -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("steeringText", sa.steeringText());
-                    v.put("skippedToolsCount", sa.skippedToolsCount());
-                    out.add(new AgUiEvent.Custom("openhusky:steering_applied", v, ts, Map.of()));
-                }
-                case AgentEvent.CompactionApplied ca -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("messagesBefore", ca.messagesBefore());
-                    v.put("messagesAfter", ca.messagesAfter());
-                    out.add(new AgUiEvent.Custom("openhusky:compaction_applied", v, ts, Map.of()));
-                }
-                case AgentEvent.ModelChanged mc -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("providerId", mc.providerId());
-                    v.put("modelId", mc.modelId());
-                    v.put("reasoningEffort", mc.reasoningEffort());
-                    out.add(new AgUiEvent.Custom("openhusky:model_changed", v, ts, Map.of()));
-                }
-                case AgentEvent.PermissionPolicyChanged ppc -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("modeName", ppc.modeName());
-                    out.add(new AgUiEvent.Custom("openhusky:permission_policy_changed", v, ts, Map.of()));
-                }
-                case AgentEvent.DoomLoopDetected dld -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("toolName", dld.toolName());
-                    v.put("consecutiveCount", dld.consecutiveCount());
-                    v.put("action", dld.action());
-                    out.add(new AgUiEvent.Custom("openhusky:doom_loop_detected", v, ts, Map.of()));
-                }
-                case AgentEvent.ModelRetryScheduled mrs -> {
-                    Map<String, Object> v = new LinkedHashMap<>();
-                    v.put("attempt", mrs.attempt());
-                    v.put("maxRetries", mrs.maxRetries());
-                    v.put("delayMs", mrs.delayMs());
-                    v.put("nextRetryAt", ts + Math.max(0L, mrs.delayMs()));
-                    v.put("reason", mrs.reason() != null ? mrs.reason() : "");
-                    out.add(new AgUiEvent.Custom("openhusky:model_retry", v, ts, Map.of()));
-                }
-                case AgentEvent.TurnStarted ignored -> {
-                    // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
-                }
-                case AgentEvent.TurnFinished ignored -> {
-                    // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
-                }
+                out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
+            } else if (event instanceof AgentEvent.ApprovalRequested ar) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("approvalId", ar.approvalId());
+                v.put("toolCallId", ar.toolCallId());
+                v.put("toolName", ar.toolName());
+                v.put("argumentsJson", ar.argumentsJson());
+                v.put("reason", ar.reason());
+                out.add(new AgUiEvent.Custom("openhusky:approval_requested", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ApprovalResolved ar) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("approvalId", ar.approvalId());
+                v.put("toolName", ar.toolName());
+                v.put("approved", ar.approved());
+                v.put("reason", ar.reason());
+                out.add(new AgUiEvent.Custom("openhusky:approval_resolved", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ToolCallProgress tcp) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("toolCallId", tcp.toolCallId());
+                v.put("toolName", tcp.toolName());
+                v.put("message", tcp.message());
+                out.add(new AgUiEvent.Custom("openhusky:tool_progress", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.SteeringApplied sa) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("steeringText", sa.steeringText());
+                v.put("skippedToolsCount", sa.skippedToolsCount());
+                out.add(new AgUiEvent.Custom("openhusky:steering_applied", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.CompactionApplied ca) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("messagesBefore", ca.messagesBefore());
+                v.put("messagesAfter", ca.messagesAfter());
+                out.add(new AgUiEvent.Custom("openhusky:compaction_applied", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ModelChanged mc) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("providerId", mc.providerId());
+                v.put("modelId", mc.modelId());
+                v.put("reasoningEffort", mc.reasoningEffort());
+                out.add(new AgUiEvent.Custom("openhusky:model_changed", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.PermissionPolicyChanged ppc) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("modeName", ppc.modeName());
+                out.add(new AgUiEvent.Custom("openhusky:permission_policy_changed", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.DoomLoopDetected dld) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("toolName", dld.toolName());
+                v.put("consecutiveCount", dld.consecutiveCount());
+                v.put("action", dld.action());
+                out.add(new AgUiEvent.Custom("openhusky:doom_loop_detected", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ModelRetryScheduled mrs) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("attempt", mrs.attempt());
+                v.put("maxRetries", mrs.maxRetries());
+                v.put("delayMs", mrs.delayMs());
+                v.put("nextRetryAt", ts + Math.max(0L, mrs.delayMs()));
+                v.put("reason", mrs.reason() != null ? mrs.reason() : "");
+                out.add(new AgUiEvent.Custom("openhusky:model_retry", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.TurnStarted || event instanceof AgentEvent.TurnFinished) {
+                // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
+            } else {
+                throw new IllegalStateException("Unhandled AgentEvent: " + event);
             }
             return List.copyOf(out);
         } finally {

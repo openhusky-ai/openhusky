@@ -1,6 +1,7 @@
 package dev.openhusky.session;
 
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -218,7 +219,8 @@ public abstract class SessionStoreContractTest {
             store.create(SessionHeader.defaults(sid));
             int workers = 16;
             java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
-            try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            java.util.concurrent.ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+            try {
                 List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>(workers);
                 for (int i = 0; i < workers; i++) {
                     final int idx = i;
@@ -242,6 +244,8 @@ public abstract class SessionStoreContractTest {
                 for (var f : futures) {
                     f.get();
                 }
+            } finally {
+                HuskyExecutors.close(exec);
             }
 
             List<SessionEntry> all = store.getAllEntries(sid);

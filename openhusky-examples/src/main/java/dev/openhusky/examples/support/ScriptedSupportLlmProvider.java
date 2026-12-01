@@ -285,7 +285,7 @@ public final class ScriptedSupportLlmProvider implements LlmProvider {
     }
 
     private ChatResponse handleTriage(ChatRequest request, boolean zh, Consumer<StreamEvent> onEvent) {
-        String prompt = request.messages().isEmpty() ? "" : request.messages().getLast().plainText().toLowerCase(Locale.ROOT);
+        String prompt = request.messages().isEmpty() ? "" : request.messages().get(request.messages().size() - 1).plainText().toLowerCase(Locale.ROOT);
         TicketTriage triage;
         if (TenantFixture.TRAIL_PEAK.equals(tenantId)) {
             boolean isRefund = prompt.contains("refund") || prompt.contains("zipper") || prompt.contains("jacket")

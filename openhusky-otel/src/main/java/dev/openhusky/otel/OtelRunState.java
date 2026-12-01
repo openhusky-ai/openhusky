@@ -70,51 +70,56 @@ final class OtelRunState {
     }
 
     void onEvent(EventContext eventContext, AgentEvent event) {
-        switch (event) {
-            case AgentEvent.RunStarted rs -> handleRunStarted(eventContext, rs);
-            case AgentEvent.RunError re -> handleRunError(re);
-            case AgentEvent.RunFinished rf -> handleRunFinished(rf);
-            case AgentEvent.CompactionApplied e -> recordLifecycleEvent(e.runId(), "openhusky.compaction_applied",
+        if (event instanceof AgentEvent.RunStarted rs) {
+            handleRunStarted(eventContext, rs);
+        } else if (event instanceof AgentEvent.RunError re) {
+            handleRunError(re);
+        } else if (event instanceof AgentEvent.RunFinished rf) {
+            handleRunFinished(rf);
+        } else if (event instanceof AgentEvent.CompactionApplied e) {
+            recordLifecycleEvent(e.runId(), "openhusky.compaction_applied",
                     Attributes.builder()
                             .put("messages_before", (long) e.messagesBefore())
                             .put("messages_after", (long) e.messagesAfter())
                             .build());
-            case AgentEvent.SteeringApplied e -> {
-                AttributesBuilder attrs = Attributes.builder()
-                        .put("skipped_tools_count", (long) e.skippedToolsCount());
-                if (config.captureContent() && e.steeringText() != null) {
-                    attrs.put("steering_text", truncateContent(e.steeringText()));
-                }
-                recordLifecycleEvent(e.runId(), "openhusky.steering_applied", attrs.build());
+        } else if (event instanceof AgentEvent.SteeringApplied e) {
+            AttributesBuilder attrs = Attributes.builder()
+                    .put("skipped_tools_count", (long) e.skippedToolsCount());
+            if (config.captureContent() && e.steeringText() != null) {
+                attrs.put("steering_text", truncateContent(e.steeringText()));
             }
-            case AgentEvent.ApprovalRequested e -> recordLifecycleEvent(e.runId(), "openhusky.approval_requested",
+            recordLifecycleEvent(e.runId(), "openhusky.steering_applied", attrs.build());
+        } else if (event instanceof AgentEvent.ApprovalRequested e) {
+            recordLifecycleEvent(e.runId(), "openhusky.approval_requested",
                     Attributes.builder()
                             .put("approval_id", nonNull(e.approvalId()))
                             .put("tool_call_id", nonNull(e.toolCallId()))
                             .put("tool_name", nonNull(e.toolName()))
                             .build());
-            case AgentEvent.ApprovalResolved e -> recordLifecycleEvent(e.runId(), "openhusky.approval_resolved",
+        } else if (event instanceof AgentEvent.ApprovalResolved e) {
+            recordLifecycleEvent(e.runId(), "openhusky.approval_resolved",
                     Attributes.builder()
                             .put("approval_id", nonNull(e.approvalId()))
                             .put("tool_name", nonNull(e.toolName()))
                             .put("approved", e.approved())
                             .build());
-            case AgentEvent.DoomLoopDetected e -> recordLifecycleEvent(e.runId(), "openhusky.doom_loop_detected",
+        } else if (event instanceof AgentEvent.DoomLoopDetected e) {
+            recordLifecycleEvent(e.runId(), "openhusky.doom_loop_detected",
                     Attributes.builder()
                             .put("tool_name", nonNull(e.toolName()))
                             .put("consecutive_count", (long) e.consecutiveCount())
                             .put("action", nonNull(e.action()))
                             .build());
-            case AgentEvent.ModelRetryScheduled e -> recordLifecycleEvent(e.runId(), "openhusky.model_retry_scheduled",
+        } else if (event instanceof AgentEvent.ModelRetryScheduled e) {
+            recordLifecycleEvent(e.runId(), "openhusky.model_retry_scheduled",
                     Attributes.builder()
                             .put("attempt", (long) e.attempt())
                             .put("max_retries", (long) e.maxRetries())
                             .put("delay_ms", e.delayMs())
                             .put("reason", nonNull(e.reason()))
                             .build());
-            default -> {
-                // High-frequency deltas and intermediate markers require no run-span mutation.
-            }
+        } else {
+            // High-frequency deltas and intermediate markers require no run-span mutation.
         }
     }
 

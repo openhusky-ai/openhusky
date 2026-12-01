@@ -17,6 +17,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -28,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -37,12 +38,14 @@ class OpenAiResponsesProviderTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -50,6 +53,7 @@ class OpenAiResponsesProviderTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+        HuskyExecutors.close(serverExecutor);
     }
 
     @Test
@@ -139,7 +143,7 @@ class OpenAiResponsesProviderTest {
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.ToolCallStart));
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.ToolCallDelta));
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.ToolCallEnd));
-        assertInstanceOf(StreamEvent.Done.class, events.getLast());
+        assertInstanceOf(StreamEvent.Done.class, events.get(events.size() - 1));
 
         assertEquals(StopReason.TOOL_USE, response.stopReason());
         assertEquals(90, response.usage().inputTokens());

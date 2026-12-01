@@ -6,6 +6,7 @@ import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.sqlite.SqliteSessionStore;
@@ -143,7 +144,7 @@ class HarnessServerIntegrationTest {
         CountDownLatch approvalRequested = new CountDownLatch(1);
         StringBuilder approvalId = new StringBuilder();
 
-        Thread sseClient = Thread.ofVirtual().start(() -> {
+        Thread sseClient = HuskyExecutors.startThread(() -> {
             try {
                 streamSse(base.resolve("/ag-ui"), """
                         {"threadId":"%s","messages":[{"role":"user","content":"Create demo/hello.txt"}]}
@@ -173,7 +174,7 @@ class HarnessServerIntegrationTest {
 
         sseClient.join(5000);
         assertFalse(sseClient.isAlive());
-        assertEquals("RUN_FINISHED", run1Events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", run1Events.get(run1Events.size() - 1).get("type").asText());
         assertTrue(run1Events.stream().anyMatch(n -> "REASONING_MESSAGE_CONTENT".equals(n.get("type").asText())));
         assertTrue(run1Events.stream().anyMatch(n ->
                 "CUSTOM".equals(n.get("type").asText())
@@ -189,7 +190,7 @@ class HarnessServerIntegrationTest {
         streamSse(base.resolve("/ag-ui"), """
                 {"threadId":"%s","messages":[{"role":"user","content":"Edit demo/hello.txt and show diff"}]}
                 """.formatted(sessionId), editEvents::add);
-        assertEquals("RUN_FINISHED", editEvents.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", editEvents.get(editEvents.size() - 1).get("type").asText());
         JsonNode editResult = editEvents.stream()
                 .filter(n -> "TOOL_CALL_RESULT".equals(n.get("type").asText()))
                 .findFirst()
@@ -332,7 +333,7 @@ class HarnessServerIntegrationTest {
         streamSse(base.resolve("/ag-ui"), """
                 {"threadId":"%s","messages":[{"role":"user","content":"Create demo/hello.txt"}]}
                 """.formatted(legacySessionId), events::add);
-        assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+        assertEquals("RUN_FINISHED", events.get(events.size() - 1).get("type").asText());
     }
 
     @Test
@@ -488,7 +489,7 @@ class HarnessServerIntegrationTest {
                       ]
                     }
                     """.formatted(sessionId, tinyPngBase64), events::add);
-            assertEquals("RUN_FINISHED", events.getLast().get("type").asText());
+            assertEquals("RUN_FINISHED", events.get(events.size() - 1).get("type").asText());
 
             JsonNode detail = getJson(base.resolve("/api/sessions/" + sessionId));
             assertEquals("[Image]", detail.get("title").asText());

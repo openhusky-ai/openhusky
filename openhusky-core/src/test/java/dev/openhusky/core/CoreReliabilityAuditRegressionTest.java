@@ -15,6 +15,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.StructuredCompactor;
 import dev.openhusky.core.context.ToolPairSanitizer;
@@ -81,12 +82,12 @@ class CoreReliabilityAuditRegressionTest {
             return new ChatResponse(Message.AssistantMessage.text("ok"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         };
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(slowProvider)
                 .model(MODEL)
                 .sessionStore(store)
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
 
             AgentSession handleA = runtime.openSession("shared-sid", Principal.of("u1"));
             AgentSession handleB = runtime.openSession("shared-sid", Principal.of("u1"));
@@ -104,6 +105,8 @@ class CoreReliabilityAuditRegressionTest {
 
             // Once runA finishes, handleB can execute normally
             assertEquals("ok", handleB.prompt("after").finalText());
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -191,13 +194,13 @@ class CoreReliabilityAuditRegressionTest {
                 new ChatResponse(Message.AssistantMessage.text("reply " + "x".repeat(200)),
                         StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(okProvider)
                 .model(MODEL)
                 .sessionStore(store)
                 .contextPipeline(slowCompactionPipeline)
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
             AgentSession session = runtime.openSession("s-abort-compact", Principal.of("u1"));
             // Seed history before threshold triggers
             session.prompt("seed 1 " + "a".repeat(200));
@@ -217,6 +220,8 @@ class CoreReliabilityAuditRegressionTest {
             assertTrue(store.getActiveBranch("s-abort-compact").stream()
                     .noneMatch(SessionEntry.CompactionEntry.class::isInstance),
                     "Aborted compaction must not persist CompactionEntry");
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -248,6 +253,7 @@ class CoreReliabilityAuditRegressionTest {
             return ToolResult.ok("should-not-finish");
         });
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(provider)
                 .model(MODEL)
@@ -255,8 +261,7 @@ class CoreReliabilityAuditRegressionTest {
                 .tools(fastTool, slowTool)
                 .toolTimeout(Duration.ofSeconds(30))
                 .permissionPolicy(PermissionPolicy.allowAll())
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
             AgentSession session = runtime.openSession("s-partial-batch", Principal.of("u1"));
             long start = System.nanoTime();
             Future<RunResult> future = exec.submit(() -> session.prompt("run both"));
@@ -287,6 +292,8 @@ class CoreReliabilityAuditRegressionTest {
             assertEquals("REAL-SIDE-EFFECT-RESULT", rFast.plainText());
             assertEquals("tc-slow", rSlow.toolCallId());
             assertTrue(rSlow.isError(), "Uncompleted tool must be marked aborted");
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -398,6 +405,7 @@ class CoreReliabilityAuditRegressionTest {
             return ToolResult.ok("written");
         });
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(provider)
                 .model(MODEL)
@@ -415,8 +423,7 @@ class CoreReliabilityAuditRegressionTest {
                     }
                     return ApprovalDecision.approveForSession();
                 })
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
             AgentSession session = runtime.openSession("s-policy-race", Principal.of("u1"));
             Future<RunResult> run1 = exec.submit(() -> session.prompt("write something"));
 
@@ -433,6 +440,8 @@ class CoreReliabilityAuditRegressionTest {
             session.prompt("try again");
             assertEquals(2, approvalCalls.get(), "Stale APPROVE_SESSION must not bypass approval after policy change");
             assertEquals(1, writeExecutions.get());
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -510,7 +519,7 @@ class CoreReliabilityAuditRegressionTest {
 
         LlmProvider provider = (req, sig, ev) -> {
             int n = callCount.incrementAndGet();
-            promptsSeen.add(req.messages().getLast().plainText());
+            promptsSeen.add(req.messages().get(req.messages().size() - 1).plainText());
             if (n == 1) {
                 inStep.countDown();
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -527,11 +536,11 @@ class CoreReliabilityAuditRegressionTest {
             return new ChatResponse(Message.AssistantMessage.text("clean-" + n), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         };
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(provider)
                 .model(MODEL)
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
             AgentSession session = runtime.openSession("s-queue-clean", Principal.of("u1"));
             Future<RunResult> run1 = exec.submit(() -> session.prompt("first"));
             assertTrue(inStep.await(2, TimeUnit.SECONDS));
@@ -546,6 +555,8 @@ class CoreReliabilityAuditRegressionTest {
             assertEquals(1, run2.turnsExecuted(), "Stale followUp must not execute in next run");
             assertFalse(promptsSeen.stream().anyMatch(p -> p.contains("STALE-")),
                     "Stale steer/followUp must not leak into next run: " + promptsSeen);
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 
@@ -649,7 +660,7 @@ class CoreReliabilityAuditRegressionTest {
         assertTrue(ownedExec.isShutdown(), "Owned toolExecutor must be shut down on AgentRuntime.close()");
 
         // Externally supplied executor must NOT be shut down by AgentRuntime.close()
-        ExecutorService external = Executors.newVirtualThreadPerTaskExecutor();
+        ExecutorService external = HuskyExecutors.newVirtualOrCachedExecutor();
         try {
             try (AgentRuntime runtime = AgentRuntime.builder()
                     .provider(provider)
@@ -929,6 +940,7 @@ class CoreReliabilityAuditRegressionTest {
         try {
             AtomicInteger step = new AtomicInteger();
             AtomicBoolean approvalRanOnVirtualThread = new AtomicBoolean(false);
+            AtomicReference<String> approvalThreadName = new AtomicReference<>("");
             LlmProvider provider = (req, sig, ev) -> {
                 if (step.incrementAndGet() == 1) {
                     return new ChatResponse(
@@ -954,14 +966,19 @@ class CoreReliabilityAuditRegressionTest {
                     .approvalTimeout(Duration.ofSeconds(2))
                     .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
                     .approvalHandler((req, sig) -> {
-                        approvalRanOnVirtualThread.set(Thread.currentThread().isVirtual());
+                        Thread current = Thread.currentThread();
+                        approvalThreadName.set(current.getName());
+                        approvalRanOnVirtualThread.set(HuskyExecutors.isVirtual(current));
                         return ApprovalDecision.approveOnce();
                     })
                     .build()) {
                 RunResult res = runtime.openSession("s-bounded-approval", Principal.of("u1")).prompt("approve write");
                 assertEquals("approval-ok", res.finalText());
                 assertEquals(1, writeExecs.get());
-                assertTrue(approvalRanOnVirtualThread.get(), "Timed approval must run on an isolated virtual thread, not toolExecutor");
+                assertTrue(approvalThreadName.get().startsWith("openhusky-approval-"),
+                        "Timed approval must run on an isolated approval thread, not toolExecutor: " + approvalThreadName.get());
+                assertEquals(HuskyExecutors.isVirtualThreadsSupported(), approvalRanOnVirtualThread.get(),
+                        "Timed approval must use virtual thread on JDK 21+");
             }
         } finally {
             singleApprovalExec.shutdownNow();
@@ -1013,7 +1030,7 @@ class CoreReliabilityAuditRegressionTest {
                         .map(Message.ToolMessage.class::cast)
                         .findFirst()
                         .orElseThrow();
-                ContentBlock.ToolResultBlock rb = tm.toolResults().getFirst();
+                ContentBlock.ToolResultBlock rb = tm.toolResults().get(0);
                 assertTrue(rb.isError());
                 assertTrue(rb.plainText().contains("Permission policy changed before tool execution"),
                         "Expected policy-changed error, got: " + rb.plainText());
@@ -1063,7 +1080,7 @@ class CoreReliabilityAuditRegressionTest {
                         .map(Message.ToolMessage.class::cast)
                         .findFirst()
                         .orElseThrow();
-                ContentBlock.ToolResultBlock rb = tm.toolResults().getFirst();
+                ContentBlock.ToolResultBlock rb = tm.toolResults().get(0);
                 assertTrue(rb.isError());
                 assertTrue(rb.plainText().contains("Permission policy changed before tool execution"),
                         "Expected policy-changed error, got: " + rb.plainText());
@@ -1092,6 +1109,7 @@ class CoreReliabilityAuditRegressionTest {
             AgentTool writeStep = tool("write_step", ToolExecutionMode.SEQUENTIAL, false,
                     (ctx, args) -> ToolResult.ok("SHOULD-NOT-RUN"));
 
+            ExecutorService aborter = HuskyExecutors.newVirtualOrCachedExecutor();
             try (AgentRuntime runtime = AgentRuntime.builder()
                     .provider(provider)
                     .model(MODEL)
@@ -1110,8 +1128,7 @@ class CoreReliabilityAuditRegressionTest {
                         }
                         return ApprovalDecision.approveOnce();
                     })
-                    .build();
-                 ExecutorService aborter = Executors.newVirtualThreadPerTaskExecutor()) {
+                    .build()) {
                 AgentSession session = runtime.openSession("s-jsonl-approval-abort", Principal.of("u1"));
                 Future<?> abortTask = aborter.submit(() -> {
                     try {
@@ -1142,6 +1159,8 @@ class CoreReliabilityAuditRegressionTest {
                 assertFalse(tm.toolResults().get(0).isError());
                 assertEquals("TOOL1-REAL-RESULT", tm.toolResults().get(0).plainText());
                 assertTrue(tm.toolResults().get(1).isError());
+            } finally {
+                HuskyExecutors.close(aborter);
             }
         }
 
@@ -1171,6 +1190,7 @@ class CoreReliabilityAuditRegressionTest {
                 return ToolResult.ok("SHOULD-NOT-FINISH");
             });
 
+            ExecutorService aborter = HuskyExecutors.newVirtualOrCachedExecutor();
             try (AgentRuntime runtime = AgentRuntime.builder()
                     .provider(provider)
                     .model(MODEL)
@@ -1178,8 +1198,7 @@ class CoreReliabilityAuditRegressionTest {
                     .tools(toolOne, toolTwo)
                     .toolTimeout(null) // untimed tool path!
                     .permissionPolicy(PermissionPolicy.allowAll())
-                    .build();
-                 ExecutorService aborter = Executors.newVirtualThreadPerTaskExecutor()) {
+                    .build()) {
                 AgentSession session = runtime.openSession("s-jsonl-tool-abort", Principal.of("u1"));
                 Future<?> abortTask = aborter.submit(() -> {
                     try {
@@ -1210,6 +1229,8 @@ class CoreReliabilityAuditRegressionTest {
                 assertFalse(tm.toolResults().get(0).isError());
                 assertEquals("TOOL1-DISK-OK", tm.toolResults().get(0).plainText());
                 assertTrue(tm.toolResults().get(1).isError());
+            } finally {
+                HuskyExecutors.close(aborter);
             }
         }
     }
@@ -1256,8 +1277,8 @@ class CoreReliabilityAuditRegressionTest {
                         .map(Message.ToolMessage.class::cast)
                         .findFirst()
                         .orElseThrow();
-                assertFalse(tm.toolResults().getFirst().isError());
-                assertEquals("ECHO-DONE", tm.toolResults().getFirst().plainText());
+                assertFalse(tm.toolResults().get(0).isError());
+                assertEquals("ECHO-DONE", tm.toolResults().get(0).plainText());
             }
         }
 
@@ -1466,13 +1487,13 @@ class CoreReliabilityAuditRegressionTest {
             return ToolResult.ok("res-b");
         });
 
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .provider(provider)
                 .model(MODEL)
                 .tools(toolA, toolB)
                 .permissionPolicy(PermissionPolicy.allowAll())
-                .build();
-             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                .build()) {
             AgentSession session = runtime.openSession("s-t28-emit-lock", Principal.of("u1"));
             session.subscribe(event -> {
                 if (event instanceof AgentEvent.ToolCallFinished tcf) {
@@ -1507,6 +1528,8 @@ class CoreReliabilityAuditRegressionTest {
             assertEquals(2, tm.toolResults().size());
             assertEquals("res-a", tm.toolResults().get(0).plainText());
             assertEquals("res-b", tm.toolResults().get(1).plainText());
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 

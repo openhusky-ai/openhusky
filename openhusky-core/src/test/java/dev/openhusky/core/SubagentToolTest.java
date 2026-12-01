@@ -8,6 +8,7 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
@@ -224,7 +225,7 @@ class SubagentToolTest {
                 .build();
 
         AgentSession abortSession = abortParentRuntime.openSession("p-abort", Principal.anonymous());
-        Thread aborter = Thread.ofVirtual().start(() -> {
+        Thread aborter = HuskyExecutors.startThread(() -> {
             try {
                 if (childEntered.await(3, TimeUnit.SECONDS)) {
                     abortSession.abort("stop parent and child");
@@ -313,7 +314,7 @@ class SubagentToolTest {
                     .anyMatch(m -> m.plainText().contains("CODEWORD_99"));
             String reply = remembersSecret
                     ? "remembered:CODEWORD_99"
-                    : "stored:" + req.messages().getLast().plainText();
+                    : "stored:" + req.messages().get(req.messages().size() - 1).plainText();
             return new ChatResponse(Message.AssistantMessage.text(reply),
                     StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         };

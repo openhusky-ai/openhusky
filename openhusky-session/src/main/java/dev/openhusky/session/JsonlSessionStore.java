@@ -447,27 +447,26 @@ public final class JsonlSessionStore implements SessionStore {
                 }
                 throw new SessionCorruptionException("Corrupted JSONL line " + (i + 1) + " in " + file, ex);
             }
-            switch (parsed) {
-                case JsonlLine.EntryLine el -> {
-                    SessionEntry entry = el.entry();
-                    entries.put(entry.id(), entry);
-                    leafId = entry.id();
-                    if (entry.timestamp().isAfter(updatedAt)) {
-                        updatedAt = entry.timestamp();
-                    }
+            if (parsed instanceof JsonlLine.EntryLine el) {
+                SessionEntry entry = el.entry();
+                entries.put(entry.id(), entry);
+                leafId = entry.id();
+                if (entry.timestamp().isAfter(updatedAt)) {
+                    updatedAt = entry.timestamp();
                 }
-                case JsonlLine.LeafLine ll -> {
-                    if (!entries.containsKey(ll.leafId())) {
-                        throw new SessionCorruptionException(
-                                "Leaf pointer references unknown entry '" + ll.leafId() + "' at line " + (i + 1));
-                    }
-                    leafId = ll.leafId();
-                    if (ll.timestamp().isAfter(updatedAt)) {
-                        updatedAt = ll.timestamp();
-                    }
+            } else if (parsed instanceof JsonlLine.LeafLine ll) {
+                if (!entries.containsKey(ll.leafId())) {
+                    throw new SessionCorruptionException(
+                            "Leaf pointer references unknown entry '" + ll.leafId() + "' at line " + (i + 1));
                 }
-                case JsonlLine.HeaderLine ignored ->
-                        throw new SessionCorruptionException("Unexpected duplicate header at line " + (i + 1));
+                leafId = ll.leafId();
+                if (ll.timestamp().isAfter(updatedAt)) {
+                    updatedAt = ll.timestamp();
+                }
+            } else if (parsed instanceof JsonlLine.HeaderLine) {
+                throw new SessionCorruptionException("Unexpected duplicate header at line " + (i + 1));
+            } else {
+                throw new IllegalStateException("Unhandled JsonlLine: " + parsed);
             }
         }
 

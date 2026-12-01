@@ -105,7 +105,7 @@ public final class OutputTruncator {
         }
 
         if (totalLines > 0) {
-            int firstLineBytes = utf8Length(lines.getFirst());
+            int firstLineBytes = utf8Length(lines.get(0));
             if (firstLineBytes > effectiveMaxBytes) {
                 return new TruncationResult(
                         "",

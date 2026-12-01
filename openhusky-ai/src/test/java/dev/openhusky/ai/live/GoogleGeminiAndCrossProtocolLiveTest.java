@@ -187,7 +187,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
 
         assertTrue(textDeltas >= 1, "Expected TextDelta chunks");
         assertEquals(streamed.toString(), streamResp.message().plainText());
-        assertInstanceOf(StreamEvent.Done.class, events.getLast());
+        assertInstanceOf(StreamEvent.Done.class, events.get(events.size() - 1));
         assertEquals(StopReason.END_TURN, streamResp.stopReason());
     }
 
@@ -286,7 +286,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
 
         assertEquals(StopReason.TOOL_USE, turn1.stopReason());
         assertFalse(turn1.message().toolCalls().isEmpty(), "Expected tool call from Gemini Hydrogen");
-        ContentBlock.ToolCallBlock tc = turn1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock tc = turn1.message().toolCalls().get(0);
         assertEquals("convert_currency", tc.name());
         JsonNode args = MAPPER.readTree(tc.argumentsJson());
         assertEquals(100.0, args.path("amount").asDouble(), 0.01);
@@ -346,7 +346,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
         System.out.printf("[LIVE][Gemini Vision Stream] model=%s usage=%s text=%s%n",
                 MODEL_HYDROGEN, streamed.usage(), streamed.message().plainText().trim());
         assertTrue(streamed.message().plainText().toLowerCase(Locale.ROOT).contains("blue"));
-        assertInstanceOf(StreamEvent.Done.class, events.getLast());
+        assertInstanceOf(StreamEvent.Done.class, events.get(events.size() - 1));
     }
 
     @Test
@@ -422,7 +422,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
                 AbortSignal.none(),
                 e -> {});
         assertEquals(StopReason.TOOL_USE, g1.stopReason());
-        ContentBlock.ToolCallBlock gCall = g1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock gCall = g1.message().toolCalls().get(0);
         history.add(g1.message());
         history.add(Message.ToolMessage.of(ContentBlock.ToolResultBlock.text(
                 gCall.id(), gCall.name(), "{\"codename\":\"ALPHA\",\"code\":\"A-771\"}", false)));
@@ -454,7 +454,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
                 AbortSignal.none(),
                 e -> {});
         assertEquals(StopReason.TOOL_USE, o1.stopReason());
-        ContentBlock.ToolCallBlock oCall = o1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock oCall = o1.message().toolCalls().get(0);
         history.add(o1.message());
         history.add(Message.ToolMessage.of(ContentBlock.ToolResultBlock.text(
                 oCall.id(), oCall.name(), "{\"codename\":\"BETA\",\"code\":\"B-882\"}", false)));
@@ -484,7 +484,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
                 AbortSignal.none(),
                 e -> {});
         assertEquals(StopReason.TOOL_USE, a1.stopReason());
-        ContentBlock.ToolCallBlock aCall = a1.message().toolCalls().getFirst();
+        ContentBlock.ToolCallBlock aCall = a1.message().toolCalls().get(0);
         history.add(a1.message());
         history.add(Message.ToolMessage.of(ContentBlock.ToolResultBlock.text(
                 aCall.id(), aCall.name(), "{\"codename\":\"GAMMA\",\"code\":\"G-993\"}", false)));
@@ -649,7 +649,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
 
             System.out.printf("[LIVE][Failover OpenAI->Gemini] actualModel=%s billedModel=%s costUsd=%s cooldown0=%s text=%s%n",
                     resp1.modelId(),
-                    records.getFirst().model().id(),
+                    records.get(0).model().id(),
                     costTracker.totalCost().totalCostUsd(),
                     toGemini.isInCooldown(0),
                     resp1.message().plainText().trim());
@@ -658,7 +658,7 @@ class GoogleGeminiAndCrossProtocolLiveTest {
             assertEquals(MODEL_HYDROGEN, resp1.modelId());
             assertTrue(toGemini.isInCooldown(0));
             assertFalse(toGemini.isInCooldown(1));
-            assertEquals(MODEL_HYDROGEN, records.getFirst().model().id());
+            assertEquals(MODEL_HYDROGEN, records.get(0).model().id());
 
             // Direction 2: Rate-limited Gemini (429) -> Live LiteLLM OpenAI DeepSeek
             FallbackProvider toOpenAi = FallbackProvider.of(

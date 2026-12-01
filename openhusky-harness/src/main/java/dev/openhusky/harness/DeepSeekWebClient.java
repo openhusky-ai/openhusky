@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,7 +22,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -147,40 +147,44 @@ final class DeepSeekWebClient {
             AbortSignal parentSignal
     ) throws Exception {
         if (queries.size() == 1) {
-            return executeSingleSearch(queries.getFirst(), oriQuestion, parentSignal);
+            return executeSingleSearch(queries.get(0), oriQuestion, parentSignal);
         }
 
         DeepSeekSearchCodec.SingleSearchResult[] perQuery = new DeepSeekSearchCodec.SingleSearchResult[queries.size()];
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
 
-        try (AbortSignal.Controller batchController = AbortSignal.createLinked(parentSignal);
-             ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            AbortSignal batchSignal = batchController.signal();
-            List<Future<?>> futures = new ArrayList<>(queries.size());
-            for (int i = 0; i < queries.size(); i++) {
-                final int index = i;
-                final String query = queries.get(i);
-                futures.add(executor.submit(() -> {
+        try (AbortSignal.Controller batchController = AbortSignal.createLinked(parentSignal)) {
+            ExecutorService executor = HuskyExecutors.newVirtualOrCachedExecutor();
+            try {
+                AbortSignal batchSignal = batchController.signal();
+                List<Future<?>> futures = new ArrayList<>(queries.size());
+                for (int i = 0; i < queries.size(); i++) {
+                    final int index = i;
+                    final String query = queries.get(i);
+                    futures.add(executor.submit(() -> {
+                        try {
+                            perQuery[index] = executeSingleSearch(query, oriQuestion, batchSignal);
+                        } catch (Throwable t) {
+                            firstFailure.compareAndSet(null, t);
+                            batchController.abort("Sibling web_search query failed");
+                        }
+                    }));
+                }
+                for (Future<?> future : futures) {
                     try {
-                        perQuery[index] = executeSingleSearch(query, oriQuestion, batchSignal);
-                    } catch (Throwable t) {
-                        firstFailure.compareAndSet(null, t);
+                        future.get();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        batchController.abort("Interrupted");
+                        parentSignal.throwIfAborted();
+                        throw e;
+                    } catch (ExecutionException e) {
+                        firstFailure.compareAndSet(null, e.getCause());
                         batchController.abort("Sibling web_search query failed");
                     }
-                }));
-            }
-            for (Future<?> future : futures) {
-                try {
-                    future.get();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    batchController.abort("Interrupted");
-                    parentSignal.throwIfAborted();
-                    throw e;
-                } catch (ExecutionException e) {
-                    firstFailure.compareAndSet(null, e.getCause());
-                    batchController.abort("Sibling web_search query failed");
                 }
+            } finally {
+                HuskyExecutors.close(executor);
             }
         }
 

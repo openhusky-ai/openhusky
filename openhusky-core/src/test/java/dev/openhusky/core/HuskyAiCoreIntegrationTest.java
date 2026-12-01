@@ -12,6 +12,7 @@ import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.transport.OpenAiChatCompletionsProvider;
 import dev.openhusky.ai.transport.Providers;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -36,7 +37,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -49,12 +50,14 @@ class HuskyAiCoreIntegrationTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -62,6 +65,7 @@ class HuskyAiCoreIntegrationTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+        HuskyExecutors.close(serverExecutor);
     }
 
     @Test

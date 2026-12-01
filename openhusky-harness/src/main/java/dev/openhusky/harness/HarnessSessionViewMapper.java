@@ -96,7 +96,7 @@ final class HarnessSessionViewMapper {
         List<SessionEntry> branch = store.getActiveBranch(header.id());
         List<SessionEntry> allEntries = store.getAllEntries(header.id());
         SessionProjection projection = SessionProjector.project(branch);
-        Instant updatedAt = branch.isEmpty() ? header.createdAt() : branch.getLast().timestamp();
+        Instant updatedAt = branch.isEmpty() ? header.createdAt() : branch.get(branch.size() - 1).timestamp();
         String leaf = store.currentLeafId(header.id()).orElse(null);
 
         return buildSummaryDto(
@@ -124,7 +124,7 @@ final class HarnessSessionViewMapper {
     ) {
         SessionProjection projection = SessionProjector.project(branch);
         List<SessionEntry> allEntries = store.getAllEntries(header.id());
-        Instant updatedAt = branch.isEmpty() ? header.createdAt() : branch.getLast().timestamp();
+        Instant updatedAt = branch.isEmpty() ? header.createdAt() : branch.get(branch.size() - 1).timestamp();
         String leaf = store.currentLeafId(header.id()).orElse(null);
         List<HarnessSessionManager.PendingApprovalDto> approvals = managed == null
                 ? List.of()
@@ -301,99 +301,97 @@ final class HarnessSessionViewMapper {
         map.put("id", entry.id());
         map.put("parentId", entry.parentId());
         map.put("timestamp", entry.timestamp().toString());
-        switch (entry) {
-            case SessionEntry.MessageEntry me -> {
-                map.put("entryType", "message");
-                Message msg = me.message();
-                map.put("role", switch (msg) {
-                    case Message.SystemMessage ignored -> "system";
-                    case Message.UserMessage ignored -> "user";
-                    case Message.AssistantMessage ignored -> "assistant";
-                    case Message.ToolMessage ignored -> "tool";
-                });
-                if (!msg.metadata().isEmpty()) {
-                    map.put("metadata", msg.metadata());
+        if (entry instanceof SessionEntry.MessageEntry me) {
+            map.put("entryType", "message");
+            Message msg = me.message();
+            String role;
+            if (msg instanceof Message.SystemMessage) {
+                role = "system";
+            } else if (msg instanceof Message.UserMessage) {
+                role = "user";
+            } else if (msg instanceof Message.AssistantMessage) {
+                role = "assistant";
+            } else if (msg instanceof Message.ToolMessage) {
+                role = "tool";
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + msg);
+            }
+            map.put("role", role);
+            if (!msg.metadata().isEmpty()) {
+                map.put("metadata", msg.metadata());
+            }
+            List<Map<String, Object>> blocks = new ArrayList<>(msg.content().size());
+            for (ContentBlock cb : msg.content()) {
+                blocks.add(encodeContentBlock(cb));
+            }
+            map.put("blocks", blocks);
+            if (msg instanceof Message.AssistantMessage am) {
+                if (am.stopReason() != null) {
+                    map.put("stopReason", am.stopReason().name());
                 }
-                List<Map<String, Object>> blocks = new ArrayList<>(msg.content().size());
-                for (ContentBlock cb : msg.content()) {
-                    blocks.add(encodeContentBlock(cb));
-                }
-                map.put("blocks", blocks);
-                if (msg instanceof Message.AssistantMessage am) {
-                    if (am.stopReason() != null) {
-                        map.put("stopReason", am.stopReason().name());
-                    }
-                    if (am.usage() != null) {
-                        map.put("usage", HarnessSessionManager.UsageDto.from(am.usage()));
-                    }
+                if (am.usage() != null) {
+                    map.put("usage", HarnessSessionManager.UsageDto.from(am.usage()));
                 }
             }
-            case SessionEntry.CompactionEntry ce -> {
-                map.put("entryType", "compaction");
-                map.put("summary", ce.summary());
-                map.put("firstKeptEntryId", ce.firstKeptEntryId());
-                map.put("tokensBefore", ce.tokensBefore());
-            }
-            case SessionEntry.StatePatchEntry sp -> {
-                map.put("entryType", "state_patch");
-                map.put("namespace", sp.namespace());
-                map.put("patch", sp.patch());
-            }
-            case SessionEntry.ModelChangeEntry mc -> {
-                map.put("entryType", "model_change");
-                map.put("providerId", mc.providerId());
-                map.put("modelId", mc.modelId());
-                map.put("reasoningEffort", mc.reasoningEffort());
-            }
-            case SessionEntry.SessionInfoEntry si -> {
-                map.put("entryType", "session_info");
-                map.put("title", si.title());
-            }
-            case SessionEntry.CustomEntry ce -> {
-                map.put("entryType", "custom");
-                map.put("type", ce.type());
-                map.put("payload", ce.payload());
-            }
+        } else if (entry instanceof SessionEntry.CompactionEntry ce) {
+            map.put("entryType", "compaction");
+            map.put("summary", ce.summary());
+            map.put("firstKeptEntryId", ce.firstKeptEntryId());
+            map.put("tokensBefore", ce.tokensBefore());
+        } else if (entry instanceof SessionEntry.StatePatchEntry sp) {
+            map.put("entryType", "state_patch");
+            map.put("namespace", sp.namespace());
+            map.put("patch", sp.patch());
+        } else if (entry instanceof SessionEntry.ModelChangeEntry mc) {
+            map.put("entryType", "model_change");
+            map.put("providerId", mc.providerId());
+            map.put("modelId", mc.modelId());
+            map.put("reasoningEffort", mc.reasoningEffort());
+        } else if (entry instanceof SessionEntry.SessionInfoEntry si) {
+            map.put("entryType", "session_info");
+            map.put("title", si.title());
+        } else if (entry instanceof SessionEntry.CustomEntry ce) {
+            map.put("entryType", "custom");
+            map.put("type", ce.type());
+            map.put("payload", ce.payload());
+        } else {
+            throw new IllegalStateException("Unhandled SessionEntry: " + entry);
         }
         return map;
     }
 
     static Map<String, Object> encodeContentBlock(ContentBlock cb) {
         Map<String, Object> map = new LinkedHashMap<>();
-        switch (cb) {
-            case ContentBlock.TextBlock tb -> {
-                map.put("type", "text");
-                map.put("text", tb.text());
+        if (cb instanceof ContentBlock.TextBlock tb) {
+            map.put("type", "text");
+            map.put("text", tb.text());
+        } else if (cb instanceof ContentBlock.ThinkingBlock th) {
+            map.put("type", "thinking");
+            map.put("thinking", th.thinking());
+        } else if (cb instanceof ContentBlock.ImageBlock img) {
+            map.put("type", "image");
+            map.put("mediaType", img.mediaType());
+            if (img.url() != null && !img.url().isBlank()) {
+                map.put("url", img.url());
+            } else if (img.base64Data() != null && !img.base64Data().isBlank()) {
+                String mediaType = (img.mediaType() != null && !img.mediaType().isBlank())
+                        ? img.mediaType()
+                        : "image/png";
+                map.put("url", "data:" + mediaType + ";base64," + img.base64Data());
             }
-            case ContentBlock.ThinkingBlock th -> {
-                map.put("type", "thinking");
-                map.put("thinking", th.thinking());
-            }
-            case ContentBlock.ImageBlock img -> {
-                map.put("type", "image");
-                map.put("mediaType", img.mediaType());
-                if (img.url() != null && !img.url().isBlank()) {
-                    map.put("url", img.url());
-                } else if (img.base64Data() != null && !img.base64Data().isBlank()) {
-                    String mediaType = (img.mediaType() != null && !img.mediaType().isBlank())
-                            ? img.mediaType()
-                            : "image/png";
-                    map.put("url", "data:" + mediaType + ";base64," + img.base64Data());
-                }
-            }
-            case ContentBlock.ToolCallBlock tc -> {
-                map.put("type", "tool_call");
-                map.put("id", tc.id());
-                map.put("name", tc.name());
-                map.put("argumentsJson", tc.argumentsJson());
-            }
-            case ContentBlock.ToolResultBlock tr -> {
-                map.put("type", "tool_result");
-                map.put("toolCallId", tr.toolCallId());
-                map.put("toolName", tr.toolName());
-                map.put("content", tr.plainText());
-                map.put("isError", tr.isError());
-            }
+        } else if (cb instanceof ContentBlock.ToolCallBlock tc) {
+            map.put("type", "tool_call");
+            map.put("id", tc.id());
+            map.put("name", tc.name());
+            map.put("argumentsJson", tc.argumentsJson());
+        } else if (cb instanceof ContentBlock.ToolResultBlock tr) {
+            map.put("type", "tool_result");
+            map.put("toolCallId", tr.toolCallId());
+            map.put("toolName", tr.toolName());
+            map.put("content", tr.plainText());
+            map.put("isError", tr.isError());
+        } else {
+            throw new IllegalStateException("Unhandled ContentBlock: " + cb);
         }
         return map;
     }

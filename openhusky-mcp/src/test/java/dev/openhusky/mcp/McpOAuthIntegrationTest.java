@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
@@ -30,7 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -51,7 +52,8 @@ class McpOAuthIntegrationTest {
         AtomicReference<String> activeRefreshToken = new AtomicReference<>("ref-1");
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
 
         server.createContext("/.well-known/oauth-protected-resource/mcp", exchange -> {
             String base = baseUrlRef.get();
@@ -243,7 +245,7 @@ class McpOAuthIntegrationTest {
                         .authProviderFactory(cfg -> authProvider)
                         .build()) {
                     assertEquals(1, authedToolkit.tools().size());
-                    AgentTool pingTool = authedToolkit.tools().getFirst();
+                    AgentTool pingTool = authedToolkit.tools().get(0);
                     assertEquals("mcp__oauth-demo__ping_oauth", pingTool.spec().name());
 
                     ToolContext ctx = new ToolContext(
@@ -258,12 +260,13 @@ class McpOAuthIntegrationTest {
                     assertFalse(secondCall.isError());
                     assertTrue(secondCall.plainText().contains("pong-token=tok-refreshed-2"));
                     assertEquals(1, persistedTokens.size());
-                    assertEquals("tok-refreshed-2", persistedTokens.getFirst().accessToken());
-                    assertEquals("ref-2", persistedTokens.getFirst().refreshToken());
+                    assertEquals("tok-refreshed-2", persistedTokens.get(0).accessToken());
+                    assertEquals("ref-2", persistedTokens.get(0).refreshToken());
                 }
             }
         } finally {
             server.stop(0);
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
@@ -286,7 +289,7 @@ class McpOAuthIntegrationTest {
                 """;
         List<McpServerConfig> configs = McpServerConfig.parseMcpJson(json);
         assertEquals(1, configs.size());
-        McpServerConfig.StreamableHttp http = assertInstanceOf(McpServerConfig.StreamableHttp.class, configs.getFirst());
+        McpServerConfig.StreamableHttp http = assertInstanceOf(McpServerConfig.StreamableHttp.class, configs.get(0));
         assertEquals("cid-1", http.oauth().clientId());
         assertEquals("csec-1", http.oauth().clientSecret());
         assertEquals(List.of("repo", "read:user"), http.oauth().scopes());

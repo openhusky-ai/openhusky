@@ -143,7 +143,7 @@ class SpringAnnotatedToolScannerTest {
 
                     List<AgentTool> scanned = SpringAnnotatedToolScanner.scan(bean);
                     assertThat(scanned).hasSize(1);
-                    AgentTool checkStock = scanned.getFirst();
+                    AgentTool checkStock = scanned.get(0);
                     assertThat(checkStock.spec().name()).isEqualTo("check_stock");
 
                     ToolContext ctx = new ToolContext("s", "r", "tc", Principal.of("bob"), AbortSignal.none(), null, Map.of());

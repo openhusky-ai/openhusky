@@ -19,6 +19,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transform.MessageTransformer;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,7 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -42,12 +43,14 @@ class GoogleGeminiProviderTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -55,6 +58,7 @@ class GoogleGeminiProviderTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+        HuskyExecutors.close(serverExecutor);
     }
 
     @Test
@@ -128,7 +132,7 @@ class GoogleGeminiProviderTest {
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.ThinkingDelta));
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.TextDelta));
         assertTrue(events.stream().anyMatch(e -> e instanceof StreamEvent.ToolCallEnd));
-        assertInstanceOf(StreamEvent.Done.class, events.getLast());
+        assertInstanceOf(StreamEvent.Done.class, events.get(events.size() - 1));
 
         ContentBlock.ToolCallBlock tc = r1.message().toolCalls().get(0);
         assertEquals("call_0", tc.id());
@@ -290,7 +294,7 @@ class GoogleGeminiProviderTest {
         GoogleGeminiProvider provider = Providers.gemini("k", baseUrl);
         AbortSignal.Controller controller = AbortSignal.create();
 
-        Thread aborter = Thread.ofVirtual().start(() -> {
+        Thread aborter = HuskyExecutors.startThread(() -> {
             try {
                 assertTrue(firstChunkSent.await(3, TimeUnit.SECONDS));
                 controller.abort("cancelled");
@@ -390,7 +394,7 @@ class GoogleGeminiProviderTest {
                 .map(ContentBlock.ThinkingBlock.class::cast)
                 .toList();
         assertEquals(1, tbs.size());
-        assertEquals("sig_sse_trailing", tbs.getFirst().signature());
+        assertEquals("sig_sse_trailing", tbs.get(0).signature());
 
         // Replay back to same model: opaque signature part must be preserved without "thought":true
         provider.stream(

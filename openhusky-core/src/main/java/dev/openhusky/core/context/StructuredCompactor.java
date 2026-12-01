@@ -128,12 +128,18 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
     private static String formatTranscript(List<Message> messages) {
         StringBuilder sb = new StringBuilder();
         for (Message message : messages) {
-            String role = switch (message) {
-                case Message.SystemMessage ignored -> "SYSTEM";
-                case Message.UserMessage ignored -> "USER";
-                case Message.AssistantMessage ignored -> "ASSISTANT";
-                case Message.ToolMessage ignored -> "TOOL";
-            };
+            String role;
+            if (message instanceof Message.SystemMessage) {
+                role = "SYSTEM";
+            } else if (message instanceof Message.UserMessage) {
+                role = "USER";
+            } else if (message instanceof Message.AssistantMessage) {
+                role = "ASSISTANT";
+            } else if (message instanceof Message.ToolMessage) {
+                role = "TOOL";
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + message);
+            }
             sb.append('[').append(role).append("] ");
             boolean first = true;
             for (ContentBlock block : message.content()) {
@@ -141,15 +147,21 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
                     sb.append(" | ");
                 }
                 first = false;
-                switch (block) {
-                    case ContentBlock.TextBlock tb -> sb.append(truncateBlock(tb.text()));
-                    case ContentBlock.ThinkingBlock th -> sb.append("[thinking: ").append(truncateBlock(th.thinking())).append(']');
-                    case ContentBlock.ImageBlock ignored -> sb.append("[image]");
-                    case ContentBlock.ToolCallBlock tc -> sb.append("call ").append(tc.name())
+                if (block instanceof ContentBlock.TextBlock tb) {
+                    sb.append(truncateBlock(tb.text()));
+                } else if (block instanceof ContentBlock.ThinkingBlock th) {
+                    sb.append("[thinking: ").append(truncateBlock(th.thinking())).append(']');
+                } else if (block instanceof ContentBlock.ImageBlock) {
+                    sb.append("[image]");
+                } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                    sb.append("call ").append(tc.name())
                             .append('(').append(truncateBlock(tc.argumentsJson())).append(')');
-                    case ContentBlock.ToolResultBlock tr -> sb.append("result ").append(tr.toolName())
+                } else if (block instanceof ContentBlock.ToolResultBlock tr) {
+                    sb.append("result ").append(tr.toolName())
                             .append(tr.isError() ? " [ERROR]: " : ": ")
                             .append(truncateBlock(tr.plainText()));
+                } else {
+                    throw new IllegalStateException("Unhandled ContentBlock: " + block);
                 }
             }
             sb.append('\n');
@@ -163,22 +175,21 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
         int toolCalls = 0;
 
         for (Message m : messages) {
-            switch (m) {
-                case Message.UserMessage um -> {
-                    String text = um.plainText().trim();
-                    if (!text.isEmpty() && !text.startsWith("<compacted_history>")) {
-                        userRequests.add(truncateBlock(text));
-                    }
+            if (m instanceof Message.UserMessage um) {
+                String text = um.plainText().trim();
+                if (!text.isEmpty() && !text.startsWith("<compacted_history>")) {
+                    userRequests.add(truncateBlock(text));
                 }
-                case Message.AssistantMessage am -> {
-                    toolCalls += am.toolCalls().size();
-                    String text = am.plainText().trim();
-                    if (!text.isEmpty()) {
-                        latestAssistant = truncateBlock(text);
-                    }
+            } else if (m instanceof Message.AssistantMessage am) {
+                toolCalls += am.toolCalls().size();
+                String text = am.plainText().trim();
+                if (!text.isEmpty()) {
+                    latestAssistant = truncateBlock(text);
                 }
-                case Message.SystemMessage ignored -> {}
-                case Message.ToolMessage ignored -> {}
+            } else if (m instanceof Message.SystemMessage || m instanceof Message.ToolMessage) {
+                // Excluded from deterministic fallback summary.
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + m);
             }
         }
 

@@ -11,6 +11,7 @@ import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -310,7 +311,7 @@ class OpenHuskyOtelTest {
         OpenHuskyOtel.install(abortBuilder, openTelemetry);
         AgentRuntime abortRuntime = abortBuilder.build();
         AgentSession abortSession = abortRuntime.openSession("abort-sess", Principal.anonymous());
-        Thread aborter = Thread.ofVirtual().start(() -> {
+        Thread aborter = HuskyExecutors.startThread(() -> {
             try {
                 if (abortToolEntered.await(3, TimeUnit.SECONDS)) {
                     abortSession.abort("user cancelled");
@@ -545,7 +546,7 @@ class OpenHuskyOtelTest {
     private static SpanData findSingle(List<SpanData> spans, String name) {
         List<SpanData> matches = spans.stream().filter(s -> s.getName().equals(name)).toList();
         assertEquals(1, matches.size(), () -> "Expected 1 span named '" + name + "', got " + matches.size() + " in " + spans);
-        return matches.getFirst();
+        return matches.get(0);
     }
 
     private static String attr(SpanData span, String key) {

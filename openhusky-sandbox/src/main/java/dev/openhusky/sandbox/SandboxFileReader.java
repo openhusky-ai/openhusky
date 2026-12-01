@@ -107,7 +107,7 @@ final class SandboxFileReader {
 
         String outputText;
         if (truncation.firstLineExceedsLimit()) {
-            int firstFormattedBytes = formattedLines.isEmpty() ? 0 : OutputTruncator.utf8Length(formattedLines.getFirst());
+            int firstFormattedBytes = formattedLines.isEmpty() ? 0 : OutputTruncator.utf8Length(formattedLines.get(0));
             long displayBytes = Math.max(selection.firstLineRawBytes(), firstFormattedBytes);
             outputText = "[Line " + startLine + " is " + OutputTruncator.formatSize(displayBytes)
                     + ", exceeds " + OutputTruncator.formatSize(OutputTruncator.DEFAULT_MAX_BYTES)

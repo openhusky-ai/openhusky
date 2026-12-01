@@ -5,6 +5,7 @@ import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
@@ -29,7 +30,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -106,7 +106,7 @@ public final class AgentRuntime implements AutoCloseable {
             this.toolExecutor = builder.toolExecutor;
             this.ownsToolExecutor = false;
         } else {
-            this.toolExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            this.toolExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
             this.ownsToolExecutor = true;
         }
     }

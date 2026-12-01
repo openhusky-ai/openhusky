@@ -13,6 +13,7 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transform.MessageTransformer;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -32,13 +33,15 @@ class OpenAiCompatTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
     private final AtomicReference<JsonNode> capturedRequest = new AtomicReference<>();
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.createContext("/v1/chat/completions", exchange -> {
             capturedRequest.set(MAPPER.readTree(exchange.getRequestBody().readAllBytes()));
             String body = """
@@ -67,6 +70,7 @@ class OpenAiCompatTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+        HuskyExecutors.close(serverExecutor);
     }
 
     @Test

@@ -247,10 +247,10 @@ class DeepSeekWebToolsTest {
         assertTrue(bal.available());
         assertNull(bal.error());
         assertEquals(1, bal.balances().size());
-        assertEquals("CNY", bal.balances().getFirst().currency());
-        assertEquals("90.37", bal.balances().getFirst().totalBalance());
-        assertEquals("0.00", bal.balances().getFirst().grantedBalance());
-        assertEquals("90.37", bal.balances().getFirst().toppedUpBalance());
+        assertEquals("CNY", bal.balances().get(0).currency());
+        assertEquals("90.37", bal.balances().get(0).totalBalance());
+        assertEquals("0.00", bal.balances().get(0).grantedBalance());
+        assertEquals("90.37", bal.balances().get(0).toppedUpBalance());
     }
 
     private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws java.io.IOException {

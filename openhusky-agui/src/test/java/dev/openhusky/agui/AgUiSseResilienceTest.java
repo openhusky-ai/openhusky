@@ -10,6 +10,7 @@ import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -36,7 +37,6 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -58,12 +58,12 @@ class AgUiSseResilienceTest {
             server.stop(0);
         }
         if (serverExecutor != null) {
-            serverExecutor.close();
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
     private int startServer(AgUiJdkHttpHandler handler) throws Exception {
-        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(serverExecutor);
         server.createContext("/ag-ui", handler);

@@ -105,7 +105,7 @@ public final class McpOAuthClient {
         if (safeConfig.authorizationServerUrl() != null) {
             asBaseUri = validateHttpUri(URI.create(safeConfig.authorizationServerUrl()), "authorizationServerUrl");
         } else if (prMeta != null && !prMeta.authorizationServers().isEmpty()) {
-            asBaseUri = validateHttpUri(URI.create(prMeta.authorizationServers().getFirst()), "authorizationServers[0]");
+            asBaseUri = validateHttpUri(URI.create(prMeta.authorizationServers().get(0)), "authorizationServers[0]");
         } else {
             asBaseUri = URI.create(originOf(mcpServerUri));
         }

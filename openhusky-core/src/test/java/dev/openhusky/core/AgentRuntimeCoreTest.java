@@ -16,6 +16,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ToolPairSanitizer;
 import dev.openhusky.core.event.AgentEvent;
@@ -431,7 +432,7 @@ class AgentRuntimeCoreTest {
         AgentSession session = runtime.openSession("s-timeout", Principal.anonymous());
         AtomicReference<Throwable> concurrentErr = new AtomicReference<>();
 
-        Thread concurrentCaller = Thread.ofVirtual().start(() -> {
+        Thread concurrentCaller = HuskyExecutors.startThread(() -> {
             try {
                 if (slowStarted.await(2, TimeUnit.SECONDS)) {
                     session.prompt("concurrent");

@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.mcp.McpProtocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -33,7 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -52,7 +53,8 @@ class HarnessSettingsAndOAuthIntegrationTest {
     void providerCrudMaskingPersistenceDiscoveryAndHotReloadChat() throws Exception {
         String secretKey = "sk-provider-secret-987654";
         HttpServer mockLlm = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        mockLlm.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService mockLlmExec = HuskyExecutors.newVirtualOrCachedExecutor();
+        mockLlm.setExecutor(mockLlmExec);
         mockLlm.createContext("/v1/models", exchange -> {
             assertEquals("Bearer " + secretKey, exchange.getRequestHeaders().getFirst("Authorization"));
             sendJson(exchange, 200, """
@@ -200,6 +202,7 @@ class HarnessSettingsAndOAuthIntegrationTest {
             }
         } finally {
             mockLlm.stop(0);
+            HuskyExecutors.close(mockLlmExec);
         }
     }
 
@@ -207,7 +210,8 @@ class HarnessSettingsAndOAuthIntegrationTest {
     void webSearchSettingsToggleAndApiKeyPersistence() throws Exception {
         String dsKey = "sk-ds-secret-112233";
         HttpServer mockDs = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        mockDs.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService mockDsExec = HuskyExecutors.newVirtualOrCachedExecutor();
+        mockDs.setExecutor(mockDsExec);
         mockDs.createContext("/user/balance", exchange -> {
             assertEquals("Bearer " + dsKey, exchange.getRequestHeaders().getFirst("Authorization"));
             sendJson(exchange, 200, """
@@ -259,6 +263,7 @@ class HarnessSettingsAndOAuthIntegrationTest {
             assertFalse(cleared.get("webSearch").get("hasApiKey").asBoolean());
         } finally {
             mockDs.stop(0);
+            HuskyExecutors.close(mockDsExec);
         }
     }
 
@@ -269,7 +274,8 @@ class HarnessSettingsAndOAuthIntegrationTest {
         AtomicReference<String> activeToken = new AtomicReference<>("mcp-access-token-777");
 
         HttpServer mcpAndAuth = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        mcpAndAuth.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService mcpAndAuthExec = HuskyExecutors.newVirtualOrCachedExecutor();
+        mcpAndAuth.setExecutor(mcpAndAuthExec);
         mcpAndAuth.createContext("/.well-known/oauth-protected-resource/mcp", exchange -> {
             String b = oauthBaseRef.get();
             sendJson(exchange, 200, """
@@ -436,6 +442,7 @@ class HarnessSettingsAndOAuthIntegrationTest {
             assertTrue(getJson(base.resolve("/api/settings")).get("mcpServers").isEmpty());
         } finally {
             mcpAndAuth.stop(0);
+            HuskyExecutors.close(mcpAndAuthExec);
         }
     }
 
@@ -521,7 +528,8 @@ class HarnessSettingsAndOAuthIntegrationTest {
     void maxStepsTerminationPersistsVisibleRunErrorNotice() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         HttpServer loopingLlm = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        loopingLlm.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService loopingLlmExec = HuskyExecutors.newVirtualOrCachedExecutor();
+        loopingLlm.setExecutor(loopingLlmExec);
         loopingLlm.createContext("/v1/chat/completions", exchange -> {
             int n = calls.incrementAndGet();
             String sse = """
@@ -605,6 +613,7 @@ class HarnessSettingsAndOAuthIntegrationTest {
             assertTrue(foundRunError, "Expected persisted studio:run_error entry on MAX_STEPS");
         } finally {
             loopingLlm.stop(0);
+            HuskyExecutors.close(loopingLlmExec);
         }
     }
 
@@ -612,7 +621,8 @@ class HarnessSettingsAndOAuthIntegrationTest {
     void envProviderDisablePersistsAndModelInfoEnrichesContextLimits() throws Exception {
         String apiKey = "sk-litellm-test-123456";
         HttpServer mockLiteLlm = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        mockLiteLlm.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService mockLiteLlmExec = HuskyExecutors.newVirtualOrCachedExecutor();
+        mockLiteLlm.setExecutor(mockLiteLlmExec);
         mockLiteLlm.createContext("/v1/models", exchange -> sendJson(exchange, 200, """
                 {
                   "data": [
@@ -711,6 +721,7 @@ class HarnessSettingsAndOAuthIntegrationTest {
             }
         } finally {
             mockLiteLlm.stop(0);
+            HuskyExecutors.close(mockLiteLlmExec);
         }
     }
 

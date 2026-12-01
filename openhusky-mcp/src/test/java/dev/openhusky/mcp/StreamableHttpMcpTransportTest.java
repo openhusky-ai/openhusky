@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -18,7 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,7 +40,8 @@ class StreamableHttpMcpTransportTest {
         CountDownLatch deleteLatch = new CountDownLatch(1);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.createContext("/mcp", exchange -> {
             if ("DELETE".equalsIgnoreCase(exchange.getRequestMethod())) {
                 deletedSessionId.set(exchange.getRequestHeaders().getFirst("Mcp-Session-Id"));
@@ -133,6 +135,7 @@ class StreamableHttpMcpTransportTest {
             assertTrue(deleteLatch.await(3, TimeUnit.SECONDS), "Expected DELETE session on close");
             assertEquals("sess-1", deletedSessionId.get());
             server.stop(0);
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
@@ -143,7 +146,8 @@ class StreamableHttpMcpTransportTest {
         AtomicBoolean expiredOnce = new AtomicBoolean(false);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.createContext("/mcp", exchange -> {
             if ("DELETE".equalsIgnoreCase(exchange.getRequestMethod())) {
                 // Verify 405 Method Not Allowed on close is tolerated cleanly.
@@ -200,6 +204,7 @@ class StreamableHttpMcpTransportTest {
             assertEquals("recovered_tool", tools.get(0).name());
         } finally {
             server.stop(0);
+            HuskyExecutors.close(serverExecutor);
         }
     }
 
@@ -209,7 +214,8 @@ class StreamableHttpMcpTransportTest {
         CountDownLatch cancelledNotifReceived = new CountDownLatch(1);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.createContext("/mcp", exchange -> {
             if ("DELETE".equalsIgnoreCase(exchange.getRequestMethod())) {
                 exchange.sendResponseHeaders(204, -1);
@@ -260,7 +266,7 @@ class StreamableHttpMcpTransportTest {
             client.initialize();
 
             AbortSignal.Controller controller = AbortSignal.create();
-            Thread.startVirtualThread(() -> {
+            HuskyExecutors.startThread(() -> {
                 try {
                     if (sseStarted.await(3, TimeUnit.SECONDS)) {
                         Thread.sleep(40);
@@ -278,6 +284,7 @@ class StreamableHttpMcpTransportTest {
             assertTrue(cancelledNotifReceived.await(3, TimeUnit.SECONDS), "Expected notifications/cancelled");
         } finally {
             server.stop(0);
+            HuskyExecutors.close(serverExecutor);
         }
     }
 

@@ -139,25 +139,26 @@ public final class McpToolAdapter implements AgentTool {
     }
 
     private static ContentBlock toContentBlock(McpModels.ContentItem item) {
-        return switch (item) {
-            case McpModels.TextItem text -> new ContentBlock.TextBlock(text.text());
-            case McpModels.ImageItem img -> ContentBlock.ImageBlock.fromBase64(img.mimeType(), img.data());
-            case McpModels.AudioItem audio ->
-                    new ContentBlock.TextBlock("[Audio: " + audio.mimeType() + "]");
-            case McpModels.EmbeddedResourceItem res -> {
-                if (res.text() != null) {
-                    yield new ContentBlock.TextBlock("[Resource: " + res.uri() + "]\n" + res.text());
-                }
-                String mime = res.mimeType() != null ? res.mimeType() : "application/octet-stream";
-                yield new ContentBlock.TextBlock("[Resource: " + res.uri() + " (" + mime + ", binary)]");
+        if (item instanceof McpModels.TextItem text) {
+            return new ContentBlock.TextBlock(text.text());
+        } else if (item instanceof McpModels.ImageItem img) {
+            return ContentBlock.ImageBlock.fromBase64(img.mimeType(), img.data());
+        } else if (item instanceof McpModels.AudioItem audio) {
+            return new ContentBlock.TextBlock("[Audio: " + audio.mimeType() + "]");
+        } else if (item instanceof McpModels.EmbeddedResourceItem res) {
+            if (res.text() != null) {
+                return new ContentBlock.TextBlock("[Resource: " + res.uri() + "]\n" + res.text());
             }
-            case McpModels.ResourceLinkItem link -> {
-                String label = link.name() != null ? link.name() : link.uri();
-                String desc = link.description() != null && !link.description().isBlank()
-                        ? " - " + link.description() : "";
-                yield new ContentBlock.TextBlock("[Resource Link: " + label + " (" + link.uri() + ")]" + desc);
-            }
-        };
+            String mime = res.mimeType() != null ? res.mimeType() : "application/octet-stream";
+            return new ContentBlock.TextBlock("[Resource: " + res.uri() + " (" + mime + ", binary)]");
+        } else if (item instanceof McpModels.ResourceLinkItem link) {
+            String label = link.name() != null ? link.name() : link.uri();
+            String desc = link.description() != null && !link.description().isBlank()
+                    ? " - " + link.description() : "";
+            return new ContentBlock.TextBlock("[Resource Link: " + label + " (" + link.uri() + ")]" + desc);
+        } else {
+            throw new IllegalStateException("Unhandled McpModels.ContentItem: " + item);
+        }
     }
 
     private static JsonNode normalizeSchema(JsonNode schema) {

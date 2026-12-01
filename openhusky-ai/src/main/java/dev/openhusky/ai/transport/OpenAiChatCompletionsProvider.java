@@ -354,15 +354,13 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         }
         ObjectMapper mapper = TransportSupport.mapper();
         OpenAiCompat.StructuredOutputMode mode = compat.structuredOutputMode();
-        return switch (responseFormat) {
-            case ResponseFormat.Text ignored -> null;
-            case ResponseFormat.JsonObject ignored -> {
-                if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
-                    yield null;
-                }
-                yield mapper.createObjectNode().put("type", "json_object");
+        if (responseFormat instanceof ResponseFormat.JsonObject) {
+            if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
+                return null;
             }
-            case ResponseFormat.JsonSchema js -> switch (mode) {
+            return mapper.createObjectNode().put("type", "json_object");
+        } else if (responseFormat instanceof ResponseFormat.JsonSchema js) {
+            return switch (mode) {
                 case JSON_SCHEMA -> {
                     ObjectNode rf = mapper.createObjectNode();
                     rf.put("type", "json_schema");
@@ -378,7 +376,9 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                 case JSON_OBJECT_ONLY -> hasTools ? null : mapper.createObjectNode().put("type", "json_object");
                 case PROMPT_ONLY -> null;
             };
-        };
+        } else {
+            throw new IllegalStateException("Unhandled ResponseFormat: " + responseFormat);
+        }
     }
 
     private static String resolveEffectiveSystemPrompt(
@@ -391,26 +391,24 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
             return systemPrompt;
         }
         OpenAiCompat.StructuredOutputMode mode = compat.structuredOutputMode();
-        return switch (responseFormat) {
-            case ResponseFormat.Text ignored -> systemPrompt;
-            case ResponseFormat.JsonObject ignored -> {
-                if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
-                    yield TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonObjectInstruction());
-                }
-                if (mode == OpenAiCompat.StructuredOutputMode.JSON_OBJECT_ONLY
-                        && !containsJsonKeyword(systemPrompt)
-                        && !systemMessagesContainJson(transformed)) {
-                    yield TransportSupport.appendSystemInstruction(systemPrompt, "Respond with a valid JSON object.");
-                }
-                yield systemPrompt;
+        if (responseFormat instanceof ResponseFormat.JsonObject) {
+            if (mode == OpenAiCompat.StructuredOutputMode.PROMPT_ONLY) {
+                return TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonObjectInstruction());
             }
-            case ResponseFormat.JsonSchema js -> {
-                if (mode == OpenAiCompat.StructuredOutputMode.JSON_SCHEMA) {
-                    yield systemPrompt;
-                }
-                yield TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonSchemaInstruction(js));
+            if (mode == OpenAiCompat.StructuredOutputMode.JSON_OBJECT_ONLY
+                    && !containsJsonKeyword(systemPrompt)
+                    && !systemMessagesContainJson(transformed)) {
+                return TransportSupport.appendSystemInstruction(systemPrompt, "Respond with a valid JSON object.");
             }
-        };
+            return systemPrompt;
+        } else if (responseFormat instanceof ResponseFormat.JsonSchema js) {
+            if (mode == OpenAiCompat.StructuredOutputMode.JSON_SCHEMA) {
+                return systemPrompt;
+            }
+            return TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonSchemaInstruction(js));
+        } else {
+            throw new IllegalStateException("Unhandled ResponseFormat: " + responseFormat);
+        }
     }
 
     private static boolean containsJsonKeyword(String text) {
@@ -468,16 +466,14 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         ObjectMapper mapper = TransportSupport.mapper();
         for (int i = 0; i < messages.size(); i++) {
             Message msg = messages.get(i);
-            switch (msg) {
-                case Message.SystemMessage sm -> {
-                    String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
-                    if (!text.isEmpty()) {
-                        ObjectNode node = out.addObject();
-                        node.put("role", instructionRole);
-                        node.put("content", text);
-                    }
+            if (msg instanceof Message.SystemMessage sm) {
+                String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
+                if (!text.isEmpty()) {
+                    ObjectNode node = out.addObject();
+                    node.put("role", instructionRole);
+                    node.put("content", text);
                 }
-                case Message.UserMessage um -> {
+            } else if (msg instanceof Message.UserMessage um) {
                     boolean hasImages = um.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
                     if (!hasImages) {
                         ObjectNode node = out.addObject();
@@ -499,8 +495,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                             }
                         }
                     }
-                }
-                case Message.AssistantMessage am -> {
+            } else if (msg instanceof Message.AssistantMessage am) {
                     ObjectNode node = out.addObject();
                     node.put("role", "assistant");
 
@@ -553,8 +548,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                             fn.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
                         }
                     }
-                }
-                case Message.ToolMessage tm -> {
+            } else if (msg instanceof Message.ToolMessage) {
                     List<ContentBlock.ImageBlock> deferredImages = new ArrayList<>();
                     int j = i;
                     while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
@@ -594,7 +588,8 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                         }
                         out.add(imgUser);
                     }
-                }
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
     }

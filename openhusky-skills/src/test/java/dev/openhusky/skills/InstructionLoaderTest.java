@@ -70,7 +70,7 @@ class InstructionLoaderTest {
 
         InstructionLoader.LoadedInstructions loaded = loader.load();
         assertEquals(1, loaded.files().size());
-        InstructionLoader.InstructionFile file = loaded.files().getFirst();
+        InstructionLoader.InstructionFile file = loaded.files().get(0);
         assertTrue(file.truncated());
         assertTrue(file.content().contains("[truncated"));
         assertFalse(file.content().contains("\uFFFD"), "UTF-8 truncation must not produce replacement chars");

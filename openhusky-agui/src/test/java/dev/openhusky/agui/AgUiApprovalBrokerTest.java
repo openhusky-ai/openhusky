@@ -1,12 +1,13 @@
 package dev.openhusky.agui;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.ApprovalDecision;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
@@ -20,8 +21,8 @@ class AgUiApprovalBrokerTest {
         ApprovalDecision.Request req = new ApprovalDecision.Request(
                 "appr-1", "s1", "r1", "tc1", "shell_exec", Map.of("command", "rm -rf /tmp/x"), "confirm");
 
-        try (AbortSignal.Controller controller = AbortSignal.create();
-             var exec = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+        try (AbortSignal.Controller controller = AbortSignal.create()) {
             long start = System.nanoTime();
             Future<?> future = exec.submit(() -> assertThrows(
                     AbortSignal.AbortedException.class,
@@ -42,6 +43,8 @@ class AgUiApprovalBrokerTest {
             assertTrue(elapsedMs < 2_000, "Abort should unblock immediately instead of waiting 30s timeout");
             assertFalse(broker.hasPending("appr-1"));
             assertEquals(0, broker.pendingCount());
+        } finally {
+            HuskyExecutors.close(exec);
         }
     }
 

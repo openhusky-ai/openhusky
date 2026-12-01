@@ -3,6 +3,7 @@ package dev.openhusky.mcp;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -104,8 +105,8 @@ public final class StdioMcpTransport implements McpTransport {
             Process spawned = pb.start();
             this.process = spawned;
             this.stdinWriter = new BufferedWriter(new OutputStreamWriter(spawned.getOutputStream(), StandardCharsets.UTF_8));
-            this.stderrThread = Thread.ofVirtual().name("mcp-stdio-stderr").start(() -> readStderrLoop(spawned));
-            this.stdoutThread = Thread.ofVirtual().name("mcp-stdio-stdout").start(() -> readStdoutLoop(spawned));
+            this.stderrThread = HuskyExecutors.startThread("mcp-stdio-stderr", () -> readStderrLoop(spawned));
+            this.stdoutThread = HuskyExecutors.startThread("mcp-stdio-stdout", () -> readStdoutLoop(spawned));
         } catch (IOException e) {
             started.set(false);
             throw new McpException("Failed to start MCP stdio process: " + command, e);
@@ -344,7 +345,7 @@ public final class StdioMcpTransport implements McpTransport {
 
         if (hasMethod && hasId) {
             String method = node.get("method").asText("");
-            Thread.startVirtualThread(() -> respondToServerRequest(idNode, method));
+            HuskyExecutors.startThread(() -> respondToServerRequest(idNode, method));
             return;
         }
 

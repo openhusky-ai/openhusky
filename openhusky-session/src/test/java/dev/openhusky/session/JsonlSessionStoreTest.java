@@ -1,6 +1,7 @@
 package dev.openhusky.session;
 
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.util.HuskyExecutors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -13,7 +14,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -109,7 +109,8 @@ class JsonlSessionStoreTest extends SessionStoreContractTest {
         int sessions = 12;
         int entriesPerSession = 15;
 
-        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService executor = HuskyExecutors.newVirtualOrCachedExecutor();
+        try {
             List<Future<?>> futures = new ArrayList<>();
             for (int s = 0; s < sessions; s++) {
                 final String sid = "vt-session-" + s;
@@ -126,6 +127,8 @@ class JsonlSessionStoreTest extends SessionStoreContractTest {
             for (Future<?> f : futures) {
                 f.get();
             }
+        } finally {
+            HuskyExecutors.close(executor);
         }
 
         assertEquals(sessions, store.list(SessionQuery.all()).size());

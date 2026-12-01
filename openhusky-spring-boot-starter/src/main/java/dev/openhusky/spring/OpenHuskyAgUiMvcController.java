@@ -9,6 +9,7 @@ import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
@@ -194,9 +195,7 @@ public class OpenHuskyAgUiMvcController {
             heartbeatFutureRef.set(future);
         }
 
-        Thread.ofVirtual()
-                .name("openhusky-mvc-agui-" + input.effectiveThreadId())
-                .start(() -> {
+        HuskyExecutors.startThread("openhusky-mvc-agui-" + input.effectiveThreadId(), () -> {
                     try (signalController) {
                         runner.run(input, principal, signalController.signal(), sink);
                     } catch (SessionAccessDeniedException ex) {

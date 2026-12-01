@@ -7,6 +7,7 @@ import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.transport.Providers;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.tool.Tool;
@@ -27,7 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -74,7 +75,8 @@ class AgUiLiveIntegrationTest {
 
         AgUiRunner runner = AgUiRunner.builder(runtime).build();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        ExecutorService serverExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
+        server.setExecutor(serverExecutor);
         server.createContext("/ag-ui", AgUiJdkHttpHandler.of(runner));
         server.start();
 
@@ -117,8 +119,8 @@ class AgUiLiveIntegrationTest {
             System.out.printf("[LIVE][AG-UI+Gemini] eventCount=%d types=%s text=%s%n",
                     events.size(), types, text.toString().trim());
 
-            assertEquals("RUN_STARTED", types.getFirst());
-            assertEquals("RUN_FINISHED", types.getLast());
+            assertEquals("RUN_STARTED", types.get(0));
+            assertEquals("RUN_FINISHED", types.get(types.size() - 1));
             assertTrue(types.contains("STEP_STARTED"));
             assertTrue(types.contains("STEP_FINISHED"));
             assertTrue(types.contains("TOOL_CALL_START"));
@@ -140,6 +142,7 @@ class AgUiLiveIntegrationTest {
             assertTrue(text.toString().contains("SKU-HUSKY-01"));
         } finally {
             server.stop(0);
+            HuskyExecutors.close(serverExecutor);
         }
     }
 }
