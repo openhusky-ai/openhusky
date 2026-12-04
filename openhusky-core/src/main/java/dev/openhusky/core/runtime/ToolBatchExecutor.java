@@ -11,7 +11,9 @@ import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjector;
+import dev.openhusky.session.StaleSessionWriteException;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -19,7 +21,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -46,31 +48,40 @@ final class ToolBatchExecutor {
     private final String sessionId;
     private final Principal principal;
     private final ToolInvocationRunner toolRunner;
-    private final Consumer<Message> messageAppender;
-    private final BiConsumer<String, Map<String, Object>> statePatchAppender;
 
     ToolBatchExecutor(AgentRuntime runtime,
                       String sessionId,
                       Principal principal,
-                      ToolInvocationRunner toolRunner,
-                      Consumer<Message> messageAppender,
-                      BiConsumer<String, Map<String, Object>> statePatchAppender) {
+                      ToolInvocationRunner toolRunner) {
         this.runtime = runtime;
         this.sessionId = sessionId;
         this.principal = principal;
         this.toolRunner = toolRunner;
-        this.messageAppender = messageAppender;
-        this.statePatchAppender = statePatchAppender;
+    }
+
+    BatchResultLedger newLedger(long fencingToken) {
+        Consumer<Message> msgAppender = msg -> runtime.sessionStore().appendToLeafFenced(
+                sessionId, fencingToken, parentId -> new SessionEntry.MessageEntry(
+                        UUID.randomUUID().toString(), parentId, Instant.now(), msg));
+        BiConsumer<String, Map<String, Object>> patchAppender = (ns, patch) -> runtime.sessionStore().appendToLeafFenced(
+                sessionId, fencingToken, parentId -> new SessionEntry.StatePatchEntry(
+                        UUID.randomUUID().toString(), parentId, Instant.now(), ns, patch));
+        return new BatchResultLedger(sessionId, msgAppender, patchAppender);
     }
 
     ToolBatchOutcome executeToolBatch(String runId,
+                                      int turnIndex,
+                                      int stepIndex,
+                                      String assistantMessageEntryId,
                                       List<ContentBlock.ToolCallBlock> calls,
                                       EffectiveRunConfig runConfig,
-                                      Queue<String> steeringQueue,
+                                      AgentSession.ModelBinding binding,
+                                      Supplier<String> steeringDrainer,
                                       AbortSignal signal,
                                       Map<String, Object> inheritedAttributes,
-                                      Consumer<AgentEvent> emitter) {
-        BatchResultLedger ledger = new BatchResultLedger(sessionId, messageAppender, statePatchAppender);
+                                      Consumer<AgentEvent> emitter,
+                                      long fencingToken) {
+        BatchResultLedger ledger = newLedger(fencingToken);
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
 
         PermissionPolicy batchPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy();
@@ -158,39 +169,12 @@ final class ToolBatchExecutor {
                 }
             }
 
-            signal.throwIfAborted();
-            String steering = AgentLoop.drainQueueMerged(steeringQueue);
-            int skipped = 0;
-            if (steering != null && !sequential.isEmpty()) {
-                for (ContentBlock.ToolCallBlock call : sequential) {
-                    ledger.recordSkipped(call);
-                    skipped++;
-                }
-                return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), steering, skipped);
-            }
-
-            for (int i = 0; i < sequential.size(); i++) {
-                signal.throwIfAborted();
-                if (i > 0) {
-                    String midSteering = AgentLoop.drainQueueMerged(steeringQueue);
-                    if (midSteering != null) {
-                        for (int j = i; j < sequential.size(); j++) {
-                            ledger.recordSkipped(sequential.get(j));
-                            skipped++;
-                        }
-                        return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), midSteering, skipped);
-                    }
-                }
-                ContentBlock.ToolCallBlock call = sequential.get(i);
-                toolRunner.executeSingleTool(runId, call, runConfig, signal, inheritedAttributes, emitter, ledger);
-                signal.throwIfAborted();
-            }
-
-            signal.throwIfAborted();
-            if (steering == null) {
-                steering = AgentLoop.drainQueueMerged(steeringQueue);
-            }
-            return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), steering, skipped);
+            return executeSequentialCalls(
+                    runId, turnIndex, stepIndex, assistantMessageEntryId, calls, sequential,
+                    ledger, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+        } catch (StaleSessionWriteException stale) {
+            ledger.closeWithoutPersisting();
+            throw stale;
         } catch (AbortSignal.AbortedException aborted) {
             // Atomically close ledger and persist real results for already-completed tools so late workers
             // can never overwrite results or leak post-RunFinished writes/events.
@@ -202,6 +186,131 @@ final class ToolBatchExecutor {
             ledger.closeAndPersistAborted(calls);
             throw ex;
         }
+    }
+
+    ToolBatchOutcome continueRemainingBatch(String runId,
+                                            int turnIndex,
+                                            int stepIndex,
+                                            String assistantMessageEntryId,
+                                            List<ContentBlock.ToolCallBlock> allOriginalCalls,
+                                            List<ContentBlock.ToolCallBlock> remainingCalls,
+                                            BatchResultLedger ledger,
+                                            EffectiveRunConfig runConfig,
+                                            AgentSession.ModelBinding binding,
+                                            Supplier<String> steeringDrainer,
+                                            AbortSignal signal,
+                                            Map<String, Object> inheritedAttributes,
+                                            Consumer<AgentEvent> emitter,
+                                            long fencingToken) {
+        try {
+            return executeSequentialCalls(
+                    runId, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls,
+                    remainingCalls != null ? remainingCalls : List.of(),
+                    ledger, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+        } catch (StaleSessionWriteException stale) {
+            ledger.closeWithoutPersisting();
+            throw stale;
+        } catch (AbortSignal.AbortedException aborted) {
+            ledger.closeAndPersistAborted(allOriginalCalls);
+            throw aborted;
+        } catch (Throwable ex) {
+            ledger.closeAndPersistAborted(allOriginalCalls);
+            throw ex;
+        }
+    }
+
+    private ToolBatchOutcome executeSequentialCalls(String runId,
+                                                    int turnIndex,
+                                                    int stepIndex,
+                                                    String assistantMessageEntryId,
+                                                    List<ContentBlock.ToolCallBlock> allCalls,
+                                                    List<ContentBlock.ToolCallBlock> sequential,
+                                                    BatchResultLedger ledger,
+                                                    EffectiveRunConfig runConfig,
+                                                    AgentSession.ModelBinding binding,
+                                                    Supplier<String> steeringDrainer,
+                                                    AbortSignal signal,
+                                                    Map<String, Object> inheritedAttributes,
+                                                    Consumer<AgentEvent> emitter,
+                                                    long fencingToken) {
+        signal.throwIfAborted();
+        String steering = steeringDrainer.get();
+        int skipped = 0;
+        if (steering != null && !sequential.isEmpty()) {
+            for (ContentBlock.ToolCallBlock call : sequential) {
+                ledger.recordSkipped(call);
+                skipped++;
+            }
+            return new ToolBatchOutcome(ledger.snapshotOrdered(allCalls), ledger.snapshotMetadata(), steering, skipped, null);
+        }
+
+        for (int i = 0; i < sequential.size(); i++) {
+            signal.throwIfAborted();
+            if (i > 0) {
+                String midSteering = steeringDrainer.get();
+                if (midSteering != null) {
+                    for (int j = i; j < sequential.size(); j++) {
+                        ledger.recordSkipped(sequential.get(j));
+                        skipped++;
+                    }
+                    return new ToolBatchOutcome(ledger.snapshotOrdered(allCalls), ledger.snapshotMetadata(), midSteering, skipped, null);
+                }
+            }
+            ContentBlock.ToolCallBlock call = sequential.get(i);
+            ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
+                    runId, call, runConfig, signal, inheritedAttributes, emitter, ledger, fencingToken);
+            if (outcome.isSuspended()) {
+                ToolInvocationRunner.SuspendRequest sr = outcome.suspendRequest();
+                List<ContentBlock.ToolCallBlock> remaining = (i + 1 < sequential.size())
+                        ? List.copyOf(sequential.subList(i + 1, sequential.size()))
+                        : List.of();
+                String approvalId = UUID.randomUUID().toString();
+                List<ContentBlock.ToolResultBlock> completed = ledger.snapshotCompleted(allCalls);
+                Map<String, Map<String, Object>> completedDetails = ledger.snapshotToolDetails();
+                Map<String, String> completedMods = ledger.snapshotApprovalModifications();
+                String modelId = binding != null && binding.model() != null ? binding.model().id() : null;
+                String providerId = binding != null && binding.model() != null ? binding.model().provider() : null;
+
+                runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                        new SessionEntry.PendingApprovalEntry(
+                                UUID.randomUUID().toString(),
+                                parentId,
+                                Instant.now(),
+                                approvalId,
+                                runId,
+                                turnIndex,
+                                stepIndex,
+                                SessionEntry.PendingApprovalEntry.STATUS_PENDING,
+                                assistantMessageEntryId,
+                                sr.call().id(),
+                                sr.call().name(),
+                                sr.call().argumentsJson(),
+                                sr.reason(),
+                                remaining,
+                                completed,
+                                completedDetails,
+                                completedMods,
+                                modelId,
+                                providerId,
+                                sr.policyFingerprint(),
+                                Map.of()
+                        ));
+                ledger.closeWithoutPersisting();
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalRequested(
+                        sessionId, runId, approvalId, sr.call().id(), sr.call().name(),
+                        sr.call().argumentsJson(), sr.reason(), Instant.now()));
+                PendingApprovalInfo info = new PendingApprovalInfo(
+                        approvalId, runId, sr.call().id(), sr.call().name(), sr.call().argumentsJson(), sr.reason());
+                return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info);
+            }
+            signal.throwIfAborted();
+        }
+
+        signal.throwIfAborted();
+        if (steering == null) {
+            steering = steeringDrainer.get();
+        }
+        return new ToolBatchOutcome(ledger.snapshotOrdered(allCalls), ledger.snapshotMetadata(), steering, skipped, null);
     }
 
     private void dispatchParallelCalls(String runId,
@@ -512,7 +621,8 @@ final class ToolBatchExecutor {
             List<ContentBlock.ToolResultBlock> results,
             Map<String, Object> metadata,
             String steeringText,
-            int skippedCount
+            int skippedCount,
+            PendingApprovalInfo suspendedApproval
     ) {}
 
     private record PendingParallelCall(

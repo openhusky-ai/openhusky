@@ -14,12 +14,16 @@ import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
+import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.RunOptions;
+import dev.openhusky.core.runtime.RunResult;
+import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.sdk.testing.junit5.OpenTelemetryExtension;
 import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.SpanData;
@@ -117,5 +121,62 @@ class OpenHuskyOtelByokAndHitlTest {
                 .findFirst().orElseThrow();
         assertEquals(Boolean.TRUE, resolvedEvent.getAttributes().get(AttributeKey.booleanKey("approved")));
         assertEquals(Boolean.TRUE, resolvedEvent.getAttributes().get(AttributeKey.booleanKey("modified")));
+        assertEquals("COMPLETED", invokeSpan.getAttributes().get(AttributeKey.stringKey("openhusky.run.termination_reason")));
+        assertEquals(Boolean.FALSE, invokeSpan.getAttributes().get(AttributeKey.booleanKey("openhusky.run.suspended")));
+    }
+
+    @Test
+    void recordsSuspendedTerminationReasonAndSuspendedAttributeOnSuspendHitlRun() {
+        LlmProvider provider = (req, sig, onEvent) -> new ChatResponse(
+                new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("tc-susp-1", "refund_order", "{\"orderId\":\"ORD-7\"}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                StopReason.TOOL_USE, new TokenUsage(15, 7, 0, 0), BYOK_MODEL.id());
+
+        AgentTool refundTool = new AgentTool() {
+            @Override
+            public ToolSpec spec() {
+                return new ToolSpec("refund_order", "Refund order",
+                        ProviderConfig.sharedObjectMapper().createObjectNode().put("type", "object"));
+            }
+
+            @Override
+            public boolean readOnly() {
+                return false;
+            }
+
+            @Override
+            public ToolResult execute(ToolContext context, Map<String, Object> arguments) {
+                return ToolResult.ok("refunded:" + arguments.get("orderId"));
+            }
+        };
+
+        AgentRuntime.Builder builder = AgentRuntime.builder()
+                .provider(provider)
+                .model(BYOK_MODEL)
+                .tool(refundTool)
+                .approvalMode(ApprovalMode.SUSPEND)
+                .permissionPolicy(PermissionPolicy.failClosed().requireApproval("refund_order").build());
+        OpenHuskyOtel.install(builder, OTEL.getOpenTelemetry(), OpenHuskyOtelConfig.builder()
+                .agentName("suspend-agent")
+                .build());
+
+        AgentRuntime runtime = builder.build();
+        AgentSession session = runtime.openSession("otel-suspend-1", Principal.of("u1", "t1"));
+        RunResult result = session.prompt("Refund ORD-7");
+
+        assertEquals(RunTerminationReason.SUSPENDED_WAITING_APPROVAL, result.terminationReason());
+        assertTrue(result.pendingApproval().isPresent());
+
+        SpanData invokeSpan = OTEL.getSpans().stream()
+                .filter(s -> s.getName().equals("invoke_agent suspend-agent"))
+                .findFirst().orElseThrow();
+        assertEquals("SUSPENDED_WAITING_APPROVAL",
+                invokeSpan.getAttributes().get(AttributeKey.stringKey("openhusky.termination.reason")));
+        assertEquals("SUSPENDED_WAITING_APPROVAL",
+                invokeSpan.getAttributes().get(AttributeKey.stringKey("openhusky.run.termination_reason")));
+        assertEquals(Boolean.TRUE,
+                invokeSpan.getAttributes().get(AttributeKey.booleanKey("openhusky.run.suspended")));
+        assertNotEquals(StatusCode.ERROR, invokeSpan.getStatus().getStatusCode());
     }
 }

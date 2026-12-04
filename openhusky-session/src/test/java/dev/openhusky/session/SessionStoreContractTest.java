@@ -260,6 +260,67 @@ public abstract class SessionStoreContractTest {
         }
     }
 
+    @Test
+    void appendToLeafIfMatchAndFencedEnforceOptimisticAndMonotonicFencing(@TempDir Path tempDir) throws Exception {
+        SessionStore store = createStore(tempDir);
+        try {
+            String sid = "fenced-session";
+            Instant t0 = Instant.parse("2026-12-04T10:00:00Z");
+            store.create(SessionHeader.defaults(sid));
+
+            // appendToLeafIfMatch succeeds on null for empty session
+            SessionEntry e1 = store.appendToLeafIfMatch(sid, null, parent ->
+                    new SessionEntry.MessageEntry("e1", parent, t0, Message.UserMessage.of("first")));
+            assertEquals("e1", e1.id());
+
+            // appendToLeafIfMatch throws StaleSessionWriteException on mismatched leaf
+            StaleSessionWriteException leafConflict = assertThrows(StaleSessionWriteException.class, () ->
+                    store.appendToLeafIfMatch(sid, "wrong-leaf", parent ->
+                            new SessionEntry.MessageEntry("e-bad", parent, t0.plusSeconds(1), Message.UserMessage.of("stale"))));
+            assertEquals(sid, leafConflict.sessionId());
+            assertEquals("wrong-leaf", leafConflict.expectedLeafId());
+
+            // appendToLeafIfMatch succeeds on matching leaf
+            SessionEntry e2 = store.appendToLeafIfMatch(sid, "e1", parent ->
+                    new SessionEntry.ApprovalGrantEntry("e2", parent, t0.plusSeconds(2), "write_file", "fp-1", false));
+            assertEquals("e2", e2.id());
+
+            // appendToLeafFenced advances epoch to 5 and allows repeated writes at epoch 5
+            SessionEntry e3 = store.appendToLeafFenced(sid, 5L, parent ->
+                    new SessionEntry.MessageEntry("e3", parent, t0.plusSeconds(3), Message.UserMessage.of("epoch5-a")));
+            assertEquals("e3", e3.id());
+            SessionEntry e4 = store.appendToLeafFenced(sid, 5L, parent ->
+                    new SessionEntry.MessageEntry("e4", parent, t0.plusSeconds(4), Message.UserMessage.of("epoch5-b")));
+            assertEquals("e4", e4.id());
+
+            // Advance epoch to 7
+            SessionEntry e5 = store.appendToLeafFenced(sid, 7L, parent ->
+                    new SessionEntry.PendingApprovalEntry(
+                            "e5", parent, t0.plusSeconds(5), "appr-1", "run-1", 1, 1,
+                            SessionEntry.PendingApprovalEntry.STATUS_PENDING, "e4",
+                            "tc-1", "refund", "{\"amount\":50}", "Confirm refund",
+                            List.of(), List.of(), Map.of(), Map.of(),
+                            "gpt-4o", "openai", "fp-1", Map.of("source", "test")));
+            assertEquals("e5", e5.id());
+
+            // Zombie pod writing with stale epoch 5 MUST fail with StaleSessionWriteException
+            StaleSessionWriteException epochConflict = assertThrows(StaleSessionWriteException.class, () ->
+                    store.appendToLeafFenced(sid, 5L, parent ->
+                            new SessionEntry.MessageEntry("e-zombie", parent, t0.plusSeconds(6), Message.UserMessage.of("zombie"))));
+            assertEquals(sid, epochConflict.sessionId());
+            assertEquals(5L, epochConflict.expectedEpoch());
+
+            // Leaf remains untouched at e5 and projection reflects ApprovalGrant + PendingApproval
+            assertEquals("e5", store.currentLeafId(sid).orElseThrow());
+            SessionProjection projection = SessionProjector.project(store.getActiveBranch(sid));
+            assertTrue(projection.approvedToolsByPolicy().get("fp-1").contains("write_file"));
+            assertTrue(projection.activePendingApproval().isPresent());
+            assertEquals("appr-1", projection.activePendingApproval().get().approvalId());
+        } finally {
+            closeQuietly(store);
+        }
+    }
+
     private static void closeQuietly(SessionStore store) throws Exception {
         if (store instanceof AutoCloseable closeable) {
             closeable.close();

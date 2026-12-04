@@ -14,12 +14,15 @@ import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmClient;
+import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.interceptor.StepInterceptor;
+import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
@@ -30,22 +33,26 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Pure Java 21 Virtual-Thread Agent Loop.
+ * Pure Java 17+ / Virtual-Thread Agent Loop.
  *
- * <p>Combines pi-agent-core's Steering &amp; Follow-up queues with dsh's append-only session log
- * and typed waterfall interceptors — with zero graph-engine or reactive-streams boilerplate.</p>
+ * <p>Combines pi-agent-core's Steering &amp; Follow-up queues with dsh's append-only session log,
+ * typed waterfall interceptors, fenced cluster writes, and Archetype B suspended HITL checkpoints.</p>
  */
 final class AgentLoop {
 
@@ -62,8 +69,7 @@ final class AgentLoop {
         this.sessionId = sessionId;
         this.principal = principal;
         this.toolRunner = new ToolInvocationRunner(runtime, sessionId, principal);
-        this.toolBatchExecutor = new ToolBatchExecutor(
-                runtime, sessionId, principal, toolRunner, this::appendMessage, this::appendStatePatch);
+        this.toolBatchExecutor = new ToolBatchExecutor(runtime, sessionId, principal, toolRunner);
     }
 
     void clearSessionApprovedTools() {
@@ -92,178 +98,644 @@ final class AgentLoop {
 
     RunResult run(Message.UserMessage initialUserMessage,
                   EffectiveRunConfig runConfig,
-                  Queue<String> steeringQueue,
-                  Queue<String> followUpQueue,
-                  AbortSignal signal,
+                  AbortSignal.Controller controller,
+                  AtomicReference<String> activeRunIdRef,
+                  AtomicBoolean nudgedSinceLastFollowUpPoll,
+                  BooleanSupplier drainRequested,
+                  long fencingToken,
                   Map<String, Object> inheritedAttributes,
                   Consumer<AgentEvent> emitter) {
-        return runInternal(initialUserMessage, runConfig,
-                steeringQueue, followUpQueue, signal, inheritedAttributes, emitter, null).runResult();
+        return runInternal(initialUserMessage, runConfig, controller, activeRunIdRef,
+                nudgedSinceLastFollowUpPoll, drainRequested, fencingToken,
+                inheritedAttributes, emitter, null).runResult();
     }
 
     <T> StructuredLoopOutcome<T> runStructured(Message.UserMessage initialUserMessage,
                                                EffectiveRunConfig runConfig,
-                                               Queue<String> steeringQueue,
-                                               Queue<String> followUpQueue,
-                                               AbortSignal signal,
+                                               AbortSignal.Controller controller,
+                                               AtomicReference<String> activeRunIdRef,
+                                               AtomicBoolean nudgedSinceLastFollowUpPoll,
+                                               BooleanSupplier drainRequested,
+                                               long fencingToken,
                                                Map<String, Object> inheritedAttributes,
                                                Consumer<AgentEvent> emitter,
                                                StructuredOutputTask<T> structuredTask) {
-        return runInternal(initialUserMessage, runConfig,
-                steeringQueue, followUpQueue, signal, inheritedAttributes, emitter, structuredTask);
+        return runInternal(initialUserMessage, runConfig, controller, activeRunIdRef,
+                nudgedSinceLastFollowUpPoll, drainRequested, fencingToken,
+                inheritedAttributes, emitter, structuredTask);
     }
 
     private <T> StructuredLoopOutcome<T> runInternal(Message.UserMessage initialUserMessage,
                                                      EffectiveRunConfig runConfig,
-                                                     Queue<String> steeringQueue,
-                                                     Queue<String> followUpQueue,
-                                                     AbortSignal signal,
+                                                     AbortSignal.Controller controller,
+                                                     AtomicReference<String> activeRunIdRef,
+                                                     AtomicBoolean nudgedSinceLastFollowUpPoll,
+                                                     BooleanSupplier drainRequested,
+                                                     long fencingToken,
                                                      Map<String, Object> inheritedAttributes,
                                                      Consumer<AgentEvent> emitter,
                                                      StructuredOutputTask<T> structuredTask) {
+        // Resolve dangling approvals (may throw PendingApprovalConflictException before starting)
+        // and self-heal any unclosed AssistantMessage(tool_calls) left by a crashed worker.
+        handleDanglingApprovalAndCrashRecovery(runConfig, fencingToken);
+
         String runId = UUID.randomUUID().toString();
+        activeRunIdRef.set(runId);
+        AbortSignal signal = controller.signal();
         Instant runStartedAt = Instant.now();
         long runStartedNanos = System.nanoTime();
 
-        TokenUsage totalUsage = TokenUsage.ZERO;
-        Message.AssistantMessage lastAssistant = null;
-        StopReason finalStopReason = StopReason.END_TURN;
-        RunTerminationReason terminationReason = RunTerminationReason.COMPLETED;
-        int turnsExecuted = 0;
-        int totalSteps = 0;
-        int validationRetriesUsed = 0;
-        T structuredValue = null;
-        boolean hasStructuredValue = false;
-        Throwable structuredError = null;
-
+        RunLoopState<T> state = new RunLoopState<>(runId, runStartedAt, structuredTask);
         Message.UserMessage nextTurnMessage = initialUserMessage;
+
         try {
             emit(emitter, new AgentEvent.RunStarted(sessionId, runId, runStartedAt));
 
             while (nextTurnMessage != null) {
+                pollControlPlaneAbort(runId, controller);
                 signal.throwIfAborted();
-                turnsExecuted++;
-                int turnIndex = turnsExecuted;
-                emit(emitter, new AgentEvent.TurnStarted(sessionId, runId, turnIndex, nextTurnMessage.plainText(), Instant.now()));
-                appendMessage(nextTurnMessage);
-
-                TokenUsage turnUsage = TokenUsage.ZERO;
-                int stepInTurn = 0;
-                boolean stopRunForBudget = false;
-                boolean forceFinalizationNoTools = false;
-
-                while (true) {
-                    signal.throwIfAborted();
-                    stepInTurn++;
-                    RunTerminationReason budgetStop = checkBudgetExhausted(totalUsage, runStartedAt, runConfig);
-                    if (budgetStop != null) {
-                        finalStopReason = StopReason.MAX_TOKENS;
-                        terminationReason = budgetStop;
-                        stopRunForBudget = true;
-                        break;
+                if (drainRequested.getAsBoolean()) {
+                    if (state.turnsExecuted == 0) {
+                        state.finalStopReason = StopReason.ABORTED;
+                        state.terminationReason = RunTerminationReason.ABORTED;
                     }
-                    if (stepInTurn > runConfig.maxStepsPerTurn()) {
-                        finalStopReason = StopReason.MAX_TOKENS;
-                        terminationReason = RunTerminationReason.MAX_STEPS;
-                        break;
-                    }
-                    totalSteps++;
-
-                    emit(emitter, new AgentEvent.StepStarted(sessionId, runId, totalSteps, Instant.now()));
-
-                    // Snapshot (model, client, effort) atomically once for the entire step.
-                    AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
-                    ResponseFormat responseFormat = structuredTask != null ? structuredTask.responseFormat() : null;
-                    ChatResponse response = executeModelStep(
-                            runId, totalSteps, binding, runConfig,
-                            forceFinalizationNoTools, responseFormat, signal, emitter);
-                    signal.throwIfAborted();
-
-                    lastAssistant = response.message();
-                    turnUsage = turnUsage.plus(response.usage());
-                    totalUsage = totalUsage.plus(response.usage());
-                    finalStopReason = response.stopReason();
-                    terminationReason = finalStopReason == StopReason.MAX_TOKENS
-                            ? RunTerminationReason.MODEL_MAX_TOKENS
-                            : RunTerminationReason.COMPLETED;
-                    appendMessage(lastAssistant);
-                    emit(emitter, new AgentEvent.StepFinished(
-                            sessionId, runId, totalSteps, response.usage(), Instant.now()));
-
-                    List<ContentBlock.ToolCallBlock> toolCalls = lastAssistant.toolCalls();
-                    if (toolCalls.isEmpty()) {
-                        signal.throwIfAborted();
-                        String lateSteering = drainQueueMerged(steeringQueue);
-                        if (lateSteering != null) {
-                            emit(emitter, new AgentEvent.SteeringApplied(sessionId, runId, lateSteering, 0, Instant.now()));
-                            appendMessage(Message.UserMessage.of(lateSteering, Map.of("steering", true)));
-                            continue;
-                        }
-                        if (structuredTask != null && followUpQueue.isEmpty()) {
-                            try {
-                                structuredValue = structuredTask.decode(lastAssistant.plainText());
-                                hasStructuredValue = true;
-                                structuredError = null;
-                                break;
-                            } catch (RuntimeException validationEx) {
-                                structuredError = validationEx;
-                                if (finalStopReason != StopReason.MAX_TOKENS
-                                        && validationRetriesUsed < structuredTask.maxValidationRetries()) {
-                                    validationRetriesUsed++;
-                                    forceFinalizationNoTools = true;
-                                    appendMessage(Message.UserMessage.of(
-                                            buildStructuredRetryPrompt(validationEx),
-                                            Map.of("structuredOutputRetry", true)));
-                                    continue;
-                                }
-                            }
-                        }
-                        break;
-                    }
-
-                    ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
-                            runId, toolCalls, runConfig, steeringQueue, signal, inheritedAttributes, emitter);
-                    appendMessage(new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()));
-                    signal.throwIfAborted();
-
-                    if (batchOutcome.steeringText() != null) {
-                        emit(emitter, new AgentEvent.SteeringApplied(
-                                sessionId, runId, batchOutcome.steeringText(), batchOutcome.skippedCount(), Instant.now()));
-                        appendMessage(Message.UserMessage.of(batchOutcome.steeringText(), Map.of("steering", true)));
-                    }
+                    break;
                 }
+                state.turnsExecuted++;
+                int turnIndex = state.turnsExecuted;
+                emit(emitter, new AgentEvent.TurnStarted(sessionId, runId, turnIndex, nextTurnMessage.plainText(), Instant.now()));
+                appendMessage(nextTurnMessage, fencingToken);
 
-                emit(emitter, new AgentEvent.TurnFinished(sessionId, runId, turnIndex, lastAssistant, turnUsage, Instant.now()));
-                if (stopRunForBudget) {
+                TurnOutcome turnOutcome = executeStepsForTurn(
+                        state, turnIndex, runConfig, controller, drainRequested,
+                        fencingToken, inheritedAttributes, emitter);
+
+                emit(emitter, new AgentEvent.TurnFinished(
+                        sessionId, runId, turnIndex, state.lastAssistant, turnOutcome.turnUsage, Instant.now()));
+
+                if (turnOutcome.stopOuterLoop || drainRequested.getAsBoolean()) {
                     nextTurnMessage = null;
+                } else if (turnOutcome.prefetchedFollowUp != null) {
+                    nextTurnMessage = Message.UserMessage.of(turnOutcome.prefetchedFollowUp);
                 } else {
-                    String nextPrompt = followUpQueue.poll();
-                    nextTurnMessage = nextPrompt != null ? Message.UserMessage.of(nextPrompt) : null;
+                    nextTurnMessage = pollNextFollowUp(nudgedSinceLastFollowUpPoll);
                 }
             }
 
+            drainTrailingAborts(runId);
             long durationMs = elapsedMillis(runStartedNanos);
             emit(emitter, new AgentEvent.RunFinished(
-                    sessionId, runId, finalStopReason, terminationReason, totalUsage, durationMs, Instant.now()));
+                    sessionId, runId, state.finalStopReason, state.terminationReason,
+                    state.totalUsage, durationMs, Instant.now()));
             RunResult runResult = new RunResult(
-                    sessionId, runId, lastAssistant, finalStopReason, terminationReason,
-                    totalUsage, turnsExecuted, totalSteps, durationMs);
-            return new StructuredLoopOutcome<>(runResult, structuredValue, hasStructuredValue, structuredError);
+                    sessionId, runId, state.lastAssistant, state.finalStopReason, state.terminationReason,
+                    state.totalUsage, state.turnsExecuted, state.totalSteps, durationMs, state.pendingApprovalInfo);
+            return new StructuredLoopOutcome<>(runResult, state.structuredValue, state.hasStructuredValue, state.structuredError);
         } catch (AbortSignal.AbortedException aborted) {
+            clearQueuedCommandsOnAbort(runId);
             long durationMs = elapsedMillis(runStartedNanos);
             emit(emitter, new AgentEvent.RunFinished(
-                    sessionId, runId, StopReason.ABORTED, RunTerminationReason.ABORTED, totalUsage, durationMs, Instant.now()));
+                    sessionId, runId, StopReason.ABORTED, RunTerminationReason.ABORTED, state.totalUsage, durationMs, Instant.now()));
             RunResult abortedResult = new RunResult(
-                    sessionId, runId, lastAssistant, StopReason.ABORTED, RunTerminationReason.ABORTED,
-                    totalUsage, turnsExecuted, totalSteps, durationMs);
+                    sessionId, runId, state.lastAssistant, StopReason.ABORTED, RunTerminationReason.ABORTED,
+                    state.totalUsage, state.turnsExecuted, state.totalSteps, durationMs, null);
             return new StructuredLoopOutcome<>(abortedResult, null, false, aborted);
         } catch (Exception ex) {
+            drainTrailingAborts(runId);
             long durationMs = elapsedMillis(runStartedNanos);
             emit(emitter, new AgentEvent.RunError(sessionId, runId, ex.getMessage(), ex, Instant.now()));
             emit(emitter, new AgentEvent.RunFinished(
-                    sessionId, runId, StopReason.ERROR, RunTerminationReason.ERROR, totalUsage, durationMs, Instant.now()));
+                    sessionId, runId, StopReason.ERROR, RunTerminationReason.ERROR, state.totalUsage, durationMs, Instant.now()));
             throw ex;
+        } finally {
+            activeRunIdRef.compareAndSet(runId, null);
         }
+    }
+
+    RunResult resumeApproval(SessionEntry.PendingApprovalEntry pending,
+                             ApprovalDecision decision,
+                             EffectiveRunConfig runConfig,
+                             AbortSignal.Controller controller,
+                             AtomicReference<String> activeRunIdRef,
+                             AtomicBoolean nudgedSinceLastFollowUpPoll,
+                             BooleanSupplier drainRequested,
+                             long fencingToken,
+                             Map<String, Object> inheritedAttributes,
+                             Consumer<AgentEvent> emitter) {
+        String runId = UUID.randomUUID().toString();
+        activeRunIdRef.set(runId);
+        AbortSignal signal = controller.signal();
+        Instant runStartedAt = Instant.now();
+        long runStartedNanos = System.nanoTime();
+
+        RunLoopState<Void> state = new RunLoopState<>(runId, runStartedAt, null);
+        state.turnsExecuted = 1;
+        int turnIndex = Math.max(1, pending.turnIndex());
+
+        try {
+            emit(emitter, new AgentEvent.RunStarted(sessionId, runId, runStartedAt));
+            pollControlPlaneAbort(runId, controller);
+            signal.throwIfAborted();
+
+            List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
+            List<ContentBlock.ToolCallBlock> allOriginalCalls = resolveOriginalToolCalls(branch, pending);
+            ContentBlock.ToolCallBlock pendingCall = findToolCall(allOriginalCalls, pending);
+
+            BatchResultLedger ledger = toolBatchExecutor.newLedger(fencingToken);
+            ledger.seedFromCheckpoint(
+                    pending.completedResults(),
+                    pending.completedToolDetails(),
+                    pending.completedApprovalModifications());
+
+            AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
+            AgentSession.PolicyState currentPolicy = effectivePolicyState(runtime, runConfig.policyStateSupplier());
+            AgentTool tool = runtime.tools().get(pending.pendingToolName());
+            PermissionPolicy.Decision permDecision = tool != null
+                    ? currentPolicy.policy().evaluate(tool)
+                    : PermissionPolicy.Decision.DENY;
+
+            long toolStartNanos = System.nanoTime();
+            try {
+                if (tool == null) {
+                    String msg = "Unknown tool: " + pending.pendingToolName();
+                    appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                    emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                            false, msg, false, null, Instant.now()));
+                    ledger.commitAndEmit(runId, pendingCall, ToolResult.error(msg), toolStartNanos, emitter);
+                } else if (permDecision == PermissionPolicy.Decision.DENY) {
+                    String denyMsg = "Permission denied for tool '" + pending.pendingToolName() + "' under current policy.";
+                    appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                    emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                            false, denyMsg, false, null, Instant.now()));
+                    ledger.commitAndEmit(runId, pendingCall, ToolResult.error(denyMsg), toolStartNanos, emitter);
+                } else if (!decision.isApproved()) {
+                    String rejectMsg = decision.reason() != null ? decision.reason() : "Rejected by user";
+                    appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                    emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                            false, rejectMsg, false, null, Instant.now()));
+                    ledger.commitAndEmit(runId, pendingCall, ToolResult.error("Approval rejected: " + rejectMsg), toolStartNanos, emitter);
+                } else {
+                    Map<String, Object> effectiveArgs = null;
+                    String modifiedCanonicalJson = null;
+                    String parseError = null;
+                    if (decision.hasModifiedArguments()) {
+                        try {
+                            effectiveArgs = ToolInvocationRunner.parseArgsStrict(decision.modifiedArgumentsJson());
+                            modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(effectiveArgs);
+                        } catch (Exception ex) {
+                            parseError = "Invalid modified JSON arguments for tool '"
+                                    + pending.pendingToolName() + "': " + ex.getMessage();
+                        }
+                    } else {
+                        try {
+                            effectiveArgs = ToolInvocationRunner.parseArgsStrict(pending.pendingToolArgumentsJson());
+                        } catch (Exception ex) {
+                            parseError = "Invalid JSON arguments for tool '"
+                                    + pending.pendingToolName() + "': " + ex.getMessage();
+                        }
+                    }
+
+                    if (parseError != null) {
+                        appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                        emit(emitter, new AgentEvent.ApprovalResolved(
+                                sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                                false, parseError, false, null, Instant.now()));
+                        ledger.commitAndEmit(runId, pendingCall, ToolResult.error(parseError), toolStartNanos, emitter);
+                    } else {
+                        appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                        if (decision.kind() == ApprovalDecision.Kind.APPROVE_SESSION) {
+                            toolRunner.recordLocalSessionApproval(pending.pendingToolName(), currentPolicy.generation());
+                            if (!currentPolicy.perRunOverride()) {
+                                String fp = currentPolicy.policy().fingerprint();
+                                runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                                        new SessionEntry.ApprovalGrantEntry(
+                                                UUID.randomUUID().toString(), parentId, Instant.now(),
+                                                pending.pendingToolName(), fp, false));
+                            }
+                        }
+                        boolean modified = modifiedCanonicalJson != null;
+                        emit(emitter, new AgentEvent.ApprovalResolved(
+                                sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                                true, decision.reason(), modified, modifiedCanonicalJson, Instant.now()));
+                        if (modified) {
+                            ledger.recordApprovalModification(pendingCall.id(), modifiedCanonicalJson);
+                        }
+                        pollControlPlaneAbort(runId, controller);
+                        signal.throwIfAborted();
+                        toolRunner.executeValidatedTool(
+                                runId, pendingCall, tool, effectiveArgs, modifiedCanonicalJson,
+                                currentPolicy, true, runConfig, signal, inheritedAttributes,
+                                emitter, ledger, toolStartNanos);
+                    }
+                }
+            } catch (AbortSignal.AbortedException aborted) {
+                ledger.closeAndPersistAborted(allOriginalCalls);
+                throw aborted;
+            } catch (Throwable ex) {
+                if (!(ex instanceof dev.openhusky.session.StaleSessionWriteException)) {
+                    ledger.closeAndPersistAborted(allOriginalCalls);
+                } else {
+                    ledger.closeWithoutPersisting();
+                }
+                throw ex;
+            }
+
+            ToolBatchExecutor.ToolBatchOutcome remainingOutcome = toolBatchExecutor.continueRemainingBatch(
+                    runId, turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
+                    allOriginalCalls, pending.remainingToolCalls(), ledger, runConfig, binding,
+                    this::drainSteeringMerged, signal, inheritedAttributes, emitter, fencingToken);
+
+            if (remainingOutcome.suspendedApproval() != null) {
+                state.finalStopReason = StopReason.TOOL_USE;
+                state.terminationReason = RunTerminationReason.SUSPENDED_WAITING_APPROVAL;
+                state.pendingApprovalInfo = remainingOutcome.suspendedApproval();
+                drainTrailingAborts(runId);
+                long durationMs = elapsedMillis(runStartedNanos);
+                emit(emitter, new AgentEvent.RunFinished(
+                        sessionId, runId, state.finalStopReason, state.terminationReason,
+                        state.totalUsage, durationMs, Instant.now()));
+                return new RunResult(
+                        sessionId, runId, state.lastAssistant, state.finalStopReason, state.terminationReason,
+                        state.totalUsage, state.turnsExecuted, state.totalSteps, durationMs, state.pendingApprovalInfo);
+            }
+
+            appendMessage(new Message.ToolMessage(
+                    List.copyOf(remainingOutcome.results()), remainingOutcome.metadata()), fencingToken);
+            pollControlPlaneAbort(runId, controller);
+            signal.throwIfAborted();
+
+            if (remainingOutcome.steeringText() != null) {
+                emit(emitter, new AgentEvent.SteeringApplied(
+                        sessionId, runId, remainingOutcome.steeringText(), remainingOutcome.skippedCount(), Instant.now()));
+                appendMessage(Message.UserMessage.of(remainingOutcome.steeringText(), Map.of("steering", true)), fencingToken);
+            }
+
+            // Re-enter the step loop to finish this turn, then handle any follow-ups
+            TurnOutcome resumedTurnOutcome = executeStepsForTurn(
+                    state, turnIndex, runConfig, controller, drainRequested,
+                    fencingToken, inheritedAttributes, emitter);
+            emit(emitter, new AgentEvent.TurnFinished(
+                    sessionId, runId, turnIndex, state.lastAssistant, resumedTurnOutcome.turnUsage, Instant.now()));
+
+            Message.UserMessage nextTurnMessage = (resumedTurnOutcome.stopOuterLoop || drainRequested.getAsBoolean())
+                    ? null
+                    : pollNextFollowUp(nudgedSinceLastFollowUpPoll);
+
+            while (nextTurnMessage != null) {
+                pollControlPlaneAbort(runId, controller);
+                signal.throwIfAborted();
+                if (drainRequested.getAsBoolean()) {
+                    break;
+                }
+                state.turnsExecuted++;
+                int nextTurnIdx = state.turnsExecuted;
+                emit(emitter, new AgentEvent.TurnStarted(sessionId, runId, nextTurnIdx, nextTurnMessage.plainText(), Instant.now()));
+                appendMessage(nextTurnMessage, fencingToken);
+
+                TurnOutcome nextOutcome = executeStepsForTurn(
+                        state, nextTurnIdx, runConfig, controller, drainRequested,
+                        fencingToken, inheritedAttributes, emitter);
+                emit(emitter, new AgentEvent.TurnFinished(
+                        sessionId, runId, nextTurnIdx, state.lastAssistant, nextOutcome.turnUsage, Instant.now()));
+
+                if (nextOutcome.stopOuterLoop || drainRequested.getAsBoolean()) {
+                    nextTurnMessage = null;
+                } else {
+                    nextTurnMessage = pollNextFollowUp(nudgedSinceLastFollowUpPoll);
+                }
+            }
+
+            drainTrailingAborts(runId);
+            long durationMs = elapsedMillis(runStartedNanos);
+            emit(emitter, new AgentEvent.RunFinished(
+                    sessionId, runId, state.finalStopReason, state.terminationReason,
+                    state.totalUsage, durationMs, Instant.now()));
+            return new RunResult(
+                    sessionId, runId, state.lastAssistant, state.finalStopReason, state.terminationReason,
+                    state.totalUsage, state.turnsExecuted, state.totalSteps, durationMs, state.pendingApprovalInfo);
+        } catch (AbortSignal.AbortedException aborted) {
+            clearQueuedCommandsOnAbort(runId);
+            long durationMs = elapsedMillis(runStartedNanos);
+            emit(emitter, new AgentEvent.RunFinished(
+                    sessionId, runId, StopReason.ABORTED, RunTerminationReason.ABORTED, state.totalUsage, durationMs, Instant.now()));
+            return new RunResult(
+                    sessionId, runId, state.lastAssistant, StopReason.ABORTED, RunTerminationReason.ABORTED,
+                    state.totalUsage, state.turnsExecuted, state.totalSteps, durationMs, null);
+        } catch (Exception ex) {
+            drainTrailingAborts(runId);
+            long durationMs = elapsedMillis(runStartedNanos);
+            emit(emitter, new AgentEvent.RunError(sessionId, runId, ex.getMessage(), ex, Instant.now()));
+            emit(emitter, new AgentEvent.RunFinished(
+                    sessionId, runId, StopReason.ERROR, RunTerminationReason.ERROR, state.totalUsage, durationMs, Instant.now()));
+            throw ex;
+        } finally {
+            activeRunIdRef.compareAndSet(runId, null);
+        }
+    }
+
+    private <T> TurnOutcome executeStepsForTurn(RunLoopState<T> state,
+                                                int turnIndex,
+                                                EffectiveRunConfig runConfig,
+                                                AbortSignal.Controller controller,
+                                                BooleanSupplier drainRequested,
+                                                long fencingToken,
+                                                Map<String, Object> inheritedAttributes,
+                                                Consumer<AgentEvent> emitter) {
+        AbortSignal signal = controller.signal();
+        TokenUsage turnUsage = TokenUsage.ZERO;
+        int stepInTurn = 0;
+        boolean stopOuterLoop = false;
+        boolean forceFinalizationNoTools = false;
+        String prefetchedFollowUp = null;
+
+        while (true) {
+            pollControlPlaneAbort(state.runId, controller);
+            signal.throwIfAborted();
+            if (drainRequested.getAsBoolean()) {
+                state.finalStopReason = StopReason.ABORTED;
+                state.terminationReason = RunTerminationReason.ABORTED;
+                stopOuterLoop = true;
+                break;
+            }
+            stepInTurn++;
+            RunTerminationReason budgetStop = checkBudgetExhausted(state.totalUsage, state.runStartedAt, runConfig);
+            if (budgetStop != null) {
+                state.finalStopReason = StopReason.MAX_TOKENS;
+                state.terminationReason = budgetStop;
+                stopOuterLoop = true;
+                break;
+            }
+            if (stepInTurn > runConfig.maxStepsPerTurn()) {
+                state.finalStopReason = StopReason.MAX_TOKENS;
+                state.terminationReason = RunTerminationReason.MAX_STEPS;
+                break;
+            }
+            state.totalSteps++;
+
+            emit(emitter, new AgentEvent.StepStarted(sessionId, state.runId, state.totalSteps, Instant.now()));
+
+            // Snapshot (model, client, effort) atomically once for the entire step.
+            AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
+            ResponseFormat responseFormat = state.structuredTask != null ? state.structuredTask.responseFormat() : null;
+            ChatResponse response = executeModelStep(
+                    state.runId, state.totalSteps, binding, runConfig,
+                    forceFinalizationNoTools, responseFormat, signal, emitter, fencingToken);
+            pollControlPlaneAbort(state.runId, controller);
+            signal.throwIfAborted();
+
+            state.lastAssistant = response.message();
+            turnUsage = turnUsage.plus(response.usage());
+            state.totalUsage = state.totalUsage.plus(response.usage());
+            state.finalStopReason = response.stopReason();
+            state.terminationReason = state.finalStopReason == StopReason.MAX_TOKENS
+                    ? RunTerminationReason.MODEL_MAX_TOKENS
+                    : RunTerminationReason.COMPLETED;
+            SessionEntry assistantEntry = appendMessage(state.lastAssistant, fencingToken);
+            emit(emitter, new AgentEvent.StepFinished(
+                    sessionId, state.runId, state.totalSteps, response.usage(), Instant.now()));
+
+            List<ContentBlock.ToolCallBlock> toolCalls = state.lastAssistant.toolCalls();
+            if (toolCalls.isEmpty()) {
+                pollControlPlaneAbort(state.runId, controller);
+                signal.throwIfAborted();
+                String lateSteering = drainSteeringMerged();
+                if (lateSteering != null) {
+                    emit(emitter, new AgentEvent.SteeringApplied(sessionId, state.runId, lateSteering, 0, Instant.now()));
+                    appendMessage(Message.UserMessage.of(lateSteering, Map.of("steering", true)), fencingToken);
+                    continue;
+                }
+                if (state.structuredTask != null) {
+                    Optional<RunControlPlane.Command.FollowUp> fu = runtime.controlPlane().pollFollowUp(sessionId);
+                    if (fu.isPresent()) {
+                        prefetchedFollowUp = fu.get().text();
+                        break;
+                    }
+                    try {
+                        state.structuredValue = state.structuredTask.decode(state.lastAssistant.plainText());
+                        state.hasStructuredValue = true;
+                        state.structuredError = null;
+                        break;
+                    } catch (RuntimeException validationEx) {
+                        state.structuredError = validationEx;
+                        if (state.finalStopReason != StopReason.MAX_TOKENS
+                                && state.validationRetriesUsed < state.structuredTask.maxValidationRetries()) {
+                            state.validationRetriesUsed++;
+                            forceFinalizationNoTools = true;
+                            appendMessage(Message.UserMessage.of(
+                                    buildStructuredRetryPrompt(validationEx),
+                                    Map.of("structuredOutputRetry", true)), fencingToken);
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
+                    state.runId, turnIndex, state.totalSteps, assistantEntry.id(), toolCalls,
+                    runConfig, binding, this::drainSteeringMerged, signal,
+                    inheritedAttributes, emitter, fencingToken);
+
+            if (batchOutcome.suspendedApproval() != null) {
+                state.finalStopReason = StopReason.TOOL_USE;
+                state.terminationReason = RunTerminationReason.SUSPENDED_WAITING_APPROVAL;
+                state.pendingApprovalInfo = batchOutcome.suspendedApproval();
+                stopOuterLoop = true;
+                break;
+            }
+
+            appendMessage(new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()), fencingToken);
+            pollControlPlaneAbort(state.runId, controller);
+            signal.throwIfAborted();
+
+            if (batchOutcome.steeringText() != null) {
+                emit(emitter, new AgentEvent.SteeringApplied(
+                        sessionId, state.runId, batchOutcome.steeringText(), batchOutcome.skippedCount(), Instant.now()));
+                appendMessage(Message.UserMessage.of(batchOutcome.steeringText(), Map.of("steering", true)), fencingToken);
+            }
+        }
+
+        return new TurnOutcome(turnUsage, stopOuterLoop, prefetchedFollowUp);
+    }
+
+    private void handleDanglingApprovalAndCrashRecovery(EffectiveRunConfig runConfig, long fencingToken) {
+        SessionStore store = runtime.sessionStore();
+        List<SessionEntry> branch = store.getActiveBranch(sessionId);
+        if (branch.isEmpty()) {
+            return;
+        }
+        SessionProjection projection = SessionProjector.project(branch);
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
+        if (pendingOpt.isPresent()) {
+            SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
+            if (runConfig.pendingApprovalPolicy() == PendingApprovalPolicy.REJECT_UNTIL_RESOLVED) {
+                throw new PendingApprovalConflictException(
+                        sessionId,
+                        pending.approvalId(),
+                        "Session '" + sessionId + "' has unresolved pending approval '" + pending.approvalId() + "'");
+            }
+            appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_SUPERSEDED, fencingToken);
+            List<ContentBlock.ToolCallBlock> allCalls = resolveOriginalToolCalls(branch, pending);
+            Map<String, ContentBlock.ToolResultBlock> completedById = new LinkedHashMap<>();
+            for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+                completedById.put(rb.toolCallId(), rb);
+            }
+            List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(allCalls.size());
+            for (ContentBlock.ToolCallBlock call : allCalls) {
+                ContentBlock.ToolResultBlock existing = completedById.get(call.id());
+                if (existing != null) {
+                    ordered.add(existing);
+                } else {
+                    ordered.add(ContentBlock.ToolResultBlock.text(
+                            call.id(), call.name(), "Superseded by new user message", true));
+                }
+            }
+            Map<String, Object> metadata = buildToolMessageMetadata(
+                    pending.completedToolDetails(), pending.completedApprovalModifications());
+            appendMessage(new Message.ToolMessage(List.copyOf(ordered), metadata), fencingToken);
+            return;
+        }
+
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.MessageEntry me) {
+                if (me.message() instanceof Message.AssistantMessage am && !am.toolCalls().isEmpty()) {
+                    LOG.warn("Self-healing unclosed AssistantMessage with {} tool call(s) on session '{}'",
+                            am.toolCalls().size(), sessionId);
+                    List<ContentBlock.ToolResultBlock> recovery = new ArrayList<>(am.toolCalls().size());
+                    for (ContentBlock.ToolCallBlock call : am.toolCalls()) {
+                        recovery.add(ContentBlock.ToolResultBlock.text(
+                                call.id(), call.name(), "Interrupted by worker failure before completion", true));
+                    }
+                    appendMessage(new Message.ToolMessage(List.copyOf(recovery), Map.of("recoveredFromCrash", true)), fencingToken);
+                }
+                break;
+            }
+        }
+    }
+
+    private static List<ContentBlock.ToolCallBlock> resolveOriginalToolCalls(List<SessionEntry> branch,
+                                                                             SessionEntry.PendingApprovalEntry pending) {
+        if (pending.assistantMessageEntryId() != null) {
+            for (int i = branch.size() - 1; i >= 0; i--) {
+                SessionEntry entry = branch.get(i);
+                if (pending.assistantMessageEntryId().equals(entry.id())
+                        && entry instanceof SessionEntry.MessageEntry me
+                        && me.message() instanceof Message.AssistantMessage am
+                        && !am.toolCalls().isEmpty()) {
+                    return am.toolCalls();
+                }
+            }
+        }
+        List<ContentBlock.ToolCallBlock> fallback = new ArrayList<>();
+        for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+            fallback.add(new ContentBlock.ToolCallBlock(rb.toolCallId(), rb.toolName(), "{}"));
+        }
+        fallback.add(new ContentBlock.ToolCallBlock(
+                pending.pendingToolCallId(), pending.pendingToolName(), pending.pendingToolArgumentsJson()));
+        fallback.addAll(pending.remainingToolCalls());
+        return List.copyOf(fallback);
+    }
+
+    private static ContentBlock.ToolCallBlock findToolCall(List<ContentBlock.ToolCallBlock> allCalls,
+                                                           SessionEntry.PendingApprovalEntry pending) {
+        for (ContentBlock.ToolCallBlock call : allCalls) {
+            if (pending.pendingToolCallId().equals(call.id())) {
+                return call;
+            }
+        }
+        return new ContentBlock.ToolCallBlock(
+                pending.pendingToolCallId(), pending.pendingToolName(), pending.pendingToolArgumentsJson());
+    }
+
+    private static Map<String, Object> buildToolMessageMetadata(Map<String, Map<String, Object>> details,
+                                                                Map<String, String> modifications) {
+        if ((details == null || details.isEmpty()) && (modifications == null || modifications.isEmpty())) {
+            return Map.of();
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (details != null && !details.isEmpty()) {
+            meta.put("toolDetails", Collections.unmodifiableMap(new LinkedHashMap<>(details)));
+        }
+        if (modifications != null && !modifications.isEmpty()) {
+            meta.put("approvalModifications", Collections.unmodifiableMap(new LinkedHashMap<>(modifications)));
+        }
+        return Collections.unmodifiableMap(meta);
+    }
+
+    private void appendPendingApprovalTransition(SessionEntry.PendingApprovalEntry source,
+                                                 String newStatus,
+                                                 long fencingToken) {
+        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.PendingApprovalEntry(
+                        UUID.randomUUID().toString(),
+                        parentId,
+                        Instant.now(),
+                        source.approvalId(),
+                        source.runId(),
+                        source.turnIndex(),
+                        source.stepIndex(),
+                        newStatus,
+                        source.assistantMessageEntryId(),
+                        source.pendingToolCallId(),
+                        source.pendingToolName(),
+                        source.pendingToolArgumentsJson(),
+                        source.reason(),
+                        source.remainingToolCalls(),
+                        source.completedResults(),
+                        source.completedToolDetails(),
+                        source.completedApprovalModifications(),
+                        source.modelId(),
+                        source.providerId(),
+                        source.policyFingerprint(),
+                        source.metadata()
+                ));
+    }
+
+    private void pollControlPlaneAbort(String runId, AbortSignal.Controller controller) {
+        runtime.controlPlane().pollAbort(sessionId, runId).ifPresent(cmd ->
+                controller.abort(cmd.reason() != null ? cmd.reason() : "Aborted"));
+    }
+
+    private void drainTrailingAborts(String runId) {
+        while (runtime.controlPlane().pollAbort(sessionId, runId).isPresent()) {
+            // Drain any redundant abort commands targeted at this finished run
+        }
+    }
+
+    private void clearQueuedCommandsOnAbort(String runId) {
+        runtime.controlPlane().drainSteer(sessionId);
+        while (runtime.controlPlane().pollFollowUp(sessionId).isPresent()) {
+            // Discard stale follow-ups queued before abort so they never leak into the next run
+        }
+        drainTrailingAborts(runId);
+    }
+
+    private Message.UserMessage pollNextFollowUp(AtomicBoolean nudgedSinceLastFollowUpPoll) {
+        nudgedSinceLastFollowUpPoll.set(false);
+        Optional<RunControlPlane.Command.FollowUp> next = runtime.controlPlane().pollFollowUp(sessionId);
+        if (next.isEmpty()) {
+            return null;
+        }
+        String text = next.get().text();
+        return (text == null || text.isBlank()) ? pollNextFollowUp(nudgedSinceLastFollowUpPoll) : Message.UserMessage.of(text);
+    }
+
+    private String drainSteeringMerged() {
+        List<RunControlPlane.Command.Steer> drained = runtime.controlPlane().drainSteer(sessionId);
+        if (drained.isEmpty()) {
+            return null;
+        }
+        List<String> texts = new ArrayList<>(drained.size());
+        for (RunControlPlane.Command.Steer cmd : drained) {
+            if (cmd.text() != null && !cmd.text().isBlank()) {
+                texts.add(cmd.text());
+            }
+        }
+        return texts.isEmpty() ? null : String.join("\n", texts);
     }
 
     private static long elapsedMillis(long startNanos) {
@@ -300,7 +772,8 @@ final class AgentLoop {
                                           boolean forceNoTools,
                                           ResponseFormat responseFormat,
                                           AbortSignal signal,
-                                          Consumer<AgentEvent> emitter) {
+                                          Consumer<AgentEvent> emitter,
+                                          long fencingToken) {
         signal.throwIfAborted();
         SessionStore store = runtime.sessionStore();
         List<SessionEntry> branch = store.getActiveBranch(sessionId);
@@ -314,7 +787,7 @@ final class AgentLoop {
         ContextPipeline.PreparedContext prepared = pipeline
                 .prepareBranch(branch, model, llmClient, ContextPipeline.CompactionMode.PROACTIVE, signal);
         signal.throwIfAborted();
-        recordCompactionIfApplied(runId, prepared, signal, emitter);
+        recordCompactionIfApplied(runId, prepared, signal, emitter, fencingToken);
 
         ChatRequest request = buildChatRequest(
                 model, effort, runConfig, projection.state(), prepared.messages(), forceNoTools, responseFormat);
@@ -329,7 +802,7 @@ final class AgentLoop {
             if (!emergency.compacted()) {
                 throw overflow;
             }
-            recordCompactionIfApplied(runId, emergency, signal, emitter);
+            recordCompactionIfApplied(runId, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = buildChatRequest(
                     model, effort, runConfig, projection.state(), emergency.messages(), forceNoTools, responseFormat);
             return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter);
@@ -437,13 +910,14 @@ final class AgentLoop {
     private void recordCompactionIfApplied(String runId,
                                            ContextPipeline.PreparedContext prepared,
                                            AbortSignal signal,
-                                           Consumer<AgentEvent> emitter) {
+                                           Consumer<AgentEvent> emitter,
+                                           long fencingToken) {
         if (!prepared.compacted()) {
             return;
         }
         signal.throwIfAborted();
         SessionStore store = runtime.sessionStore();
-        store.appendToLeaf(sessionId, parentId -> new SessionEntry.CompactionEntry(
+        store.appendToLeafFenced(sessionId, fencingToken, parentId -> new SessionEntry.CompactionEntry(
                 UUID.randomUUID().toString(),
                 parentId,
                 Instant.now(),
@@ -456,25 +930,9 @@ final class AgentLoop {
                 sessionId, runId, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now()));
     }
 
-    private void appendMessage(Message message) {
-        runtime.sessionStore().appendToLeaf(sessionId, parentId -> new SessionEntry.MessageEntry(
-                UUID.randomUUID().toString(), parentId, Instant.now(), message));
-    }
-
-    private void appendStatePatch(String namespace, Map<String, Object> patch) {
-        runtime.sessionStore().appendToLeaf(sessionId, parentId -> new SessionEntry.StatePatchEntry(
-                UUID.randomUUID().toString(), parentId, Instant.now(), namespace, patch));
-    }
-
-    static String drainQueueMerged(Queue<String> queue) {
-        List<String> items = new ArrayList<>();
-        String item;
-        while ((item = queue.poll()) != null) {
-            if (!item.isBlank()) {
-                items.add(item);
-            }
-        }
-        return items.isEmpty() ? null : String.join("\n", items);
+    private SessionEntry appendMessage(Message message, long fencingToken) {
+        return runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(), message));
     }
 
     static void emit(Consumer<AgentEvent> emitter, AgentEvent event) {
@@ -491,6 +949,31 @@ final class AgentLoop {
     static AgentSession.PolicyState effectivePolicyState(AgentRuntime runtime,
                                                          Supplier<AgentSession.PolicyState> policyStateSupplier) {
         AgentSession.PolicyState state = policyStateSupplier != null ? policyStateSupplier.get() : null;
-        return state != null ? state : new AgentSession.PolicyState(0L, runtime.permissionPolicy());
+        return state != null ? state : new AgentSession.PolicyState(0L, runtime.permissionPolicy(), false);
     }
+
+    private static final class RunLoopState<T> {
+        final String runId;
+        final Instant runStartedAt;
+        final StructuredOutputTask<T> structuredTask;
+        TokenUsage totalUsage = TokenUsage.ZERO;
+        Message.AssistantMessage lastAssistant;
+        StopReason finalStopReason = StopReason.END_TURN;
+        RunTerminationReason terminationReason = RunTerminationReason.COMPLETED;
+        int turnsExecuted;
+        int totalSteps;
+        int validationRetriesUsed;
+        T structuredValue;
+        boolean hasStructuredValue;
+        Throwable structuredError;
+        PendingApprovalInfo pendingApprovalInfo;
+
+        RunLoopState(String runId, Instant runStartedAt, StructuredOutputTask<T> structuredTask) {
+            this.runId = runId;
+            this.runStartedAt = runStartedAt;
+            this.structuredTask = structuredTask;
+        }
+    }
+
+    private record TurnOutcome(TokenUsage turnUsage, boolean stopOuterLoop, String prefetchedFollowUp) {}
 }

@@ -1,0 +1,200 @@
+package dev.openhusky.cluster.jdbc.agui;
+
+import dev.openhusky.agui.AgUiEvent;
+import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.agui.JsonPatchOp;
+import dev.openhusky.session.jdbc.JdbcDialect;
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import javax.sql.DataSource;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class JdbcEventStreamLogTest {
+
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> current;
+
+        MutableClock(Instant initial) {
+            this.current = new AtomicReference<>(initial);
+        }
+
+        void advance(Duration delta) {
+            current.updateAndGet(t -> t.plus(delta));
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current.get();
+        }
+    }
+
+    private static DataSource createDataSource(JdbcDialect mode, String prefix) {
+        String dbName = prefix + "_" + mode.name().toLowerCase() + "_" + UUID.randomUUID().toString().replace("-", "");
+        JdbcDataSource ds = new JdbcDataSource();
+        if (mode == JdbcDialect.POSTGRESQL) {
+            ds.setURL("jdbc:h2:mem:" + dbName
+                    + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1");
+        } else {
+            ds.setURL("jdbc:h2:mem:" + dbName + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
+        }
+        ds.setUser("sa");
+        ds.setPassword("");
+        return ds;
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void roundTripsAllTwentyOneAgUiEventSubtypes(JdbcDialect mode) {
+        DataSource ds = createDataSource(mode, "evt_roundtrip");
+        try (JdbcEventStreamLog log = JdbcEventStreamLog.builder(ds)
+                .schemaAutoInit(true)
+                .build()) {
+
+            String runId = "run-all-21";
+            List<AgUiEvent> all = List.of(
+                    new AgUiEvent.RunStarted("t1", runId, 1L, Map.of("k", "v")),
+                    new AgUiEvent.StepStarted("step-1", 2L, Map.of()),
+                    new AgUiEvent.ReasoningStart("r1", 3L, Map.of()),
+                    new AgUiEvent.ReasoningMessageStart("r1", "reasoning", 4L, Map.of()),
+                    new AgUiEvent.ReasoningMessageContent("r1", "thinking...", 5L, Map.of()),
+                    new AgUiEvent.ReasoningMessageEnd("r1", 6L, Map.of()),
+                    new AgUiEvent.ReasoningEnd("r1", 7L, Map.of()),
+                    new AgUiEvent.TextMessageStart("m1", "assistant", 8L, Map.of()),
+                    new AgUiEvent.TextMessageContent("m1", "hello", 9L, Map.of()),
+                    new AgUiEvent.TextMessageEnd("m1", 10L, Map.of()),
+                    new AgUiEvent.ToolCallStart("tc1", "refund", "m1", 11L, Map.of()),
+                    new AgUiEvent.ToolCallArgs("tc1", "{\"a\":1}", 12L, Map.of()),
+                    new AgUiEvent.ToolCallEnd("tc1", 13L, Map.of()),
+                    new AgUiEvent.ToolCallResult("tm1", "tc1", "ok", "tool", 14L, Map.of()),
+                    new AgUiEvent.StateSnapshot(Map.of("cart", Map.of("qty", 2)), 15L, Map.of()),
+                    new AgUiEvent.StateDelta(List.of(JsonPatchOp.replace("/cart/qty", 3), JsonPatchOp.remove("/old")), 16L, Map.of()),
+                    new AgUiEvent.MessagesSnapshot(List.of(Map.of("role", "user", "content", "hi")), 17L, Map.of()),
+                    new AgUiEvent.Custom("openhusky:approval_requested", Map.of("approvalId", "ap-1"), 18L, Map.of()),
+                    new AgUiEvent.StepFinished("step-1", 19L, Map.of()),
+                    new AgUiEvent.RunError("oops", "ERR_1", 20L, Map.of()),
+                    new AgUiEvent.RunFinished("t1", runId, "success", "done", Map.of("totalTokens", 42), 21L, Map.of("terminationReason", "COMPLETED"))
+            );
+
+            for (int i = 0; i < all.size(); i++) {
+                assertEquals(i + 1L, log.append(runId, all.get(i)));
+            }
+
+            List<EventStreamLog.SequencedEvent> loaded = log.readAfter(runId, 0L, 100);
+            assertEquals(all.size(), loaded.size());
+            for (int i = 0; i < all.size(); i++) {
+                assertEquals(i + 1L, loaded.get(i).sequenceId());
+                assertEquals(all.get(i).type(), loaded.get(i).event().type());
+                assertEquals(all.get(i), loaded.get(i).event());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void boundedTrimmingHasCursorRetentionTtlAndCrossInstanceSubscribe(JdbcDialect mode) throws Exception {
+        DataSource ds = createDataSource(mode, "evt_cross");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-04T12:00:00Z"));
+
+        try (JdbcEventStreamLog podA = JdbcEventStreamLog.builder(ds)
+                .schemaAutoInit(true)
+                .maxEventsPerRun(3)
+                .retentionTtl(Duration.ofSeconds(30))
+                .pollInterval(Duration.ofMillis(20))
+                .clock(clock)
+                .build();
+             JdbcEventStreamLog podB = JdbcEventStreamLog.builder(ds)
+                     .schemaAutoInit(true)
+                     .maxEventsPerRun(3)
+                     .retentionTtl(Duration.ofSeconds(30))
+                     .pollInterval(Duration.ofMillis(20))
+                     .clock(clock)
+                     .build()) {
+
+            String runId = "run-cross-1";
+            podA.registerRunThread(runId, "thread-cross-1");
+            assertEquals(Optional.of("thread-cross-1"), podB.threadIdForRun(runId));
+            assertEquals(Optional.of(runId), podB.activeRunIdForThread("thread-cross-1"));
+            assertFalse(podB.hasCursor(runId, 0L));
+
+            // Pod B subscribes BEFORE Pod A appends events
+            List<EventStreamLog.SequencedEvent> receivedOnB = new CopyOnWriteArrayList<>();
+            CountDownLatch gotFive = new CountDownLatch(5);
+            CountDownLatch terminalOnB = new CountDownLatch(1);
+
+            try (AutoCloseable sub = podB.subscribe(runId, se -> {
+                     receivedOnB.add(se);
+                     gotFive.countDown();
+                 });
+                 AutoCloseable termSub = podB.onTerminal(runId, terminalOnB::countDown)) {
+
+                assertEquals(1L, podA.append(runId, new AgUiEvent.RunStarted("thread-cross-1", runId, 1L, Map.of())));
+                assertEquals(2L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "a", 2L, Map.of())));
+                assertEquals(3L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "b", 3L, Map.of())));
+                // Wait briefly so poller can see early events, or append 4 and 5 (which triggers trimming of 1..2)
+                assertTrue(podB.hasCursor(runId, 0L));
+                assertTrue(podB.hasCursor(runId, 3L));
+                assertFalse(podB.hasCursor(runId, 4L));
+
+                // Wait for 1..3 to arrive before trimming them so we verify live delivery of all 5
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (receivedOnB.size() < 3 && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+
+                assertEquals(4L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "c", 4L, Map.of())));
+                assertEquals(5L, podA.append(runId, new AgUiEvent.RunFinished("thread-cross-1", runId, "success", null, Map.of(), 5L, Map.of())));
+                podA.markTerminal(runId);
+
+                assertTrue(gotFive.await(3, TimeUnit.SECONDS), "Pod B must receive all 5 live events; got: " + receivedOnB.size());
+                assertTrue(terminalOnB.await(3, TimeUnit.SECONDS), "Pod B must receive terminal notification");
+                assertEquals(List.of(1L, 2L, 3L, 4L, 5L),
+                        receivedOnB.stream().map(EventStreamLog.SequencedEvent::sequenceId).toList());
+            }
+
+            // Trimming bounds: maxEventsPerRun=3 -> seq 1..2 trimmed; cursor 2..5 valid, cursor 0..1 invalid
+            assertFalse(podB.hasCursor(runId, 0L));
+            assertFalse(podB.hasCursor(runId, 1L));
+            assertTrue(podB.hasCursor(runId, 2L));
+            assertTrue(podB.hasCursor(runId, 5L));
+            assertFalse(podB.hasCursor(runId, 6L));
+            assertEquals(List.of(3L, 4L, 5L),
+                    podB.readAfter(runId, 2L, 10).stream().map(EventStreamLog.SequencedEvent::sequenceId).toList());
+            assertTrue(podB.isTerminal(runId));
+            assertEquals(Optional.empty(), podB.activeRunIdForThread("thread-cross-1"));
+
+            // Advance past retention TTL -> expires and prunes cleanly
+            clock.advance(Duration.ofSeconds(31));
+            assertFalse(podB.hasCursor(runId, 2L));
+            assertFalse(podB.isTerminal(runId));
+            assertTrue(podB.readAfter(runId, 2L, 10).isEmpty());
+            assertEquals(1, podA.pruneExpired());
+            assertEquals(0, podA.pruneExpired());
+        }
+    }
+}

@@ -3,9 +3,12 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
@@ -28,8 +31,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -41,6 +51,30 @@ import java.util.function.Function;
  */
 public final class AgentRuntime implements AutoCloseable {
 
+    private static final ScheduledThreadPoolExecutor HEARTBEAT_SCHEDULER = createHeartbeatScheduler();
+
+    private static ScheduledThreadPoolExecutor createHeartbeatScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "openhusky-lease-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    static final class ActiveRunHandle {
+        final String sessionId;
+        final AbortSignal.Controller abortController;
+        final AtomicBoolean stopAtNextStepBoundary = new AtomicBoolean(false);
+        final CountDownLatch finishedLatch = new CountDownLatch(1);
+
+        ActiveRunHandle(String sessionId, AbortSignal.Controller abortController) {
+            this.sessionId = sessionId;
+            this.abortController = abortController;
+        }
+    }
+
     public record SessionContext(
             String sessionId,
             Principal principal,
@@ -48,6 +82,7 @@ public final class AgentRuntime implements AutoCloseable {
             Map<String, Map<String, Object>> state
     ) {}
 
+    private final String instanceId;
     private final LlmClient llmClient;
     private final ModelSpec modelSpec;
     private final String systemPrompt;
@@ -73,8 +108,23 @@ public final class AgentRuntime implements AutoCloseable {
     private final List<BiConsumer<EventContext, AgentEvent>> eventListeners;
     private final ExecutorService toolExecutor;
     private final boolean ownsToolExecutor;
+    private final SessionLeaseManager leaseManager;
+    private final boolean explicitLeaseManager;
+    private final RunControlPlane controlPlane;
+    private final boolean explicitControlPlane;
+    private final Duration leaseTtl;
+    private final ConcurrentRunPolicy concurrentRunPolicy;
+    private final Duration interruptGracePeriod;
+    private final ApprovalMode approvalMode;
+    private final PendingApprovalPolicy pendingApprovalPolicy;
+    private final ModelBindingResolver modelBindingResolver;
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
 
     private AgentRuntime(Builder builder) {
+        this.instanceId = (builder.instanceId != null && !builder.instanceId.isBlank())
+                ? builder.instanceId
+                : UUID.randomUUID().toString();
         this.llmClient = builder.llmClient;
         this.modelSpec = builder.modelSpec;
         this.systemPrompt = builder.systemPrompt == null ? "" : builder.systemPrompt;
@@ -109,6 +159,32 @@ public final class AgentRuntime implements AutoCloseable {
             this.toolExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
             this.ownsToolExecutor = true;
         }
+        if (builder.leaseManager != null) {
+            this.leaseManager = builder.leaseManager;
+            this.explicitLeaseManager = true;
+        } else {
+            this.leaseManager = SessionExecutionCoordinator.defaultLeaseManager(this.sessionStore);
+            this.explicitLeaseManager = false;
+        }
+        if (builder.controlPlane != null) {
+            this.controlPlane = builder.controlPlane;
+            this.explicitControlPlane = true;
+        } else {
+            this.controlPlane = SessionExecutionCoordinator.defaultControlPlane(this.sessionStore);
+            this.explicitControlPlane = false;
+        }
+        this.leaseTtl = builder.leaseTtl != null ? builder.leaseTtl : Duration.ofSeconds(30);
+        this.concurrentRunPolicy = builder.concurrentRunPolicy != null
+                ? builder.concurrentRunPolicy
+                : ConcurrentRunPolicy.REJECT;
+        this.interruptGracePeriod = builder.interruptGracePeriod != null
+                ? builder.interruptGracePeriod
+                : Duration.ofSeconds(5);
+        this.approvalMode = builder.approvalMode != null ? builder.approvalMode : ApprovalMode.BLOCKING;
+        this.pendingApprovalPolicy = builder.pendingApprovalPolicy != null
+                ? builder.pendingApprovalPolicy
+                : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
+        this.modelBindingResolver = builder.modelBindingResolver;
     }
 
     public static Builder builder() {
@@ -135,7 +211,19 @@ public final class AgentRuntime implements AutoCloseable {
                 .approvalHandler(approvalHandler)
                 .sessionStore(sessionStore)
                 .sessionAccessPolicy(sessionAccessPolicy)
-                .contextPipeline(contextPipeline);
+                .contextPipeline(contextPipeline)
+                .leaseTtl(leaseTtl)
+                .concurrentRunPolicy(concurrentRunPolicy)
+                .interruptGracePeriod(interruptGracePeriod)
+                .approvalMode(approvalMode)
+                .pendingApprovalPolicy(pendingApprovalPolicy)
+                .modelBindingResolver(modelBindingResolver);
+        if (explicitLeaseManager) {
+            builder.leaseManager(leaseManager);
+        }
+        if (explicitControlPlane) {
+            builder.controlPlane(controlPlane);
+        }
         if (!ownsToolExecutor) {
             builder.toolExecutor(toolExecutor);
         }
@@ -195,13 +283,110 @@ public final class AgentRuntime implements AutoCloseable {
                 .build();
     }
 
+    /**
+     * Initiates graceful shutdown for rolling deployments ({@code SIGTERM}):
+     * <ol>
+     *   <li>Immediately rejects new runs with {@link RuntimeShuttingDownException};</li>
+     *   <li>Signals all active runs to stop cleanly at their next step boundary;</li>
+     *   <li>Waits up to {@code gracePeriod} for active runs to finish and persist state;</li>
+     *   <li>Cooperatively aborts any remaining stragglers and releases all leases owned by this instance.</li>
+     * </ol>
+     *
+     * @return {@code true} if all active runs drained cleanly within {@code gracePeriod}, {@code false} if
+     *         stragglers had to be force-aborted.
+     */
+    public boolean shutdownGracefully(Duration gracePeriod) {
+        shuttingDown.set(true);
+        List<ActiveRunHandle> snapshot = new ArrayList<>(activeRuns);
+        for (ActiveRunHandle handle : snapshot) {
+            handle.stopAtNextStepBoundary.set(true);
+        }
+        Duration effectiveGrace = (gracePeriod == null || gracePeriod.isNegative()) ? Duration.ZERO : gracePeriod;
+        long deadlineNanos = System.nanoTime() + effectiveGrace.toNanos();
+        boolean allDrained = true;
+        for (ActiveRunHandle handle : snapshot) {
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0L) {
+                if (handle.finishedLatch.getCount() > 0L) {
+                    allDrained = false;
+                }
+                continue;
+            }
+            try {
+                if (!handle.finishedLatch.await(remaining, TimeUnit.NANOSECONDS)) {
+                    allDrained = false;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                allDrained = false;
+                break;
+            }
+        }
+        if (!allDrained) {
+            for (ActiveRunHandle handle : activeRuns) {
+                handle.abortController.abort("Runtime shutting down");
+            }
+            long abortDrainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+            for (ActiveRunHandle handle : snapshot) {
+                long remaining = abortDrainDeadline - System.nanoTime();
+                if (remaining > 0L) {
+                    try {
+                        handle.finishedLatch.await(remaining, TimeUnit.NANOSECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        leaseManager.releaseAllForOwner(instanceId);
+        return allDrained;
+    }
+
+    public boolean isShuttingDown() {
+        return shuttingDown.get();
+    }
+
+    ActiveRunHandle registerActiveRun(String sessionId, AbortSignal.Controller controller) {
+        if (shuttingDown.get()) {
+            throw new RuntimeShuttingDownException("AgentRuntime '" + instanceId + "' is shutting down");
+        }
+        ActiveRunHandle handle = new ActiveRunHandle(sessionId, controller);
+        activeRuns.add(handle);
+        if (shuttingDown.get()) {
+            activeRuns.remove(handle);
+            handle.finishedLatch.countDown();
+            throw new RuntimeShuttingDownException("AgentRuntime '" + instanceId + "' is shutting down");
+        }
+        return handle;
+    }
+
+    void unregisterActiveRun(ActiveRunHandle handle) {
+        if (handle != null) {
+            activeRuns.remove(handle);
+            handle.finishedLatch.countDown();
+        }
+    }
+
+    static ScheduledFuture<?> scheduleHeartbeat(Runnable task, long periodMillis) {
+        long safePeriod = Math.max(10L, periodMillis);
+        return HEARTBEAT_SCHEDULER.scheduleAtFixedRate(task, safePeriod, safePeriod, TimeUnit.MILLISECONDS);
+    }
+
     @Override
     public void close() {
+        shuttingDown.set(true);
+        for (ActiveRunHandle handle : activeRuns) {
+            handle.stopAtNextStepBoundary.set(true);
+            handle.abortController.abort("Runtime closed");
+        }
+        leaseManager.releaseAllForOwner(instanceId);
         if (ownsToolExecutor) {
             toolExecutor.shutdownNow();
         }
     }
 
+    public String instanceId() { return instanceId; }
     public LlmClient llmClient() { return llmClient; }
     public ModelSpec modelSpec() { return modelSpec; }
     public String systemPrompt() { return systemPrompt; }
@@ -226,8 +411,17 @@ public final class AgentRuntime implements AutoCloseable {
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
     public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return eventListeners; }
     public ExecutorService toolExecutor() { return toolExecutor; }
+    public SessionLeaseManager leaseManager() { return leaseManager; }
+    public RunControlPlane controlPlane() { return controlPlane; }
+    public Duration leaseTtl() { return leaseTtl; }
+    public ConcurrentRunPolicy concurrentRunPolicy() { return concurrentRunPolicy; }
+    public Duration interruptGracePeriod() { return interruptGracePeriod; }
+    public ApprovalMode approvalMode() { return approvalMode; }
+    public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
+    public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
 
     public static final class Builder {
+        private String instanceId;
         private LlmClient llmClient;
         private ModelSpec modelSpec;
         private String systemPrompt = "";
@@ -252,6 +446,19 @@ public final class AgentRuntime implements AutoCloseable {
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
         private final List<BiConsumer<EventContext, AgentEvent>> eventListeners = new ArrayList<>();
         private ExecutorService toolExecutor;
+        private SessionLeaseManager leaseManager;
+        private RunControlPlane controlPlane;
+        private Duration leaseTtl = Duration.ofSeconds(30);
+        private ConcurrentRunPolicy concurrentRunPolicy = ConcurrentRunPolicy.REJECT;
+        private Duration interruptGracePeriod = Duration.ofSeconds(5);
+        private ApprovalMode approvalMode = ApprovalMode.BLOCKING;
+        private PendingApprovalPolicy pendingApprovalPolicy = PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
+        private ModelBindingResolver modelBindingResolver;
+
+        public Builder instanceId(String instanceId) {
+            this.instanceId = instanceId;
+            return this;
+        }
 
         public Builder llmClient(LlmClient llmClient) {
             this.llmClient = llmClient;
@@ -437,6 +644,56 @@ public final class AgentRuntime implements AutoCloseable {
          */
         public Builder toolExecutor(ExecutorService toolExecutor) {
             this.toolExecutor = toolExecutor;
+            return this;
+        }
+
+        public Builder leaseManager(SessionLeaseManager leaseManager) {
+            this.leaseManager = leaseManager;
+            return this;
+        }
+
+        public Builder controlPlane(RunControlPlane controlPlane) {
+            this.controlPlane = controlPlane;
+            return this;
+        }
+
+        public Builder leaseTtl(Duration leaseTtl) {
+            if (leaseTtl != null && (leaseTtl.isZero() || leaseTtl.isNegative())) {
+                throw new IllegalArgumentException("leaseTtl must be positive: " + leaseTtl);
+            }
+            this.leaseTtl = leaseTtl;
+            return this;
+        }
+
+        public Builder concurrentRunPolicy(ConcurrentRunPolicy concurrentRunPolicy) {
+            this.concurrentRunPolicy = concurrentRunPolicy != null
+                    ? concurrentRunPolicy
+                    : ConcurrentRunPolicy.REJECT;
+            return this;
+        }
+
+        public Builder interruptGracePeriod(Duration interruptGracePeriod) {
+            if (interruptGracePeriod != null && interruptGracePeriod.isNegative()) {
+                throw new IllegalArgumentException("interruptGracePeriod must not be negative: " + interruptGracePeriod);
+            }
+            this.interruptGracePeriod = interruptGracePeriod;
+            return this;
+        }
+
+        public Builder approvalMode(ApprovalMode approvalMode) {
+            this.approvalMode = approvalMode != null ? approvalMode : ApprovalMode.BLOCKING;
+            return this;
+        }
+
+        public Builder pendingApprovalPolicy(PendingApprovalPolicy pendingApprovalPolicy) {
+            this.pendingApprovalPolicy = pendingApprovalPolicy != null
+                    ? pendingApprovalPolicy
+                    : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
+            return this;
+        }
+
+        public Builder modelBindingResolver(ModelBindingResolver modelBindingResolver) {
+            this.modelBindingResolver = modelBindingResolver;
             return this;
         }
 

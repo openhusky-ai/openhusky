@@ -91,7 +91,35 @@ class SessionJsonCodecTest {
         SessionEntry.CustomEntry e8 = new SessionEntry.CustomEntry(
                 "e8", "e7", t0.plusSeconds(8), "plugin_state", Map.of("cursor", 99));
 
-        List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8);
+        // 7. ApprovalGrantEntry (grant and clear)
+        SessionEntry.ApprovalGrantEntry e9 = new SessionEntry.ApprovalGrantEntry(
+                "e9", "e8", t0.plusSeconds(9), "refund_order", "sha256-policy-a", false);
+        SessionEntry.ApprovalGrantEntry e10 = new SessionEntry.ApprovalGrantEntry(
+                "e10", "e9", t0.plusSeconds(10), null, "", true);
+
+        // 8. PendingApprovalEntry (with signed ToolCallBlock, multimodal ToolResultBlock, details & modifications)
+        SessionEntry.PendingApprovalEntry e11 = new SessionEntry.PendingApprovalEntry(
+                "e11", "e10", t0.plusSeconds(11),
+                "appr-123", "run-9", 2, 3,
+                SessionEntry.PendingApprovalEntry.STATUS_PENDING,
+                "e1",
+                "call-2", "refund_order", "{\"orderId\":\"O-42\",\"amount\":99}",
+                "Requires human confirmation",
+                List.of(ContentBlock.ToolCallBlock.signed("call-3", "send_email", "{\"to\":\"u@example.com\"}", "sig-3")),
+                List.of(new ContentBlock.ToolResultBlock(
+                        "call-1", "read_order",
+                        List.of(
+                                new ContentBlock.TextBlock("Order O-42 total $99"),
+                                ContentBlock.ImageBlock.fromBase64("image/png", "iVBORw0KGgo=")
+                        ),
+                        false)),
+                Map.of("call-1", Map.of("elapsedMs", 12)),
+                Map.of("call-1", "{\"verified\":true}"),
+                "claude-sonnet-4-5", "anthropic", "sha256-policy-a",
+                Map.of("ticket", "T-7")
+        );
+
+        List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11);
         for (SessionEntry entry : entries) {
             String json = SessionJsonCodec.encodeEntry(entry);
             SessionEntry decoded = SessionJsonCodec.decodeEntry(json);

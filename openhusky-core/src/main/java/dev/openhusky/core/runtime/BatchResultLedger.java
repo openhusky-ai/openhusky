@@ -40,6 +40,87 @@ final class BatchResultLedger {
         this.statePatchAppender = statePatchAppender;
     }
 
+    void seedFromCheckpoint(List<ContentBlock.ToolResultBlock> completedResults,
+                            Map<String, Map<String, Object>> completedToolDetails,
+                            Map<String, String> completedApprovalModifications) {
+        stateLock.lock();
+        try {
+            if (completedResults != null) {
+                for (ContentBlock.ToolResultBlock result : completedResults) {
+                    if (result != null && result.toolCallId() != null) {
+                        byCallId.put(result.toolCallId(), result);
+                    }
+                }
+            }
+            if (completedToolDetails != null) {
+                for (Map.Entry<String, Map<String, Object>> entry : completedToolDetails.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                        toolDetailsByCallId.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+                    }
+                }
+            }
+            if (completedApprovalModifications != null) {
+                for (Map.Entry<String, String> entry : completedApprovalModifications.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isBlank()) {
+                        approvalModificationsByCallId.put(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    void closeWithoutPersisting() {
+        stateLock.lock();
+        try {
+            closed = true;
+        } finally {
+            stateLock.unlock();
+        }
+        if (emitGate.getReadHoldCount() == 0) {
+            emitGate.writeLock().lock();
+            emitGate.writeLock().unlock();
+        }
+    }
+
+    List<ContentBlock.ToolResultBlock> snapshotCompleted(List<ContentBlock.ToolCallBlock> calls) {
+        stateLock.lock();
+        try {
+            return orderResults(calls, byCallId);
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    Map<String, Map<String, Object>> snapshotToolDetails() {
+        stateLock.lock();
+        try {
+            if (toolDetailsByCallId.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, Map<String, Object>> copy = new LinkedHashMap<>(toolDetailsByCallId.size());
+            for (Map.Entry<String, Map<String, Object>> entry : toolDetailsByCallId.entrySet()) {
+                copy.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+            }
+            return Collections.unmodifiableMap(copy);
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    Map<String, String> snapshotApprovalModifications() {
+        stateLock.lock();
+        try {
+            if (approvalModificationsByCallId.isEmpty()) {
+                return Map.of();
+            }
+            return Collections.unmodifiableMap(new LinkedHashMap<>(approvalModificationsByCallId));
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
     ContentBlock.ToolResultBlock commitAndEmit(String runId,
                                                ContentBlock.ToolCallBlock call,
                                                ToolResult rawResult,

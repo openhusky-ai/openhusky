@@ -43,6 +43,7 @@ public final class JsonlSessionStore implements SessionStore {
     private final Path baseDir;
     private final boolean lenientTrailingLine;
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+    private final Map<String, Long> fencingEpochs = new ConcurrentHashMap<>();
 
     private JsonlSessionStore(Path baseDir, boolean lenientTrailingLine) {
         this.baseDir = Objects.requireNonNull(baseDir, "baseDir").toAbsolutePath().normalize();
@@ -119,11 +120,24 @@ public final class JsonlSessionStore implements SessionStore {
 
     @Override
     public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        return appendToLeafFenced(sessionId, 0L, entryFactory);
+    }
+
+    @Override
+    public SessionEntry appendToLeafFenced(String sessionId,
+                                           long expectedEpoch,
+                                           Function<String, SessionEntry> entryFactory) {
         Objects.requireNonNull(entryFactory, "entryFactory");
         Path file = sessionPath(sessionId);
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
+            long currentEpoch = fencingEpochs.getOrDefault(sessionId, 0L);
+            if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
+                throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
+                        "Stale fencing epoch for session '" + sessionId
+                                + "' (expected=" + expectedEpoch + ", current=" + currentEpoch + ")");
+            }
             if (!Files.exists(file)) {
                 SessionEntry entry = Objects.requireNonNull(entryFactory.apply(null), "entryFactory returned null");
                 if (entry.parentId() != null) {
@@ -131,6 +145,9 @@ public final class JsonlSessionStore implements SessionStore {
                             + " but factory produced '" + entry.parentId() + "'");
                 }
                 writeFileAtomically(file, SessionHeader.defaults(sessionId), List.of(entry), null);
+                if (expectedEpoch > currentEpoch) {
+                    fencingEpochs.put(sessionId, expectedEpoch);
+                }
                 return entry;
             }
             LoadedSession loaded = readFull(file);
@@ -145,6 +162,9 @@ public final class JsonlSessionStore implements SessionStore {
             }
             String line = SessionJsonCodec.encodeJsonlLine(new JsonlLine.EntryLine(entry));
             appendLine(file, line);
+            if (expectedEpoch > currentEpoch) {
+                fencingEpochs.put(sessionId, expectedEpoch);
+            }
             return entry;
         } finally {
             lock.unlock();
@@ -297,6 +317,7 @@ public final class JsonlSessionStore implements SessionStore {
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
+            fencingEpochs.remove(sessionId);
             return Files.deleteIfExists(file);
         } catch (IOException e) {
             throw new SessionException("Failed to delete session file: " + file, e);

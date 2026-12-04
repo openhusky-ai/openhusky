@@ -43,6 +43,7 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.agui..",
                         "dev.openhusky.skills..",
                         "dev.openhusky.sandbox..",
+                        "dev.openhusky.cluster..",
                         "dev.openhusky.harness..")
                 .should().dependOnClassesThat().resideInAnyPackage(
                         "dev.openhusky.spring..",
@@ -58,6 +59,8 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.agui..",
                         "dev.openhusky.otel..",
                         "dev.openhusky.session.sqlite..",
+                        "dev.openhusky.session.jdbc..",
+                        "dev.openhusky.cluster.jdbc..",
                         "io.opentelemetry..",
                         "jakarta.servlet..",
                         "javax.servlet..",

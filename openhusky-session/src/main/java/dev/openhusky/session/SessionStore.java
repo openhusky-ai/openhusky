@@ -1,6 +1,7 @@
 package dev.openhusky.session;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -26,6 +27,38 @@ public interface SessionStore {
      * persists it, and advances the active leaf. Prevents sibling forks under concurrent writes.
      */
     SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory);
+
+    /**
+     * Atomically verifies that the current active leaf equals {@code expectedLeafId}
+     * (or is empty when {@code expectedLeafId == null}) before appending and advancing the leaf.
+     * Throws {@link StaleSessionWriteException} on mismatch.
+     */
+    default SessionEntry appendToLeafIfMatch(
+            String sessionId,
+            String expectedLeafId,
+            Function<String, SessionEntry> entryFactory
+    ) {
+        return appendToLeaf(sessionId, currentLeafId -> {
+            if (!Objects.equals(currentLeafId, expectedLeafId)) {
+                throw new StaleSessionWriteException(sessionId, expectedLeafId, null,
+                        "Active leaf changed concurrently (expected=" + expectedLeafId + ", actual=" + currentLeafId + ")");
+            }
+            return entryFactory.apply(currentLeafId);
+        });
+    }
+
+    /**
+     * Fenced append: verifies that the session's persisted fencing epoch is not greater than
+     * {@code expectedEpoch} (when {@code expectedEpoch > 0}) atomically with the append.
+     * Prevents zombie pods resuming after GC pauses from corrupting a session taken over by another pod.
+     */
+    default SessionEntry appendToLeafFenced(
+            String sessionId,
+            long expectedEpoch,
+            Function<String, SessionEntry> entryFactory
+    ) {
+        return appendToLeaf(sessionId, entryFactory);
+    }
 
     Optional<String> currentLeafId(String sessionId);
 

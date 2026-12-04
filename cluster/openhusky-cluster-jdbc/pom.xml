@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-parent</artifactId>
+        <version>0.4.1-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>openhusky-cluster-jdbc</artifactId>
+    <name>openhusky-cluster-jdbc</name>
+    <description>Pure JDBC distributed coordination (SessionLeaseManager, RunControlPlane, and optional AG-UI EventStreamLog) for stateless multi-pod OpenHusky deployments.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-session-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-agui</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.tngtech.archunit</groupId>
+            <artifactId>archunit-junit5</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

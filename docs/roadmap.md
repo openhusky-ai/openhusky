@@ -1,0 +1,142 @@
+# OpenHusky 生产级演进路线图（Roadmap）
+
+> **背景**：本路线图基于 OpenHusky 当前 `0.4.x` 架构（至 RFC-013），结合对业界主流 Agent Runtime 的系统调研（包括小红书自研 Java Harness **Leto**、**LangGraph Server**、**OpenAI Agents SDK**、**Anthropic Managed Agents**、**Cloudflare Agents**、**Mastra**、**Temporal / Restate**，以及 Java/JVM 生态的 **Google ADK Java**、**Spring AI / Spring AI Alibaba**、**LangChain4j**、**Koog**、**Embabel**、**Akka**）整理而成。
+>
+> **核心原则（不可突破的架构铁律）**：
+> 1. **微内核零框架**：`openhusky-ai`、`openhusky-session`、`openhusky-core`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox` 继续严格保持零 Spring、零 Reactor、零 Netty、零 JDBC（ArchUnit 自动守卫）。
+> 2. **SPI 在内核，重实现放外环**：分布式租约、跨节点控制面、关系型数据库/Redis 存储、可续传事件流、A2A 协议等能力均通过极简零依赖 SPI 暴露，具体依赖下沉至独立外环模块。
+> 3. **克制与取舍**：吸收经过验证的 **Hybrid（B + A）无状态多 Pod 架构**；**不引入** Temporal/Restate 式的确定性回放引擎进内核（避免回放税与运维重力），**不依赖**有状态 Actor 集群（如 Akka Cluster / BSL 许可），也**不在 `openhusky-core` 内塞入重型 DAG/图编排 DSL**。
+
+---
+
+## 一、业界对标总览与 Java 生态机会窗口
+
+调研整个 Java / JVM Agent 生态发现一个显著断层：
+- **无状态库派**（Spring AI、LangChain4j、Google ADK Java、Koog、Embabel、Solon AI）基本止步于“持久化历史/快照 + 可选事后乐观锁”，**没有一个框架能在无状态多 Pod 之间同时解决活跃轮次 Fencing 租约、跨 Pod HITL 挂起恢复、跨 Pod 实时取消/纠偏与断连可续传 SSE**；
+- **有状态集群派**（Akka Agentic AI）虽解决了路由与并发，却强制要求运维有状态集群且采用 **BSL 1.1 商业许可**。
+
+| 能力域 | OpenHusky 现状 | 本路线图定位 |
+| :--- | :--- | :--- |
+| **Java 嵌入式定位 + 零框架微内核** | ✅ 已完备（JDK 17+ / 21+ 虚拟线程 + 薄 `openhusky-spring-boot-starter`） | 保持核心差异化优势 |
+| **Append-Only 树形会话 + 上下文与存储解耦** | ✅ 已完备（`openhusky-session` + `CompactionEntry` + `ContextPipeline`） | 补齐跨 Pod 共享库与 Fencing/CAS |
+| **Skill 渐进式披露 & Prompt Cache 友好** | ✅ 已完备（`openhusky-skills` / `agentskills.io`） | 持续维护 |
+| **流式首包保护重试 + 并行读/串行写 + 死循环守卫** | ✅ 已完备（`RetryInterceptor`、`ToolBatchExecutor`、`DoomLoopGuardInterceptor`） | 升级流式 Eager 触发与细粒度耗时埋点 |
+| **单会话实时调控（`steer` / `followUp` / `fork` / `rewind`）** | ✅ 已领先（`AgUiJdkHttpHandler` 已支持 `DisconnectPolicy`） | 升级为跨 Pod 分布式控制面与可续传 SSE |
+| **无状态多 Pod + 无状态网关集群部署** | ⚠️ 仅单机互斥（`SessionExecutionCoordinator`、`AgUiApprovalBroker`、`sessionApprovedToolGenerations` 均在 JVM 内存） | **P0（RFC-014，最高优先级，详细设计见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
+| **跨服务 Agent 协作（A2A 协议）** | ❌ 仅在 RFC-002 预留定位，未实现 | **P1（RFC-015）** |
+| **流式 Eager Tool Execution & 细粒度耗时埋点** | ⚠️ 已有 `StreamEvent.ToolCallEnd`，但 `AgentLoop` 等整轮流结束后才派发工具 | **P2（RFC-016）** |
+| **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ⚠️ 有 OTel 与三轨拦截器底座，缺开箱即用的录制器与防副作用回放桩 | **P3（RFC-017）** |
+| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ⚠️ 已有 `AgentSandbox` SPI，内置 L0–L3 本地/Docker | **P4（后续专项）** |
+| **重型内置 DAG / Dynamic Workflow 或确定性回放引擎** | 🚫 刻意不做进微内核 | 保持克制；编排留给普通 Java 代码或外环适配器 |
+
+---
+
+## 二、分阶段演进计划
+
+### P0 · RFC-014：无状态多 Pod 分布式运行时（详细设计：[RFC-014](rfc/014-distributed-stateless-runtime.md)）
+
+#### 1. 核心架构选择：业界验证的 Hybrid（B + A）模型
+- **活跃执行期（Archetype A）**：Pod A 抢占带单调递增 **`fencingToken` (`epoch`)** 和独立后台心跳续租的分布式 Lease；跨 Pod 的 `/abort`、`/steer`、`/follow-up` 采用 **Durable Write + Ephemeral Nudge（耐久写入真源 + 易失快速唤醒 + 步边界兜底检查）**，彻底消除纯 Pub/Sub 丢消息与 PgBouncer 失效风险。
+- **HITL 审批边界（Archetype B，一等公民）**：采用业界共识的 **Checkpoint 挂起 → 释放线程/SSE/租约 → 任意 Pod B 原子消费并续跑**（对 LLM 透明，不破坏 `Assistant(tool_calls) → Tool(tool_results)` 协议，同时向后兼容现有单机同步阻塞式 `ApprovalDecision.Handler`）。
+- **流式体验解耦（Resumable SSE）**：执行生命周期与客户端 Socket 解耦（`DisconnectPolicy.DETACH`），SSE 帧带单调序号 `id: <seq>`，支持任意 Pod 通过 `Last-Event-ID` 补帧续传（缓冲过期自动回退 `STATE_SNAPSHOT`）。
+
+#### 2. 必须覆盖的 9 类真实生产用户 Case
+1. **跨轮次切换**：Turn 1 打到 Pod A 完成后，Turn 2 打到 Pod B 无缝接续上下文、状态、`APPROVE_SESSION` 授权与模型绑定；
+2. **同轮次双队列（`steer` / `followUp`）与并发策略**：Pod A 运行中，Pod B 收到 `/steer`、`/follow-up` 或统一 `/run`（按 `ConcurrentRunPolicy: REJECT | STEER | FOLLOW_UP | INTERRUPT` 处理），并通过 **Lease 释放前原子交接** 彻底消除“A 刚退出、B 刚入队导致消息蒸发”的毫秒级竞态；
+3. **跨 Pod HITL 审批挂起与恢复**：多工具混合批次中部分已执行、遇敏感工具挂起释放 Pod A，数秒或数天后 `/approve`（含修改参数）打到 Pod B 精准执行该工具及批次剩余工具并重入内层循环；
+4. **悬空审批时用户直接发新消息**：自动将未决审批标为 `SUPERSEDED` 并补齐 `ToolMessage`，避免下次调 LLM 必报 400 死锁；
+5. **弱网双击 / 重试防重放**：`approvalId` 在共享存储做原子 `PENDING → CONSUMED` 单次消费，防止敏感工具重复执行；
+6. **移动端切后台 / 刷新页面断连重连**：断连不杀 Run，重连任意 Pod 通过 `GET /runs/{runId}/stream` + `Last-Event-ID` 无缝补帧；
+7. **K8s 滚动发布 `SIGTERM` 优雅停机**：拒接新 `/run`，等待在途 Step 到达安全检查点后退出并主动释放 Lease；
+8. **Pod A OOM/断电崩溃自愈 + 幂等键**：新 Pod 接管时检测到无活跃 Lease 且末尾存在未闭合 `tool_calls` 时自动补全崩溃错误 `ToolResult` 自愈，并为 `ToolContext` 注入确定性 `idempotencyKey`；
+9. **BYOK / 多租户凭证安全**：挂起检查点严禁明文落盘 `LlmClient`/API Key，`/approve` 恢复时通过 `AgUiRunOptionsResolver` 动态重建租户凭证与权限策略。
+
+#### 3. 外环官方实现分两步推进（按能力目录分组，不再平铺根目录）
+- **第一批必做（零新增中间件即可多 Pod 上生产）**：
+  - `cluster/openhusky-session-jdbc`（纯标准 JDBC，仅依赖 `openhusky-session`，与 `openhusky-session-sqlite` 对称）：PostgreSQL / MySQL / H2 的原子 `JdbcSessionStore`；
+  - `cluster/openhusky-cluster-jdbc`（外环协调模块，依赖 `openhusky-session-jdbc` + `openhusky-core`，`openhusky-agui` 设为 `<optional>true</optional>`）：基于标准 `DataSource` 的 `JdbcSessionLeaseManager`、`JdbcRunControlPlane`（含可选 PG `LISTEN/NOTIFY` 快唤醒）、`JdbcEventStreamLog`；
+  - `openhusky-spring-boot-starter` 自动装配与 `openhusky-bom` 收录。
+- **第二批可选加速（高并发 C 端增强）**：
+  - `cluster/openhusky-cluster-redis`：基于 Redis Lua 的低延迟租约、Redis Pub/Sub 1ms 唤醒，以及 **Redis Streams + 共享 Pub/Sub 扇出**（避免单连接 `XREAD BLOCK` 耗尽连接数）的 `RedisEventStreamLog`。
+
+---
+
+### P1 · RFC-015：`openhusky-a2a` 协议适配器（跨服务多 Agent 协作）
+
+#### 1. 目标与价值
+补齐 OpenHusky 的开放协议矩阵：**MCP（调工具）+ AG-UI（接前端）+ Agent Skills（接知识）+ OTel GenAI（接观测）+ A2A（Agent 互调）**，兑现 [RFC-002](rfc/002-protocol-and-events.md#L27) 预留的跨服务 Agent 协作能力。
+
+#### 2. 架构边界与核心能力
+- 新增独立外环模块 **`openhusky-a2a`**，与 `openhusky-mcp`、`openhusky-agui` 平级，仅依赖 `openhusky-core`，纯 JDK `HttpClient` + `com.sun.net.httpserver`（零 Spring / 零 Netty / 零 Servlet），并在 `openhusky-spring-boot-starter` 提供可选 Spring MVC 端点。
+- **A2A Client**：发现 `/.well-known/agent-card.json`，提供 `A2aToolkit` 将远端 Agent 桥接为 `AgentTool`，支持 `message/send` & SSE `message/stream`，透传 `AbortSignal` 至 `tasks/cancel` 与 W3C `traceparent`。
+- **A2A Server**：托管 AgentCard，提供容器无关的 `A2aTaskRunner` 与 `A2aJdkHttpHandler`，映射 A2A Task 状态机（`submitted` / `working` / `input-required` ↔ RFC-014 Suspend HITL / `completed` / `canceled` / `failed`）到 `AgentSession`。
+
+---
+
+### P2 · RFC-016：流式 Eager Tool Execution 与细粒度耗时埋点
+
+#### 1. 核心能力
+1. **流式 Eager Tool Execution（可开关，安全优先）**：
+   - 在 `AgentLoop.invokeStepChain()` 中监听已有的 `StreamEvent.ToolCallEnd`，对满足 **`ToolExecutionMode.PARALLEL_SAFE` + `PermissionPolicy.Decision.ALLOW`** 的只读工具立即在虚拟线程中提前派发，将模型后半段吐字延迟与只读工具 I/O 延迟重叠。
+   - 严格不变式：绝不对 `SEQUENTIAL` 或 `REQUIRE_APPROVAL` 提前派发；按原始 `toolCalls` 顺序通过 `BatchResultLedger` 原子提交；若 LLM 流中途报错或中止，取消并丢弃所有提前发射的工具结果，严禁落盘。
+2. **细粒度耗时与取消三阶段埋点**：
+   - 模型层拆分 `ttftMs`（首包延迟）、`generationMs`、`totalMs`；
+   - 工具层拆分 `approvalWaitMs` 与 `executionMs`；
+   - 取消层记录 `cancelAcceptedAt` → `outputStoppedAt` → `cleanupCompletedAt`，并透出至 `AgentEvent` 与 `openhusky-otel` Span Attributes。
+3. **死循环护栏增强**：
+   - 在现有 `DoomLoopGuardInterceptor` 基础上支持将持续无进展的终止显式标记为 `RunTerminationReason.NO_PROGRESS` 便于指标统计与告警。
+
+---
+
+### P3 · RFC-017：轨迹录制、防副作用回放与故障回归套件
+
+#### 1. 核心能力
+1. **`TrajectoryRecorder`（基于三轨拦截器）**：
+   - 挂载于 `StepInterceptor` + `ToolInterceptor`，录制每步**真实渲染后的完整 `ChatRequest`**（含动态 `systemPrompt`、实际可见 `tools` schema、裁剪后 `messages`、采样参数）+ `ChatResponse` + 工具原始入参/出参/`stateDelta`/审批决策与耗时，落盘标准 JSONL。
+2. **`ReplayToolInterceptor`（防副作用工具回放桩）**：
+   - 按 `(toolName, canonicalArgs)` 命中录制轨迹里的真实返回与 `stateDelta`，阻断对数据库/支付/外部 API/Shell 的真实写操作；未命中默认 Fail-Closed；内置故障注入钩子（迟到、超时、取消竞态）用于 CI 混沌回归。
+3. **标准轨迹导出器（Eval / RL Rollout）**：
+   - 导出通用 multi-turn JSONL 轨迹，便于业务方无缝接入离线评测或强化学习后训练管线（如 RELAX 等）。
+
+---
+
+### P4 · 后续探索专项（按业务诉求择机启动）
+
+1. **L4 远端弹性沙箱池适配器（`openhusky-sandbox-remote`）**：
+   - 在 `AgentSandbox` 侧定义可序列化的 `SandboxHandle`（`sandboxId` / `provider` / `endpoint` / `leaseExpiry`）持久化进 `Session` 状态，配合 `reattachOrResume(handle)` 对接 K8s `agent-sandbox` / E2B / Daytona，使代码执行类 Agent 也能在多 Pod 间无缝漂移。
+2. **跨会话长期记忆参考模块（外环可选）**：
+   - 保持 `openhusky-core` 不绑定记忆模型，在可选模块或 `openhusky-examples` 中沉淀按 `Principal` / `tenantId` 隔离的长期记忆最佳实践。
+
+---
+
+## 三、仓库多模块目录组织规范（随模块增长演进）
+
+随着外环扩展模块从 13 个增长至 20+ 个，为避免根目录无限平铺膨胀，自 **RFC-014** 起遵循以下 Maven 多模块分组约定：
+
+1. **采用纯目录分组（Virtual Grouping，无多余中间聚合 POM）**：
+   - 根 `pom.xml` 直接声明 `<module>cluster/openhusky-session-jdbc</module>` 等子路径；
+   - 子模块 `<parent>` 通过 `<relativePath>../../pom.xml</relativePath>` 直接继承 `openhusky-parent`；
+   - 发布到 Maven Central 的制品坐标保持平级简洁（如 `dev.openhusky:openhusky-session-jdbc`），不发布无意义的中间父 POM，且统一由 `openhusky-bom` 管理版本。
+2. **既有 13 个核心模块本阶段不搬家**：避免扰动现有文档、CI 与 git 历史；待未来 `1.0.0` 大版本按需统一收拢（对外 Maven 坐标零破坏）。
+3. **新增外环能力模块按能力域归组**：
+   ```text
+   cluster/                           # 分布式存储与多 Pod 集群协调
+     ├── openhusky-session-jdbc/      # RFC-014：纯 JDBC SessionStore（仅依赖 openhusky-session）
+     ├── openhusky-cluster-jdbc/      # RFC-014：JDBC Lease + ControlPlane + EventStreamLog
+     └── openhusky-cluster-redis/     # RFC-014 Phase 2：Redis Lua Lease + PubSub + Streams
+   extensions/                        # 后续新增协议、评测与远端执行外环扩展
+     ├── openhusky-a2a/               # RFC-015：A2A 协议适配器（Client + Server）
+     ├── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
+     └── openhusky-sandbox-remote/    # P4：L4 远端弹性沙箱池适配器
+   ```
+
+---
+
+## 四、推进节奏
+
+```text
+Phase 1 (核心必做)  ──►  RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
+Phase 2 (协议闭环)  ──►  RFC-015：openhusky-a2a 协议适配器（Client + Server）
+Phase 3 (体验打磨)  ──►  RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点
+Phase 4 (质量闭环)  ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
+```

@@ -343,7 +343,10 @@ class OpenHuskyAgUiMvcAutoConfigurationTest {
         };
 
         webContextRunner
-                .withPropertyValues("openhusky.agui.approval-timeout=30s")
+                .withPropertyValues(
+                        "openhusky.agui.approval-timeout=30s",
+                        "openhusky.cluster.graceful-shutdown-timeout=100ms"
+                )
                 .withBean(LlmProvider.class, () -> blockingProvider)
                 .run(context -> {
                     AgUiRunner runner = context.getBean(AgUiRunner.class);

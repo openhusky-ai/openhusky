@@ -46,6 +46,8 @@ final class OtelRunState {
     private static final AttributeKey<String> OPENHUSKY_PRINCIPAL_ID = AttributeKey.stringKey("openhusky.principal.id");
     private static final AttributeKey<String> OPENHUSKY_TENANT_ID = AttributeKey.stringKey("openhusky.tenant.id");
     private static final AttributeKey<String> OPENHUSKY_TERMINATION_REASON = AttributeKey.stringKey("openhusky.termination.reason");
+    private static final AttributeKey<String> OPENHUSKY_RUN_TERMINATION_REASON = AttributeKey.stringKey("openhusky.run.termination_reason");
+    private static final AttributeKey<Boolean> OPENHUSKY_RUN_SUSPENDED = AttributeKey.booleanKey("openhusky.run.suspended");
     private static final AttributeKey<String> OPENHUSKY_STOP_REASON = AttributeKey.stringKey("openhusky.stop.reason");
 
     private record ActiveRun(Span span, Context context, EventContext eventContext) {}
@@ -254,7 +256,11 @@ final class OtelRunState {
         Span runSpan = active.span();
         OtelLlmInterceptor.recordUsage(runSpan, rf.totalUsage());
         if (rf.terminationReason() != null) {
-            runSpan.setAttribute(OPENHUSKY_TERMINATION_REASON, rf.terminationReason().name());
+            String reasonName = rf.terminationReason().name();
+            runSpan.setAttribute(OPENHUSKY_TERMINATION_REASON, reasonName);
+            runSpan.setAttribute(OPENHUSKY_RUN_TERMINATION_REASON, reasonName);
+            runSpan.setAttribute(OPENHUSKY_RUN_SUSPENDED,
+                    rf.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL);
             if (rf.terminationReason() == RunTerminationReason.ERROR) {
                 runSpan.setStatus(StatusCode.ERROR, "Run terminated with ERROR");
             }

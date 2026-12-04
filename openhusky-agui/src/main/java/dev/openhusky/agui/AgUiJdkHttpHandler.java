@@ -6,7 +6,14 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.ConcurrentRunPolicy;
+import dev.openhusky.core.runtime.PendingApprovalConflictException;
+import dev.openhusky.core.runtime.PendingApprovalInfo;
 import dev.openhusky.core.runtime.RunOptions;
+import dev.openhusky.core.runtime.RunResult;
+import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.runtime.RuntimeShuttingDownException;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
@@ -15,12 +22,15 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -31,12 +41,20 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * Pure JDK 21 {@link HttpHandler} serving the AG-UI v1.0 SSE endpoint and control routes
- * ({@code /run}, {@code /steer}, {@code /abort}, {@code /approve}).
+ * Pure JDK {@link HttpHandler} serving the AG-UI v1.0 SSE endpoint and stateless multi-pod routes:
+ * <ul>
+ *   <li>{@code POST /run} (or {@code /})</li>
+ *   <li>{@code POST /steer}</li>
+ *   <li>{@code POST /follow-up}</li>
+ *   <li>{@code POST /abort}</li>
+ *   <li>{@code POST /approve} (supports both {@link ApprovalMode#BLOCKING} and {@link ApprovalMode#SUSPEND})</li>
+ *   <li>{@code GET /runs/{runId}/stream} (resumable SSE via {@code Last-Event-ID} or {@code ?afterSeq=})</li>
+ *   <li>{@code GET /threads/{threadId}/status}</li>
+ * </ul>
  *
  * <p>When mounting on {@link com.sun.net.httpserver.HttpServer}, configure a virtual-thread
- * executor ({@code server.setExecutor(Executors.newVirtualThreadPerTaskExecutor())}) so
- * concurrent {@code /approve}, {@code /steer}, and {@code /abort} calls do not block behind active SSE runs.</p>
+ * executor ({@link dev.openhusky.ai.util.HuskyExecutors#newVirtualOrCachedExecutor()}) so
+ * concurrent control and stream requests do not block behind active SSE runs.</p>
  */
 public final class AgUiJdkHttpHandler implements HttpHandler {
 
@@ -105,26 +123,52 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
 
-        if (!isKnownRoute(relPath)) {
+        // Check GET parameterized routes first
+        String streamRunId = matchSegmentRoute(relPath, "/runs/", "/stream");
+        if (streamRunId != null) {
+            if (!"GET".equals(method)) {
+                sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
+                return;
+            }
+            handleStreamRun(exchange, streamRunId);
+            return;
+        }
+
+        String statusThreadId = matchSegmentRoute(relPath, "/threads/", "/status");
+        if (statusThreadId != null) {
+            if (!"GET".equals(method)) {
+                sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
+                return;
+            }
+            handleThreadStatus(exchange, statusThreadId);
+            return;
+        }
+
+        if (!isKnownPostRoute(relPath)) {
             exchange.getResponseHeaders().set("Connection", "close");
             sendJson(exchange, 404, Map.of("error", "Not Found: " + relPath));
             return;
         }
 
         if (!"POST".equals(method)) {
-            exchange.getResponseHeaders().set("Allow", "POST, OPTIONS");
-            exchange.getResponseHeaders().set("Connection", "close");
-            sendJson(exchange, 405, Map.of("error", "Method Not Allowed: " + method));
+            sendMethodNotAllowed(exchange, method, "POST, OPTIONS");
             return;
         }
 
         switch (relPath) {
             case "", "/", "/run" -> handleRun(exchange);
             case "/steer" -> handleSteer(exchange);
+            case "/follow-up" -> handleFollowUp(exchange);
             case "/abort" -> handleAbort(exchange);
             case "/approve" -> handleApprove(exchange);
             default -> sendJson(exchange, 404, Map.of("error", "Not Found: " + relPath));
         }
+    }
+
+    private void sendMethodNotAllowed(HttpExchange exchange, String method, String allow) throws IOException {
+        exchange.getResponseHeaders().set("Allow", allow);
+        exchange.getResponseHeaders().set("Connection", "close");
+        sendJson(exchange, 405, Map.of("error", "Method Not Allowed: " + method));
     }
 
     private record AuthOutcome(boolean authenticated, Principal principal) {}
@@ -188,183 +232,77 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
 
-        ReentrantLock writeLock = new ReentrantLock();
-        AtomicBoolean headersSent = new AtomicBoolean(false);
-        AtomicBoolean runErrorEmitted = new AtomicBoolean(false);
-        AtomicBoolean streamBroken = new AtomicBoolean(false);
-        AtomicBoolean runCompleted = new AtomicBoolean(false);
-        AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
-        AtomicReference<OutputStream> outRef = new AtomicReference<>();
-
+        SseSession sse = new SseSession(exchange, input.effectiveThreadId(), disconnectPolicy);
         try (AbortSignal.Controller controller = AbortSignal.create()) {
-            Runnable cancelHeartbeat = () -> {
-                ScheduledFuture<?> future = heartbeatFutureRef.getAndSet(null);
-                if (future != null) {
-                    future.cancel(false);
-                }
-            };
-
-            Consumer<IOException> handleWriteFailure = ioe -> {
-                streamBroken.set(true);
-                cancelHeartbeat.run();
-                if (disconnectPolicy == DisconnectPolicy.ABORT) {
-                    controller.abort("Client disconnected: " + ioe.getMessage());
-                } else {
-                    log.debug("Client disconnected for threadId={} ({}: {}); detaching SSE stream while run continues",
-                            input.threadId(), ioe.getClass().getSimpleName(), ioe.getMessage());
-                }
-            };
-
-            Consumer<AgUiEvent> sink = event -> {
-                if (streamBroken.get()) {
-                    return;
-                }
-                if (event instanceof AgUiEvent.RunError) {
-                    runErrorEmitted.set(true);
-                }
-                byte[] bytes = AgUiSseCodec.encodeSseFrame(event).getBytes(StandardCharsets.UTF_8);
-                writeLock.lock();
-                try {
-                    if (streamBroken.get()) {
-                        return;
-                    }
-                    if (headersSent.compareAndSet(false, true)) {
-                        commitSseHeaders(exchange, outRef);
-                    }
-                    OutputStream out = outRef.get();
-                    out.write(bytes);
-                    out.flush();
-                } catch (IOException ioe) {
-                    handleWriteFailure.accept(ioe);
-                } finally {
-                    writeLock.unlock();
-                }
-            };
-
-            boolean hasHeartbeat = heartbeatInterval != null
-                    && !heartbeatInterval.isZero()
-                    && !heartbeatInterval.isNegative();
-            if (hasHeartbeat) {
-                long intervalNanos = heartbeatInterval.toNanos();
-                ScheduledFuture<?> future = HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
-                    if (streamBroken.get() || runCompleted.get()) {
-                        cancelHeartbeat.run();
-                        return;
-                    }
-                    if (!writeLock.tryLock()) {
-                        // Stream is actively writing an event right now, so connection is already alive.
-                        return;
-                    }
-                    try {
-                        if (streamBroken.get() || runCompleted.get()) {
-                            cancelHeartbeat.run();
-                            return;
-                        }
-                        if (!headersSent.get()) {
-                            return;
-                        }
-                        OutputStream out = outRef.get();
-                        if (out != null) {
-                            out.write(HEARTBEAT_FRAME);
-                            out.flush();
-                        }
-                    } catch (IOException ioe) {
-                        handleWriteFailure.accept(ioe);
-                    } finally {
-                        writeLock.unlock();
-                    }
-                }, intervalNanos, intervalNanos, TimeUnit.NANOSECONDS);
-                heartbeatFutureRef.set(future);
-                if (streamBroken.get() || runCompleted.get()) {
-                    cancelHeartbeat.run();
-                }
-            }
+            sse.startHeartbeat(controller);
+            Consumer<EventStreamLog.SequencedEvent> sink = sse.sequencedSink(controller);
 
             try {
-                runner.run(input, auth.principal(), runOptions, controller.signal(), sink);
-            } catch (ConcurrentRunException ex) {
-                log.debug("AG-UI concurrent run conflict for threadId={}", input.threadId(), ex);
-                if (!headersSent.get()) {
+                RunResult result = runner.runSequenced(input, auth.principal(), runOptions, controller.signal(), sink);
+                if (result != null
+                        && result.terminationReason() == RunTerminationReason.QUEUED
+                        && !sse.headersSent()) {
+                    ConcurrentRunPolicy effectivePolicy = runOptions.concurrentRunPolicy() != null
+                            ? runOptions.concurrentRunPolicy()
+                            : runner.runtime().concurrentRunPolicy();
+                    String mode = effectivePolicy == ConcurrentRunPolicy.FOLLOW_UP ? "follow_up" : "steer";
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("status", "queued");
+                    payload.put("threadId", input.effectiveThreadId());
+                    payload.put("mode", mode);
+                    sse.markCompleted();
+                    sendJson(exchange, 202, payload);
+                    return;
+                }
+            } catch (RuntimeShuttingDownException ex) {
+                log.debug("AG-UI runtime shutting down for threadId={}", input.threadId(), ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 503, Map.of("error", messageOrDefault(ex, "Service Unavailable")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (ConcurrentRunException | PendingApprovalConflictException ex) {
+                log.debug("AG-UI run conflict for threadId={}", input.threadId(), ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
                     sendJson(exchange, 409, Map.of("error", messageOrDefault(ex, "Conflict")));
                     return;
                 }
-                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
             } catch (SessionAccessDeniedException ex) {
                 log.debug("AG-UI access denied for threadId={}", input.threadId(), ex);
-                if (!headersSent.get()) {
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
                     sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
                     return;
                 }
-                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
             } catch (AgUiAuthException ex) {
                 log.debug("AG-UI auth failed for threadId={}", input.threadId(), ex);
-                if (!headersSent.get()) {
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
                     sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
                     return;
                 }
-                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
             } catch (SessionCorruptionException | IllegalArgumentException ex) {
                 log.debug("AG-UI invalid request for threadId={}", input.threadId(), ex);
-                if (!headersSent.get()) {
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
                     sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
                     return;
                 }
-                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
             } catch (Exception ex) {
                 log.debug("AG-UI run failed for threadId={}", input.threadId(), ex);
-                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
             } finally {
-                writeLock.lock();
-                try {
-                    runCompleted.set(true);
-                    cancelHeartbeat.run();
-                } finally {
-                    writeLock.unlock();
-                }
+                sse.markCompleted();
             }
         } finally {
-            OutputStream out = outRef.get();
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ignored) {
-                    // Client may have already disconnected.
-                }
-            }
-            exchange.close();
+            sse.close();
         }
-    }
-
-    private void commitSseHeaders(HttpExchange exchange, AtomicReference<OutputStream> outRef) throws IOException {
-        Headers headers = exchange.getResponseHeaders();
-        applyCorsHeaders(headers);
-        headers.set("Content-Type", "text/event-stream; charset=utf-8");
-        headers.set("Cache-Control", "no-cache");
-        headers.set("Connection", "keep-alive");
-        headers.set("X-Accel-Buffering", "no");
-        exchange.sendResponseHeaders(200, 0);
-        outRef.set(exchange.getResponseBody());
-    }
-
-    private static void emitRunErrorIfNeeded(
-            Consumer<AgUiEvent> sink,
-            AtomicBoolean streamBroken,
-            AtomicBoolean runErrorEmitted,
-            Exception ex
-    ) {
-        if (!streamBroken.get() && !runErrorEmitted.get()) {
-            sink.accept(new AgUiEvent.RunError(
-                    messageOrDefault(ex, "Run failed"),
-                    ex.getClass().getName(),
-                    System.currentTimeMillis(),
-                    Map.of()
-            ));
-        }
-    }
-
-    private static String messageOrDefault(Throwable ex, String fallback) {
-        String msg = ex.getMessage();
-        return (msg != null && !msg.isBlank()) ? msg : fallback;
     }
 
     private void handleSteer(HttpExchange exchange) throws IOException {
@@ -377,18 +315,79 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
         String threadId = textOrNull(node, "threadId");
-        String instruction = textOrNull(node, "instruction");
+        String instruction = firstNonBlank(
+                textOrNull(node, "instruction"),
+                textOrNull(node, "message"),
+                textOrNull(node, "text"));
         if (threadId == null || threadId.isBlank() || instruction == null || instruction.isBlank()) {
             sendJson(exchange, 400, Map.of("error", "Fields 'threadId' and 'instruction' are required"));
             return;
         }
         try {
             boolean accepted = auth.principal() != null
-                    ? runner.steer(threadId, instruction, auth.principal())
+                    ? runner.steer(threadId, auth.principal(), instruction)
                     : runner.steer(threadId, instruction);
             sendJson(exchange, 200, Map.of("accepted", accepted));
         } catch (SessionAccessDeniedException ex) {
             sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        }
+    }
+
+    private void handleFollowUp(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        JsonNode node = parseJsonObject(exchange);
+        if (node == null) {
+            return;
+        }
+        String threadId = textOrNull(node, "threadId");
+        String message = firstNonBlank(
+                textOrNull(node, "message"),
+                textOrNull(node, "text"),
+                textOrNull(node, "instruction"));
+        if (threadId == null || threadId.isBlank() || message == null || message.isBlank()) {
+            sendJson(exchange, 400, Map.of("error", "Fields 'threadId' and 'message' are required"));
+            return;
+        }
+        RunOptions runOptions = RunOptions.empty();
+        if (runOptionsResolver != null) {
+            try {
+                AgUiRunInput syntheticInput = new AgUiRunInput(
+                        threadId,
+                        null,
+                        Map.of(),
+                        List.of(new AgUiRunInput.InputMessage(null, "user", message)),
+                        List.of(),
+                        List.of(),
+                        Map.of());
+                RunOptions resolved = runOptionsResolver.resolve(exchange, syntheticInput, auth.principal());
+                if (resolved != null) {
+                    runOptions = resolved;
+                }
+            } catch (SessionAccessDeniedException ex) {
+                sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+                return;
+            } catch (AgUiAuthException ex) {
+                sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+                return;
+            } catch (IllegalArgumentException ex) {
+                sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+                return;
+            }
+        }
+        try {
+            boolean accepted = runner.followUp(threadId, auth.principal(), message, runOptions);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("status", "queued");
+            payload.put("threadId", threadId);
+            payload.put("accepted", accepted);
+            sendJson(exchange, 202, payload);
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        } catch (RuntimeShuttingDownException ex) {
+            sendJson(exchange, 503, Map.of("error", messageOrDefault(ex, "Service Unavailable")));
         }
     }
 
@@ -406,12 +405,11 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             sendJson(exchange, 400, Map.of("error", "Field 'threadId' is required"));
             return;
         }
+        String runId = textOrNull(node, "runId");
         String reason = textOrNull(node, "reason");
         String effectiveReason = (reason == null || reason.isBlank()) ? "Aborted by client" : reason;
         try {
-            boolean aborted = auth.principal() != null
-                    ? runner.abort(threadId, effectiveReason, auth.principal())
-                    : runner.abort(threadId, effectiveReason);
+            boolean aborted = runner.abort(threadId, runId, auth.principal(), effectiveReason);
             sendJson(exchange, 200, Map.of("aborted", aborted));
         } catch (SessionAccessDeniedException ex) {
             sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
@@ -465,14 +463,419 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 return;
             }
         }
+
+        // 1. Active local blocking approval takes precedence when present.
+        if (runner.approvalBroker() != null && runner.approvalBroker().hasPending(approvalId)) {
+            try {
+                boolean resolved = auth.principal() != null
+                        ? runner.approve(approvalId, decision, auth.principal())
+                        : runner.approve(approvalId, decision);
+                sendJson(exchange, 200, Map.of("resolved", resolved));
+            } catch (SessionAccessDeniedException ex) {
+                sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+            }
+            return;
+        }
+
+        // 2. Archetype B Suspend/Resume HITL path (when ApprovalMode.SUSPEND or matching checkpoint exists).
+        String threadId = textOrNull(node, "threadId");
+        boolean suspendMode = runner.runtime().approvalMode() == ApprovalMode.SUSPEND
+                || (threadId != null && !threadId.isBlank()
+                && runner.hasSuspendedApprovalRecord(threadId, approvalId));
+        if (!suspendMode) {
+            // Legacy blocking mode fallback when approvalId is unknown.
+            sendJson(exchange, 200, Map.of("resolved", false));
+            return;
+        }
+
+        String resolvedThreadId = threadId;
+        if (resolvedThreadId == null || resolvedThreadId.isBlank()) {
+            Optional<String> found = runner.findThreadIdForApproval(approvalId);
+            if (found.isEmpty()) {
+                sendJson(exchange, 404, Map.of("error", "Pending approval not found: " + approvalId));
+                return;
+            }
+            resolvedThreadId = found.get();
+        }
+
+        final RunOptions runOptions;
         try {
-            boolean resolved = auth.principal() != null
-                    ? runner.approve(approvalId, decision, auth.principal())
-                    : runner.approve(approvalId, decision);
-            sendJson(exchange, 200, Map.of("resolved", resolved));
+            if (runOptionsResolver != null) {
+                AgUiRunInput syntheticInput = new AgUiRunInput(
+                        resolvedThreadId,
+                        null,
+                        Map.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        Map.of());
+                RunOptions resolved = runOptionsResolver.resolve(exchange, syntheticInput, auth.principal());
+                runOptions = resolved != null ? resolved : RunOptions.empty();
+            } else {
+                runOptions = RunOptions.empty();
+            }
         } catch (SessionAccessDeniedException ex) {
             sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+            return;
+        } catch (AgUiAuthException ex) {
+            sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+            return;
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+            return;
         }
+
+        if (wantsJsonOnly(exchange)) {
+            handleSuspendApproveJson(exchange, resolvedThreadId, approvalId, decision, auth.principal(), runOptions);
+        } else {
+            handleSuspendApproveSse(exchange, resolvedThreadId, approvalId, decision, auth.principal(), runOptions);
+        }
+    }
+
+    private void handleSuspendApproveJson(
+            HttpExchange exchange,
+            String threadId,
+            String approvalId,
+            ApprovalDecision decision,
+            Principal principal,
+            RunOptions runOptions
+    ) throws IOException {
+        try {
+            RunResult result = runner.resumeApprovalSequenced(
+                    threadId, approvalId, decision, principal, runOptions, AbortSignal.none(), ignored -> {});
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("resolved", true);
+            payload.put("threadId", threadId);
+            payload.put("runId", result.runId());
+            payload.put("terminationReason", result.terminationReason().name());
+            payload.put("finalText", result.finalText());
+            Optional<PendingApprovalInfo> nextPending = result.pendingApproval();
+            if (nextPending.isPresent()) {
+                PendingApprovalInfo info = nextPending.get();
+                Map<String, Object> pendingMap = new LinkedHashMap<>();
+                pendingMap.put("approvalId", info.approvalId());
+                pendingMap.put("runId", info.runId());
+                pendingMap.put("toolCallId", info.toolCallId());
+                pendingMap.put("toolName", info.toolName());
+                pendingMap.put("argumentsJson", info.argumentsJson());
+                pendingMap.put("reason", info.reason());
+                payload.put("pendingApproval", pendingMap);
+            }
+            sendJson(exchange, 200, payload);
+        } catch (ApprovalConflictException | ConcurrentRunException ex) {
+            sendJson(exchange, 409, Map.of("error", messageOrDefault(ex, "Conflict")));
+        } catch (ApprovalNotFoundException ex) {
+            sendJson(exchange, 404, Map.of("error", messageOrDefault(ex, "Not Found")));
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        } catch (RuntimeShuttingDownException ex) {
+            sendJson(exchange, 503, Map.of("error", messageOrDefault(ex, "Service Unavailable")));
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+        }
+    }
+
+    private void handleSuspendApproveSse(
+            HttpExchange exchange,
+            String threadId,
+            String approvalId,
+            ApprovalDecision decision,
+            Principal principal,
+            RunOptions runOptions
+    ) throws IOException {
+        SseSession sse = new SseSession(exchange, threadId, disconnectPolicy);
+        try (AbortSignal.Controller controller = AbortSignal.create()) {
+            sse.startHeartbeat(controller);
+            Consumer<EventStreamLog.SequencedEvent> sink = sse.sequencedSink(controller);
+
+            try {
+                runner.resumeApprovalSequenced(
+                        threadId, approvalId, decision, principal, runOptions, controller.signal(), sink);
+            } catch (ApprovalConflictException | ConcurrentRunException ex) {
+                log.debug("AG-UI approval conflict for threadId={} approvalId={}", threadId, approvalId, ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 409, Map.of("error", messageOrDefault(ex, "Conflict")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (ApprovalNotFoundException ex) {
+                log.debug("AG-UI approval not found for threadId={} approvalId={}", threadId, approvalId, ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 404, Map.of("error", messageOrDefault(ex, "Not Found")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (SessionAccessDeniedException ex) {
+                log.debug("AG-UI approval access denied for threadId={}", threadId, ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (RuntimeShuttingDownException ex) {
+                log.debug("AG-UI runtime shutting down during approval resume for threadId={}", threadId, ex);
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 503, Map.of("error", messageOrDefault(ex, "Service Unavailable")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (IllegalArgumentException ex) {
+                if (!sse.headersSent()) {
+                    sse.markCompleted();
+                    sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+                    return;
+                }
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } catch (Exception ex) {
+                log.debug("AG-UI approval resume failed for threadId={}", threadId, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } finally {
+                sse.markCompleted();
+            }
+        } finally {
+            sse.close();
+        }
+    }
+
+    private void handleStreamRun(HttpExchange exchange, String runId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        Map<String, String> query = parseQueryParams(exchange.getRequestURI().getRawQuery());
+        String threadIdParam = query.get("threadId");
+        long afterSeq;
+        try {
+            afterSeq = parseAfterSequenceId(exchange.getRequestHeaders().getFirst("Last-Event-ID"), query.get("afterSeq"));
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, Map.of("error", ex.getMessage()));
+            return;
+        }
+
+        String resolvedThreadId;
+        try {
+            resolvedThreadId = runner.verifyStreamAccess(runId, threadIdParam, auth.principal());
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+            return;
+        }
+
+        if (!runner.eventStreamLog().hasCursor(runId, afterSeq)
+                && !runner.eventStreamLog().isTerminal(runId)
+                && resolvedThreadId == null) {
+            sendJson(exchange, 404, Map.of("error", "Run stream not found: " + runId));
+            return;
+        }
+
+        // For stream tailers, a client disconnect aborts only the tailer's local signal, never the active agent run.
+        SseSession sse = new SseSession(exchange, resolvedThreadId != null ? resolvedThreadId : runId, DisconnectPolicy.ABORT);
+        try (AbortSignal.Controller controller = AbortSignal.create()) {
+            sse.commitHeadersNow();
+            sse.startHeartbeat(controller);
+            Consumer<EventStreamLog.SequencedEvent> sink = sse.sequencedSink(controller);
+            try {
+                runner.streamRun(runId, resolvedThreadId, auth.principal(), afterSeq, controller.signal(), sink);
+            } catch (Exception ex) {
+                log.debug("AG-UI stream tail failed for runId={}", runId, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } finally {
+                sse.markCompleted();
+            }
+        } finally {
+            sse.close();
+        }
+    }
+
+    private void handleThreadStatus(HttpExchange exchange, String threadId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        try {
+            ThreadStatus status = auth.principal() != null
+                    ? runner.getThreadStatus(threadId, auth.principal())
+                    : runner.getThreadStatus(threadId);
+            sendJsonObject(exchange, 200, status);
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
+        }
+    }
+
+    private final class SseSession {
+        private final HttpExchange exchange;
+        private final String logId;
+        private final DisconnectPolicy effectiveDisconnectPolicy;
+        private final ReentrantLock writeLock = new ReentrantLock();
+        private final AtomicBoolean headersSent = new AtomicBoolean(false);
+        private final AtomicBoolean runErrorEmitted = new AtomicBoolean(false);
+        private final AtomicBoolean streamBroken = new AtomicBoolean(false);
+        private final AtomicBoolean completed = new AtomicBoolean(false);
+        private final AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
+        private final AtomicReference<OutputStream> outRef = new AtomicReference<>();
+
+        SseSession(HttpExchange exchange, String logId, DisconnectPolicy effectiveDisconnectPolicy) {
+            this.exchange = exchange;
+            this.logId = logId;
+            this.effectiveDisconnectPolicy = effectiveDisconnectPolicy;
+        }
+
+        boolean headersSent() {
+            return headersSent.get();
+        }
+
+        void commitHeadersNow() throws IOException {
+            writeLock.lock();
+            try {
+                if (headersSent.compareAndSet(false, true)) {
+                    commitSseHeaders(exchange, outRef);
+                }
+            } finally {
+                writeLock.unlock();
+            }
+        }
+
+        void cancelHeartbeat() {
+            ScheduledFuture<?> future = heartbeatFutureRef.getAndSet(null);
+            if (future != null) {
+                future.cancel(false);
+            }
+        }
+
+        void handleWriteFailure(AbortSignal.Controller controller, IOException ioe) {
+            streamBroken.set(true);
+            cancelHeartbeat();
+            if (effectiveDisconnectPolicy == DisconnectPolicy.ABORT) {
+                controller.abort("Client disconnected: " + ioe.getMessage());
+            } else {
+                log.debug("Client disconnected for id={} ({}: {}); detaching SSE stream while run continues",
+                        logId, ioe.getClass().getSimpleName(), ioe.getMessage());
+            }
+        }
+
+        Consumer<EventStreamLog.SequencedEvent> sequencedSink(AbortSignal.Controller controller) {
+            return se -> {
+                if (streamBroken.get()) {
+                    return;
+                }
+                if (se.event() instanceof AgUiEvent.RunError) {
+                    runErrorEmitted.set(true);
+                }
+                byte[] bytes = AgUiSseCodec.encodeSseFrame(se.sequenceId(), se.event())
+                        .getBytes(StandardCharsets.UTF_8);
+                writeLock.lock();
+                try {
+                    if (streamBroken.get()) {
+                        return;
+                    }
+                    if (headersSent.compareAndSet(false, true)) {
+                        commitSseHeaders(exchange, outRef);
+                    }
+                    OutputStream out = outRef.get();
+                    out.write(bytes);
+                    out.flush();
+                } catch (IOException ioe) {
+                    handleWriteFailure(controller, ioe);
+                } finally {
+                    writeLock.unlock();
+                }
+            };
+        }
+
+        void startHeartbeat(AbortSignal.Controller controller) {
+            boolean hasHeartbeat = heartbeatInterval != null
+                    && !heartbeatInterval.isZero()
+                    && !heartbeatInterval.isNegative();
+            if (!hasHeartbeat) {
+                return;
+            }
+            long intervalNanos = heartbeatInterval.toNanos();
+            ScheduledFuture<?> future = HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
+                if (streamBroken.get() || completed.get()) {
+                    cancelHeartbeat();
+                    return;
+                }
+                if (!writeLock.tryLock()) {
+                    return;
+                }
+                try {
+                    if (streamBroken.get() || completed.get()) {
+                        cancelHeartbeat();
+                        return;
+                    }
+                    if (!headersSent.get()) {
+                        return;
+                    }
+                    OutputStream out = outRef.get();
+                    if (out != null) {
+                        out.write(HEARTBEAT_FRAME);
+                        out.flush();
+                    }
+                } catch (IOException ioe) {
+                    handleWriteFailure(controller, ioe);
+                } finally {
+                    writeLock.unlock();
+                }
+            }, intervalNanos, intervalNanos, TimeUnit.NANOSECONDS);
+            heartbeatFutureRef.set(future);
+            if (streamBroken.get() || completed.get()) {
+                cancelHeartbeat();
+            }
+        }
+
+        void emitRunErrorIfNeeded(AbortSignal.Controller controller, Exception ex) {
+            if (!streamBroken.get() && !runErrorEmitted.get()) {
+                AgUiEvent.RunError err = new AgUiEvent.RunError(
+                        messageOrDefault(ex, "Run failed"),
+                        ex.getClass().getName(),
+                        System.currentTimeMillis(),
+                        Map.of());
+                sequencedSink(controller).accept(new EventStreamLog.SequencedEvent(0L, err));
+            }
+        }
+
+        void markCompleted() {
+            writeLock.lock();
+            try {
+                completed.set(true);
+                cancelHeartbeat();
+            } finally {
+                writeLock.unlock();
+            }
+        }
+
+        void close() {
+            OutputStream out = outRef.get();
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                    // Client may have already disconnected.
+                }
+            }
+            exchange.close();
+        }
+    }
+
+    private void commitSseHeaders(HttpExchange exchange, AtomicReference<OutputStream> outRef) throws IOException {
+        Headers headers = exchange.getResponseHeaders();
+        applyCorsHeaders(headers);
+        headers.set("Content-Type", "text/event-stream; charset=utf-8");
+        headers.set("Cache-Control", "no-cache");
+        headers.set("Connection", "keep-alive");
+        headers.set("X-Accel-Buffering", "no");
+        exchange.sendResponseHeaders(200, 0);
+        outRef.set(exchange.getResponseBody());
+    }
+
+    private static String messageOrDefault(Throwable ex, String fallback) {
+        String msg = ex.getMessage();
+        return (msg != null && !msg.isBlank()) ? msg : fallback;
     }
 
     private String readRequestBodyUtf8(HttpExchange exchange) throws IOException {
@@ -524,9 +927,13 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     }
 
     private void sendJson(HttpExchange exchange, int status, Map<String, Object> payload) throws IOException {
+        sendJsonObject(exchange, status, new LinkedHashMap<>(payload));
+    }
+
+    private void sendJsonObject(HttpExchange exchange, int status, Object payload) throws IOException {
         applyCorsHeaders(exchange.getResponseHeaders());
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        byte[] bytes = AgUiSseCodec.objectMapper().writeValueAsBytes(new LinkedHashMap<>(payload));
+        byte[] bytes = AgUiSseCodec.objectMapper().writeValueAsBytes(payload);
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream out = exchange.getResponseBody()) {
             out.write(bytes);
@@ -538,7 +945,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         if (corsAllowOrigin != null && !corsAllowOrigin.isBlank()) {
             headers.set("Access-Control-Allow-Origin", corsAllowOrigin);
         }
-        headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+        headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         headers.set("Access-Control-Allow-Headers", corsAllowHeaders);
     }
 
@@ -560,11 +967,85 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         return fullPath;
     }
 
-    private static boolean isKnownRoute(String relPath) {
+    private static boolean isKnownPostRoute(String relPath) {
         return switch (relPath) {
-            case "", "/", "/run", "/steer", "/abort", "/approve" -> true;
+            case "", "/", "/run", "/steer", "/follow-up", "/abort", "/approve" -> true;
             default -> false;
         };
+    }
+
+    private static String matchSegmentRoute(String relPath, String prefix, String suffix) {
+        if (relPath == null || !relPath.startsWith(prefix) || !relPath.endsWith(suffix)) {
+            return null;
+        }
+        int start = prefix.length();
+        int end = relPath.length() - suffix.length();
+        if (end <= start) {
+            return null;
+        }
+        String segment = relPath.substring(start, end);
+        if (segment.indexOf('/') >= 0 || segment.isBlank()) {
+            return null;
+        }
+        return URLDecoder.decode(segment, StandardCharsets.UTF_8);
+    }
+
+    private static Map<String, String> parseQueryParams(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return Map.of();
+        }
+        Map<String, String> params = new LinkedHashMap<>();
+        String[] pairs = rawQuery.split("&");
+        for (String pair : pairs) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String key = eq >= 0 ? pair.substring(0, eq) : pair;
+            String val = eq >= 0 ? pair.substring(eq + 1) : "";
+            params.put(
+                    URLDecoder.decode(key, StandardCharsets.UTF_8),
+                    URLDecoder.decode(val, StandardCharsets.UTF_8));
+        }
+        return params;
+    }
+
+    private static long parseAfterSequenceId(String lastEventIdHeader, String afterSeqQuery) {
+        String raw = (lastEventIdHeader != null && !lastEventIdHeader.isBlank())
+                ? lastEventIdHeader.trim()
+                : (afterSeqQuery != null && !afterSeqQuery.isBlank() ? afterSeqQuery.trim() : null);
+        if (raw == null) {
+            return 0L;
+        }
+        try {
+            long parsed = Long.parseLong(raw);
+            if (parsed < 0L) {
+                throw new IllegalArgumentException("Sequence cursor must be >= 0: " + raw);
+            }
+            return parsed;
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid numeric sequence cursor: " + raw, ex);
+        }
+    }
+
+    private static boolean wantsJsonOnly(HttpExchange exchange) {
+        String accept = exchange.getRequestHeaders().getFirst("Accept");
+        if (accept == null || accept.isBlank()) {
+            return false;
+        }
+        String lower = accept.toLowerCase(Locale.ROOT);
+        return lower.contains("application/json")
+                && !lower.contains("text/event-stream")
+                && !lower.contains("*/*");
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
     }
 
     private static String extractModifiedArgumentsJson(JsonNode node) {
@@ -614,7 +1095,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     public static final class Builder {
         private final AgUiRunner runner;
         private String corsAllowOrigin = "*";
-        private String corsAllowHeaders = "Content-Type, Authorization, Accept";
+        private String corsAllowHeaders = "Content-Type, Authorization, Accept, Last-Event-ID";
         private Duration heartbeatInterval = Duration.ofSeconds(15);
         private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
         private AgUiHttpPrincipalResolver httpPrincipalResolver;

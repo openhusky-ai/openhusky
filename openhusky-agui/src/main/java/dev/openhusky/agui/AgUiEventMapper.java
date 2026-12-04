@@ -3,6 +3,7 @@ package dev.openhusky.agui;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.runtime.RunTerminationReason;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -34,6 +35,7 @@ public final class AgUiEventMapper {
     private final Set<String> closedToolCalls = new HashSet<>();
     private TokenUsage openStepUsage;
     private int lastStepContextTokens;
+    private AgentEvent.ApprovalRequested lastApprovalRequested;
 
     public AgUiEventMapper(String threadId, String runId) {
         this.threadId = Objects.requireNonNull(threadId, "threadId");
@@ -59,6 +61,7 @@ public final class AgUiEventMapper {
                 closeOpenToolCalls(out, ts);
                 closeStep(out, ts);
                 lastAssistantMessageId = null;
+                lastApprovalRequested = null;
                 openStepName = "step-" + ss.stepIndex();
                 out.add(new AgUiEvent.StepStarted(openStepName, ts, Map.of()));
             } else if (event instanceof AgentEvent.StepFinished sf) {
@@ -166,6 +169,16 @@ public final class AgUiEventMapper {
                 if (rf.terminationReason() != null) {
                     meta.put("terminationReason", rf.terminationReason().name());
                 }
+                if (rf.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL
+                        && lastApprovalRequested != null) {
+                    meta.put("approvalId", lastApprovalRequested.approvalId());
+                    if (lastApprovalRequested.toolCallId() != null) {
+                        meta.put("toolCallId", lastApprovalRequested.toolCallId());
+                    }
+                    if (lastApprovalRequested.toolName() != null) {
+                        meta.put("toolName", lastApprovalRequested.toolName());
+                    }
+                }
                 if (lastStepContextTokens > 0) {
                     meta.put("contextTokens", lastStepContextTokens);
                 }
@@ -174,6 +187,7 @@ public final class AgUiEventMapper {
                 }
                 out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
             } else if (event instanceof AgentEvent.ApprovalRequested ar) {
+                lastApprovalRequested = ar;
                 Map<String, Object> v = new LinkedHashMap<>();
                 v.put("approvalId", ar.approvalId());
                 v.put("toolCallId", ar.toolCallId());
@@ -182,6 +196,7 @@ public final class AgUiEventMapper {
                 v.put("reason", ar.reason());
                 out.add(new AgUiEvent.Custom("openhusky:approval_requested", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.ApprovalResolved ar) {
+                lastApprovalRequested = null;
                 Map<String, Object> v = new LinkedHashMap<>();
                 v.put("approvalId", ar.approvalId());
                 v.put("toolName", ar.toolName());

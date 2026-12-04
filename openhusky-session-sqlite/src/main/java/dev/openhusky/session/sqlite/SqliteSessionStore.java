@@ -10,6 +10,7 @@ import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.SessionSummary;
+import dev.openhusky.session.StaleSessionWriteException;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
 
@@ -157,6 +158,13 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
 
     @Override
     public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        return appendToLeafFenced(sessionId, 0L, entryFactory);
+    }
+
+    @Override
+    public SessionEntry appendToLeafFenced(String sessionId,
+                                           long expectedEpoch,
+                                           Function<String, SessionEntry> entryFactory) {
         ensureOpen();
         SessionHeader.requireSafeSessionId(sessionId);
         Objects.requireNonNull(entryFactory, "entryFactory");
@@ -167,14 +175,22 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             try {
                 boolean exists = false;
                 String currentLeaf = null;
-                try (PreparedStatement ps = conn.prepareStatement("SELECT leaf_entry_id FROM sessions WHERE id = ?")) {
+                long currentEpoch = 0L;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT leaf_entry_id, fencing_epoch FROM sessions WHERE id = ?")) {
                     ps.setString(1, sessionId);
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
                             exists = true;
                             currentLeaf = rs.getString(1);
+                            currentEpoch = rs.getLong(2);
                         }
                     }
+                }
+                if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
+                    throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
+                            "Stale fencing epoch for session '" + sessionId
+                                    + "' (expected=" + expectedEpoch + ", current=" + currentEpoch + ")");
                 }
                 SessionEntry entry = Objects.requireNonNull(entryFactory.apply(currentLeaf), "entryFactory returned null");
                 if (!Objects.equals(currentLeaf, entry.parentId())) {
@@ -185,7 +201,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                     insertSessionHeader(conn, SessionHeader.defaults(sessionId), entry.timestamp(), null, null, 0);
                 }
                 insertEntryAndFts(conn, sessionId, entry);
-                updateSessionAfterAppend(conn, sessionId, entry);
+                updateSessionAfterAppend(conn, sessionId, entry, Math.max(currentEpoch, Math.max(0L, expectedEpoch)));
                 conn.commit();
                 return entry;
             } catch (Exception e) {
@@ -200,6 +216,13 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     }
 
     private static void updateSessionAfterAppend(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
+        updateSessionAfterAppend(conn, sessionId, entry, 0L);
+    }
+
+    private static void updateSessionAfterAppend(Connection conn,
+                                                 String sessionId,
+                                                 SessionEntry entry,
+                                                 long newEpoch) throws SQLException {
         String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
         if (newTitle != null) {
             try (PreparedStatement ps = conn.prepareStatement("""
@@ -207,6 +230,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                     SET leaf_entry_id = ?,
                         entry_count = entry_count + 1,
                         updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
+                        fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END,
                         title = ?
                     WHERE id = ?
                     """)) {
@@ -214,8 +238,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 ps.setString(1, entry.id());
                 ps.setString(2, ts);
                 ps.setString(3, ts);
-                ps.setString(4, newTitle);
-                ps.setString(5, sessionId);
+                ps.setLong(4, newEpoch);
+                ps.setLong(5, newEpoch);
+                ps.setString(6, newTitle);
+                ps.setString(7, sessionId);
                 ps.executeUpdate();
             }
         } else {
@@ -223,14 +249,17 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                     UPDATE sessions
                     SET leaf_entry_id = ?,
                         entry_count = entry_count + 1,
-                        updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+                        updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
+                        fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END
                     WHERE id = ?
                     """)) {
                 String ts = formatTimestamp(entry.timestamp());
                 ps.setString(1, entry.id());
                 ps.setString(2, ts);
                 ps.setString(3, ts);
-                ps.setString(4, sessionId);
+                ps.setLong(4, newEpoch);
+                ps.setLong(5, newEpoch);
+                ps.setString(6, sessionId);
                 ps.executeUpdate();
             }
         }
@@ -530,9 +559,11 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                         metadata_json TEXT NOT NULL,
                         title TEXT,
                         leaf_entry_id TEXT,
-                        entry_count INTEGER NOT NULL DEFAULT 0
+                        entry_count INTEGER NOT NULL DEFAULT 0,
+                        fencing_epoch INTEGER NOT NULL DEFAULT 0
                     )
                     """);
+            ensureFencingEpochColumn(st);
             st.execute("""
                     CREATE INDEX IF NOT EXISTS idx_sessions_tenant_updated
                         ON sessions (tenant_id, principal_id, updated_at DESC)
@@ -572,6 +603,21 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             throw new SessionException("Failed to initialize SQLite session schema", e);
         } finally {
             writeLock.unlock();
+        }
+    }
+
+    private static void ensureFencingEpochColumn(Statement st) throws SQLException {
+        boolean hasFencingEpoch = false;
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(sessions)")) {
+            while (rs.next()) {
+                if ("fencing_epoch".equalsIgnoreCase(rs.getString("name"))) {
+                    hasFencingEpoch = true;
+                    break;
+                }
+            }
+        }
+        if (!hasFencingEpoch) {
+            st.execute("ALTER TABLE sessions ADD COLUMN fencing_epoch INTEGER NOT NULL DEFAULT 0");
         }
     }
 
@@ -838,6 +884,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             return "session_info";
         } else if (entry instanceof SessionEntry.CustomEntry) {
             return "custom";
+        } else if (entry instanceof SessionEntry.ApprovalGrantEntry) {
+            return "approval_grant";
+        } else if (entry instanceof SessionEntry.PendingApprovalEntry) {
+            return "pending_approval";
         } else {
             throw new IllegalStateException("Unhandled SessionEntry: " + entry);
         }

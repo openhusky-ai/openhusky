@@ -2,6 +2,7 @@ package dev.openhusky.spring;
 
 import dev.openhusky.agui.AgUiApprovalBroker;
 import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.core.runtime.AgentRuntime;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -37,11 +38,13 @@ public class OpenHuskyAgUiAutoConfiguration {
     public AgUiRunner openHuskyAgUiRunner(
             AgentRuntime runtime,
             ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
+            ObjectProvider<EventStreamLog> eventStreamLogProvider,
             OpenHuskyProperties properties
     ) {
         AgUiRunner.Builder builder = AgUiRunner.builder(runtime)
                 .emitInitialStateSnapshot(properties.getAgui().isEmitInitialStateSnapshot());
         approvalBrokerProvider.ifAvailable(builder::approvalBroker);
+        eventStreamLogProvider.ifUnique(builder::eventStreamLog);
         return builder.build();
     }
 

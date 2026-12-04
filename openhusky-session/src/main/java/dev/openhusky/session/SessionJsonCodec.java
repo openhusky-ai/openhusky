@@ -149,7 +149,9 @@ public final class SessionJsonCodec {
             @JsonSubTypes.Type(value = SessionEntry.StatePatchEntry.class, name = "state_patch"),
             @JsonSubTypes.Type(value = SessionEntry.ModelChangeEntry.class, name = "model_change"),
             @JsonSubTypes.Type(value = SessionEntry.SessionInfoEntry.class, name = "session_info"),
-            @JsonSubTypes.Type(value = SessionEntry.CustomEntry.class, name = "custom")
+            @JsonSubTypes.Type(value = SessionEntry.CustomEntry.class, name = "custom"),
+            @JsonSubTypes.Type(value = SessionEntry.ApprovalGrantEntry.class, name = "approval_grant"),
+            @JsonSubTypes.Type(value = SessionEntry.PendingApprovalEntry.class, name = "pending_approval")
     })
     private interface SessionEntryMixIn {}
 

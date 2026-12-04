@@ -24,6 +24,9 @@ record EffectiveRunConfig(
         Duration maxRunDuration,
         Duration toolTimeout,
         Duration approvalTimeout,
+        ConcurrentRunPolicy concurrentRunPolicy,
+        ApprovalMode approvalMode,
+        PendingApprovalPolicy pendingApprovalPolicy,
         Map<String, Object> toolAttributes
 ) {
     static EffectiveRunConfig resolve(
@@ -53,6 +56,9 @@ record EffectiveRunConfig(
                 opts.maxRunDuration() != null ? opts.maxRunDuration() : runtime.maxRunDuration(),
                 opts.toolTimeout() != null ? opts.toolTimeout() : runtime.toolTimeout(),
                 opts.approvalTimeout() != null ? opts.approvalTimeout() : runtime.approvalTimeout(),
+                opts.concurrentRunPolicy() != null ? opts.concurrentRunPolicy() : runtime.concurrentRunPolicy(),
+                opts.approvalMode() != null ? opts.approvalMode() : runtime.approvalMode(),
+                opts.pendingApprovalPolicy() != null ? opts.pendingApprovalPolicy() : runtime.pendingApprovalPolicy(),
                 opts.toolAttributes()
         );
     }

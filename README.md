@@ -161,6 +161,7 @@ Need isolated file/command execution, multi-tenant BYOK overrides, or a streamin
 - **Connectivity Probe & Turn Windowing**: Validate BYOK credentials non-destructively via `LlmClient.ping(model)` and bound active prompt windows in memory via `ContextPipeline.builder().maxRecentTurns(n)`.
 - **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
+- **Stateless Multi-Pod Kubernetes Deployment (RFC-014)**: Add `openhusky-session-jdbc` + `openhusky-cluster-jdbc` (PostgreSQL/MySQL, zero extra middleware) and set `openhusky.cluster.mode=jdbc` + `openhusky.cluster.approval-mode=suspend` in Spring Boot for fenced session leases, cross-pod `/steer`/`/follow-up`/`/abort`, suspended HITL `/approve` resume, `Last-Event-ID` SSE stream replay, and `SIGTERM` graceful draining.
 
 ### 3. Build Locally or Try the Interactive Demos
 
@@ -185,14 +186,16 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **Foundation** | **`openhusky-ai`** | Unified streaming LLM gateway (OpenAI Chat & Responses, Anthropic Messages, Google Gemini, DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider message transformation, retries, fallback, and cost/cache tracking. | [README](openhusky-ai/README.md) |
 | **Foundation** | **`openhusky-session`** | Append-only tree session model (`fork`, `rewind`, non-destructive compaction, state patches) and `SessionStore` SPI with built-in In-Memory and JSONL stores. | [README](openhusky-session/README.md) |
 | **Storage Plugin** | **`openhusky-session-sqlite`** | Optional `SessionStore` implementation backed by SQLite WAL + FTS5 full-text search. | [README](openhusky-session-sqlite/README.md) |
+| **Cluster Storage** | **`openhusky-session-jdbc`** | Pure-JDBC `SessionStore` for PostgreSQL/MySQL/H2 with row-level `FOR UPDATE` CAS and monotonic fencing epochs (`cluster/openhusky-session-jdbc`). | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
+| **Cluster Coordination** | **`openhusky-cluster-jdbc`** | Pure-JDBC `SessionLeaseManager`, durable `RunControlPlane`, and resumable `EventStreamLog` for stateless multi-pod Kubernetes (`cluster/openhusky-cluster-jdbc`). | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
 | **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
 | **Observability** | **`openhusky-otel`** | Optional OpenTelemetry GenAI semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`) with virtual-thread span propagation for parallel tools and subagents. | [README](openhusky-otel/README.md) |
 | **Hand (Execution)** | **`openhusky-sandbox`** | Unified `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
-| **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive HITL approvals, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
-| **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/AG-UI MVC SSE bridge. | [README](openhusky-spring-boot-starter/README.md) |
-| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 11 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
+| **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
+| **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/JDBC-Cluster/AG-UI MVC SSE bridge, and `SmartLifecycle` graceful shutdown. | [README](openhusky-spring-boot-starter/README.md) |
+| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 13 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
@@ -216,6 +219,7 @@ Detailed design specs live in [`docs/rfc/`](docs/rfc/):
 - [RFC-011: `openhusky-harness` Reference Web Workbench (originally `openhusky-studio`)](docs/rfc/011-openhusky-studio-spec.md)
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: Multi-Tenant `RunOptions`, BYOK Runtime, Modified HITL Arguments & AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
+- [RFC-014: Stateless Multi-Pod Distributed Runtime, Suspended HITL & Resumable AG-UI Streams](docs/rfc/014-distributed-stateless-runtime.md)
 
 ---
 

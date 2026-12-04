@@ -354,6 +354,19 @@ final class HarnessSessionViewMapper {
             map.put("entryType", "custom");
             map.put("type", ce.type());
             map.put("payload", ce.payload());
+        } else if (entry instanceof SessionEntry.ApprovalGrantEntry ag) {
+            map.put("entryType", "approval_grant");
+            map.put("toolName", ag.toolName());
+            map.put("policyFingerprint", ag.policyFingerprint());
+            map.put("cleared", ag.cleared());
+        } else if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+            map.put("entryType", "pending_approval");
+            map.put("approvalId", pa.approvalId());
+            map.put("runId", pa.runId());
+            map.put("status", pa.status());
+            map.put("pendingToolCallId", pa.pendingToolCallId());
+            map.put("pendingToolName", pa.pendingToolName());
+            map.put("reason", pa.reason());
         } else {
             throw new IllegalStateException("Unhandled SessionEntry: " + entry);
         }

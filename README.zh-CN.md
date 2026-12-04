@@ -161,6 +161,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **连通性探针与滑窗截断**：使用非抛出异常的 `LlmClient.ping(model)` 探测 BYOK 密钥连通性，使用 `ContextPipeline.builder().maxRecentTurns(n)` 在内存中按真实用户轮次滑窗裁剪上下文。
 - **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
 - **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
+- **无状态多 Pod Kubernetes 部署（RFC-014）**：按需引入 `openhusky-session-jdbc` + `openhusky-cluster-jdbc`（纯 JDBC，支持 PostgreSQL/MySQL，无需额外中间件），在 Spring Boot 中启用 `openhusky.cluster.mode=jdbc` 与 `openhusky.cluster.approval-mode=suspend`，即可获得带 Fencing 租约的跨 Pod 会话协调、跨 Pod `/steer`/`/follow-up`/`/abort`、挂起恢复式 HITL `/approve`、`Last-Event-ID` 断线续传与 `SIGTERM` 优雅停机。
 
 ### 3. 本地构建测试或启动交互式演示
 
@@ -185,14 +186,16 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **底层底座** | **`openhusky-ai`** | 统一流式大模型网关（OpenAI Chat & Responses、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 兼容网关），内置跨厂商消息转换、重试、降级与成本/缓存统计。 | [README](openhusky-ai/README.md) |
 | **底层底座** | **`openhusky-session`** | 只追加可分叉会话树模型（`fork`、`rewind`、无损压缩、状态 Patch）与 `SessionStore` SPI，内置内存与 JSONL 两种默认存储实现。 | [README](openhusky-session/README.md) |
 | **存储插件** | **`openhusky-session-sqlite`** | 可选的 `SessionStore` 插件实现，基于 SQLite WAL 模式与 FTS5 中英文全文检索。 | [README](openhusky-session-sqlite/README.md) |
+| **集群存储** | **`openhusky-session-jdbc`** | 纯 JDBC `SessionStore`（支持 PostgreSQL/MySQL/H2），提供行锁 `FOR UPDATE` CAS 与单调递增 Fencing Epoch（位于 `cluster/openhusky-session-jdbc`）。 | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
+| **集群协调** | **`openhusky-cluster-jdbc`** | 纯 JDBC 分布式 `SessionLeaseManager`、持久化 `RunControlPlane` 与可续传 `EventStreamLog`，支撑无状态多 Pod K8s（位于 `cluster/openhusky-cluster-jdbc`）。 | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
 | **大脑内核** | **`openhusky-core`** | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、多租户 `SessionAccessPolicy`、全局 `eventListener`、强类型 `promptStructured` 输出、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](openhusky-core/README.md) |
 | **可观测性** | **`openhusky-otel`** | 可选 OpenTelemetry GenAI 语义规范追踪插件（`invoke_agent` / `chat` / `execute_tool`），支持并发虚拟线程工具与子 Agent 自动嵌套 Span 传递。 | [README](openhusky-otel/README.md) |
 | **手（执行面）** | **`openhusky-sandbox`** | 统一 `AgentSandbox` 执行隔离平面（L0 内存、L1 宿主机路径边界、L2 OS 沙箱 `bwrap`/Seatbelt、L3 Docker）及 6 个沙箱工具（`read_file`、`write_file`、`edit_file`、`glob_files`、`grep_files`、`shell_exec`）。 | [README](openhusky-sandbox/README.md) |
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
-| **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、交互式 HITL 审批、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
-| **Spring 集成** | **`openhusky-spring-boot-starter`** | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，以及可选 OTel / SQLite / AG-UI MVC SSE 桥接。 | [README](openhusky-spring-boot-starter/README.md) |
-| **依赖管理 BOM** | **`openhusky-bom`** | 统一管理全部 11 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
+| **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、阻塞与挂起恢复式 HITL 审批、可续传 `EventStreamLog`、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
+| **Spring 集成** | **`openhusky-spring-boot-starter`** | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，可选 OTel / SQLite / JDBC 集群 / AG-UI MVC SSE 桥接与 `SmartLifecycle` 优雅停机。 | [README](openhusky-spring-boot-starter/README.md) |
+| **依赖管理 BOM** | **`openhusky-bom`** | 统一管理全部 13 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
 | **参考应用** | **`openhusky-examples`** | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**，串联多租户 403、Skills、HITL 审批、旁路记忆、结构化输出与实时 OTel Trace）及精简 CLI 样例（不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
@@ -216,6 +219,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 - [RFC-011: `openhusky-harness` 参考 Web 工作台（原 `openhusky-studio`）](docs/rfc/011-openhusky-studio-spec.md)
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: 多租户 `RunOptions`、BYOK 运行时、HITL 参数改写与 AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
+- [RFC-014: 无状态多 Pod 分布式运行时、挂起式 HITL 与可续传 AG-UI 流](docs/rfc/014-distributed-stateless-runtime.md)
 
 ---
 

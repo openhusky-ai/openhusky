@@ -5,8 +5,10 @@ import dev.openhusky.ai.model.Message;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Deterministic single-pass projector over an ordered session branch.
@@ -31,6 +33,8 @@ public final class SessionProjector {
         Map<String, Map<String, Object>> state = new LinkedHashMap<>();
         String title = null;
         SessionEntry.ModelChangeEntry activeModel = null;
+        Map<String, Set<String>> approvedToolsByPolicy = new LinkedHashMap<>();
+        Map<String, SessionEntry.PendingApprovalEntry> pendingByApprovalId = new LinkedHashMap<>();
 
         for (int i = 0; i < branch.size(); i++) {
             SessionEntry entry = branch.get(i);
@@ -44,11 +48,34 @@ public final class SessionProjector {
                 }
             } else if (entry instanceof SessionEntry.ModelChangeEntry mc) {
                 activeModel = mc;
+            } else if (entry instanceof SessionEntry.ApprovalGrantEntry ag) {
+                if (ag.cleared()) {
+                    if (ag.policyFingerprint().isEmpty()) {
+                        approvedToolsByPolicy.clear();
+                    } else {
+                        approvedToolsByPolicy.remove(ag.policyFingerprint());
+                    }
+                } else if (ag.toolName() != null && !ag.toolName().isBlank()) {
+                    approvedToolsByPolicy
+                            .computeIfAbsent(ag.policyFingerprint(), ignored -> new LinkedHashSet<>())
+                            .add(ag.toolName());
+                }
+            } else if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+                if (SessionEntry.PendingApprovalEntry.STATUS_PENDING.equals(pa.status())) {
+                    pendingByApprovalId.put(pa.approvalId(), pa);
+                } else {
+                    pendingByApprovalId.remove(pa.approvalId());
+                }
             } else if (entry instanceof SessionEntry.MessageEntry || entry instanceof SessionEntry.CustomEntry) {
                 // Handled in message projection below.
             } else {
                 throw new IllegalStateException("Unhandled SessionEntry: " + entry);
             }
+        }
+
+        SessionEntry.PendingApprovalEntry activePending = null;
+        for (SessionEntry.PendingApprovalEntry pa : pendingByApprovalId.values()) {
+            activePending = pa;
         }
 
         List<Message> messages = new ArrayList<>();
@@ -74,7 +101,7 @@ public final class SessionProjector {
             appendModelVisibleMessage(messages, branch.get(i));
         }
 
-        return new SessionProjection(messages, state, title, activeModel);
+        return new SessionProjection(messages, state, title, activeModel, approvedToolsByPolicy, activePending);
     }
 
     /**
@@ -114,6 +141,14 @@ public final class SessionProjector {
             if (!ce.payload().isEmpty()) {
                 sb.append(' ').append(SessionJsonCodec.writeValueAsString(ce.payload()));
             }
+            return sb.toString();
+        } else if (entry instanceof SessionEntry.ApprovalGrantEntry ag) {
+            return ag.toolName() != null ? ag.toolName() : "";
+        } else if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+            StringBuilder sb = new StringBuilder();
+            appendToken(sb, pa.pendingToolName());
+            appendToken(sb, pa.status());
+            appendToken(sb, pa.reason());
             return sb.toString();
         } else {
             throw new IllegalStateException("Unhandled SessionEntry: " + entry);

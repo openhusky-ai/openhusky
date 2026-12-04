@@ -30,6 +30,13 @@ public record ToolContext(
         attributes = attributes == null ? Map.of() : Map.copyOf(attributes);
     }
 
+    /**
+     * Deterministic idempotency key for downstream side-effecting APIs ({@code sessionId:runId:toolCallId}).
+     */
+    public String idempotencyKey() {
+        return sessionId + ":" + runId + ":" + toolCallId;
+    }
+
     public void emitProgress(String statusMessage) {
         if (statusMessage != null && !statusMessage.isBlank()) {
             progressEmitter.accept(statusMessage);

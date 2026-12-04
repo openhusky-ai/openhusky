@@ -23,7 +23,8 @@ public record RunResult(
         TokenUsage totalUsage,
         int turnsExecuted,
         int stepsExecuted,
-        long durationMs
+        long durationMs,
+        PendingApprovalInfo pendingApprovalInfo
 ) {
     public RunResult {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -42,9 +43,25 @@ public record RunResult(
             RunTerminationReason terminationReason,
             TokenUsage totalUsage,
             int turnsExecuted,
+            int stepsExecuted,
+            long durationMs
+    ) {
+        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
+                turnsExecuted, stepsExecuted, durationMs, null);
+    }
+
+    public RunResult(
+            String sessionId,
+            String runId,
+            Message.AssistantMessage finalMessage,
+            StopReason stopReason,
+            RunTerminationReason terminationReason,
+            TokenUsage totalUsage,
+            int turnsExecuted,
             int stepsExecuted
     ) {
-        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage, turnsExecuted, stepsExecuted, 0L);
+        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
+                turnsExecuted, stepsExecuted, 0L, null);
     }
 
     /**
@@ -52,6 +69,14 @@ public record RunResult(
      */
     public Optional<Message.AssistantMessage> finalMessageOptional() {
         return Optional.ofNullable(finalMessage);
+    }
+
+    /**
+     * Returns pending approval details when {@link #terminationReason()} is
+     * {@link RunTerminationReason#SUSPENDED_WAITING_APPROVAL}.
+     */
+    public Optional<PendingApprovalInfo> pendingApproval() {
+        return Optional.ofNullable(pendingApprovalInfo);
     }
 
     public String finalText() {

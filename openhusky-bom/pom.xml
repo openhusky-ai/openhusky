@@ -33,6 +33,16 @@
             </dependency>
             <dependency>
                 <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-session-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-cluster-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-core</artifactId>
                 <version>${project.version}</version>
             </dependency>

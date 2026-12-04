@@ -2,7 +2,13 @@ package dev.openhusky.core.policy;
 
 import dev.openhusky.core.tool.AgentTool;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -25,6 +31,7 @@ public final class PermissionPolicy {
     private final Set<String> denyPatterns;
     private final Decision readOnlyDefault;
     private final Decision writeDefault;
+    private final String fingerprint;
 
     private PermissionPolicy(Set<String> allowPatterns,
                              Set<String> approvalPatterns,
@@ -36,6 +43,60 @@ public final class PermissionPolicy {
         this.denyPatterns = Set.copyOf(denyPatterns);
         this.readOnlyDefault = readOnlyDefault != null ? readOnlyDefault : Decision.DENY;
         this.writeDefault = writeDefault != null ? writeDefault : Decision.DENY;
+        this.fingerprint = computeFingerprint(
+                this.allowPatterns, this.approvalPatterns, this.denyPatterns,
+                this.readOnlyDefault, this.writeDefault);
+    }
+
+    /**
+     * Deterministic SHA-256 fingerprint across all policy rules and default decisions.
+     * Independent pods constructing identical {@link PermissionPolicy} instances compute
+     * identical fingerprints, while distinct policy configurations produce distinct fingerprints.
+     */
+    public String fingerprint() {
+        return fingerprint;
+    }
+
+    private static String computeFingerprint(Set<String> allowPatterns,
+                                             Set<String> approvalPatterns,
+                                             Set<String> denyPatterns,
+                                             Decision readOnlyDefault,
+                                             Decision writeDefault) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            updatePatternSection(md, "allow", allowPatterns);
+            updatePatternSection(md, "approval", approvalPatterns);
+            updatePatternSection(md, "deny", denyPatterns);
+            updateToken(md, "readOnlyDefault:" + readOnlyDefault.name());
+            updateToken(md, "writeDefault:" + writeDefault.name());
+            byte[] digest = md.digest();
+            char[] hex = new char[digest.length * 2];
+            final char[] digits = "0123456789abcdef".toCharArray();
+            for (int i = 0; i < digest.length; i++) {
+                int v = digest[i] & 0xFF;
+                hex[i * 2] = digits[v >>> 4];
+                hex[i * 2 + 1] = digits[v & 0x0F];
+            }
+            return new String(hex);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static void updatePatternSection(MessageDigest md, String section, Set<String> patterns) {
+        List<String> sorted = new ArrayList<>(patterns);
+        Collections.sort(sorted);
+        updateToken(md, section + ":" + sorted.size());
+        for (String p : sorted) {
+            updateToken(md, p);
+        }
+    }
+
+    private static void updateToken(MessageDigest md, String token) {
+        byte[] bytes = token.getBytes(StandardCharsets.UTF_8);
+        md.update((bytes.length + ":").getBytes(StandardCharsets.UTF_8));
+        md.update(bytes);
+        md.update((byte) '\n');
     }
 
     public static Builder failClosed() {

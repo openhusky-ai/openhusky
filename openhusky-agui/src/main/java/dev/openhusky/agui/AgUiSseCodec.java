@@ -11,6 +11,7 @@ import dev.openhusky.ai.transport.SseReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -50,9 +51,35 @@ public final class AgUiSseCodec {
     }
 
     /**
+     * Formats an {@link AgUiEvent} as an SSE frame, prepending {@code id: <sequenceId>\n}
+     * when {@code sequenceId > 0} for {@code Last-Event-ID} resumable streams.
+     */
+    public static String encodeSseFrame(long sequenceId, AgUiEvent event) {
+        String json = encodeJson(event);
+        if (sequenceId > 0L) {
+            return "id: " + sequenceId + "\ndata: " + json + "\n\n";
+        }
+        return "data: " + json + "\n\n";
+    }
+
+    /**
      * Parses an AG-UI SSE stream into JSON payloads using {@link SseReader}.
      */
     public static void readSseStream(InputStream stream, AbortSignal signal, Consumer<JsonNode> onEvent) throws IOException {
+        Objects.requireNonNull(stream, "stream");
+        Objects.requireNonNull(onEvent, "onEvent");
+        readSseStreamWithIds(stream, signal, (ignoredId, node) -> onEvent.accept(node));
+    }
+
+    /**
+     * Parses an AG-UI SSE stream into {@code (eventId, jsonPayload)} pairs using {@link SseReader}.
+     * {@code eventId} is {@code null} when the SSE frame did not carry an {@code id:} line.
+     */
+    public static void readSseStreamWithIds(
+            InputStream stream,
+            AbortSignal signal,
+            BiConsumer<String, JsonNode> onEvent
+    ) throws IOException {
         Objects.requireNonNull(stream, "stream");
         Objects.requireNonNull(onEvent, "onEvent");
         SseReader.read(stream, signal, sseEvent -> {
@@ -60,11 +87,28 @@ public final class AgUiSseCodec {
             if (data == null || data.isBlank() || "[DONE]".equals(data.trim())) {
                 return;
             }
+            String id = extractEventId(sseEvent);
             try {
-                onEvent.accept(MAPPER.readTree(data));
+                onEvent.accept(id, MAPPER.readTree(data));
             } catch (JsonProcessingException e) {
                 throw new IllegalArgumentException("Invalid AG-UI SSE JSON payload: " + data, e);
             }
         });
+    }
+
+    private static String extractEventId(SseReader.SseEvent sseEvent) {
+        String lastId = null;
+        if (sseEvent.raw() != null) {
+            for (String line : sseEvent.raw()) {
+                if (line != null && line.startsWith("id:")) {
+                    String value = line.substring(3);
+                    if (!value.isEmpty() && value.charAt(0) == ' ') {
+                        value = value.substring(1);
+                    }
+                    lastId = value;
+                }
+            }
+        }
+        return lastId;
     }
 }

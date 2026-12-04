@@ -2,6 +2,9 @@ package dev.openhusky.spring;
 
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.ConcurrentRunPolicy;
+import dev.openhusky.core.runtime.PendingApprovalPolicy;
 import dev.openhusky.core.runtime.SessionAccessPolicy;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -27,6 +30,7 @@ public class OpenHuskyProperties {
     private final Tools tools = new Tools();
     private final Otel otel = new Otel();
     private final Agui agui = new Agui();
+    private final Cluster cluster = new Cluster();
 
     public boolean isEnabled() {
         return enabled;
@@ -62,6 +66,10 @@ public class OpenHuskyProperties {
 
     public Agui getAgui() {
         return agui;
+    }
+
+    public Cluster getCluster() {
+        return cluster;
     }
 
     public static class Provider {
@@ -622,6 +630,147 @@ public class OpenHuskyProperties {
             public void setDisconnectPolicy(DisconnectPolicy disconnectPolicy) {
                 this.disconnectPolicy = disconnectPolicy;
             }
+        }
+    }
+
+    public static class Cluster {
+        public enum Mode {
+            IN_MEMORY,
+            JDBC
+        }
+
+        /**
+         * Cluster coordination backend mode (in-memory default, or jdbc for stateless multi-pod K8s).
+         */
+        private Mode mode = Mode.IN_MEMORY;
+
+        /**
+         * HITL approval handling mode (blocking or suspend). Null preserves AgentRuntime's default.
+         */
+        private ApprovalMode approvalMode;
+
+        /**
+         * Policy controlling how concurrent runs on the same session are handled (reject, steer, follow-up, interrupt).
+         */
+        private ConcurrentRunPolicy concurrentRunPolicy = ConcurrentRunPolicy.REJECT;
+
+        /**
+         * Policy controlling what happens when a new user prompt arrives while a suspended approval is pending.
+         */
+        private PendingApprovalPolicy pendingApprovalPolicy = PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
+
+        /**
+         * Exclusive session lease TTL for distributed execution.
+         */
+        private Duration leaseTtl = Duration.ofSeconds(30);
+
+        /**
+         * Maximum time to drain active runs at step boundaries during Spring graceful shutdown (SIGTERM).
+         */
+        private Duration gracefulShutdownTimeout = Duration.ofSeconds(15);
+
+        /**
+         * Whether JDBC cluster beans auto-create tables on startup (false by default for production safety).
+         */
+        private boolean schemaAutoInit = false;
+
+        /**
+         * Optional table name prefix for JDBC session, lease, control, and event stream tables.
+         */
+        private String tablePrefix;
+
+        /**
+         * Polling interval for JdbcRunControlPlane cross-pod nudges.
+         */
+        private Duration controlPollInterval = Duration.ofMillis(200);
+
+        /**
+         * Polling interval for JdbcEventStreamLog cross-pod SSE tailers.
+         */
+        private Duration eventStreamPollInterval = Duration.ofMillis(100);
+
+        public Mode getMode() {
+            return mode;
+        }
+
+        public void setMode(Mode mode) {
+            this.mode = mode != null ? mode : Mode.IN_MEMORY;
+        }
+
+        public ApprovalMode getApprovalMode() {
+            return approvalMode;
+        }
+
+        public void setApprovalMode(ApprovalMode approvalMode) {
+            this.approvalMode = approvalMode;
+        }
+
+        public ConcurrentRunPolicy getConcurrentRunPolicy() {
+            return concurrentRunPolicy;
+        }
+
+        public void setConcurrentRunPolicy(ConcurrentRunPolicy concurrentRunPolicy) {
+            this.concurrentRunPolicy = concurrentRunPolicy != null
+                    ? concurrentRunPolicy
+                    : ConcurrentRunPolicy.REJECT;
+        }
+
+        public PendingApprovalPolicy getPendingApprovalPolicy() {
+            return pendingApprovalPolicy;
+        }
+
+        public void setPendingApprovalPolicy(PendingApprovalPolicy pendingApprovalPolicy) {
+            this.pendingApprovalPolicy = pendingApprovalPolicy != null
+                    ? pendingApprovalPolicy
+                    : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
+        }
+
+        public Duration getLeaseTtl() {
+            return leaseTtl;
+        }
+
+        public void setLeaseTtl(Duration leaseTtl) {
+            this.leaseTtl = leaseTtl;
+        }
+
+        public Duration getGracefulShutdownTimeout() {
+            return gracefulShutdownTimeout;
+        }
+
+        public void setGracefulShutdownTimeout(Duration gracefulShutdownTimeout) {
+            this.gracefulShutdownTimeout = gracefulShutdownTimeout;
+        }
+
+        public boolean isSchemaAutoInit() {
+            return schemaAutoInit;
+        }
+
+        public void setSchemaAutoInit(boolean schemaAutoInit) {
+            this.schemaAutoInit = schemaAutoInit;
+        }
+
+        public String getTablePrefix() {
+            return tablePrefix;
+        }
+
+        public void setTablePrefix(String tablePrefix) {
+            this.tablePrefix = tablePrefix;
+        }
+
+        public Duration getControlPollInterval() {
+            return controlPollInterval;
+        }
+
+        public void setControlPollInterval(Duration controlPollInterval) {
+            this.controlPollInterval = controlPollInterval;
+        }
+
+        public Duration getEventStreamPollInterval() {
+            return eventStreamPollInterval;
+        }
+
+        public void setEventStreamPollInterval(Duration eventStreamPollInterval) {
+            this.eventStreamPollInterval = eventStreamPollInterval;
         }
     }
 }

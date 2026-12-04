@@ -1,0 +1,215 @@
+package dev.openhusky.spring;
+
+import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.ai.model.ChatResponse;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.model.StopReason;
+import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
+import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.cluster.InMemoryRunControlPlane;
+import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
+import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionLeaseManager;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.ConcurrentRunPolicy;
+import dev.openhusky.core.runtime.ModelBindingResolver;
+import dev.openhusky.core.runtime.PendingApprovalPolicy;
+import dev.openhusky.core.runtime.RunResult;
+import dev.openhusky.core.runtime.RuntimeShuttingDownException;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.jdbc.JdbcSessionStore;
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.FilteredClassLoader;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.SmartLifecycle;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class OpenHuskyClusterAutoConfigurationTest {
+
+    private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(
+                    OpenHuskyClusterAutoConfiguration.class,
+                    OpenHuskyAutoConfiguration.class,
+                    OpenHuskyAgUiAutoConfiguration.class
+            ));
+
+    private static DataSource newH2DataSource(String name) {
+        JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:" + name + "_" + UUID.randomUUID().toString().replace("-", "")
+                + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1");
+        ds.setUser("sa");
+        ds.setPassword("");
+        return ds;
+    }
+
+    private static LlmProvider echoProvider() {
+        return (req, sig, onEvent) -> new ChatResponse(
+                Message.AssistantMessage.text("hello-cluster"),
+                StopReason.END_TURN,
+                new TokenUsage(8, 4, 0, 0),
+                "gpt-4.1"
+        );
+    }
+
+    @Test
+    void defaultInMemoryModeDoesNotActivateJdbcClusterBeans() {
+        DataSource ds = newH2DataSource("default_inmem");
+        contextRunner
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(InMemorySessionStore.class);
+                    assertThat(context).doesNotHaveBean(JdbcSessionStore.class);
+                    assertThat(context).doesNotHaveBean(SessionLeaseManager.class);
+                    assertThat(context).doesNotHaveBean(RunControlPlane.class);
+                    assertThat(context).doesNotHaveBean(EventStreamLog.class);
+
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.approvalMode()).isEqualTo(ApprovalMode.BLOCKING);
+                    assertThat(runtime.concurrentRunPolicy()).isEqualTo(ConcurrentRunPolicy.REJECT);
+                    assertThat(runtime.pendingApprovalPolicy()).isEqualTo(PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE);
+                    assertThat(runtime.leaseTtl()).isEqualTo(Duration.ofSeconds(30));
+                });
+    }
+
+    @Test
+    void jdbcModeAutoWiresAllClusterBeansPoliciesAndEventStreamLog() {
+        DataSource ds = newH2DataSource("jdbc_cluster");
+        ModelBindingResolver resolver = (providerId, modelId, effort, principal) -> Optional.empty();
+
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.cluster.mode=jdbc",
+                        "openhusky.cluster.schema-auto-init=true",
+                        "openhusky.cluster.table-prefix=oh_test_",
+                        "openhusky.cluster.approval-mode=suspend",
+                        "openhusky.cluster.concurrent-run-policy=follow-up",
+                        "openhusky.cluster.pending-approval-policy=reject-until-resolved",
+                        "openhusky.cluster.lease-ttl=45s",
+                        "openhusky.cluster.control-poll-interval=50ms",
+                        "openhusky.cluster.event-stream-poll-interval=25ms"
+                )
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .withBean(ModelBindingResolver.class, () -> resolver)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(JdbcSessionStore.class);
+                    assertThat(context.getBean(SessionLeaseManager.class)).isInstanceOf(JdbcSessionLeaseManager.class);
+                    assertThat(context.getBean(RunControlPlane.class)).isInstanceOf(JdbcRunControlPlane.class);
+                    assertThat(context.getBean(EventStreamLog.class)).isInstanceOf(JdbcEventStreamLog.class);
+
+                    JdbcSessionStore store = context.getBean(JdbcSessionStore.class);
+                    assertThat(store.tablePrefix()).isEqualTo("oh_test_");
+
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.sessionStore()).isSameAs(store);
+                    assertThat(runtime.leaseManager()).isSameAs(context.getBean(SessionLeaseManager.class));
+                    assertThat(runtime.controlPlane()).isSameAs(context.getBean(RunControlPlane.class));
+                    assertThat(runtime.modelBindingResolver()).isSameAs(resolver);
+                    assertThat(runtime.approvalMode()).isEqualTo(ApprovalMode.SUSPEND);
+                    assertThat(runtime.concurrentRunPolicy()).isEqualTo(ConcurrentRunPolicy.FOLLOW_UP);
+                    assertThat(runtime.pendingApprovalPolicy()).isEqualTo(PendingApprovalPolicy.REJECT_UNTIL_RESOLVED);
+                    assertThat(runtime.leaseTtl()).isEqualTo(Duration.ofSeconds(45));
+
+                    AgUiRunner runner = context.getBean(AgUiRunner.class);
+                    assertThat(runner.eventStreamLog()).isSameAs(context.getBean(EventStreamLog.class));
+
+                    // Execute a real turn backed by H2 JDBC session + lease + control plane
+                    RunResult res = runtime.openSession("jdbc-s1", Principal.of("alice", "acme"))
+                            .prompt("Hello cluster");
+                    assertThat(res.finalText()).isEqualTo("hello-cluster");
+                    assertThat(store.getHeader("jdbc-s1")).isPresent();
+                });
+    }
+
+    @Test
+    void customClusterBeansBackOffCleanlyInJdbcMode() {
+        DataSource ds = newH2DataSource("jdbc_backoff");
+        SessionLeaseManager customLeases = new InMemorySessionLeaseManager();
+        RunControlPlane customControl = new InMemoryRunControlPlane();
+
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.cluster.mode=jdbc",
+                        "openhusky.cluster.schema-auto-init=true"
+                )
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .withBean(SessionLeaseManager.class, () -> customLeases)
+                .withBean(RunControlPlane.class, () -> customControl)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(JdbcSessionStore.class);
+                    assertThat(context.getBean(SessionLeaseManager.class)).isSameAs(customLeases);
+                    assertThat(context.getBean(RunControlPlane.class)).isSameAs(customControl);
+                    assertThat(context.getBean(AgentRuntime.class).leaseManager()).isSameAs(customLeases);
+                    assertThat(context.getBean(AgentRuntime.class).controlPlane()).isSameAs(customControl);
+                });
+    }
+
+    @Test
+    void jdbcModeWithoutOptionalJdbcModulesOnClasspathStartsCleanly() {
+        DataSource ds = newH2DataSource("jdbc_missing_classes");
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(
+                        JdbcSessionStore.class,
+                        JdbcSessionLeaseManager.class,
+                        JdbcRunControlPlane.class,
+                        JdbcEventStreamLog.class,
+                        AgUiRunner.class
+                ))
+                .withPropertyValues("openhusky.cluster.mode=jdbc")
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(InMemorySessionStore.class);
+                    assertThat(context).hasSingleBean(AgentRuntime.class);
+                });
+    }
+
+    @Test
+    void smartLifecycleStopInvokesGracefulShutdownAndRejectsNewRuns() {
+        contextRunner
+                .withPropertyValues("openhusky.cluster.graceful-shutdown-timeout=1s")
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .run(context -> {
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    SmartLifecycle lifecycle = context.getBean(
+                            "openHuskyRuntimeGracefulShutdownLifecycle", SmartLifecycle.class);
+                    assertThat(lifecycle.isRunning()).isTrue();
+                    assertThat(runtime.isShuttingDown()).isFalse();
+
+                    // Normal run works before stop
+                    RunResult beforeStop = runtime.openSession("s-life-1", Principal.anonymous()).prompt("hi");
+                    assertThat(beforeStop.finalText()).isEqualTo("hello-cluster");
+
+                    // Trigger graceful stop (as Spring does on SIGTERM)
+                    lifecycle.stop();
+                    assertThat(lifecycle.isRunning()).isFalse();
+                    assertThat(runtime.isShuttingDown()).isTrue();
+
+                    // New runs are immediately rejected with RuntimeShuttingDownException
+                    assertThatThrownBy(() -> runtime.openSession("s-life-2", Principal.anonymous()).prompt("after stop"))
+                            .isInstanceOf(RuntimeShuttingDownException.class);
+                });
+    }
+}

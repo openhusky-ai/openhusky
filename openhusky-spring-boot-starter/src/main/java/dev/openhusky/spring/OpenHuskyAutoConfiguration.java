@@ -7,6 +7,8 @@ import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmInterceptor;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.Providers;
+import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
 import dev.openhusky.core.interceptor.StepInterceptor;
@@ -14,6 +16,7 @@ import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.core.runtime.ModelBindingResolver;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.JsonlSessionStore;
@@ -27,13 +30,16 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Core Spring Boot auto-configuration exposing OpenHusky's native {@link LlmProvider},
@@ -192,6 +198,9 @@ public class OpenHuskyAutoConfiguration {
             SessionStore sessionStore,
             PermissionPolicy permissionPolicy,
             ObjectProvider<ApprovalDecision.Handler> approvalHandlerProvider,
+            ObjectProvider<SessionLeaseManager> leaseManagerProvider,
+            ObjectProvider<RunControlPlane> controlPlaneProvider,
+            ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
             ObjectProvider<ToolInterceptor> toolInterceptors,
             ObjectProvider<AgentTool> agentTools,
@@ -199,6 +208,7 @@ public class OpenHuskyAutoConfiguration {
             ApplicationContext applicationContext
     ) {
         OpenHuskyProperties.Runtime rt = properties.getRuntime();
+        OpenHuskyProperties.Cluster cluster = properties.getCluster();
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .llmClient(llmClient)
                 .model(modelSpec)
@@ -230,6 +240,22 @@ public class OpenHuskyAutoConfiguration {
             builder.maxRunDuration(rt.getMaxRunDuration());
         }
 
+        if (cluster.getApprovalMode() != null) {
+            builder.approvalMode(cluster.getApprovalMode());
+        }
+        if (cluster.getConcurrentRunPolicy() != null) {
+            builder.concurrentRunPolicy(cluster.getConcurrentRunPolicy());
+        }
+        if (cluster.getPendingApprovalPolicy() != null) {
+            builder.pendingApprovalPolicy(cluster.getPendingApprovalPolicy());
+        }
+        if (cluster.getLeaseTtl() != null) {
+            builder.leaseTtl(cluster.getLeaseTtl());
+        }
+        leaseManagerProvider.ifUnique(builder::leaseManager);
+        controlPlaneProvider.ifUnique(builder::controlPlane);
+        modelBindingResolverProvider.ifUnique(builder::modelBindingResolver);
+
         ApprovalDecision.Handler effectiveApprovalHandler = approvalHandlerProvider.orderedStream()
                 .filter(handler -> !AGUI_BROKER_CLASS.equals(handler.getClass().getName()))
                 .findFirst()
@@ -259,5 +285,67 @@ public class OpenHuskyAutoConfiguration {
 
         customizers.orderedStream().forEach(customizer -> customizer.customize(builder));
         return builder.build();
+    }
+
+    @Bean
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    public SmartLifecycle openHuskyRuntimeGracefulShutdownLifecycle(
+            AgentRuntime agentRuntime,
+            OpenHuskyProperties properties
+    ) {
+        return new OpenHuskyRuntimeGracefulShutdownLifecycle(
+                agentRuntime,
+                properties.getCluster().getGracefulShutdownTimeout()
+        );
+    }
+
+    static final class OpenHuskyRuntimeGracefulShutdownLifecycle implements SmartLifecycle {
+
+        private final AgentRuntime runtime;
+        private final Duration gracefulShutdownTimeout;
+        private final AtomicBoolean running = new AtomicBoolean(false);
+
+        OpenHuskyRuntimeGracefulShutdownLifecycle(AgentRuntime runtime, Duration gracefulShutdownTimeout) {
+            this.runtime = runtime;
+            this.gracefulShutdownTimeout = gracefulShutdownTimeout != null
+                    ? gracefulShutdownTimeout
+                    : Duration.ofSeconds(15);
+        }
+
+        @Override
+        public void start() {
+            running.set(true);
+        }
+
+        @Override
+        public void stop() {
+            if (running.compareAndSet(true, false)) {
+                runtime.shutdownGracefully(gracefulShutdownTimeout);
+            }
+        }
+
+        @Override
+        public void stop(Runnable callback) {
+            try {
+                stop();
+            } finally {
+                callback.run();
+            }
+        }
+
+        @Override
+        public boolean isRunning() {
+            return running.get();
+        }
+
+        @Override
+        public boolean isAutoStartup() {
+            return true;
+        }
+
+        @Override
+        public int getPhase() {
+            return SmartLifecycle.DEFAULT_PHASE;
+        }
     }
 }

@@ -16,6 +16,10 @@ public enum RunTerminationReason {
     MODEL_MAX_TOKENS,
     /** The run was cooperatively cancelled via {@link dev.openhusky.ai.provider.AbortSignal}. */
     ABORTED,
+    /** The run suspended cleanly at a HITL tool approval boundary (see {@link RunResult#pendingApproval()}). */
+    SUSPENDED_WAITING_APPROVAL,
+    /** The incoming prompt was queued onto an already-active run via {@link ConcurrentRunPolicy}. */
+    QUEUED,
     /** The run terminated with an unhandled error. */
     ERROR
 }

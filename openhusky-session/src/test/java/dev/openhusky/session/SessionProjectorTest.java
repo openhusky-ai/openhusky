@@ -76,5 +76,51 @@ class SessionProjectorTest {
         assertTrue(empty.state().isEmpty());
         assertNull(empty.title());
         assertNull(empty.activeModel());
+        assertTrue(empty.approvedToolsByPolicy().isEmpty());
+        assertTrue(empty.activePendingApproval().isEmpty());
+    }
+
+    @Test
+    void foldsApprovalGrantsAndPendingApprovalCheckpoints() {
+        Instant t0 = Instant.parse("2026-12-04T11:00:00Z");
+
+        List<SessionEntry> branch = List.of(
+                new SessionEntry.ApprovalGrantEntry("g1", null, t0, "write_file", "fp-A", false),
+                new SessionEntry.ApprovalGrantEntry("g2", "g1", t0.plusSeconds(1), "refund", "fp-B", false),
+                new SessionEntry.PendingApprovalEntry(
+                        "p1", "g2", t0.plusSeconds(2), "appr-1", "run-1", 1, 1,
+                        SessionEntry.PendingApprovalEntry.STATUS_PENDING, "m1",
+                        "c1", "refund", "{}", "confirm",
+                        List.of(), List.of(), Map.of(), Map.of(),
+                        "gpt-4o", "openai", "fp-A", Map.of())
+        );
+
+        SessionProjection proj1 = SessionProjector.project(branch);
+        assertEquals(java.util.Set.of("write_file"), proj1.approvedToolsByPolicy().get("fp-A"));
+        assertEquals(java.util.Set.of("refund"), proj1.approvedToolsByPolicy().get("fp-B"));
+        assertTrue(proj1.activePendingApproval().isPresent());
+        assertEquals("appr-1", proj1.activePendingApproval().get().approvalId());
+
+        // Resolving appr-1 clears activePendingApproval; clearing all grants resets approvedToolsByPolicy
+        List<SessionEntry> resolvedBranch = new java.util.ArrayList<>(branch);
+        resolvedBranch.add(new SessionEntry.PendingApprovalEntry(
+                "p2", "p1", t0.plusSeconds(3), "appr-1", "run-1", 1, 1,
+                SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, "m1",
+                "c1", "refund", "{}", "resolved",
+                List.of(), List.of(), Map.of(), Map.of(),
+                "gpt-4o", "openai", "fp-A", Map.of()));
+        resolvedBranch.add(new SessionEntry.ApprovalGrantEntry("g3", "p2", t0.plusSeconds(4), null, "", true));
+        resolvedBranch.add(new SessionEntry.ApprovalGrantEntry("g4", "g3", t0.plusSeconds(5), "deploy", "fp-C", false));
+
+        SessionProjection proj2 = SessionProjector.project(resolvedBranch);
+        assertTrue(proj2.activePendingApproval().isEmpty());
+        assertFalse(proj2.approvedToolsByPolicy().containsKey("fp-A"));
+        assertFalse(proj2.approvedToolsByPolicy().containsKey("fp-B"));
+        assertEquals(java.util.Set.of("deploy"), proj2.approvedToolsByPolicy().get("fp-C"));
+
+        // Backward-compatible 4-arg SessionProjection constructor works
+        SessionProjection legacy = new SessionProjection(List.of(), Map.of(), "legacy", null);
+        assertTrue(legacy.approvedToolsByPolicy().isEmpty());
+        assertTrue(legacy.activePendingApproval().isEmpty());
     }
 }

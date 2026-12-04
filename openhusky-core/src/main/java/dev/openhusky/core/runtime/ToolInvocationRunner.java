@@ -15,6 +15,8 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 
 import java.time.Duration;
@@ -24,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -63,17 +66,51 @@ final class ToolInvocationRunner {
         this.principal = principal;
     }
 
+    record SuspendRequest(
+            ContentBlock.ToolCallBlock call,
+            String reason,
+            String policyFingerprint
+    ) {}
+
+    record SingleToolOutcome(
+            ContentBlock.ToolResultBlock resultBlock,
+            SuspendRequest suspendRequest
+    ) {
+        boolean isSuspended() {
+            return suspendRequest != null;
+        }
+    }
+
     void clearSessionApprovedTools() {
         sessionApprovedToolGenerations.clear();
     }
 
-    ContentBlock.ToolResultBlock executeSingleTool(String runId,
-                                                   ContentBlock.ToolCallBlock call,
-                                                   EffectiveRunConfig runConfig,
-                                                   AbortSignal signal,
-                                                   Map<String, Object> inheritedAttributes,
-                                                   Consumer<AgentEvent> emitter,
-                                                   BatchResultLedger ledger) {
+    void recordLocalSessionApproval(String toolName, long policyGeneration) {
+        if (toolName != null && !toolName.isBlank()) {
+            sessionApprovedToolGenerations.put(toolName, policyGeneration);
+        }
+    }
+
+    boolean isApprovedForSession(String toolName, AgentSession.PolicyState policyState) {
+        if (Objects.equals(policyState.generation(), sessionApprovedToolGenerations.get(toolName))) {
+            return true;
+        }
+        if (policyState.perRunOverride()) {
+            return false;
+        }
+        SessionProjection projection = SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId));
+        Set<String> granted = projection.approvedToolsByPolicy().get(policyState.policy().fingerprint());
+        return granted != null && (granted.contains(toolName) || granted.contains("*"));
+    }
+
+    SingleToolOutcome executeSingleTool(String runId,
+                                        ContentBlock.ToolCallBlock call,
+                                        EffectiveRunConfig runConfig,
+                                        AbortSignal signal,
+                                        Map<String, Object> inheritedAttributes,
+                                        Consumer<AgentEvent> emitter,
+                                        BatchResultLedger ledger,
+                                        long fencingToken) {
         signal.throwIfAborted();
         long startNanos = System.nanoTime();
         String toolName = call.name();
@@ -83,39 +120,52 @@ final class ToolInvocationRunner {
 
         AgentTool tool = runtime.tools().get(toolName);
         if (tool == null) {
-            return ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter);
+            return new SingleToolOutcome(
+                    ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter),
+                    null);
         }
 
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
         PermissionPolicy.Decision decision = beforePolicy.policy().evaluate(tool);
         if (decision == PermissionPolicy.Decision.DENY) {
-            return ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter);
+            return new SingleToolOutcome(
+                    ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter),
+                    null);
         }
 
         final Map<String, Object> parsedArgs;
         try {
             parsedArgs = parseArgsStrict(call.argumentsJson());
         } catch (Exception ex) {
-            return ledger.commitAndEmit(runId, call,
-                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
-                    startNanos, emitter);
+            return new SingleToolOutcome(
+                    ledger.commitAndEmit(runId, call,
+                            ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
+                            startNanos, emitter),
+                    null);
         }
 
         Map<String, Object> effectiveArgs = parsedArgs;
         String modifiedCanonicalJson = null;
 
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
-        boolean approvedForCurrentPolicy = Objects.equals(beforePolicy.generation(), sessionApprovedToolGenerations.get(toolName));
+        boolean approvedForCurrentPolicy = requiresApproval && isApprovedForSession(toolName, beforePolicy);
         if (requiresApproval && !approvedForCurrentPolicy) {
+            String reason = "Tool '" + toolName + "' requires user confirmation";
+            if (runConfig.approvalMode() == ApprovalMode.SUSPEND) {
+                return new SingleToolOutcome(
+                        null,
+                        new SuspendRequest(call, reason, beforePolicy.policy().fingerprint()));
+            }
             ApprovalDecision.Handler handler = runtime.approvalHandler();
             if (handler == null) {
-                return ledger.commitAndEmit(runId, call,
-                        ToolResult.error("Tool '" + toolName + "' requires approval, but no ApprovalHandler is configured."),
-                        startNanos, emitter);
+                return new SingleToolOutcome(
+                        ledger.commitAndEmit(runId, call,
+                                ToolResult.error("Tool '" + toolName + "' requires approval, but no ApprovalHandler is configured."),
+                                startNanos, emitter),
+                        null);
             }
             String approvalId = UUID.randomUUID().toString();
-            String reason = "Tool '" + toolName + "' requires user confirmation";
             ApprovalDecision.Request approvalReq = new ApprovalDecision.Request(
                     approvalId, sessionId, runId, call.id(), toolName, parsedArgs, reason);
 
@@ -146,7 +196,9 @@ final class ToolInvocationRunner {
                 String policyMsg = "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.";
                 AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                         sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
-                return ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter);
+                return new SingleToolOutcome(
+                        ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter),
+                        null);
             }
 
             boolean approved = approval != null && approval.isApproved();
@@ -159,7 +211,9 @@ final class ToolInvocationRunner {
                     String errMsg = "Invalid modified JSON arguments for tool '" + toolName + "': " + ex.getMessage();
                     AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                             sessionId, runId, approvalId, toolName, false, errMsg, false, null, Instant.now()));
-                    return ledger.commitAndEmit(runId, call, ToolResult.error(errMsg), startNanos, emitter);
+                    return new SingleToolOutcome(
+                            ledger.commitAndEmit(runId, call, ToolResult.error(errMsg), startNanos, emitter),
+                            null);
                 }
             }
 
@@ -171,7 +225,15 @@ final class ToolInvocationRunner {
                     String policyMsg = "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.";
                     AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                             sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
-                    return ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter);
+                    return new SingleToolOutcome(
+                            ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter),
+                            null);
+                }
+                if (!beforePolicy.perRunOverride()) {
+                    String fp = beforePolicy.policy().fingerprint();
+                    runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                            new SessionEntry.ApprovalGrantEntry(
+                                    UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
                 }
             }
             boolean modified = modifiedCanonicalJson != null;
@@ -186,10 +248,33 @@ final class ToolInvocationRunner {
 
             if (!approved) {
                 String rejectMsg = approval != null && approval.reason() != null ? approval.reason() : "Rejected by user";
-                return ledger.commitAndEmit(runId, call, ToolResult.error("Approval rejected: " + rejectMsg), startNanos, emitter);
+                return new SingleToolOutcome(
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Approval rejected: " + rejectMsg), startNanos, emitter),
+                        null);
             }
         }
 
+        ContentBlock.ToolResultBlock resultBlock = executeValidatedTool(
+                runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
+                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger, startNanos);
+        return new SingleToolOutcome(resultBlock, null);
+    }
+
+    ContentBlock.ToolResultBlock executeValidatedTool(String runId,
+                                                      ContentBlock.ToolCallBlock call,
+                                                      AgentTool tool,
+                                                      Map<String, Object> effectiveArgs,
+                                                      String modifiedCanonicalJson,
+                                                      AgentSession.PolicyState beforePolicy,
+                                                      boolean requiresApproval,
+                                                      EffectiveRunConfig runConfig,
+                                                      AbortSignal signal,
+                                                      Map<String, Object> inheritedAttributes,
+                                                      Consumer<AgentEvent> emitter,
+                                                      BatchResultLedger ledger,
+                                                      long startNanos) {
+        String toolName = call.name();
+        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         Map<String, Map<String, Object>> projectedState =
                 SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
 
@@ -246,6 +331,10 @@ final class ToolInvocationRunner {
                     ToolResult.error("Tool execution failed: " + ex.getMessage()),
                     startNanos, emitter);
         }
+    }
+
+    static String serializeCanonicalArgs(Map<String, Object> parsedArgs) throws Exception {
+        return MAPPER.writeValueAsString(parsedArgs);
     }
 
     private static ToolResult prependModifiedArgsNote(ToolResult rawResult, String canonicalArgsJson) {

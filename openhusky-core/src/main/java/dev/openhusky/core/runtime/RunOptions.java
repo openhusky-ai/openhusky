@@ -38,6 +38,9 @@ public final class RunOptions {
     private final Duration maxRunDuration;
     private final Duration toolTimeout;
     private final Duration approvalTimeout;
+    private final ConcurrentRunPolicy concurrentRunPolicy;
+    private final ApprovalMode approvalMode;
+    private final PendingApprovalPolicy pendingApprovalPolicy;
     private final Map<String, Object> toolAttributes;
 
     private RunOptions(Builder builder) {
@@ -56,6 +59,9 @@ public final class RunOptions {
         this.maxRunDuration = builder.maxRunDuration;
         this.toolTimeout = builder.toolTimeout;
         this.approvalTimeout = builder.approvalTimeout;
+        this.concurrentRunPolicy = builder.concurrentRunPolicy;
+        this.approvalMode = builder.approvalMode;
+        this.pendingApprovalPolicy = builder.pendingApprovalPolicy;
         this.toolAttributes = builder.toolAttributes.isEmpty()
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(builder.toolAttributes));
@@ -86,6 +92,9 @@ public final class RunOptions {
                 .maxRunDuration(maxRunDuration)
                 .toolTimeout(toolTimeout)
                 .approvalTimeout(approvalTimeout)
+                .concurrentRunPolicy(concurrentRunPolicy)
+                .approvalMode(approvalMode)
+                .pendingApprovalPolicy(pendingApprovalPolicy)
                 .toolAttributes(toolAttributes);
     }
 
@@ -104,6 +113,9 @@ public final class RunOptions {
     public Duration maxRunDuration() { return maxRunDuration; }
     public Duration toolTimeout() { return toolTimeout; }
     public Duration approvalTimeout() { return approvalTimeout; }
+    public ConcurrentRunPolicy concurrentRunPolicy() { return concurrentRunPolicy; }
+    public ApprovalMode approvalMode() { return approvalMode; }
+    public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public Map<String, Object> toolAttributes() { return toolAttributes; }
 
     public static final class Builder {
@@ -122,6 +134,9 @@ public final class RunOptions {
         private Duration maxRunDuration;
         private Duration toolTimeout;
         private Duration approvalTimeout;
+        private ConcurrentRunPolicy concurrentRunPolicy;
+        private ApprovalMode approvalMode;
+        private PendingApprovalPolicy pendingApprovalPolicy;
         private final Map<String, Object> toolAttributes = new LinkedHashMap<>();
 
         private Builder() {}
@@ -207,6 +222,21 @@ public final class RunOptions {
 
         public Builder approvalTimeout(Duration approvalTimeout) {
             this.approvalTimeout = approvalTimeout;
+            return this;
+        }
+
+        public Builder concurrentRunPolicy(ConcurrentRunPolicy concurrentRunPolicy) {
+            this.concurrentRunPolicy = concurrentRunPolicy;
+            return this;
+        }
+
+        public Builder approvalMode(ApprovalMode approvalMode) {
+            this.approvalMode = approvalMode;
+            return this;
+        }
+
+        public Builder pendingApprovalPolicy(PendingApprovalPolicy pendingApprovalPolicy) {
+            this.pendingApprovalPolicy = pendingApprovalPolicy;
             return this;
         }
 

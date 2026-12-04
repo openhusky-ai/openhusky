@@ -7,24 +7,27 @@ Authoritative working rules for all coding agents operating in this repository.
 ```text
                                 ┌──  openhusky-mcp       ◄──┐
 openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──  openhusky-agui   ◄──  openhusky-harness
-                    ▲                  ▲       ◄──  openhusky-skills ◄──┘
-         openhusky-session-sqlite    openhusky-examples◄──  openhusky-sandbox◄──┘
-                                       ▲
-                              openhusky-spring-boot-starter  (outer Spring Boot 3.x adapter; optional agui/otel/sqlite/web)
+                    ▲         ▲        ▲       ◄──  openhusky-skills ◄──┘
+       openhusky-session-sqlite│       │       ◄──  openhusky-sandbox◄──┘
+       cluster/openhusky-session-jdbc  │       ◄──  cluster/openhusky-cluster-jdbc (optional agui)
+                                       │
+                              openhusky-examples
+                              openhusky-spring-boot-starter  (outer Spring Boot 3.x adapter; optional agui/otel/sqlite/jdbc-cluster/web)
                               openhusky-bom                  (Maven BOM managing all published modules)
 ```
 
-Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, `HarnessArchitectureGuardrailTest`, and `SpringStarterArchitectureGuardrailTest`):
-1. **Zero-framework across all core & protocol modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, or `TransmittableThreadLocal`. Optional Spring Boot integration lives strictly in `openhusky-spring-boot-starter` (which MUST also never depend on Reactor, Netty, Spring AI, LangGraph4j, TTL, or `openhusky-harness`, and has zero reverse contamination into core/protocol modules).
-2. **Zero JDBC in core layers**: `openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Optional SQLite persistence lives strictly in `openhusky-session-sqlite` (composed at the top layer in `openhusky-harness`).
+Hard invariants (checked automatically by `ArchitectureGuardrailTest`, `OtelArchitectureGuardrailTest`, `McpArchitectureGuardrailTest`, `AgUiArchitectureGuardrailTest`, `SkillsArchitectureGuardrailTest`, `SandboxArchitectureGuardrailTest`, `SessionJdbcArchitectureGuardrailTest`, `ClusterJdbcArchitectureGuardrailTest`, `HarnessArchitectureGuardrailTest`, and `SpringStarterArchitectureGuardrailTest`):
+1. **Zero-framework across all core, protocol & cluster modules**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `cluster/openhusky-session-jdbc`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `cluster/openhusky-cluster-jdbc`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` MUST NEVER depend on Spring, Project Reactor (`reactor.*`), Netty (`io.netty.*`), LangGraph4j, JPA/Hibernate, or `TransmittableThreadLocal`. Optional Spring Boot integration lives strictly in `openhusky-spring-boot-starter` (which MUST also never depend on Reactor, Netty, Spring AI, LangGraph4j, TTL, or `openhusky-harness`, and has zero reverse contamination into core/protocol/cluster modules).
+2. **Zero JDBC in core layers**: `openhusky-ai`, `openhusky-session`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NEVER import `java.sql.*`, `javax.sql.*`, or `org.sqlite.*`. Pure JDBC persistence and cluster coordination live strictly in `openhusky-session-sqlite` (SQLite) and `cluster/openhusky-session-jdbc` + `cluster/openhusky-cluster-jdbc` (PostgreSQL/MySQL/H2).
 3. **Zero Servlet API in `openhusky-agui` and `openhusky-harness`**: `openhusky-agui` and `openhusky-harness` MUST use only the JDK's built-in `com.sun.net.httpserver` for standalone hosting — NEVER import `jakarta.servlet.*` or `javax.servlet.*`.
 4. **Zero SnakeYAML or process execution in `openhusky-skills`**: `openhusky-skills` MUST NEVER depend on `org.yaml.snakeyaml.*`, `ProcessBuilder`, or `Runtime.exec`. Execution belongs strictly to the Execution Plane (`openhusky-sandbox`).
 5. **Zero `docker-java` or `zt-exec` in `openhusky-sandbox`**: `openhusky-sandbox` uses pure JDK `ProcessBuilder` / `HuskyExecutors` / `docker` CLI — NEVER pull in heavy container SDKs.
 6. **Strict layer direction**:
-   - `openhusky-ai` MUST NOT depend on `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
-   - `openhusky-session` and `openhusky-session-sqlite` MUST NOT depend on `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, or `openhusky-harness`.
-   - `openhusky-core` MUST NOT depend on `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`, or `openhusky-session-sqlite` (except test scope for `ArchitectureGuardrailTest` / live tests).
-   - `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NOT depend on each other or `openhusky-harness` in main sources (`openhusky-sandbox` may reference `openhusky-skills` in `test` scope only for end-to-end mount verification).
+   - `openhusky-ai` MUST NOT depend on `openhusky-session`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `cluster/*`, or `openhusky-harness`.
+   - `openhusky-session`, `openhusky-session-sqlite`, and `cluster/openhusky-session-jdbc` MUST NOT depend on `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `cluster/openhusky-cluster-jdbc`, or `openhusky-harness`.
+   - `openhusky-core` MUST NOT depend on `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-harness`, `openhusky-session-sqlite`, or `cluster/*` (except test scope for `ArchitectureGuardrailTest` / live tests).
+   - `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, and `openhusky-sandbox` MUST NOT depend on each other, `cluster/*`, or `openhusky-harness` in main sources (`openhusky-sandbox` may reference `openhusky-skills` in `test` scope only for end-to-end mount verification).
+   - `cluster/openhusky-cluster-jdbc` depends only on `openhusky-session-jdbc`, `openhusky-core`, and optional `openhusky-agui` (plus pure JDK `java.sql`); never on Spring, Reactor, Netty, JPA/Hibernate, or `openhusky-harness`.
    - `openhusky-harness` is the top-level composition & Coding Agent Harness workbench module; nothing else may depend on `openhusky-harness`. Default `./mvnw test` MUST stay 100% offline pure JDK (never invoking Node/pnpm during Maven build/test).
 7. Read the relevant module `AGENTS.md` and `docs/rfc/*.md` before modifying any public contract:
    - [openhusky-ai/AGENTS.md](openhusky-ai/AGENTS.md)

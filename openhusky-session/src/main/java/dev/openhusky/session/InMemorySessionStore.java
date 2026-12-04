@@ -81,12 +81,25 @@ public final class InMemorySessionStore implements SessionStore {
 
     @Override
     public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        return appendToLeafFenced(sessionId, 0L, entryFactory);
+    }
+
+    @Override
+    public SessionEntry appendToLeafFenced(String sessionId,
+                                           long expectedEpoch,
+                                           Function<String, SessionEntry> entryFactory) {
         SessionHeader.requireSafeSessionId(sessionId);
         Objects.requireNonNull(entryFactory, "entryFactory");
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
             SessionTree existing = sessions.get(sessionId);
+            long currentEpoch = existing == null ? 0L : existing.fencingEpoch;
+            if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
+                throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
+                        "Stale fencing epoch for session '" + sessionId
+                                + "' (expected=" + expectedEpoch + ", current=" + currentEpoch + ")");
+            }
             String currentLeaf = existing == null ? null : existing.leafId;
             SessionEntry entry = Objects.requireNonNull(entryFactory.apply(currentLeaf), "entryFactory returned null");
             if (!Objects.equals(currentLeaf, entry.parentId())) {
@@ -101,6 +114,9 @@ public final class InMemorySessionStore implements SessionStore {
             }
             tree.entries.put(entry.id(), entry);
             tree.leafId = entry.id();
+            if (expectedEpoch > tree.fencingEpoch) {
+                tree.fencingEpoch = expectedEpoch;
+            }
             if (entry.timestamp().isAfter(tree.updatedAt)) {
                 tree.updatedAt = entry.timestamp();
             }
@@ -306,6 +322,7 @@ public final class InMemorySessionStore implements SessionStore {
         final Map<String, SessionEntry> entries = new LinkedHashMap<>();
         String leafId;
         Instant updatedAt;
+        long fencingEpoch;
 
         SessionTree(SessionHeader header) {
             this.header = header;

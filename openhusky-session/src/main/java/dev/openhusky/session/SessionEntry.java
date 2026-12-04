@@ -1,10 +1,12 @@
 package dev.openhusky.session;
 
+import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 
 import java.time.Instant;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -18,7 +20,9 @@ public sealed interface SessionEntry permits
         SessionEntry.StatePatchEntry,
         SessionEntry.ModelChangeEntry,
         SessionEntry.SessionInfoEntry,
-        SessionEntry.CustomEntry {
+        SessionEntry.CustomEntry,
+        SessionEntry.ApprovalGrantEntry,
+        SessionEntry.PendingApprovalEntry {
 
     String id();
 
@@ -31,6 +35,26 @@ public sealed interface SessionEntry permits
             return Map.of();
         }
         return Collections.unmodifiableMap(new LinkedHashMap<>(source));
+    }
+
+    private static Map<String, String> unmodifiableStringMap(Map<String, String> source) {
+        if (source == null || source.isEmpty()) {
+            return Map.of();
+        }
+        return Collections.unmodifiableMap(new LinkedHashMap<>(source));
+    }
+
+    private static Map<String, Map<String, Object>> unmodifiableNestedMap(Map<String, Map<String, Object>> source) {
+        if (source == null || source.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<String, Object>> copy = new LinkedHashMap<>(source.size());
+        for (Map.Entry<String, Map<String, Object>> entry : source.entrySet()) {
+            if (entry.getKey() != null) {
+                copy.put(entry.getKey(), unmodifiableMap(entry.getValue()));
+            }
+        }
+        return Collections.unmodifiableMap(copy);
     }
 
     record MessageEntry(
@@ -148,6 +172,80 @@ public sealed interface SessionEntry permits
                 Map<String, Object> payload
         ) {
             this(id, parentId, timestamp, type, payload, false);
+        }
+    }
+
+    /**
+     * Durable session-scoped approval grant persisted when a user chooses {@code APPROVE_SESSION}
+     * (or clears prior grants on policy switch when {@code cleared == true}).
+     */
+    record ApprovalGrantEntry(
+            String id,
+            String parentId,
+            Instant timestamp,
+            String toolName,
+            String policyFingerprint,
+            boolean cleared
+    ) implements SessionEntry {
+        public ApprovalGrantEntry {
+            id = Objects.requireNonNull(id, "id");
+            timestamp = timestamp == null ? Instant.now() : timestamp;
+            policyFingerprint = policyFingerprint == null ? "" : policyFingerprint;
+            if (!cleared && (toolName == null || toolName.isBlank())) {
+                throw new IllegalArgumentException("toolName must not be blank when cleared is false");
+            }
+        }
+    }
+
+    /**
+     * Durable checkpoint for Archetype B suspended HITL tool approvals.
+     *
+     * <p><strong>Security invariant:</strong> MUST NEVER store API keys, bearer tokens,
+     * {@code LlmClient} instances, or raw credentials. Only non-sensitive routing hints
+     * ({@code modelId}, {@code providerId}, {@code policyFingerprint}) and tool-batch checkpoint
+     * state are persisted.</p>
+     */
+    record PendingApprovalEntry(
+            String id,
+            String parentId,
+            Instant timestamp,
+            String approvalId,
+            String runId,
+            int turnIndex,
+            int stepIndex,
+            String status,
+            String assistantMessageEntryId,
+            String pendingToolCallId,
+            String pendingToolName,
+            String pendingToolArgumentsJson,
+            String reason,
+            List<ContentBlock.ToolCallBlock> remainingToolCalls,
+            List<ContentBlock.ToolResultBlock> completedResults,
+            Map<String, Map<String, Object>> completedToolDetails,
+            Map<String, String> completedApprovalModifications,
+            String modelId,
+            String providerId,
+            String policyFingerprint,
+            Map<String, Object> metadata
+    ) implements SessionEntry {
+
+        public static final String STATUS_PENDING = "PENDING";
+        public static final String STATUS_RESOLVED = "RESOLVED";
+        public static final String STATUS_SUPERSEDED = "SUPERSEDED";
+        public static final String STATUS_CANCELLED = "CANCELLED";
+
+        public PendingApprovalEntry {
+            id = Objects.requireNonNull(id, "id");
+            timestamp = timestamp == null ? Instant.now() : timestamp;
+            approvalId = Objects.requireNonNull(approvalId, "approvalId");
+            status = (status == null || status.isBlank()) ? STATUS_PENDING : status;
+            pendingToolCallId = Objects.requireNonNull(pendingToolCallId, "pendingToolCallId");
+            pendingToolName = Objects.requireNonNull(pendingToolName, "pendingToolName");
+            remainingToolCalls = remainingToolCalls == null ? List.of() : List.copyOf(remainingToolCalls);
+            completedResults = completedResults == null ? List.of() : List.copyOf(completedResults);
+            completedToolDetails = unmodifiableNestedMap(completedToolDetails);
+            completedApprovalModifications = unmodifiableStringMap(completedApprovalModifications);
+            metadata = unmodifiableMap(metadata);
         }
     }
 }
