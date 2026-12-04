@@ -38,12 +38,14 @@ public class OpenHuskyAgUiMvcAutoConfiguration {
     public OpenHuskyAgUiMvcController openHuskyAgUiMvcController(
             AgUiRunner runner,
             ObjectProvider<SpringAgUiPrincipalResolver> principalResolverProvider,
+            ObjectProvider<SpringAgUiRunOptionsResolver> runOptionsResolverProvider,
             OpenHuskyProperties properties
     ) {
         return new OpenHuskyAgUiMvcController(
                 runner,
                 principalResolverProvider.getIfUnique(),
-                properties
+                properties,
+                runOptionsResolverProvider.getIfUnique()
         );
     }
 

@@ -83,10 +83,25 @@ public final class Providers {
                 .build());
     }
 
+    /**
+     * Creates a LiteLLM Proxy provider.
+     *
+     * <p><strong>Parameter order warning:</strong> this legacy convenience factory takes
+     * {@code (baseUrl, apiKey)}, which is the <em>reverse</em> of {@link #openai(String, String)}
+     * and other provider factories ({@code (apiKey, baseUrl)}). For BYOK / multi-tenant integrations,
+     * prefer {@link ProviderConfig#builder(String, String)} to avoid swapping arguments.</p>
+     */
     public static OpenAiChatCompletionsProvider litellm(String baseUrl, String apiKey) {
         return litellm(baseUrl, apiKey, Map.of());
     }
 
+    /**
+     * Creates a LiteLLM Proxy provider with custom default headers.
+     *
+     * <p><strong>Parameter order warning:</strong> takes {@code (baseUrl, apiKey, defaultHeaders)},
+     * the reverse of {@code (apiKey, baseUrl)} used by other factories. Prefer
+     * {@link ProviderConfig#builder(String, String)} for BYOK / multi-tenant integrations.</p>
+     */
     public static OpenAiChatCompletionsProvider litellm(String baseUrl, String apiKey, Map<String, String> defaultHeaders) {
         return new OpenAiChatCompletionsProvider(ProviderConfig.builder("litellm", baseUrl)
                 .apiKey(apiKey)

@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -34,6 +35,7 @@ public final class ContextPipeline {
     private final int maxOldToolResultChars;
     private final int protectedTailMessages;
     private final int keepRecentTokens;
+    private final int maxRecentTurns;
     private final Compactor compactor;
 
     public ContextPipeline(double compactionThresholdRatio,
@@ -41,11 +43,42 @@ public final class ContextPipeline {
                            int protectedTailMessages,
                            int keepRecentTokens,
                            Compactor compactor) {
+        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
+                keepRecentTokens, 0, compactor);
+    }
+
+    public ContextPipeline(double compactionThresholdRatio,
+                           int maxOldToolResultChars,
+                           int protectedTailMessages,
+                           int keepRecentTokens,
+                           int maxRecentTurns,
+                           Compactor compactor) {
+        if (maxRecentTurns < 0) {
+            throw new IllegalArgumentException("maxRecentTurns must be >= 0: " + maxRecentTurns);
+        }
         this.compactionThresholdRatio = compactionThresholdRatio;
         this.maxOldToolResultChars = Math.max(256, maxOldToolResultChars);
         this.protectedTailMessages = Math.max(2, protectedTailMessages);
         this.keepRecentTokens = Math.max(0, keepRecentTokens);
+        this.maxRecentTurns = maxRecentTurns;
         this.compactor = compactor;
+    }
+
+    /**
+     * Returns a lightweight copy of this pipeline with {@link #maxRecentTurns()} overridden.
+     */
+    public ContextPipeline withMaxRecentTurns(int maxRecentTurns) {
+        if (this.maxRecentTurns == maxRecentTurns) {
+            return this;
+        }
+        return new ContextPipeline(
+                compactionThresholdRatio,
+                maxOldToolResultChars,
+                protectedTailMessages,
+                keepRecentTokens,
+                maxRecentTurns,
+                compactor
+        );
     }
 
     /**
@@ -71,6 +104,7 @@ public final class ContextPipeline {
     public int maxOldToolResultChars() { return maxOldToolResultChars; }
     public int protectedTailMessages() { return protectedTailMessages; }
     public int keepRecentTokens() { return keepRecentTokens; }
+    public int maxRecentTurns() { return maxRecentTurns; }
     public Compactor compactor() { return compactor; }
 
     public enum CompactionMode {
@@ -95,7 +129,8 @@ public final class ContextPipeline {
         CompactionMode effectiveMode = mode == null ? CompactionMode.PROACTIVE : mode;
 
         List<Message> projected = SessionProjector.project(activeBranch).messages();
-        List<Message> sanitized = ToolPairSanitizer.sanitize(projected);
+        List<Message> windowed = windowRecentTurns(projected, maxRecentTurns);
+        List<Message> sanitized = ToolPairSanitizer.sanitize(windowed);
         List<Message> pruned = microPruneOldToolResults(sanitized);
 
         int estimatedTokens = estimateTokens(pruned);
@@ -150,6 +185,36 @@ public final class ContextPipeline {
         }
 
         return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
+    }
+
+    private static List<Message> windowRecentTurns(List<Message> messages, int maxRecentTurns) {
+        if (maxRecentTurns <= 0 || messages == null || messages.isEmpty()) {
+            return messages;
+        }
+        List<Integer> turnStartIndices = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) {
+            if (isRealUserTurn(messages.get(i))) {
+                turnStartIndices.add(i);
+            }
+        }
+        if (turnStartIndices.size() <= maxRecentTurns) {
+            return messages;
+        }
+        int sliceStart = turnStartIndices.get(turnStartIndices.size() - maxRecentTurns);
+        return List.copyOf(messages.subList(sliceStart, messages.size()));
+    }
+
+    private static boolean isRealUserTurn(Message msg) {
+        if (!(msg instanceof Message.UserMessage um)) {
+            return false;
+        }
+        Map<String, Object> meta = um.metadata();
+        if (meta == null || meta.isEmpty()) {
+            return true;
+        }
+        return !Boolean.TRUE.equals(meta.get("steering"))
+                && !Boolean.TRUE.equals(meta.get("structuredOutputRetry"))
+                && meta.get("compactionEntryId") == null;
     }
 
     private int computeThreshold(ModelSpec modelSpec) {
@@ -245,6 +310,7 @@ public final class ContextPipeline {
         private int maxOldToolResultChars = 4000;
         private int protectedTailMessages = 6;
         private int keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS;
+        private int maxRecentTurns = 0;
         private Compactor compactor;
 
         private Builder() {}
@@ -269,6 +335,14 @@ public final class ContextPipeline {
             return this;
         }
 
+        public Builder maxRecentTurns(int maxRecentTurns) {
+            if (maxRecentTurns < 0) {
+                throw new IllegalArgumentException("maxRecentTurns must be >= 0: " + maxRecentTurns);
+            }
+            this.maxRecentTurns = maxRecentTurns;
+            return this;
+        }
+
         public Builder compactor(Compactor compactor) {
             this.compactor = compactor;
             return this;
@@ -280,6 +354,7 @@ public final class ContextPipeline {
                     maxOldToolResultChars,
                     protectedTailMessages,
                     keepRecentTokens,
+                    maxRecentTurns,
                     compactor
             );
         }

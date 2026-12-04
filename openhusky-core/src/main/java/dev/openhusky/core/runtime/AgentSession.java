@@ -29,9 +29,11 @@ import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Stateful session handle exposing the Control Track ({@code prompt}, {@code steer}, {@code followUp},
@@ -52,8 +54,6 @@ public final class AgentSession {
             ReasoningEffort reasoningEffort
     ) {
         public ModelBinding {
-            Objects.requireNonNull(model, "model");
-            Objects.requireNonNull(client, "client");
             reasoningEffort = reasoningEffort != null ? reasoningEffort : ReasoningEffort.NONE;
         }
     }
@@ -78,6 +78,7 @@ public final class AgentSession {
     private final List<Consumer<AgentEvent>> subscribers = new CopyOnWriteArrayList<>();
     private final AtomicReference<AbortSignal.Controller> activeAbort = new AtomicReference<>();
     private final AtomicReference<BindingState> bindingState;
+    private final AtomicLong policyGenerationSeq = new AtomicLong(0L);
     private final AtomicReference<PolicyState> policyState;
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
@@ -133,6 +134,10 @@ public final class AgentSession {
         ensureSessionAuthorizedAndCreated();
         BindingState updated = bindingState.updateAndGet(current -> {
             ModelBinding prev = current.binding();
+            if (prev.client() == null || prev.model() == null) {
+                throw new IllegalStateException(
+                        "Cannot switch model on an unbound BYOK session without an LlmClient; use setModel(model, client) or RunOptions");
+            }
             if (prev.model().protocol() != model.protocol()
                     || !Objects.equals(prev.model().provider(), model.provider())) {
                 throw new IllegalArgumentException(
@@ -200,7 +205,9 @@ public final class AgentSession {
                 new ModelBinding(current.binding().model(), current.binding().client(), effectiveEffort),
                 current.eventContext()
         ));
-        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+        if (updated.binding().model() != null) {
+            persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+        }
     }
 
     public PermissionPolicy activePermissionPolicy() {
@@ -218,7 +225,7 @@ public final class AgentSession {
     public void setPermissionPolicy(PermissionPolicy policy, String modeName) {
         Objects.requireNonNull(policy, "policy");
         String effectiveModeName = (modeName == null || modeName.isBlank()) ? "custom" : modeName.trim();
-        policyState.updateAndGet(prev -> new PolicyState(prev.generation() + 1L, policy));
+        policyState.updateAndGet(prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy));
         this.loop.clearSessionApprovedTools();
         AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
                 sessionId, null, effectiveModeName, Instant.now());
@@ -232,79 +239,135 @@ public final class AgentSession {
     }
 
     public RunResult prompt(String userPrompt) {
-        return prompt(userPrompt, null);
+        return prompt(userPrompt, RunOptions.empty(), null);
     }
 
     public RunResult prompt(String userPrompt, Consumer<AgentEvent> perRunListener) {
+        return prompt(userPrompt, RunOptions.empty(), perRunListener);
+    }
+
+    public RunResult prompt(String userPrompt, RunOptions runOptions, Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userPrompt, "userPrompt");
-        return prompt(Message.UserMessage.of(userPrompt), perRunListener);
+        return prompt(Message.UserMessage.of(userPrompt), runOptions, perRunListener);
     }
 
     public RunResult prompt(Message.UserMessage userMessage) {
-        return prompt(userMessage, null);
+        return prompt(userMessage, RunOptions.empty(), null);
     }
 
     public RunResult prompt(Message.UserMessage userMessage, Consumer<AgentEvent> perRunListener) {
-        return promptWithParentSignal(userMessage, AbortSignal.none(), Map.of(), perRunListener);
+        return prompt(userMessage, RunOptions.empty(), perRunListener);
+    }
+
+    public RunResult prompt(Message.UserMessage userMessage,
+                            RunOptions runOptions,
+                            Consumer<AgentEvent> perRunListener) {
+        return promptWithParentSignal(userMessage, runOptions, AbortSignal.none(), Map.of(), perRunListener);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt, Class<T> responseType) {
-        return promptStructured(userPrompt, responseType, StructuredOutputOptions.defaults(), null);
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), StructuredOutputOptions.defaults(), null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         Class<T> responseType,
+                                                         RunOptions runOptions) {
+        return promptStructured(userPrompt, responseType, runOptions, StructuredOutputOptions.defaults(), null);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt,
                                                          Class<T> responseType,
                                                          StructuredOutputOptions options) {
-        return promptStructured(userPrompt, responseType, options, null);
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), options, null);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt,
                                                          Class<T> responseType,
                                                          StructuredOutputOptions options,
                                                          Consumer<AgentEvent> perRunListener) {
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         Class<T> responseType,
+                                                         RunOptions runOptions,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userPrompt, "userPrompt");
-        return promptStructured(Message.UserMessage.of(userPrompt), responseType, options, perRunListener);
+        return promptStructured(Message.UserMessage.of(userPrompt), responseType, runOptions, options, perRunListener);
     }
 
     public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
                                                          Class<T> responseType,
                                                          StructuredOutputOptions options,
                                                          Consumer<AgentEvent> perRunListener) {
+        return promptStructured(userMessage, responseType, RunOptions.empty(), options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
+                                                         Class<T> responseType,
+                                                         RunOptions runOptions,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(responseType, "responseType");
-        return promptStructuredInternal(userMessage, responseType, options, perRunListener);
+        return promptStructuredInternal(userMessage, responseType, runOptions, options, perRunListener);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt, TypeReference<T> responseType) {
-        return promptStructured(userPrompt, responseType, StructuredOutputOptions.defaults(), null);
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), StructuredOutputOptions.defaults(), null);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         TypeReference<T> responseType,
+                                                         RunOptions runOptions) {
+        return promptStructured(userPrompt, responseType, runOptions, StructuredOutputOptions.defaults(), null);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt,
                                                          TypeReference<T> responseType,
                                                          StructuredOutputOptions options) {
-        return promptStructured(userPrompt, responseType, options, null);
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), options, null);
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt,
                                                          TypeReference<T> responseType,
                                                          StructuredOutputOptions options,
                                                          Consumer<AgentEvent> perRunListener) {
+        return promptStructured(userPrompt, responseType, RunOptions.empty(), options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(String userPrompt,
+                                                         TypeReference<T> responseType,
+                                                         RunOptions runOptions,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userPrompt, "userPrompt");
-        return promptStructured(Message.UserMessage.of(userPrompt), responseType, options, perRunListener);
+        return promptStructured(Message.UserMessage.of(userPrompt), responseType, runOptions, options, perRunListener);
     }
 
     public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
                                                          TypeReference<T> responseType,
                                                          StructuredOutputOptions options,
                                                          Consumer<AgentEvent> perRunListener) {
+        return promptStructured(userMessage, responseType, RunOptions.empty(), options, perRunListener);
+    }
+
+    public <T> StructuredRunResult<T> promptStructured(Message.UserMessage userMessage,
+                                                         TypeReference<T> responseType,
+                                                         RunOptions runOptions,
+                                                         StructuredOutputOptions options,
+                                                         Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(responseType, "responseType");
-        return promptStructuredInternal(userMessage, responseType.getType(), options, perRunListener);
+        return promptStructuredInternal(userMessage, responseType.getType(), runOptions, options, perRunListener);
     }
 
     private <T> StructuredRunResult<T> promptStructuredInternal(Message.UserMessage userMessage,
                                                                  Type targetType,
+                                                                 RunOptions runOptions,
                                                                  StructuredOutputOptions options,
                                                                  Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
+        EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         StructuredOutputOptions effectiveOptions = options != null ? options : StructuredOutputOptions.defaults();
         StructuredOutputCodec<T> codec = StructuredOutputCodec.forType(targetType, effectiveOptions);
         AgentLoop.StructuredOutputTask<T> task = new AgentLoop.StructuredOutputTask<>(
@@ -312,11 +375,11 @@ public final class AgentSession {
 
         AgentLoop.StructuredLoopOutcome<T> outcome = executeWithLease(
                 AbortSignal.none(),
+                runConfig,
                 perRunListener,
                 (signal, broadcast) -> loop.runStructured(
                         userMessage,
-                        this::modelBinding,
-                        this::currentPolicyState,
+                        runConfig,
                         steeringQueue,
                         followUpQueue,
                         signal,
@@ -352,11 +415,22 @@ public final class AgentSession {
                                             AbortSignal parentSignal,
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> perRunListener) {
+        return promptWithParentSignal(userMessage, RunOptions.empty(), parentSignal, inheritedAttributes, perRunListener);
+    }
+
+    /**
+     * Hierarchical delegation and multi-tenant entry point accepting per-run {@link RunOptions}.
+     */
+    public RunResult promptWithParentSignal(Message.UserMessage userMessage,
+                                            RunOptions runOptions,
+                                            AbortSignal parentSignal,
+                                            Map<String, Object> inheritedAttributes,
+                                            Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
-        return executeWithLease(parentSignal, perRunListener, (signal, broadcast) -> loop.run(
+        EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
+        return executeWithLease(parentSignal, runConfig, perRunListener, (signal, broadcast) -> loop.run(
                 userMessage,
-                this::modelBinding,
-                this::currentPolicyState,
+                runConfig,
                 steeringQueue,
                 followUpQueue,
                 signal,
@@ -365,12 +439,43 @@ public final class AgentSession {
         ));
     }
 
+    private EffectiveRunConfig resolveEffectiveRunConfig(RunOptions runOptions) {
+        RunOptions opts = runOptions != null ? runOptions : RunOptions.empty();
+        ModelBinding sessionBinding = bindingState.get().binding();
+        ModelSpec initialModel = opts.model() != null ? opts.model() : sessionBinding.model();
+        LlmClient initialClient = opts.llmClient() != null ? opts.llmClient() : sessionBinding.client();
+        if (initialModel == null || initialClient == null) {
+            throw new IllegalStateException(
+                    "Both LlmClient and ModelSpec must be configured on AgentRuntime, bound via AgentSession.setModel(), or supplied via RunOptions");
+        }
+        Supplier<ModelBinding> bindingSupplier = () -> {
+            ModelBinding current = bindingState.get().binding();
+            ModelSpec m = opts.model() != null ? opts.model() : current.model();
+            LlmClient c = opts.llmClient() != null ? opts.llmClient() : current.client();
+            ReasoningEffort e = opts.reasoningEffort() != null ? opts.reasoningEffort() : current.reasoningEffort();
+            if (m == null || c == null) {
+                throw new IllegalStateException(
+                        "Both LlmClient and ModelSpec must remain non-null during run execution");
+            }
+            return new ModelBinding(m, c, e);
+        };
+        Supplier<PolicyState> policySupplier;
+        if (opts.permissionPolicy() != null) {
+            PolicyState runPolicy = new PolicyState(policyGenerationSeq.incrementAndGet(), opts.permissionPolicy());
+            policySupplier = () -> runPolicy;
+        } else {
+            policySupplier = this::currentPolicyState;
+        }
+        return EffectiveRunConfig.resolve(runtime, opts, bindingSupplier, policySupplier);
+    }
+
     @FunctionalInterface
     private interface LoopInvocation<R> {
         R run(AbortSignal signal, Consumer<AgentEvent> broadcast);
     }
 
     private <R> R executeWithLease(AbortSignal parentSignal,
+                                   EffectiveRunConfig runConfig,
                                    Consumer<AgentEvent> perRunListener,
                                    LoopInvocation<R> invocation) {
         ensureSessionAuthorizedAndCreated();
@@ -382,7 +487,17 @@ public final class AgentSession {
                 if (perRunListener != null) {
                     notifyListener(perRunListener, event);
                 }
-                broadcastToSubscribers(event);
+                for (Consumer<AgentEvent> subscriber : subscribers) {
+                    notifyListener(subscriber, event);
+                }
+                List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
+                if (!runtimeListeners.isEmpty()) {
+                    EventContext runEventContext = new EventContext(
+                            sessionId, principal, runConfig.modelBindingSupplier().get().model());
+                    for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
+                        notifyRuntimeListener(runtimeListeners.get(i), runEventContext, event);
+                    }
+                }
             };
             try {
                 return invocation.run(controller.signal(), broadcast);
@@ -409,13 +524,22 @@ public final class AgentSession {
      */
     public boolean compactNow(AbortSignal signal) {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        ModelBinding preflight = bindingState.get().binding();
+        if (preflight.model() == null || preflight.client() == null) {
+            throw new IllegalStateException(
+                    "Both LlmClient and ModelSpec must be bound before calling compactNow()");
+        }
         verifyAccessIfExists();
         try (SessionExecutionCoordinator.Lease ignoredLease =
                      SessionExecutionCoordinator.acquire(runtime.sessionStore(), sessionId, "compact")) {
             verifyAccessIfExists();
+            ModelBinding binding = bindingState.get().binding();
+            if (binding.model() == null || binding.client() == null) {
+                throw new IllegalStateException(
+                        "Both LlmClient and ModelSpec must be bound before calling compactNow()");
+            }
             SessionStore store = runtime.sessionStore();
             List<SessionEntry> branch = store.getActiveBranch(sessionId);
-            ModelBinding binding = bindingState.get().binding();
             ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
                     .prepareBranch(branch, binding.model(), binding.client(),
                             ContextPipeline.CompactionMode.MANUAL, effectiveSignal);
@@ -550,12 +674,15 @@ public final class AgentSession {
     }
 
     private void broadcastToSubscribers(AgentEvent event) {
+        broadcastToSubscribers(bindingState.get().eventContext(), event);
+    }
+
+    private void broadcastToSubscribers(EventContext context, AgentEvent event) {
         for (Consumer<AgentEvent> subscriber : subscribers) {
             notifyListener(subscriber, event);
         }
         List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
         if (!runtimeListeners.isEmpty()) {
-            EventContext context = bindingState.get().eventContext();
             for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
                 notifyRuntimeListener(runtimeListeners.get(i), context, event);
             }

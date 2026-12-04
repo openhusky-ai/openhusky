@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-ai</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-ai:0.3.1")
+implementation("dev.openhusky:openhusky-ai:0.4.0")
 ```
 
 :::
@@ -53,12 +53,14 @@ Construct standard providers in one call with `dev.openhusky.ai.transport.Provid
 | `Providers.mistral(apiKey)` / `(apiKey, baseUrl)` | `https://api.mistral.ai` | `OpenAiChatCompletionsProvider` (`OpenAiCompat.mistral()`) |
 | `Providers.openRouter(apiKey)` / `(apiKey, baseUrl)` | `https://openrouter.ai/api` | `OpenAiChatCompletionsProvider` |
 | `Providers.ollama()` / `(baseUrl)` | `http://localhost:11434` | `OpenAiChatCompletionsProvider` |
-| `Providers.litellm(baseUrl, apiKey)` / `(baseUrl, apiKey, defaultHeaders)` | User-supplied | `OpenAiChatCompletionsProvider` |
+| `Providers.litellm(baseUrl, apiKey)` / `(baseUrl, apiKey, defaultHeaders)` | User-supplied | `OpenAiChatCompletionsProvider` *(legacy `(baseUrl, apiKey)` order; prefer `ProviderConfig.builder(...)` for BYOK)* |
 | `Providers.forConfig(ModelSpec.Protocol, ProviderConfig)` | `config.baseUrl()` | Dispatches to driver for `protocol` |
 
-### `ProviderConfig.Builder` Options
+### `ProviderConfig.Builder` Options & Smart Endpoint Resolution
 
-`ProviderConfig` reuses a process-wide static `ObjectMapper` (`ProviderConfig.sharedObjectMapper()`) and a lazy shared `HttpClient` pool configured with `EnvProxySelector.systemDefault()`.
+`ProviderConfig` reuses a process-wide static `ObjectMapper` (`ProviderConfig.sharedObjectMapper()`) and a lazy shared `HttpClient` pool configured with `EnvProxySelector.systemDefault()`. It validates that `baseUrl` is non-blank and starts with `http://` or `https://` (case-insensitive) to catch swapped `(baseUrl, apiKey)` arguments immediately.
+
+When `endpointPath` is omitted, `TransportSupport` and `GoogleGeminiProvider` resolve endpoints cleanly across root, versioned (`/v1`, `/v4`, `/v1beta`), and full terminal URLs (`/chat/completions`, `/responses`, `/messages`, `:streamGenerateContent`, `:generateContent` — appending `?alt=sse` on Gemini streams when absent) without duplicating version segments.
 
 | Option | Default | Description |
 |---|---|---|
@@ -152,6 +154,9 @@ ChatResponse resp = client.stream(req, AbortSignal.none(), event -> {
   - Never fails over on `AbortSignal.AbortedException`, `ContextOverflowException`, or `InvalidRequestException`.
 - **`CostTrackerInterceptor`**:
   - Lock-free cumulative `CostBreakdown` (input, output, cache read, cache write USD) and `TokenUsage` accounting using `AtomicReference` + `LongAdder`, resolving actual `response.modelId()` against `ModelCatalog`.
+- **Connectivity Probe (`LlmClient.ping`)**:
+  - Call `client.ping(model)` (default `15s` hard timeout) or `client.ping(model, Duration.ofSeconds(5))` to validate BYOK API keys and endpoints before starting a session.
+  - Sends a minimal `ChatRequest` (`"Reply OK"`, `maxOutputTokens(16)`, `ReasoningEffort.NONE`), enforces the timeout via `AbortSignal`, never throws, and returns `PingResult(ok, latencyMs, modelId, replyPreview, error)` with `Bearer ...` / `sk-...` secrets defensively redacted from `error`.
 
 ---
 

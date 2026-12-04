@@ -5,6 +5,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
+import dev.openhusky.core.runtime.RunOptions;
 import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
@@ -75,8 +76,26 @@ public final class AgUiRunner {
             AbortSignal signal,
             Consumer<AgUiEvent> sink
     ) {
+        return run(input, authenticatedPrincipal, RunOptions.empty(), signal, sink);
+    }
+
+    /**
+     * Executes a single AG-UI run using an explicitly authenticated {@link Principal} and per-run
+     * {@link RunOptions}, auto-injecting {@link AgUiContextKeys} into {@code ToolContext.attributes()},
+     * and streaming mapped {@link AgUiEvent}s to {@code sink}.
+     *
+     * @throws ConcurrentRunException if {@code input.effectiveThreadId()} already has an active run
+     */
+    public RunResult run(
+            AgUiRunInput input,
+            Principal authenticatedPrincipal,
+            RunOptions runOptions,
+            AbortSignal signal,
+            Consumer<AgUiEvent> sink
+    ) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(sink, "sink");
+        RunOptions effectiveRunOptions = runOptions != null ? runOptions : RunOptions.empty();
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
         Message.UserMessage userMessage = input.extractLatestUserMessage()
@@ -102,8 +121,14 @@ public final class AgUiRunner {
             if (!runtime.sessionAccessPolicy().permits(existingActive.principal(), principal)) {
                 throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
             }
-            throw new IllegalStateException("Thread '" + threadId + "' already has an active run");
+            throw new ConcurrentRunException("Thread '" + threadId + "' already has an active run");
         }
+
+        Map<String, Object> inheritedAttributes = new LinkedHashMap<>();
+        inheritedAttributes.put(AgUiContextKeys.THREAD_ID, threadId);
+        inheritedAttributes.put(AgUiContextKeys.RUN_ID, runId);
+        inheritedAttributes.put(AgUiContextKeys.STATE, input.state());
+        inheritedAttributes.put(AgUiContextKeys.CONTEXT, input.context());
 
         AgUiEventMapper mapper = new AgUiEventMapper(threadId, runId);
         try (AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
@@ -112,19 +137,24 @@ public final class AgUiRunner {
                 approvalBroker.cancelForSession(threadId, effectiveSignal.reason());
             }
         })) {
-            return session.promptWithParentSignal(userMessage, effectiveSignal, Map.of(), agentEvent -> {
-                List<AgUiEvent> events = mapper.map(agentEvent);
-                for (AgUiEvent agUiEvent : events) {
-                    sink.accept(agUiEvent);
-                    if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
-                        Map<String, Map<String, Object>> projected = session.projectedState();
-                        if (projected != null && !projected.isEmpty()) {
-                            Map<String, Object> snapshot = new LinkedHashMap<>(projected);
-                            sink.accept(new AgUiEvent.StateSnapshot(snapshot, agUiEvent.timestamp(), Map.of()));
+            return session.promptWithParentSignal(
+                    userMessage,
+                    effectiveRunOptions,
+                    effectiveSignal,
+                    inheritedAttributes,
+                    agentEvent -> {
+                        List<AgUiEvent> events = mapper.map(agentEvent);
+                        for (AgUiEvent agUiEvent : events) {
+                            sink.accept(agUiEvent);
+                            if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
+                                Map<String, Map<String, Object>> projected = session.projectedState();
+                                if (projected != null && !projected.isEmpty()) {
+                                    Map<String, Object> snapshot = new LinkedHashMap<>(projected);
+                                    sink.accept(new AgUiEvent.StateSnapshot(snapshot, agUiEvent.timestamp(), Map.of()));
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    });
         } catch (RuntimeException ex) {
             throw ex;
         } catch (Exception ex) {

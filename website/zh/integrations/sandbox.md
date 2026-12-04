@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-sandbox:0.3.1")
+implementation("dev.openhusky:openhusky-sandbox:0.4.0")
 ```
 
 :::

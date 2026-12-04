@@ -6,7 +6,7 @@ The JVM ecosystem already provides capable LLM client libraries such as **Spring
 
 ## Objective Architecture Comparison
 
-| Capability | OpenHusky (`0.3.1`) | Spring AI | LangChain4j | Google ADK (Java) |
+| Capability | OpenHusky (`0.4.0`) | Spring AI | LangChain4j | Google ADK (Java) |
 |---|---|---|---|---|
 | **Primary Architectural Role** | Embeddable **Agent Runtime microkernel** (durable loop, live control, permissions, sandboxes, protocols) | Spring-native AI integration layer (`ChatClient`, Advisors, `VectorStore`, Boot Starters) | LLM / RAG / `AiServices` toolkit and model/embedding ecosystem | Agent orchestration SDK aligned with Gemini & Google Cloud workflows |
 | **Framework Coupling** | **Zero** in core, AI gateway, session, and protocol modules (ArchUnit-enforced) + optional `openhusky-spring-boot-starter` | Tightly coupled to Spring Framework / Spring Boot | Lightweight core with dedicated Spring Boot / Quarkus integrations | Independent Java SDK (RxJava / Vert.x / Spring integrations vary by module) |
@@ -48,5 +48,5 @@ Choose **Spring AI** or **LangChain4j** as your primary library when:
 
 OpenHusky is explicitly designed to compose with existing Spring Boot infrastructure and vector databases:
 
-1. **OpenHusky + Spring Boot 3.4+**: Use `openhusky-bom` and `openhusky-spring-boot-starter` (`0.3.1`) to expose `@OpenHuskyTools` beans (with `@Transactional` / `@Cacheable` AOP proxies preserved) and Spring MVC AG-UI SSE endpoints. See [Embedding in Spring Boot](/manual/spring-boot-integration).
+1. **OpenHusky + Spring Boot 3.4+**: Use `openhusky-bom` and `openhusky-spring-boot-starter` (`0.4.0`) to expose `@OpenHuskyTools` beans (with `@Transactional` / `@Cacheable` AOP proxies preserved) and Spring MVC AG-UI SSE endpoints. See [Embedding in Spring Boot](/manual/spring-boot-integration).
 2. **OpenHusky + Existing VectorStore / RAG**: Retain your Spring AI `VectorStore`, LangChain4j `EmbeddingStore`, or PostgreSQL `pgvector` / Elasticsearch retriever and expose it as a `ToolExecutionMode.PARALLEL_SAFE`, `readOnly = true` `@Tool` method. OpenHusky governs the agent loop, authorization, context compaction, and streaming while your retriever executes hybrid search.

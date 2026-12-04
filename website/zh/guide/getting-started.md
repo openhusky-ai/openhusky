@@ -49,7 +49,7 @@ tasks.withType<JavaCompile> {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.3.1</version>
+            <version>0.4.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -73,7 +73,7 @@ tasks.withType<JavaCompile> {
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.3.1"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.4.0"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-session-sqlite")
 }
@@ -210,7 +210,7 @@ public class QuickstartApp {
 
 ---
 
-## 路径二：Spring Boot 3.4+ 集成（`openhusky-spring-boot-starter` `0.3.1`） <VersionBadge />
+## 路径二：Spring Boot 3.4+ 集成（`openhusky-spring-boot-starter` `0.4.0`） <VersionBadge />
 
 在 Spring Boot 应用中，引入 `openhusky-bom` 与 `openhusky-spring-boot-starter` 即可自动装配 `LlmProvider`、`LlmClient`、`ModelSpec`、`SessionStore`、`PermissionPolicy`、`AgentRuntime` 及可选的 AG-UI MVC 流式接口。
 
@@ -222,7 +222,7 @@ public class QuickstartApp {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.3.1</version>
+            <version>0.4.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>

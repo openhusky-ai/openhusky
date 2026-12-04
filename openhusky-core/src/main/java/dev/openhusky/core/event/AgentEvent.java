@@ -98,7 +98,29 @@ public sealed interface AgentEvent permits
 
     record ApprovalRequested(String sessionId, String runId, String approvalId, String toolCallId, String toolName, String argumentsJson, String reason, Instant timestamp) implements AgentEvent {}
 
-    record ApprovalResolved(String sessionId, String runId, String approvalId, String toolName, boolean approved, String reason, Instant timestamp) implements AgentEvent {}
+    record ApprovalResolved(
+            String sessionId,
+            String runId,
+            String approvalId,
+            String toolName,
+            boolean approved,
+            String reason,
+            boolean modified,
+            String effectiveArgumentsJson,
+            Instant timestamp
+    ) implements AgentEvent {
+        public ApprovalResolved(
+                String sessionId,
+                String runId,
+                String approvalId,
+                String toolName,
+                boolean approved,
+                String reason,
+                Instant timestamp
+        ) {
+            this(sessionId, runId, approvalId, toolName, approved, reason, false, null, timestamp);
+        }
+    }
 
     record StateDelta(String sessionId, String runId, String namespace, Map<String, Object> patch, Instant timestamp) implements AgentEvent {}
 
@@ -132,7 +154,30 @@ public sealed interface AgentEvent permits
         }
     }
 
-    record RunFinished(String sessionId, String runId, StopReason stopReason, RunTerminationReason terminationReason, TokenUsage totalUsage, Instant timestamp) implements AgentEvent {}
+    record RunFinished(
+            String sessionId,
+            String runId,
+            StopReason stopReason,
+            RunTerminationReason terminationReason,
+            TokenUsage totalUsage,
+            long durationMs,
+            Instant timestamp
+    ) implements AgentEvent {
+        public RunFinished {
+            durationMs = Math.max(0L, durationMs);
+        }
+
+        public RunFinished(
+                String sessionId,
+                String runId,
+                StopReason stopReason,
+                RunTerminationReason terminationReason,
+                TokenUsage totalUsage,
+                Instant timestamp
+        ) {
+            this(sessionId, runId, stopReason, terminationReason, totalUsage, 0L, timestamp);
+        }
+    }
 
     record RunError(String sessionId, String runId, String message, Throwable cause, Instant timestamp) implements AgentEvent {}
 }

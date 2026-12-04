@@ -1,6 +1,6 @@
 # 核心运行时与模型网关 API 参考
 
-本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.3.1`** 版本的公开契约（兼容 JDK 17+，在 JDK 21+ 自动经由 `dev.openhusky.ai.util.HuskyExecutors` 启用原生虚拟线程）、默认值与枚举值。完整类与方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
+本文档汇总 `openhusky-core`（`dev.openhusky.core.*`）与 `openhusky-ai`（`dev.openhusky.ai.*`）在 **`0.4.0`** 版本的公开契约（兼容 JDK 17+，在 JDK 21+ 自动经由 `dev.openhusky.ai.util.HuskyExecutors` 启用原生虚拟线程）、默认值与枚举值。完整类与方法文档请见 [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core)。
 
 ---
 

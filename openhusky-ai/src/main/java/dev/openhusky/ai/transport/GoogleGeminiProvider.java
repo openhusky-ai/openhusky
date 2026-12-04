@@ -51,6 +51,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
     private static final Pattern GEMINI_MAJOR_PATTERN = Pattern.compile("gemini(?:-live)?-(\\d+)");
     private static final Pattern GEMINI_3_THINKING_LEVEL_PATTERN = Pattern.compile("gemini-3(?:\\.\\d+)?-(?:pro|flash)");
     private static final Pattern GEMMA_4_PATTERN = Pattern.compile("gemma-?4");
+    private static final Pattern ALT_SSE_QUERY_PATTERN = Pattern.compile("(?:^|[?&])alt=sse(?:&|$)");
     private static final Set<String> DISALLOWED_SCHEMA_FIELDS = Set.of(
             "$schema", "$id", "$anchor", "$dynamicAnchor", "$vocabulary", "$comment", "additionalProperties"
     );
@@ -159,7 +160,14 @@ public final class GoogleGeminiProvider implements LlmProvider {
         String encodedModel = URLEncoder.encode(model.id(), StandardCharsets.UTF_8).replace("+", "%20");
         String defaultPath = "/v1beta/models/" + encodedModel
                 + (streaming ? ":streamGenerateContent?alt=sse" : ":generateContent");
-        return TransportSupport.resolveEndpointUrl(config, defaultPath);
+        String resolved = TransportSupport.resolveEndpointUrl(config, defaultPath);
+        if (streaming
+                && config.endpointPath().isEmpty()
+                && TransportSupport.hasTerminalEndpoint(config.baseUrl())
+                && !ALT_SSE_QUERY_PATTERN.matcher(resolved).find()) {
+            resolved = resolved.contains("?") ? resolved + "&alt=sse" : resolved + "?alt=sse";
+        }
+        return resolved;
     }
 
     private Map<String, String> buildAuthHeaders() {

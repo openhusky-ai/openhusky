@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-ai</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-ai:0.3.1")
+implementation("dev.openhusky:openhusky-ai:0.4.0")
 ```
 
 :::
@@ -174,9 +174,12 @@ ChatResponse resp = client.stream(req, AbortSignal.none(), event -> {
 });
 ```
 
-### 核心弹性组件行为说明
+### 核心弹性组件行为说明与连通性探针
 
-1. **`RetryInterceptor`**：
+1. **`LlmClient.ping(model)` / `ping(model, timeout)`**：
+   - 非抛出异常的 BYOK 凭证与连通性探针（默认硬超时 `15s`）：发送最小化请求（`"Reply OK"`、`maxOutputTokens(16)`、`ReasoningEffort.NONE`），通过 `AbortSignal` 强超时控制，返回 `PingResult(ok, latencyMs, modelId, replyPreview, error)`，并对报错中的 `Bearer ...` / `sk-...` 密钥自动脱敏。
+   - 配合 `ProviderConfig` 的 `http(s)://` 校验与智能路径归一化（自动识别 `/v1`、`/v4`、`/v1beta` 版本前缀与完整终端路径 `/chat/completions`、`:streamGenerateContent` 等；`Providers.litellm(baseUrl, apiKey)` 参数顺序与其它工厂相反，BYOK 场景推荐直接使用 `ProviderConfig.builder(providerId, baseUrl).apiKey(apiKey).build()`）。
+2. **`RetryInterceptor`**：
    - 仅对 `RateLimitException`（HTTP 429）与 `TransientLlmException`（HTTP 408 / 425 / 5xx / 529 或网络瞬态错误）执行重试；对 `AuthException`、`ContextOverflowException`、`InvalidRequestException` 及 `AbortSignal.AbortedException` 立即透传。
    - 当响应包含 `Retry-After`（或 `retry-after-ms`）时优先按服务端指令退避（上限为 `maxBackoff`），否则按指数退避叠加 `jitterFactor`（默认 `0.25`）随机抖动。
    - 支持 **半途输出保护**（默认 `retryAfterPartialOutput = false`）：一旦下游已向上层吐出 `TextDelta`、`ToolCallStart` 或 `ToolCallDelta`，绝不静默重放请求。

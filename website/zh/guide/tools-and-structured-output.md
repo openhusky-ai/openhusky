@@ -134,7 +134,7 @@ public final class DynamicSqlLookupTool implements AgentTool {
 | `ToolResult.ok(String text)` | 返回单段文本结果（`isError = false`）。 |
 | `ToolResult.ok(List<ContentBlock> content)` | 返回包含文本与图像的多模态结果。 |
 | `ToolResult.ok(List<ContentBlock> content, Map<String, Object> details)` | 返回多模态结果并附带前端展示元数据 `details`。 |
-| `ToolResult.okWithDetails(String text, Map<String, Object> details)` | 返回文本结果与 `details`（`details` 仅透传至 `AgentEvent.ToolCallFinished` 与 AG-UI，不计入模型消息文本）。 |
+| `ToolResult.okWithDetails(String text, Map<String, Object> details)` | 返回文本结果与 `details`（同时透传至 `AgentEvent.ToolCallFinished` 并持久化在 `Message.ToolMessage.metadata()` 的 `"toolDetails"` 下，供 `AgUiSessionProjector` 重建历史 UI 卡片，不计入模型提示词文本）。 |
 | `ToolResult.okWithState(String text, String namespace, Map<String, Object> stateDelta)` | 在返回模型文本的同时，持久化一条 `StatePatchEntry` 并广播 `AgentEvent.StateDelta`。 |
 | `ToolResult.error(String message)` / `error(String message, Map<String, Object> details)` | 返回标记为 `isError = true` 的错误结果（不会中断循环，由模型根据报错自主调整下一步）。 |
 

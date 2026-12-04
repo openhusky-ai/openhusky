@@ -109,27 +109,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.3.1`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
+按需引入所需模块（Maven Central `dev.openhusky:0.4.0`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件 -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 
 <!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.3.1` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.4.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入 Agent 运行时
 
@@ -155,9 +155,12 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 }
 ```
 
-需要隔离的文件/命令行执行能力，或对外暴露流式 HTTP 接口？只需按需组合模块，无需改动核心逻辑：
+需要隔离的文件/命令行执行能力、多租户 BYOK 单次覆盖，或对外暴露流式 HTTP 接口？只需按需组合模块，无需改动核心逻辑：
+- **多租户 BYOK 与单次运行覆盖（`RunOptions`）**：共享同一个 `AgentRuntime`（甚至无需配置默认 `llmClient`/`model`），通过 `session.prompt(msg, runOptions, listener)` 或 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...)` 按请求注入 `llmClient`、`model`、`permissionPolicy`（隔离 `APPROVE_SESSION` 授权作用域）、`systemPrompt`、`maxRecentTurns`、预算与 `toolAttributes`。
+- **HITL 参数改写审批与历史回放**：通过 `ApprovalDecision.approveOnceWithModifiedArgs(...)`（或 `/approve` 的 `modifiedArguments`）在放行前修改工具参数，持久化 `ToolResult.okWithDetails(...)` 与 `approvalModifications` 至 `Message.ToolMessage`，并通过 `AgUiSessionProjector` 无损回放未压缩完整历史。
+- **连通性探针与滑窗截断**：使用非抛出异常的 `LlmClient.ping(model)` 探测 BYOK 密钥连通性，使用 `ContextPipeline.builder().maxRecentTurns(n)` 在内存中按真实用户轮次滑窗裁剪上下文。
 - **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
-- **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.of(AgUiRunner.builder(runtime).build())` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
+- **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
 
 ### 3. 本地构建测试或启动交互式演示
 
@@ -212,6 +215,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 - [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
 - [RFC-011: `openhusky-harness` 参考 Web 工作台（原 `openhusky-studio`）](docs/rfc/011-openhusky-studio-spec.md)
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
+- [RFC-013: 多租户 `RunOptions`、BYOK 运行时、HITL 参数改写与 AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
 
 ---
 

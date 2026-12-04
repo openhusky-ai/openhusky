@@ -91,33 +91,30 @@ final class AgentLoop {
     ) {}
 
     RunResult run(Message.UserMessage initialUserMessage,
-                  Supplier<AgentSession.ModelBinding> modelBindingSupplier,
-                  Supplier<AgentSession.PolicyState> policyStateSupplier,
+                  EffectiveRunConfig runConfig,
                   Queue<String> steeringQueue,
                   Queue<String> followUpQueue,
                   AbortSignal signal,
                   Map<String, Object> inheritedAttributes,
                   Consumer<AgentEvent> emitter) {
-        return runInternal(initialUserMessage, modelBindingSupplier, policyStateSupplier,
+        return runInternal(initialUserMessage, runConfig,
                 steeringQueue, followUpQueue, signal, inheritedAttributes, emitter, null).runResult();
     }
 
     <T> StructuredLoopOutcome<T> runStructured(Message.UserMessage initialUserMessage,
-                                               Supplier<AgentSession.ModelBinding> modelBindingSupplier,
-                                               Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                               EffectiveRunConfig runConfig,
                                                Queue<String> steeringQueue,
                                                Queue<String> followUpQueue,
                                                AbortSignal signal,
                                                Map<String, Object> inheritedAttributes,
                                                Consumer<AgentEvent> emitter,
                                                StructuredOutputTask<T> structuredTask) {
-        return runInternal(initialUserMessage, modelBindingSupplier, policyStateSupplier,
+        return runInternal(initialUserMessage, runConfig,
                 steeringQueue, followUpQueue, signal, inheritedAttributes, emitter, structuredTask);
     }
 
     private <T> StructuredLoopOutcome<T> runInternal(Message.UserMessage initialUserMessage,
-                                                     Supplier<AgentSession.ModelBinding> modelBindingSupplier,
-                                                     Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                                     EffectiveRunConfig runConfig,
                                                      Queue<String> steeringQueue,
                                                      Queue<String> followUpQueue,
                                                      AbortSignal signal,
@@ -126,6 +123,7 @@ final class AgentLoop {
                                                      StructuredOutputTask<T> structuredTask) {
         String runId = UUID.randomUUID().toString();
         Instant runStartedAt = Instant.now();
+        long runStartedNanos = System.nanoTime();
 
         TokenUsage totalUsage = TokenUsage.ZERO;
         Message.AssistantMessage lastAssistant = null;
@@ -157,14 +155,14 @@ final class AgentLoop {
                 while (true) {
                     signal.throwIfAborted();
                     stepInTurn++;
-                    RunTerminationReason budgetStop = checkBudgetExhausted(totalUsage, runStartedAt);
+                    RunTerminationReason budgetStop = checkBudgetExhausted(totalUsage, runStartedAt, runConfig);
                     if (budgetStop != null) {
                         finalStopReason = StopReason.MAX_TOKENS;
                         terminationReason = budgetStop;
                         stopRunForBudget = true;
                         break;
                     }
-                    if (stepInTurn > runtime.maxStepsPerTurn()) {
+                    if (stepInTurn > runConfig.maxStepsPerTurn()) {
                         finalStopReason = StopReason.MAX_TOKENS;
                         terminationReason = RunTerminationReason.MAX_STEPS;
                         break;
@@ -174,10 +172,10 @@ final class AgentLoop {
                     emit(emitter, new AgentEvent.StepStarted(sessionId, runId, totalSteps, Instant.now()));
 
                     // Snapshot (model, client, effort) atomically once for the entire step.
-                    AgentSession.ModelBinding binding = modelBindingSupplier.get();
+                    AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
                     ResponseFormat responseFormat = structuredTask != null ? structuredTask.responseFormat() : null;
                     ChatResponse response = executeModelStep(
-                            runId, totalSteps, binding, policyStateSupplier,
+                            runId, totalSteps, binding, runConfig,
                             forceFinalizationNoTools, responseFormat, signal, emitter);
                     signal.throwIfAborted();
 
@@ -224,8 +222,8 @@ final class AgentLoop {
                     }
 
                     ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
-                            runId, toolCalls, policyStateSupplier, steeringQueue, signal, inheritedAttributes, emitter);
-                    appendMessage(Message.ToolMessage.of(batchOutcome.results()));
+                            runId, toolCalls, runConfig, steeringQueue, signal, inheritedAttributes, emitter);
+                    appendMessage(new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()));
                     signal.throwIfAborted();
 
                     if (batchOutcome.steeringText() != null) {
@@ -244,22 +242,32 @@ final class AgentLoop {
                 }
             }
 
-            emit(emitter, new AgentEvent.RunFinished(sessionId, runId, finalStopReason, terminationReason, totalUsage, Instant.now()));
-            RunResult runResult = new RunResult(sessionId, runId, lastAssistant, finalStopReason, terminationReason, totalUsage, turnsExecuted, totalSteps);
+            long durationMs = elapsedMillis(runStartedNanos);
+            emit(emitter, new AgentEvent.RunFinished(
+                    sessionId, runId, finalStopReason, terminationReason, totalUsage, durationMs, Instant.now()));
+            RunResult runResult = new RunResult(
+                    sessionId, runId, lastAssistant, finalStopReason, terminationReason,
+                    totalUsage, turnsExecuted, totalSteps, durationMs);
             return new StructuredLoopOutcome<>(runResult, structuredValue, hasStructuredValue, structuredError);
         } catch (AbortSignal.AbortedException aborted) {
+            long durationMs = elapsedMillis(runStartedNanos);
             emit(emitter, new AgentEvent.RunFinished(
-                    sessionId, runId, StopReason.ABORTED, RunTerminationReason.ABORTED, totalUsage, Instant.now()));
+                    sessionId, runId, StopReason.ABORTED, RunTerminationReason.ABORTED, totalUsage, durationMs, Instant.now()));
             RunResult abortedResult = new RunResult(
                     sessionId, runId, lastAssistant, StopReason.ABORTED, RunTerminationReason.ABORTED,
-                    totalUsage, turnsExecuted, totalSteps);
+                    totalUsage, turnsExecuted, totalSteps, durationMs);
             return new StructuredLoopOutcome<>(abortedResult, null, false, aborted);
         } catch (Exception ex) {
+            long durationMs = elapsedMillis(runStartedNanos);
             emit(emitter, new AgentEvent.RunError(sessionId, runId, ex.getMessage(), ex, Instant.now()));
             emit(emitter, new AgentEvent.RunFinished(
-                    sessionId, runId, StopReason.ERROR, RunTerminationReason.ERROR, totalUsage, Instant.now()));
+                    sessionId, runId, StopReason.ERROR, RunTerminationReason.ERROR, totalUsage, durationMs, Instant.now()));
             throw ex;
         }
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
     }
 
     private static String buildStructuredRetryPrompt(RuntimeException validationEx) {
@@ -271,11 +279,13 @@ final class AgentLoop {
                 + "\nRespond ONLY with valid JSON matching the schema. Do not include markdown fences or commentary.";
     }
 
-    private RunTerminationReason checkBudgetExhausted(TokenUsage totalUsage, Instant runStartedAt) {
-        if (runtime.maxTotalTokensPerRun() > 0 && totalUsage.totalTokens() >= runtime.maxTotalTokensPerRun()) {
+    private static RunTerminationReason checkBudgetExhausted(TokenUsage totalUsage,
+                                                             Instant runStartedAt,
+                                                             EffectiveRunConfig runConfig) {
+        if (runConfig.maxTotalTokensPerRun() > 0 && totalUsage.totalTokens() >= runConfig.maxTotalTokensPerRun()) {
             return RunTerminationReason.TOKEN_BUDGET_EXHAUSTED;
         }
-        Duration maxDuration = runtime.maxRunDuration();
+        Duration maxDuration = runConfig.maxRunDuration();
         if (maxDuration != null && !maxDuration.isZero() && !maxDuration.isNegative()
                 && Duration.between(runStartedAt, Instant.now()).compareTo(maxDuration) >= 0) {
             return RunTerminationReason.DURATION_BUDGET_EXHAUSTED;
@@ -286,7 +296,7 @@ final class AgentLoop {
     private ChatResponse executeModelStep(String runId,
                                           int stepIndex,
                                           AgentSession.ModelBinding binding,
-                                          Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                          EffectiveRunConfig runConfig,
                                           boolean forceNoTools,
                                           ResponseFormat responseFormat,
                                           AbortSignal signal,
@@ -299,20 +309,21 @@ final class AgentLoop {
         ModelSpec model = binding.model();
         LlmClient llmClient = binding.client();
         ReasoningEffort effort = binding.reasoningEffort();
+        ContextPipeline pipeline = runConfig.contextPipeline();
 
-        ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
+        ContextPipeline.PreparedContext prepared = pipeline
                 .prepareBranch(branch, model, llmClient, ContextPipeline.CompactionMode.PROACTIVE, signal);
         signal.throwIfAborted();
         recordCompactionIfApplied(runId, prepared, signal, emitter);
 
         ChatRequest request = buildChatRequest(
-                model, effort, policyStateSupplier, projection.state(), prepared.messages(), forceNoTools, responseFormat);
+                model, effort, runConfig, projection.state(), prepared.messages(), forceNoTools, responseFormat);
         try {
             return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter);
         } catch (ContextOverflowException overflow) {
             signal.throwIfAborted();
             List<SessionEntry> emergencyBranch = prepared.compacted() ? store.getActiveBranch(sessionId) : branch;
-            ContextPipeline.PreparedContext emergency = runtime.contextPipeline()
+            ContextPipeline.PreparedContext emergency = pipeline
                     .prepareBranch(emergencyBranch, model, llmClient, ContextPipeline.CompactionMode.EMERGENCY, signal);
             signal.throwIfAborted();
             if (!emergency.compacted()) {
@@ -320,19 +331,19 @@ final class AgentLoop {
             }
             recordCompactionIfApplied(runId, emergency, signal, emitter);
             ChatRequest retriedRequest = buildChatRequest(
-                    model, effort, policyStateSupplier, projection.state(), emergency.messages(), forceNoTools, responseFormat);
+                    model, effort, runConfig, projection.state(), emergency.messages(), forceNoTools, responseFormat);
             return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter);
         }
     }
 
     private ChatRequest buildChatRequest(ModelSpec model,
                                          ReasoningEffort effort,
-                                         Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                         EffectiveRunConfig runConfig,
                                          Map<String, Map<String, Object>> state,
                                          List<Message> messages,
                                          boolean forceNoTools,
                                          ResponseFormat responseFormat) {
-        PermissionPolicy policy = effectivePolicyState(runtime, policyStateSupplier).policy();
+        PermissionPolicy policy = effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
         List<ToolSpec> visibleTools = forceNoTools
                 ? List.of()
                 : runtime.tools().values().stream()
@@ -340,19 +351,16 @@ final class AgentLoop {
                         .map(AgentTool::spec)
                         .toList();
 
-        String systemPrompt = runtime.systemPrompt();
-        if (runtime.systemPromptSupplier() != null) {
-            String supplied = runtime.systemPromptSupplier().apply(
-                    new AgentRuntime.SessionContext(sessionId, principal, model, state));
-            systemPrompt = supplied != null ? supplied : "";
-        }
+        String systemPrompt = runConfig.resolveSystemPrompt(
+                runtime,
+                new AgentRuntime.SessionContext(sessionId, principal, model, state));
 
         return ChatRequest.builder(model)
                 .systemPrompt(systemPrompt)
                 .messages(messages)
                 .tools(visibleTools)
-                .temperature(runtime.temperature())
-                .maxOutputTokens(runtime.maxOutputTokens())
+                .temperature(runConfig.temperature())
+                .maxOutputTokens(runConfig.maxOutputTokens())
                 .reasoningEffort(effort)
                 .cacheRetention(runtime.cacheRetention())
                 .cacheKey(runtime.cacheKey())

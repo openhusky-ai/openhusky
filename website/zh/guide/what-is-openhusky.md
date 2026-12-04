@@ -81,10 +81,10 @@ OpenHusky 以 **JDK 17（`class version 61.0`）** 为编译基线，并通过 `
 - **零载体线程固定（Zero Pinning）**：所有涉及网络 I/O、数据库事务、子进程读写或文件落盘的临界区（如 `SqliteSessionStore`、`JsonlSessionStore`、`StdioMcpTransport`、`StreamableHttpMcpTransport`、`AgUiEventMapper`、`AgUiJdkHttpHandler`）均采用 `ReentrantLock` 或无锁并发结构，严禁在 `synchronized` 块内执行阻塞操作。
 - **确定性协作取消**：`AbortSignal` 支持父子级联注册（`AbortSignal.createLinked(parent)`），在 HTTP 断连、用户中止或父 Agent 终止时同步关闭活跃 SSE 流、终止子进程并释放挂起的审批等待。
 
-## `0.3.1` 发布矩阵概览
+## `0.4.0` 发布矩阵概览
 
-::: info Maven Central 坐标（`dev.openhusky:0.3.1`）
-OpenHusky `0.3.1` 已在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程） 发布全部 12 个公共制品（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）及父 POM；仓库内另包含参考样例模块 `openhusky-examples`。
+::: info Maven Central 坐标（`dev.openhusky:0.4.0`）
+OpenHusky `0.4.0` 已在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程） 发布全部 12 个公共制品（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）及父 POM；仓库内另包含参考样例模块 `openhusky-examples`。
 
 标注 <VersionBadge /> 的能力为 `0.3.0` 版本新增特性，涵盖 `openhusky-bom`、支持 Spring AOP 代理的 `@OpenHuskyTools`、`AgentRuntimeCustomizer` 与默认拒绝的 AG-UI Spring MVC 流式控制器。
 :::

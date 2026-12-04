@@ -7,6 +7,8 @@ import dev.openhusky.core.tool.ToolResult;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +28,8 @@ final class BatchResultLedger {
     private final ReentrantLock stateLock = new ReentrantLock();
     private final ReentrantReadWriteLock emitGate = new ReentrantReadWriteLock();
     private final Map<String, ContentBlock.ToolResultBlock> byCallId = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, Object>> toolDetailsByCallId = new LinkedHashMap<>();
+    private final Map<String, String> approvalModificationsByCallId = new LinkedHashMap<>();
     private boolean closed;
 
     BatchResultLedger(String sessionId,
@@ -56,6 +60,9 @@ final class BatchResultLedger {
                 if (byCallId.putIfAbsent(call.id(), resultBlock) != null) {
                     return byCallId.get(call.id());
                 }
+                if (!result.details().isEmpty()) {
+                    toolDetailsByCallId.put(call.id(), result.details());
+                }
                 if (result.hasStateDelta()) {
                     String ns = result.stateNamespace() != null ? result.stateNamespace() : "default";
                     statePatchAppender.accept(ns, result.stateDelta());
@@ -80,6 +87,20 @@ final class BatchResultLedger {
             return resultBlock;
         } finally {
             emitGate.readLock().unlock();
+        }
+    }
+
+    void recordApprovalModification(String callId, String effectiveArgumentsJson) {
+        if (callId == null || effectiveArgumentsJson == null || effectiveArgumentsJson.isBlank()) {
+            return;
+        }
+        stateLock.lock();
+        try {
+            if (!closed) {
+                approvalModificationsByCallId.put(callId, effectiveArgumentsJson);
+            }
+        } finally {
+            stateLock.unlock();
         }
     }
 
@@ -121,6 +142,29 @@ final class BatchResultLedger {
         }
     }
 
+    Map<String, Object> snapshotMetadata() {
+        stateLock.lock();
+        try {
+            return snapshotMetadataLocked();
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private Map<String, Object> snapshotMetadataLocked() {
+        if (toolDetailsByCallId.isEmpty() && approvalModificationsByCallId.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (!toolDetailsByCallId.isEmpty()) {
+            meta.put("toolDetails", Collections.unmodifiableMap(new LinkedHashMap<>(toolDetailsByCallId)));
+        }
+        if (!approvalModificationsByCallId.isEmpty()) {
+            meta.put("approvalModifications", Collections.unmodifiableMap(new LinkedHashMap<>(approvalModificationsByCallId)));
+        }
+        return Collections.unmodifiableMap(meta);
+    }
+
     private void persistPartialAbortedBatch(List<ContentBlock.ToolCallBlock> calls,
                                             Map<String, ContentBlock.ToolResultBlock> completedByCallId) {
         List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(calls.size());
@@ -137,7 +181,7 @@ final class BatchResultLedger {
                 ));
             }
         }
-        messageAppender.accept(Message.ToolMessage.of(ordered));
+        messageAppender.accept(new Message.ToolMessage(List.copyOf(ordered), snapshotMetadataLocked()));
     }
 
     private static List<ContentBlock.ToolResultBlock> orderResults(List<ContentBlock.ToolCallBlock> calls,

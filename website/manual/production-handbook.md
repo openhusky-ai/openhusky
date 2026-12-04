@@ -187,3 +187,41 @@ Runtime.getRuntime().addShutdownHook(new Thread(() -> {
 ```
 
 For deterministic offline unit tests, Spring Boot testing (`ApplicationContextRunner` / `MockMvc`), complete exception diagnostics, and troubleshooting, continue to [Testing, Errors & Troubleshooting](/manual/testing-and-troubleshooting).
+
+---
+
+## 5. Fat JAR Packaging (`maven-shade-plugin`)
+
+When packaging standalone non-Spring services with `maven-shade-plugin`, exclude multi-release `module-info.class` entries, strip signature files, and merge `META-INF/services` SPI descriptors (including SQLite JDBC and OpenTelemetry providers):
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-shade-plugin</artifactId>
+    <version>3.6.0</version>
+    <executions>
+        <execution>
+            <phase>package</phase>
+            <goals>
+                <goal>shade</goal>
+            </goals>
+            <configuration>
+                <transformers>
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
+                </transformers>
+                <filters>
+                    <filter>
+                        <artifact>*:*</artifact>
+                        <excludes>
+                            <exclude>META-INF/versions/*/module-info.class</exclude>
+                            <exclude>META-INF/*.SF</exclude>
+                            <exclude>META-INF/*.DSA</exclude>
+                            <exclude>META-INF/*.RSA</exclude>
+                        </excludes>
+                    </filter>
+                </filters>
+            </configuration>
+        </execution>
+    </executions>
+</plugin>
+```

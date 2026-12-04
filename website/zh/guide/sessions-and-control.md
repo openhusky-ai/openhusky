@@ -88,9 +88,10 @@ Map<String, Map<String, Object>> state = session.projectedState();
 
 长会话多轮调用工具后，消息体积会逼近模型上下文窗口上限。`ContextPipeline` 在每次推理步前自动执行三阶段治理：
 
-1. **L1 协议成对修复（`ToolPairSanitizer`）**：确保每条 `AssistantMessage` 中的每个 `ToolCallBlock` 都有精确匹配的 `ToolResultBlock`（按 `toolCallId` 校验），自动丢弃孤立工具结果并为中断/未完成的调用合成占位错误结果，防止模型 API 返回 HTTP 400。
-2. **L2 历史输出微裁剪**：在保护最近 `protectedTailMessages`（默认 `6` 条）消息的前提下，对更早轮次的超大 `ToolResultBlock` 文本按 `maxOldToolResultChars`（默认 `4000` 字符）执行轻量裁剪。
-3. **L3 切点安全压缩（`CompactionCutPoint` + `StructuredCompactor`）**：
+1. **L0 滑动轮次窗口（`maxRecentTurns`）**：可选的内存级滑窗裁剪（`ContextPipeline.builder().maxRecentTurns(n)` 或单次 `RunOptions.builder().maxRecentTurns(n)`），仅保留最近 `n` 轮真实用户提问（排除 `steering`、`structuredOutputRetry` 与 `compactionEntryId`），绝不改写 `SessionStore` 中的持久化完整历史。
+2. **L1 协议成对修复（`ToolPairSanitizer`）**：确保每条 `AssistantMessage` 中的每个 `ToolCallBlock` 都有精确匹配的 `ToolResultBlock`（按 `toolCallId` 校验），自动丢弃孤立工具结果并为中断/未完成的调用合成占位错误结果，防止模型 API 返回 HTTP 400。
+3. **L2 历史输出微裁剪**：在保护最近 `protectedTailMessages`（默认 `6` 条）消息的前提下，对更早轮次的超大 `ToolResultBlock` 文本按 `maxOldToolResultChars`（默认 `4000` 字符）执行轻量裁剪。
+4. **L3 切点安全压缩（`CompactionCutPoint` + `StructuredCompactor`）**：
    - **触发条件**：当估算 Token 数达到 `(contextWindow - maxOutputTokens) * compactionThresholdRatio`（默认 `0.80`），或调用方显式调用 `session.compactNow()` 时触发。
    - **切点安全不变量**：`CompactionCutPoint.findCutPoint(...)` 向后回溯保留 `keepRecentTokens`（默认 `8000`）与 `protectedTailMessages` 之后，**若切点恰好落在 `ToolMessage` 上，会继续向前移动直到跨越对应的 `AssistantMessage`**，确保绝不把一次工具调用与其结果拆散在摘要两侧。
    - **结构化增量摘要**：`StructuredCompactor` 调用当前活跃模型（或独立的摘要专用模型）将待压缩窗口与先前的摘要合并为包含 `Goal`、`Constraints & Preferences`、`Progress`、`Key Findings & Artifacts`、`Next Steps` 五段式的 Markdown 摘要，持久化为一条 `CompactionEntry`；若摘要模型临时不可用（非取消异常），自动降级为确定性结构化摘要兜底。

@@ -1,6 +1,6 @@
 # Session SPI & AG-UI HTTP API Reference
 
-Contract reference for `openhusky-session` (`dev.openhusky.session.*`) and `openhusky-agui` (`dev.openhusky.agui.*`) at **`0.3.1`**.
+Contract reference for `openhusky-session` (`dev.openhusky.session.*`) and `openhusky-agui` (`dev.openhusky.agui.*`) at **`0.4.0`**.
 
 ---
 

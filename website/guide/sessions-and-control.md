@@ -67,9 +67,10 @@ Map<String, Map<String, Object>> state = session.projectedState();
 
 Long-running agents accumulate tool outputs and reasoning steps that approach model context limits. OpenHusky protects context integrity through a three-stage `ContextPipeline`:
 
-1. **L1 `ToolPairSanitizer`**: Ensures every `ToolCallBlock` in an `AssistantMessage` is paired with its corresponding `ToolResultBlock`, preventing malformed protocol payloads.
-2. **L2 Micro-Pruning**: Trims oversized older tool outputs beyond `maxOldToolResultChars` while preserving recent messages and never stripping `ToolCallBlock`s.
-3. **L3 Cut-Point-Safe Compaction (`CompactionCutPoint` + `StructuredCompactor`)**:
+1. **L0 Sliding Turn Window (`maxRecentTurns`)**: Optional in-memory cap (`ContextPipeline.builder().maxRecentTurns(n)` or `RunOptions.builder().maxRecentTurns(n)`) that keeps only the last `n` real user turns (`UserMessage` excluding internal `steering`, `structuredOutputRetry`, and `compactionEntryId` entries) when sending prompts to the model, without ever mutating `SessionStore`.
+2. **L1 `ToolPairSanitizer`**: Ensures every `ToolCallBlock` in an `AssistantMessage` is paired with its corresponding `ToolResultBlock`, preventing malformed protocol payloads.
+3. **L2 Micro-Pruning**: Trims oversized older tool outputs beyond `maxOldToolResultChars` while preserving recent messages and never stripping `ToolCallBlock`s.
+4. **L3 Cut-Point-Safe Compaction (`CompactionCutPoint` + `StructuredCompactor`)**:
    - `CompactionCutPoint.findCutPoint(...)` walks backward from the active leaf until `protectedTailMessages` and `keepRecentTokens` (default `8_000`) are satisfied, then **never splits** a `ToolMessage` from its preceding `AssistantMessage`.
    - `StructuredCompactor` summarizes the older prefix (incrementally merging any `previousSummary`) into five structured Markdown sections: **Goal**, **Constraints & Preferences**, **Progress**, **Key Findings & Artifacts**, and **Next Steps** (with `DEFAULT_MAX_SUMMARY_TOKENS = 1500` and deterministic fallback if the summarization call fails for non-abort reasons).
    - **Manual & Automatic Recovery**: Invoke `session.compactNow()` explicitly, or rely on `AgentLoop` to run `PROACTIVE` compaction before each model step and `EMERGENCY` compaction (relaxing tail protection down to 1 message + 1 retry) if a provider throws `ContextOverflowException`.

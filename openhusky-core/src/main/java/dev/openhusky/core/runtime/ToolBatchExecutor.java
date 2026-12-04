@@ -65,12 +65,13 @@ final class ToolBatchExecutor {
 
     ToolBatchOutcome executeToolBatch(String runId,
                                       List<ContentBlock.ToolCallBlock> calls,
-                                      Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                      EffectiveRunConfig runConfig,
                                       Queue<String> steeringQueue,
                                       AbortSignal signal,
                                       Map<String, Object> inheritedAttributes,
                                       Consumer<AgentEvent> emitter) {
         BatchResultLedger ledger = new BatchResultLedger(sessionId, messageAppender, statePatchAppender);
+        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
 
         PermissionPolicy batchPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy();
         List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
@@ -151,7 +152,7 @@ final class ToolBatchExecutor {
                     Map<String, Map<String, Object>> projectedState =
                             SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
                     dispatchParallelCalls(
-                            runId, runnableParallel, projectedState, policyStateSupplier,
+                            runId, runnableParallel, projectedState, runConfig,
                             signal, inheritedAttributes, emitter, ledger);
                     signal.throwIfAborted();
                 }
@@ -165,7 +166,7 @@ final class ToolBatchExecutor {
                     ledger.recordSkipped(call);
                     skipped++;
                 }
-                return new ToolBatchOutcome(ledger.snapshotOrdered(calls), steering, skipped);
+                return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), steering, skipped);
             }
 
             for (int i = 0; i < sequential.size(); i++) {
@@ -177,11 +178,11 @@ final class ToolBatchExecutor {
                             ledger.recordSkipped(sequential.get(j));
                             skipped++;
                         }
-                        return new ToolBatchOutcome(ledger.snapshotOrdered(calls), midSteering, skipped);
+                        return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), midSteering, skipped);
                     }
                 }
                 ContentBlock.ToolCallBlock call = sequential.get(i);
-                toolRunner.executeSingleTool(runId, call, policyStateSupplier, signal, inheritedAttributes, emitter, ledger);
+                toolRunner.executeSingleTool(runId, call, runConfig, signal, inheritedAttributes, emitter, ledger);
                 signal.throwIfAborted();
             }
 
@@ -189,7 +190,7 @@ final class ToolBatchExecutor {
             if (steering == null) {
                 steering = AgentLoop.drainQueueMerged(steeringQueue);
             }
-            return new ToolBatchOutcome(ledger.snapshotOrdered(calls), steering, skipped);
+            return new ToolBatchOutcome(ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), steering, skipped);
         } catch (AbortSignal.AbortedException aborted) {
             // Atomically close ledger and persist real results for already-completed tools so late workers
             // can never overwrite results or leak post-RunFinished writes/events.
@@ -206,11 +207,12 @@ final class ToolBatchExecutor {
     private void dispatchParallelCalls(String runId,
                                        List<PreparedParallelCall> runnableParallel,
                                        Map<String, Map<String, Object>> projectedState,
-                                       Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                       EffectiveRunConfig runConfig,
                                        AbortSignal signal,
                                        Map<String, Object> inheritedAttributes,
                                        Consumer<AgentEvent> emitter,
                                        BatchResultLedger ledger) {
+        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         List<Future<?>> workerFutures = new CopyOnWriteArrayList<>();
         List<CompletableFuture<ContentBlock.ToolResultBlock>> completions = new CopyOnWriteArrayList<>();
         List<PendingParallelCall> pendingCalls = new ArrayList<>(runnableParallel.size());
@@ -237,12 +239,15 @@ final class ToolBatchExecutor {
                 if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
                     attrs.putAll(inheritedAttributes);
                 }
+                if (runConfig.toolAttributes() != null && !runConfig.toolAttributes().isEmpty()) {
+                    attrs.putAll(runConfig.toolAttributes());
+                }
                 attrs.put("projectedState", projectedState);
 
                 ContentBlock.ToolCallBlock call = prep.call();
                 AgentTool tool = prep.tool();
                 String toolName = tool.spec().name();
-                Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runtime.toolTimeout();
+                Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
                 boolean hasPositiveTimeout = effectiveTimeout != null
                         && !effectiveTimeout.isZero()
                         && !effectiveTimeout.isNegative();
@@ -503,7 +508,12 @@ final class ToolBatchExecutor {
         }
     }
 
-    record ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results, String steeringText, int skippedCount) {}
+    record ToolBatchOutcome(
+            List<ContentBlock.ToolResultBlock> results,
+            Map<String, Object> metadata,
+            String steeringText,
+            int skippedCount
+    ) {}
 
     private record PendingParallelCall(
             CompletableFuture<ContentBlock.ToolResultBlock> completion,

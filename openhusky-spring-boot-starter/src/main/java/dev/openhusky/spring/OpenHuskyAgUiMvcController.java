@@ -11,6 +11,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.RunOptions;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
@@ -63,6 +64,7 @@ public class OpenHuskyAgUiMvcController {
 
     private final AgUiRunner runner;
     private final SpringAgUiPrincipalResolver principalResolver;
+    private final SpringAgUiRunOptionsResolver runOptionsResolver;
     private final boolean allowAnonymous;
     private final Duration heartbeatInterval;
     private final OpenHuskyProperties.Agui.Mvc.DisconnectPolicy disconnectPolicy;
@@ -72,8 +74,18 @@ public class OpenHuskyAgUiMvcController {
             SpringAgUiPrincipalResolver principalResolver,
             OpenHuskyProperties properties
     ) {
+        this(runner, principalResolver, properties, null);
+    }
+
+    public OpenHuskyAgUiMvcController(
+            AgUiRunner runner,
+            SpringAgUiPrincipalResolver principalResolver,
+            OpenHuskyProperties properties,
+            SpringAgUiRunOptionsResolver runOptionsResolver
+    ) {
         this.runner = Objects.requireNonNull(runner, "runner");
         this.principalResolver = principalResolver;
+        this.runOptionsResolver = runOptionsResolver;
         OpenHuskyProperties.Agui.Mvc mvc = Objects.requireNonNull(properties, "properties").getAgui().getMvc();
         this.allowAnonymous = mvc.isAllowAnonymous();
         this.heartbeatInterval = mvc.getHeartbeatInterval();
@@ -101,6 +113,23 @@ public class OpenHuskyAgUiMvcController {
                 writeJsonError(response, HttpStatus.BAD_REQUEST, "Request must contain at least one user message");
                 return null;
             }
+        } catch (IllegalArgumentException ex) {
+            writeJsonError(response, HttpStatus.BAD_REQUEST, messageOrDefault(ex, "Bad Request"));
+            return null;
+        }
+
+        final RunOptions runOptions;
+        try {
+            RunOptions resolved = runOptionsResolver != null
+                    ? runOptionsResolver.resolve(request, input, principal)
+                    : RunOptions.empty();
+            runOptions = resolved != null ? resolved : RunOptions.empty();
+        } catch (AgUiAuthException ex) {
+            writeJsonError(response, HttpStatus.valueOf(ex.statusCode()), messageOrDefault(ex, "Unauthorized"));
+            return null;
+        } catch (SessionAccessDeniedException ex) {
+            writeJsonError(response, HttpStatus.FORBIDDEN, messageOrDefault(ex, "Forbidden"));
+            return null;
         } catch (IllegalArgumentException ex) {
             writeJsonError(response, HttpStatus.BAD_REQUEST, messageOrDefault(ex, "Bad Request"));
             return null;
@@ -197,7 +226,7 @@ public class OpenHuskyAgUiMvcController {
 
         HuskyExecutors.startThread("openhusky-mvc-agui-" + input.effectiveThreadId(), () -> {
                     try (signalController) {
-                        runner.run(input, principal, signalController.signal(), sink);
+                        runner.run(input, principal, runOptions, signalController.signal(), sink);
                     } catch (SessionAccessDeniedException ex) {
                         log.debug("AG-UI access denied for threadId={}", input.threadId(), ex);
                         if (!firstEventSeen.get()) {
@@ -254,6 +283,7 @@ public class OpenHuskyAgUiMvcController {
                 writeJsonError(response, earlyError.status(), earlyError.message());
                 return null;
             }
+            response.setHeader("X-Accel-Buffering", "no");
             return emitter;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -351,11 +381,29 @@ public class OpenHuskyAgUiMvcController {
             return jsonError(HttpStatus.BAD_REQUEST, "Fields 'approvalId' and 'decision' are required");
         }
         String reason = textOrNull(node, "reason");
+        String modifiedJson;
+        try {
+            modifiedJson = extractModifiedArgumentsJson(node);
+        } catch (IllegalArgumentException ex) {
+            return jsonError(HttpStatus.BAD_REQUEST, ex.getMessage());
+        }
         final ApprovalDecision decision;
         switch (decisionRaw.trim().toUpperCase(Locale.ROOT)) {
-            case "APPROVE_ONCE" -> decision = ApprovalDecision.approveOnce();
-            case "APPROVE_SESSION" -> decision = ApprovalDecision.approveForSession();
-            case "REJECT" -> decision = ApprovalDecision.reject(reason);
+            case "APPROVE_ONCE" -> decision = modifiedJson != null
+                    ? ApprovalDecision.approveOnceWithModifiedArgs(modifiedJson)
+                    : ApprovalDecision.approveOnce();
+            case "APPROVE_SESSION" -> {
+                if (modifiedJson != null) {
+                    return jsonError(HttpStatus.BAD_REQUEST, "Modified arguments are only supported with APPROVE_ONCE");
+                }
+                decision = ApprovalDecision.approveForSession();
+            }
+            case "REJECT" -> {
+                if (modifiedJson != null) {
+                    return jsonError(HttpStatus.BAD_REQUEST, "Modified arguments are only supported with APPROVE_ONCE");
+                }
+                decision = ApprovalDecision.reject(reason);
+            }
             default -> {
                 return jsonError(HttpStatus.BAD_REQUEST, "Invalid decision: " + decisionRaw);
             }
@@ -410,6 +458,45 @@ public class OpenHuskyAgUiMvcController {
         } catch (IOException e) {
             return null;
         }
+    }
+
+    private static String extractModifiedArgumentsJson(JsonNode node) {
+        boolean hasModObj = node.has("modifiedArguments") && !node.get("modifiedArguments").isNull();
+        boolean hasModStr = node.has("modifiedArgumentsJson") && !node.get("modifiedArgumentsJson").isNull();
+        if (hasModObj && hasModStr) {
+            throw new IllegalArgumentException("Specify either 'modifiedArguments' or 'modifiedArgumentsJson', not both");
+        }
+        if (hasModObj) {
+            JsonNode modNode = node.get("modifiedArguments");
+            if (!modNode.isObject()) {
+                throw new IllegalArgumentException("Field 'modifiedArguments' must be a JSON object");
+            }
+            try {
+                return MAPPER.writeValueAsString(modNode);
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Invalid 'modifiedArguments': " + e.getMessage(), e);
+            }
+        }
+        if (hasModStr) {
+            JsonNode strNode = node.get("modifiedArgumentsJson");
+            if (!strNode.isTextual()) {
+                throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must be a JSON string");
+            }
+            String raw = strNode.asText();
+            if (raw.isBlank()) {
+                throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must not be blank");
+            }
+            try {
+                JsonNode parsed = MAPPER.readTree(raw);
+                if (parsed == null || !parsed.isObject()) {
+                    throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must encode a JSON object");
+                }
+                return MAPPER.writeValueAsString(parsed);
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Invalid 'modifiedArgumentsJson': " + e.getMessage(), e);
+            }
+        }
+        return null;
     }
 
     private static String textOrNull(JsonNode node, String field) {

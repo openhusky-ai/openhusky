@@ -22,7 +22,8 @@ public record RunResult(
         RunTerminationReason terminationReason,
         TokenUsage totalUsage,
         int turnsExecuted,
-        int stepsExecuted
+        int stepsExecuted,
+        long durationMs
 ) {
     public RunResult {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -30,6 +31,20 @@ public record RunResult(
         stopReason = stopReason == null ? StopReason.END_TURN : stopReason;
         terminationReason = terminationReason == null ? RunTerminationReason.COMPLETED : terminationReason;
         totalUsage = totalUsage == null ? TokenUsage.ZERO : totalUsage;
+        durationMs = Math.max(0L, durationMs);
+    }
+
+    public RunResult(
+            String sessionId,
+            String runId,
+            Message.AssistantMessage finalMessage,
+            StopReason stopReason,
+            RunTerminationReason terminationReason,
+            TokenUsage totalUsage,
+            int turnsExecuted,
+            int stepsExecuted
+    ) {
+        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage, turnsExecuted, stepsExecuted, 0L);
     }
 
     /**

@@ -1,6 +1,6 @@
 # Core Runtime & AI API Reference
 
-Contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.3.1`** (JDK 17+ compatible; native Virtual Threads auto-enabled on JDK 21+ via `dev.openhusky.ai.util.HuskyExecutors`). For exhaustive method-level signatures, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
+Contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.4.0`** (JDK 17+ compatible; native Virtual Threads auto-enabled on JDK 21+ via `dev.openhusky.ai.util.HuskyExecutors`). For exhaustive method-level signatures, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
 
 ---
 

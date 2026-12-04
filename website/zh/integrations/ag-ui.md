@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.3.1")
+implementation("dev.openhusky:openhusky-agui:0.4.0")
 ```
 
 :::
@@ -45,10 +45,10 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 | `AgentEvent.ToolCallStarted` | `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` | 若此前未经过流式参数帧则补齐 `START`/`ARGS`，随后闭合参数流（`TOOL_CALL_END`）。 |
 | `AgentEvent.ToolCallFinished` | `TOOL_CALL_RESULT`（必要时补齐 `END`） | 携带 `content`、`role="tool"`，并在 `metadata` 中附带 `isError`、`durationMs` 与 `details`。 |
 | `AgentEvent.StateDelta` | `STATE_DELTA` | 转换为 `/<namespace>/<key>` 路径的 RFC 6902 `JsonPatchOp`：`null` 值生成 `remove`，非空值生成 `add`。 |
-| `AgentEvent.RunFinished` | `STEP_FINISHED` → `RUN_FINISHED` | 闭合全部未关闭段落，映射 `outcome`（`success` / `aborted` / `error`）、`usage` 与 `metadata.terminationReason`。 |
+| `AgentEvent.RunFinished` | `STEP_FINISHED` → `RUN_FINISHED` | 闭合全部未关闭段落，映射 `outcome`（`success` / `aborted` / `error`）、`usage` 与 `metadata.terminationReason` / `durationMs`。 |
 | `AgentEvent.RunError` | `STEP_FINISHED` → `RUN_ERROR` | 闭合全部未关闭段落，携带 `message` 与异常全类名 `code`。 |
 | `AgentEvent.ApprovalRequested` | `CUSTOM`（`openhusky:approval_requested`） | `value` 包含 `approvalId`、`toolCallId`、`toolName`、`argumentsJson`、`reason`。 |
-| `AgentEvent.ApprovalResolved` | `CUSTOM`（`openhusky:approval_resolved`） | `value` 包含 `approvalId`、`toolName`、`approved`、`reason`。 |
+| `AgentEvent.ApprovalResolved` | `CUSTOM`（`openhusky:approval_resolved`） | `value` 包含 `approvalId`、`toolName`、`approved`、`reason`、`modified`，并在改写参数时附带 `effectiveArgumentsJson`。 |
 | `AgentEvent.ToolCallProgress` | `CUSTOM`（`openhusky:tool_progress`） | `value` 包含 `toolCallId`、`toolName`、`message`。 |
 | `AgentEvent.SteeringApplied` | `CUSTOM`（`openhusky:steering_applied`） | `value` 包含 `steeringText`、`skippedToolsCount`。 |
 | `AgentEvent.CompactionApplied` | `CUSTOM`（`openhusky:compaction_applied`） | `value` 包含 `messagesBefore`、`messagesAfter`。 |
@@ -65,9 +65,10 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 
 ### `AgUiRunner`
 
-- **单一活跃运行互斥**：通过 `ConcurrentHashMap<String, AgentSession>` 追踪当前运行中的 `threadId`。若对同一 `threadId` 并发发起第二个 `/run` 请求，立即拒绝（若调用方与活跃会话不属于同一授权主体/租户则抛出 `SessionAccessDeniedException`，否则抛出 `IllegalStateException`）。
+- **单一活跃运行互斥**：通过 `ConcurrentHashMap<String, AgentSession>` 追踪当前运行中的 `threadId`。若对同一 `threadId` 并发发起第二个 `/run` 请求，立即拒绝（跨租户抛出 `SessionAccessDeniedException` 映射 HTTP `403`，同租户抛出 `ConcurrentRunException` 映射 HTTP `409 Conflict`）。
+- **默认注入上下文键（`AgUiContextKeys`）**：自动将 `AgUiContextKeys.STATE`（`"agui.state"`）、`CONTEXT`（`"agui.context"`）、`THREAD_ID`（`"agui.threadId"`）与 `RUN_ID`（`"agui.runId"`）注入 `ToolContext.attributes()`；不可信的 `forwardedProps` **绝不**自动注入。
 - **默认初始状态快照**：`emitInitialStateSnapshot` 默认为 `true`，在 `RUN_STARTED` 之后若会话分支已有 `projectedState()`，自动向客户端推送一条 `STATE_SNAPSHOT`，确保页面刷新重连后无需额外接口即可恢复共享状态。
-- **控制权校验与优雅停机**：`steer(threadId, instruction, principal)`、`abort(threadId, reason, principal)` 与 `approve(approvalId, decision, principal)` 均强制执行 `AgentRuntime.sessionAccessPolicy()` 校验；进程退出时调用 `runner.abortAll("Server shutting down")` 可一次性中止所有运行中的线程并取消全部待审批请求。
+- **控制权校验与优雅停机**：`steer(threadId, instruction, principal)`、`abort(threadId, reason, principal)` 与 `approve(approvalId, decision, principal)` 均强制执行 `AgentRuntime.sessionAccessPolicy()` 校验；`POST /approve` 支持为 `APPROVE_ONCE` 传递可选 `modifiedArguments`（JSON 对象）或 `modifiedArgumentsJson`（JSON 字符串），非法请求返回 HTTP `400`。进程退出时调用 `runner.abortAll("Server shutting down")` 可一次性中止所有运行中的线程并取消全部待审批请求。
 
 ### `AgUiApprovalBroker`
 
@@ -126,7 +127,9 @@ AgUiHttpPrincipalResolver principalResolver = exchange -> {
 
 AgUiJdkHttpHandler aguiHandler = AgUiJdkHttpHandler.builder(runner)
         .principalResolver(principalResolver)
-        .heartbeatInterval(Duration.ofSeconds(15))
+        .runOptionsResolver((exchange, input, principal) -> resolveTenantRunOptions(exchange, principal))
+        .inputTransformer((exchange, input, principal) -> normalizeInput(input))
+        .heartbeatInterval(Duration.ofSeconds(15)) // SSE 流自动附带 X-Accel-Buffering: no
         .disconnectPolicy(AgUiJdkHttpHandler.DisconnectPolicy.DETACH)
         .maxRequestBodyBytes(AgUiJdkHttpHandler.DEFAULT_MAX_REQUEST_BODY_BYTES) // 4 MiB
         .corsAllowOrigin("https://app.example.com")
@@ -144,6 +147,14 @@ server.start();
 |---|---|---|
 | `DETACH` *（默认值）* | SSE 写入失败（客户端断连或页面刷新）时停止写流与心跳，但允许后端运行继续完成并持久化至 `SessionStore` | 移动端弱网、多端重连、不允许后台工具写操作半途中断的持久化任务 |
 | `ABORT` | SSE 写入失败时立即触发 `AbortSignal.Controller.abort(...)`，级联终止 LLM 流、工具执行与挂起审批 | 强交互即时取消场景，避免无人消费的下游 Token 消耗 |
+
+### 会话历史回放与标题派生（`AgUiSessionProjector`）
+
+使用 `AgUiSessionProjector` 可从 `session.history()`（包含 `CompactionEntry` 之前的完整 `MessageEntry` 历史）无损重构 AG-UI 标准消息列表：
+
+- `AgUiSessionProjector.toMessages(branch)`：输出标准 `user`（文本/多模态）、`assistant`（`content`、`reasoning`、AG-UI `{id, type:"function", function:{name, arguments}}`）与 `tool`（`toolCallId`、`toolName`、`content`、`isError`、持久化 `details`、`modifiedArguments`）。
+- `AgUiSessionProjector.toMessagesSnapshot(branch)`：构建 `AgUiEvent.MessagesSnapshot`。
+- `AgUiSessionProjector.deriveTitle(branch)`：优先返回最新 `SessionInfoEntry.title()`，否则回退为折叠空白后的首条真实用户提问。
 
 ---
 

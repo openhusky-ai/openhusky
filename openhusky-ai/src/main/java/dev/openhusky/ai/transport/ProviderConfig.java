@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Pattern;
 
 /**
  * Immutable HTTP endpoint configuration shared by all wire-level {@code LlmProvider} implementations.
@@ -32,6 +33,9 @@ public record ProviderConfig(
     public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
     public static final Duration DEFAULT_READ_TIMEOUT = Duration.ofMinutes(5);
 
+    private static final Pattern HTTP_SCHEME_PATTERN =
+            Pattern.compile("^https?://", Pattern.CASE_INSENSITIVE);
+
     private static final ObjectMapper SHARED_OBJECT_MAPPER = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
@@ -48,6 +52,10 @@ public record ProviderConfig(
     public ProviderConfig {
         providerId = Objects.requireNonNull(providerId, "providerId");
         baseUrl = trimTrailingSlash(Objects.requireNonNull(baseUrl, "baseUrl"));
+        if (baseUrl.isBlank() || !HTTP_SCHEME_PATTERN.matcher(baseUrl).find()) {
+            throw new IllegalArgumentException(
+                    "baseUrl must start with http:// or https:// (did you swap baseUrl and apiKey?)");
+        }
         apiKey = apiKey == null ? "" : apiKey;
         endpointPath = endpointPath == null ? "" : endpointPath.trim();
         connectTimeout = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;

@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-parent</artifactId>
-        <version>0.3.2-SNAPSHOT</version>
+        <version>0.4.0</version>
     </parent>
 
     <artifactId>openhusky-examples</artifactId>

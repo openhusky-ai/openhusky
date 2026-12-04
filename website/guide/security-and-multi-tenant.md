@@ -49,7 +49,8 @@ When a tool evaluates to `REQUIRE_APPROVAL`, `ToolInvocationRunner` executes a r
 3. Suspends on `approvalHandler.requestApproval(request, signal)` (bounded by `AgentRuntime.approvalTimeout()` if configured, and linked to `AbortSignal` so cancellation invokes `cancelApproval(...)` immediately).
 4. Emits `AgentEvent.ApprovalResolved` and proceeds or returns a rejection error to the LLM:
    - `ApprovalDecision.approveOnce()` — executes this single invocation.
-   - `ApprovalDecision.approveForSession()` — executes this invocation and caches session-scoped approval for the tool name (automatically cleared if `session.setPermissionPolicy(...)` is called).
+   - `ApprovalDecision.approveOnceWithModifiedArgs(String json)` / `(Map<String, Object>)` — validates the modified JSON object fail-closed (invalid or non-object JSON rejects without executing the tool), executes the tool with the edited arguments while leaving the original `ToolCallBlock` intact for auditability, prepends `[Approved with user-modified arguments: ...]` to the `ToolResult` sent back to the LLM, emits `ApprovalResolved(modified=true, effectiveArgumentsJson=...)`, and persists `approvalModifications` on `Message.ToolMessage.metadata()`.
+   - `ApprovalDecision.approveForSession()` — executes this invocation and caches session-scoped approval for the tool name (automatically cleared if `session.setPermissionPolicy(...)` is called, and strictly isolated per `RunOptions.permissionPolicy()` generation).
    - `ApprovalDecision.reject(reason)` — skips execution and returns a structured error result to the model so it can adjust its plan.
 
 ```java
@@ -79,6 +80,39 @@ Every `AgentSession` is bound to an immutable `Principal(id, tenantId)`. When mu
 
 - Cross-tenant or cross-principal access throws `SessionAccessDeniedException(sessionId, policy)`. Its error message **intentionally omits** the owning `tenantId` and `principalId` to prevent tenant metadata leakage.
 - `AgentRuntime.listSessions(Principal, SessionQuery)` automatically injects the caller's `tenantId` (and `principalId` under `PRINCIPAL_ISOLATED`) and throws `SessionAccessDeniedException` if a caller explicitly passes a mismatched tenant or principal in `SessionQuery`.
+
+---
+
+### BYOK Multi-Tenant `RunOptions` (Shared Runtime, Per-Run Overrides)
+
+A single `AgentRuntime` may be constructed **without** a default `llmClient` or `model` for pure BYOK multi-tenant deployments. Supply per-run credentials, models, policies, budgets, and tool attributes via `RunOptions`:
+
+```java
+AgentRuntime sharedRuntime = AgentRuntime.builder()
+        .sessionStore(store)
+        .toolsFrom(orderTools)
+        .permissionPolicy(PermissionPolicy.failClosed().build())
+        .build();
+
+AgentSession session = sharedRuntime.openSession(threadId, Principal.of(userId, tenantId));
+
+RunOptions tenantRun = RunOptions.builder()
+        .llmClient(tenantLlmClient)
+        .model(tenantModel)
+        .permissionPolicy(tenantPolicy) // Isolated APPROVE_SESSION generation per run
+        .systemPrompt("Tenant policy: " + tenantRules)
+        .maxRecentTurns(12)
+        .toolAttribute("region", "eu-west-1")
+        .build();
+
+RunResult res = session.prompt("Summarize recent orders", tenantRun, event -> { ... });
+```
+
+Key invariants:
+- `AgentSession` fails fast with `IllegalStateException` **before** writing any `SessionHeader` or `SessionEntry` if effective `llmClient` or `model` is `null` at `prompt(...)` or `compactNow()` time.
+- Per-run `RunOptions` overrides never mutate `AgentSession`'s persistent binding or emit `ModelChangeEntry`.
+- Each non-null `RunOptions.permissionPolicy()` receives a fresh monotonic `policyGenerationSeq`, ensuring `APPROVE_SESSION` approvals never leak across runs with different per-run policies or back to the default session policy.
+- `RunOptions.toolAttributes()` is merged into `ToolContext.attributes()` (typed lookup via `context.attribute("region", String.class)`), while internal `"projectedState"` can never be overridden.
 
 ---
 

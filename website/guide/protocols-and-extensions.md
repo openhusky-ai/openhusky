@@ -2,7 +2,7 @@
 
 OpenHusky's outer adapter layer connects the `openhusky-core` microkernel to streaming UI protocols, external tool servers, progressive domain instructions, isolated execution environments, and OpenTelemetry observability backends—built directly on standard JDK 17+ APIs (with automatic JDK 21+ Virtual Threads) and zero cross-adapter coupling.
 
-Each capability lives in an independent Maven module published at **`0.3.1`** and is documented in its own dedicated integration guide.
+Each capability lives in an independent Maven module published at **`0.4.0`** and is documented in its own dedicated integration guide.
 
 ---
 

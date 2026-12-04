@@ -53,7 +53,8 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 | 工厂方法 | 决策类型 | 运行时效果 |
 |---|---|---|
 | `ApprovalDecision.approveOnce()` | `APPROVE_ONCE` | 仅放行当前这一次工具调用。 |
-| `ApprovalDecision.approveForSession()` | `APPROVE_SESSION` | 放行本次调用，并在当前 `AgentSession` 的同一策略代次内对同名工具免除后续重复审批；当调用 `session.setPermissionPolicy(...)` 时缓存自动清空。 |
+| `ApprovalDecision.approveOnceWithModifiedArgs(...)` | `APPROVE_ONCE` | 在用户改写参数后仅放行本次调用：Fail-Closed 校验 JSON 对象（非法 JSON 直接拒绝且不执行工具）；保留原始 `ToolCallBlock` 作为不可变审计日志；在返回给大模型的 `ToolResult` 前置 `[Approved with user-modified arguments: ...]` 说明；发射 `ApprovalResolved(modified=true, effectiveArgumentsJson=...)` 并持久化至 `ToolMessage.metadata().approvalModifications`。 |
+| `ApprovalDecision.approveForSession()` | `APPROVE_SESSION` | 放行本次调用，并在当前 `AgentSession` 的同一策略代次内对同名工具免除后续重复审批；当调用 `session.setPermissionPolicy(...)` 或单次传入不同 `RunOptions.permissionPolicy()` 时自动隔离失效。 |
 | `ApprovalDecision.reject(String reason)` | `REJECT` | 拒绝执行并返回 `ToolResult.error(...)`，告知模型操作被人工驳回及原因。 |
 
 ---
@@ -72,6 +73,39 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 
 - **抗侧信道错误消息**：越权访问或越权列举会话时抛出 `SessionAccessDeniedException`，其异常信息仅记录 `"Access denied to session '<id>' under policy <policy>"`，**有意隐藏目标会话真实归属的 `tenantId` 与 `principalId`**，防止攻击者探测跨租户数据。
 - **强制作用域查询**：调用 `AgentRuntime.listSessions(principal, query)` 时，运行时会根据当前 `SessionAccessPolicy` 自动校验并覆写 `SessionQuery` 的 `tenantId` / `principalId` 过滤条件；若调用方显式请求其他租户的数据，立即抛出 `SessionAccessDeniedException`。
+
+---
+
+### 多租户 BYOK 动态运行时与 `RunOptions`
+
+在多租户 BYOK 架构中，构建共享 `AgentRuntime` 时允许不设置默认 `llmClient` 与 `model`，并在每次运行时通过 `RunOptions` 按请求注入模型、客户端、权限策略、系统提示词、滑窗轮数、预算与工具属性：
+
+```java
+AgentRuntime sharedRuntime = AgentRuntime.builder()
+        .sessionStore(store)
+        .toolsFrom(orderTools)
+        .permissionPolicy(PermissionPolicy.failClosed().build())
+        .build();
+
+AgentSession session = sharedRuntime.openSession(threadId, Principal.of(userId, tenantId));
+
+RunOptions tenantRun = RunOptions.builder()
+        .llmClient(tenantLlmClient)
+        .model(tenantModel)
+        .permissionPolicy(tenantPolicy) // 单次运行独立策略代次，隔离 APPROVE_SESSION 缓存
+        .systemPrompt("租户规则：" + tenantRules)
+        .maxRecentTurns(12)
+        .toolAttribute("region", "cn-east-1")
+        .build();
+
+RunResult res = session.prompt("汇总近期订单", tenantRun, event -> { ... });
+```
+
+关键安全不变量：
+- 若 `prompt(...)` 或 `compactNow()` 时有效 `llmClient` 或 `model` 为 `null`，在写入任何 `SessionHeader` / `SessionEntry` **之前**立即抛出 `IllegalStateException`。
+- `RunOptions` 单次覆盖绝不修改会话持久化绑定，也不写入 `ModelChangeEntry`。
+- 每次传入非空 `RunOptions.permissionPolicy()` 都会分配单调递增的策略代次，确保 `APPROVE_SESSION` 授权绝不跨策略泄漏。
+- `RunOptions.toolAttributes()` 会合并注入 `ToolContext.attributes()`（可通过 `context.attribute("region", String.class)` 读取），但绝不允许覆盖内部 `"projectedState"`。
 
 ---
 

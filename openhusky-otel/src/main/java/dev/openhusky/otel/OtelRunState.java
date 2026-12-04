@@ -102,6 +102,7 @@ final class OtelRunState {
                             .put("approval_id", nonNull(e.approvalId()))
                             .put("tool_name", nonNull(e.toolName()))
                             .put("approved", e.approved())
+                            .put("modified", e.modified())
                             .build());
         } else if (event instanceof AgentEvent.DoomLoopDetected e) {
             recordLifecycleEvent(e.runId(), "openhusky.doom_loop_detected",
@@ -188,7 +189,13 @@ final class OtelRunState {
     private void handleRunStarted(EventContext eventContext, AgentEvent.RunStarted rs) {
         Context parentCtx = Context.current();
         String spanName = config.agentName() != null ? "invoke_agent " + config.agentName() : "invoke_agent";
-        ModelSpec model = eventContext.model();
+        ModelSpec model = eventContext != null ? eventContext.model() : null;
+        String principalId = eventContext != null && eventContext.principal() != null
+                ? eventContext.principal().id()
+                : "";
+        String tenantId = eventContext != null && eventContext.principal() != null
+                ? eventContext.principal().tenantId()
+                : "";
 
         SpanBuilder sb = tracer.spanBuilder(spanName)
                 .setSpanKind(SpanKind.INTERNAL)
@@ -197,20 +204,20 @@ final class OtelRunState {
                 .setAttribute(GEN_AI_CONVERSATION_ID, rs.sessionId())
                 .setAttribute(OPENHUSKY_SESSION_ID, rs.sessionId())
                 .setAttribute(OPENHUSKY_RUN_ID, rs.runId())
-                .setAttribute(OPENHUSKY_PRINCIPAL_ID, eventContext.principal().id())
-                .setAttribute(OPENHUSKY_TENANT_ID, eventContext.principal().tenantId());
+                .setAttribute(OPENHUSKY_PRINCIPAL_ID, principalId)
+                .setAttribute(OPENHUSKY_TENANT_ID, tenantId);
 
         if (config.agentName() != null) {
             sb.setAttribute(GEN_AI_AGENT_NAME, config.agentName());
         }
         if (model != null) {
-            if (!model.provider().isBlank()) {
+            if (model.provider() != null && !model.provider().isBlank()) {
                 sb.setAttribute(OtelLlmInterceptor.GEN_AI_PROVIDER_NAME, model.provider());
                 if (config.emitLegacyGenAiSystem()) {
                     sb.setAttribute(OtelLlmInterceptor.GEN_AI_SYSTEM, model.provider());
                 }
             }
-            if (!model.id().isBlank()) {
+            if (model.id() != null && !model.id().isBlank()) {
                 sb.setAttribute(OtelLlmInterceptor.GEN_AI_REQUEST_MODEL, model.id());
             }
         }

@@ -75,8 +75,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final boolean ownsToolExecutor;
 
     private AgentRuntime(Builder builder) {
-        this.llmClient = Objects.requireNonNull(builder.llmClient, "llmClient is required");
-        this.modelSpec = Objects.requireNonNull(builder.modelSpec, "modelSpec is required");
+        this.llmClient = builder.llmClient;
+        this.modelSpec = builder.modelSpec;
         this.systemPrompt = builder.systemPrompt == null ? "" : builder.systemPrompt;
         this.systemPromptSupplier = builder.systemPromptSupplier;
         this.temperature = builder.temperature;

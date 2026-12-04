@@ -1,6 +1,6 @@
 # 会话存储 SPI 与 AG-UI HTTP 协议参考
 
-本文档汇总 `openhusky-session`（`dev.openhusky.session.*`）与 `openhusky-agui`（`dev.openhusky.agui.*`）在 **`0.3.1`** 版本的存储 SPI 契约与 HTTP/SSE 线协议规范。
+本文档汇总 `openhusky-session`（`dev.openhusky.session.*`）与 `openhusky-agui`（`dev.openhusky.agui.*`）在 **`0.4.0`** 版本的存储 SPI 契约与 HTTP/SSE 线协议规范。
 
 ---
 

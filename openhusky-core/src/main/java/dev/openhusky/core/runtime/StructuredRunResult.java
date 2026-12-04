@@ -35,6 +35,10 @@ public record StructuredRunResult<T>(
         return runResult.turnsExecuted();
     }
 
+    public long durationMs() {
+        return runResult.durationMs();
+    }
+
     public String rawText() {
         return runResult.finalText();
     }

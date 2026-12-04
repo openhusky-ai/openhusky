@@ -19,6 +19,7 @@ import dev.openhusky.session.SessionProjector;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,7 +69,7 @@ final class ToolInvocationRunner {
 
     ContentBlock.ToolResultBlock executeSingleTool(String runId,
                                                    ContentBlock.ToolCallBlock call,
-                                                   Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                                   EffectiveRunConfig runConfig,
                                                    AbortSignal signal,
                                                    Map<String, Object> inheritedAttributes,
                                                    Consumer<AgentEvent> emitter,
@@ -85,6 +86,7 @@ final class ToolInvocationRunner {
             return ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter);
         }
 
+        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
         PermissionPolicy.Decision decision = beforePolicy.policy().evaluate(tool);
         if (decision == PermissionPolicy.Decision.DENY) {
@@ -99,6 +101,9 @@ final class ToolInvocationRunner {
                     ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
                     startNanos, emitter);
         }
+
+        Map<String, Object> effectiveArgs = parsedArgs;
+        String modifiedCanonicalJson = null;
 
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
         boolean approvedForCurrentPolicy = Objects.equals(beforePolicy.generation(), sessionApprovedToolGenerations.get(toolName));
@@ -124,7 +129,7 @@ final class ToolInvocationRunner {
                         sessionId, runId, approvalId, call.id(), toolName, call.argumentsJson(), reason, Instant.now()));
                 signal.throwIfAborted();
 
-                approval = invokeApprovalWithTimeout(handler, approvalReq, signal);
+                approval = invokeApprovalWithTimeout(handler, approvalReq, runConfig.approvalTimeout(), signal);
                 completed = true;
             } finally {
                 if (!completed) {
@@ -140,11 +145,24 @@ final class ToolInvocationRunner {
             if (afterPolicy.generation() != beforePolicy.generation() || postDecision == PermissionPolicy.Decision.DENY) {
                 String policyMsg = "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.";
                 AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
-                        sessionId, runId, approvalId, toolName, false, policyMsg, Instant.now()));
+                        sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
                 return ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter);
             }
 
             boolean approved = approval != null && approval.isApproved();
+            if (approved && approval.hasModifiedArguments()) {
+                try {
+                    Map<String, Object> parsedModified = parseArgsStrict(approval.modifiedArgumentsJson());
+                    modifiedCanonicalJson = MAPPER.writeValueAsString(parsedModified);
+                    effectiveArgs = parsedModified;
+                } catch (Exception ex) {
+                    String errMsg = "Invalid modified JSON arguments for tool '" + toolName + "': " + ex.getMessage();
+                    AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, approvalId, toolName, false, errMsg, false, null, Instant.now()));
+                    return ledger.commitAndEmit(runId, call, ToolResult.error(errMsg), startNanos, emitter);
+                }
+            }
+
             if (approval != null && approval.kind() == ApprovalDecision.Kind.APPROVE_SESSION) {
                 sessionApprovedToolGenerations.put(toolName, beforePolicy.generation());
                 // Guard against concurrent policy mutation right between the check above and cache insertion.
@@ -152,13 +170,18 @@ final class ToolInvocationRunner {
                     sessionApprovedToolGenerations.remove(toolName, beforePolicy.generation());
                     String policyMsg = "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.";
                     AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
-                            sessionId, runId, approvalId, toolName, false, policyMsg, Instant.now()));
+                            sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
                     return ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter);
                 }
             }
+            boolean modified = modifiedCanonicalJson != null;
             AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                     sessionId, runId, approvalId, toolName, approved,
-                    approval != null ? approval.reason() : null, Instant.now()));
+                    approval != null ? approval.reason() : null,
+                    modified, modifiedCanonicalJson, Instant.now()));
+            if (modified) {
+                ledger.recordApprovalModification(call.id(), modifiedCanonicalJson);
+            }
             signal.throwIfAborted();
 
             if (!approved) {
@@ -180,9 +203,12 @@ final class ToolInvocationRunner {
         if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
             attrs.putAll(inheritedAttributes);
         }
+        if (runConfig.toolAttributes() != null && !runConfig.toolAttributes().isEmpty()) {
+            attrs.putAll(runConfig.toolAttributes());
+        }
         attrs.put("projectedState", projectedState);
 
-        Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runtime.toolTimeout();
+        Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
         try (AbortSignal.Controller toolAbort = AbortSignal.createLinked(signal)) {
             ToolContext toolContext = new ToolContext(
                     sessionId,
@@ -196,8 +222,11 @@ final class ToolInvocationRunner {
             );
 
             ToolResult result = invokeWithOptionalTimeout(
-                    tool, toolContext, parsedArgs, effectiveTimeout, toolAbort, signal,
+                    tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
                     beforePolicy, requiresApproval, policyStateSupplier);
+            if (modifiedCanonicalJson != null) {
+                result = prependModifiedArgsNote(result, modifiedCanonicalJson);
+            }
             // Commit completed tool's real ToolResult BEFORE checking signal.throwIfAborted() so we never discard completed work.
             ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(runId, call, result, startNanos, emitter);
             signal.throwIfAborted();
@@ -219,11 +248,19 @@ final class ToolInvocationRunner {
         }
     }
 
+    private static ToolResult prependModifiedArgsNote(ToolResult rawResult, String canonicalArgsJson) {
+        ToolResult result = rawResult != null ? rawResult : ToolResult.ok("");
+        List<ContentBlock> updated = new ArrayList<>(result.content().size() + 1);
+        updated.add(new ContentBlock.TextBlock("[Approved with user-modified arguments: " + canonicalArgsJson + "]"));
+        updated.addAll(result.content());
+        return new ToolResult(updated, result.isError(), result.stateNamespace(), result.stateDelta(), result.details());
+    }
+
     private ApprovalDecision invokeApprovalWithTimeout(ApprovalDecision.Handler handler,
                                                        ApprovalDecision.Request request,
+                                                       Duration timeout,
                                                        AbortSignal parentSignal) {
         parentSignal.throwIfAborted();
-        Duration timeout = runtime.approvalTimeout();
         if (timeout == null || timeout.isZero() || timeout.isNegative()) {
             Thread caller = Thread.currentThread();
             ReentrantLock interruptGate = new ReentrantLock();

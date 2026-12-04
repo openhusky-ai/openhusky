@@ -42,7 +42,7 @@ Any method parameter typed as one of the following is automatically excluded fro
 
 | Parameter Type | Source & Security Guarantee |
 |---|---|
-| `ToolContext` | Carries `sessionId()`, `runId()`, `toolCallId()`, `principal()`, `abortSignal()`, `emitProgress(String)`, and inherited `attributes()`. |
+| `ToolContext` | Carries `sessionId()`, `runId()`, `toolCallId()`, `principal()`, `abortSignal()`, `emitProgress(String)`, `attributes()`, and typed `attribute(String key, Class<T> type)`. |
 | `Principal` | Authenticated caller identity (`id()`, `tenantId()`), guaranteed never to be spoofed by model-generated JSON arguments. |
 | `AbortSignal` | Cooperative cancellation token linked to the parent session/HTTP request. |
 
@@ -157,7 +157,7 @@ public final class ShopTools {
 | `ToolResult.ok(String text)` | Returns a single `TextBlock` with `isError = false`. |
 | `ToolResult.ok(List<ContentBlock> content)` | Returns multimodal content (`TextBlock`, `ImageBlock`). |
 | `ToolResult.ok(List<ContentBlock> content, Map<String, Object> details)` | Attaches UI/audit metadata excluded from LLM prompt history. |
-| `ToolResult.okWithDetails(String text, Map<String, Object> details)` | Text output plus structured `details` map. |
+| `ToolResult.okWithDetails(String text, Map<String, Object> details)` | Text output plus structured `details` map (emitted on `ToolCallFinished` and persisted on `Message.ToolMessage.metadata()` under `"toolDetails"` for `AgUiSessionProjector` replay). |
 | `ToolResult.okWithState(String text, String namespace, Map<String, Object> stateDelta)` | Returns `text` to the LLM, appends a `StatePatchEntry` to `SessionStore`, and emits `AgentEvent.StateDelta`. |
 | `ToolResult.error(String message)` / `error(String, Map<String, Object>)` | Marks `isError = true` so the model can observe and recover from tool failures. |
 

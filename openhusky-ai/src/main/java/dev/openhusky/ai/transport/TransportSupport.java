@@ -31,6 +31,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Package-private shared HTTP, JSON, and abort-handling utilities for wire transports.
@@ -38,6 +40,12 @@ import java.util.function.Consumer;
 final class TransportSupport {
 
     private static final int PROMPT_CACHE_KEY_MAX_LENGTH = 64;
+    private static final Pattern TRAILING_VERSION_PATTERN =
+            Pattern.compile("/v\\d+(?:beta\\d*|alpha\\d*)?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LEADING_VERSION_PATTERN =
+            Pattern.compile("^/v\\d+(?:beta\\d*|alpha\\d*)?(?=/|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TERMINAL_ENDPOINT_PATTERN =
+            Pattern.compile("(?:(?:/chat/completions)|(?:/responses)|(?:/messages)|(?::streamGenerateContent)|(?::generateContent))(?:\\?.*)?$");
 
     private TransportSupport() {}
 
@@ -45,12 +53,34 @@ final class TransportSupport {
         return ProviderConfig.sharedObjectMapper();
     }
 
+    static boolean hasTerminalEndpoint(String url) {
+        return url != null && TERMINAL_ENDPOINT_PATTERN.matcher(url).find();
+    }
+
     static String resolveEndpointUrl(ProviderConfig config, String defaultPath) {
-        String path = config.endpointPath().isEmpty() ? defaultPath : config.endpointPath();
-        if (!path.startsWith("/")) {
-            path = "/" + path;
+        String baseUrl = config.baseUrl();
+        String explicitPath = config.endpointPath();
+        if (explicitPath != null && !explicitPath.isEmpty()) {
+            String normalized = explicitPath.startsWith("/") ? explicitPath : "/" + explicitPath;
+            if (baseUrl.endsWith(normalized)) {
+                return baseUrl;
+            }
+            return baseUrl + normalized;
         }
-        return config.baseUrl() + path;
+        if (hasTerminalEndpoint(baseUrl)) {
+            return baseUrl;
+        }
+        String path = defaultPath.startsWith("/") ? defaultPath : "/" + defaultPath;
+        if (TRAILING_VERSION_PATTERN.matcher(baseUrl).find()) {
+            Matcher leading = LEADING_VERSION_PATTERN.matcher(path);
+            if (leading.find()) {
+                String remainder = path.substring(leading.end());
+                if (!remainder.isEmpty()) {
+                    path = remainder.startsWith("/") ? remainder : "/" + remainder;
+                }
+            }
+        }
+        return baseUrl + path;
     }
 
     static String clampPromptCacheKey(String key) {

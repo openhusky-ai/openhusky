@@ -1,6 +1,6 @@
 # Spring Boot Configuration Properties (`openhusky.*`)
 
-Complete reference for `dev.openhusky.spring.OpenHuskyProperties` (`openhusky-spring-boot-starter:0.3.1`).
+Complete reference for `dev.openhusky.spring.OpenHuskyProperties` (`openhusky-spring-boot-starter:0.4.0`).
 
 ---
 

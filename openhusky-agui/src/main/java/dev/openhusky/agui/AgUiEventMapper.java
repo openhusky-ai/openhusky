@@ -169,6 +169,9 @@ public final class AgUiEventMapper {
                 if (lastStepContextTokens > 0) {
                     meta.put("contextTokens", lastStepContextTokens);
                 }
+                if (rf.durationMs() > 0L) {
+                    meta.put("durationMs", rf.durationMs());
+                }
                 out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
             } else if (event instanceof AgentEvent.ApprovalRequested ar) {
                 Map<String, Object> v = new LinkedHashMap<>();
@@ -184,6 +187,10 @@ public final class AgUiEventMapper {
                 v.put("toolName", ar.toolName());
                 v.put("approved", ar.approved());
                 v.put("reason", ar.reason());
+                v.put("modified", ar.modified());
+                if (ar.modified() && ar.effectiveArgumentsJson() != null) {
+                    v.put("effectiveArgumentsJson", ar.effectiveArgumentsJson());
+                }
                 out.add(new AgUiEvent.Custom("openhusky:approval_resolved", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.ToolCallProgress tcp) {
                 Map<String, Object> v = new LinkedHashMap<>();

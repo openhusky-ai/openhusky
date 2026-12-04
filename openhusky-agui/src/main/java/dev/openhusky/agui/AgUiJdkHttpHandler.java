@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.RunOptions;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
@@ -68,6 +69,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
     private final Duration heartbeatInterval;
     private final DisconnectPolicy disconnectPolicy;
     private final AgUiHttpPrincipalResolver httpPrincipalResolver;
+    private final AgUiRunOptionsResolver runOptionsResolver;
+    private final AgUiInputTransformer inputTransformer;
     private final int maxRequestBodyBytes;
 
     private AgUiJdkHttpHandler(Builder builder) {
@@ -77,6 +80,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         this.heartbeatInterval = builder.heartbeatInterval;
         this.disconnectPolicy = builder.disconnectPolicy;
         this.httpPrincipalResolver = builder.httpPrincipalResolver;
+        this.runOptionsResolver = builder.runOptionsResolver;
+        this.inputTransformer = builder.inputTransformer;
         this.maxRequestBodyBytes = builder.maxRequestBodyBytes;
     }
 
@@ -153,14 +158,33 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
         final AgUiRunInput input;
+        final RunOptions runOptions;
         try {
-            input = AgUiRunInput.fromJson(body);
-            if (input.extractLatestUserMessage().isEmpty()) {
+            AgUiRunInput parsed = AgUiRunInput.fromJson(body);
+            if (inputTransformer != null) {
+                parsed = inputTransformer.transform(exchange, parsed, auth.principal());
+                if (parsed == null) {
+                    sendJson(exchange, 400, Map.of("error", "Input transformer returned null AgUiRunInput"));
+                    return;
+                }
+            }
+            if (parsed.extractLatestUserMessage().isEmpty()) {
                 sendJson(exchange, 400, Map.of("error", "Request must contain at least one user message"));
                 return;
             }
+            input = parsed;
+            RunOptions resolvedOptions = runOptionsResolver != null
+                    ? runOptionsResolver.resolve(exchange, input, auth.principal())
+                    : RunOptions.empty();
+            runOptions = resolvedOptions != null ? resolvedOptions : RunOptions.empty();
+        } catch (SessionAccessDeniedException ex) {
+            sendJson(exchange, 403, Map.of("error", messageOrDefault(ex, "Forbidden")));
+            return;
+        } catch (AgUiAuthException ex) {
+            sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+            return;
         } catch (IllegalArgumentException ex) {
-            sendJson(exchange, 400, Map.of("error", ex.getMessage()));
+            sendJson(exchange, 400, Map.of("error", messageOrDefault(ex, "Bad Request")));
             return;
         }
 
@@ -257,7 +281,14 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             }
 
             try {
-                runner.run(input, auth.principal(), controller.signal(), sink);
+                runner.run(input, auth.principal(), runOptions, controller.signal(), sink);
+            } catch (ConcurrentRunException ex) {
+                log.debug("AG-UI concurrent run conflict for threadId={}", input.threadId(), ex);
+                if (!headersSent.get()) {
+                    sendJson(exchange, 409, Map.of("error", messageOrDefault(ex, "Conflict")));
+                    return;
+                }
+                emitRunErrorIfNeeded(sink, streamBroken, runErrorEmitted, ex);
             } catch (SessionAccessDeniedException ex) {
                 log.debug("AG-UI access denied for threadId={}", input.threadId(), ex);
                 if (!headersSent.get()) {
@@ -310,6 +341,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         headers.set("Content-Type", "text/event-stream; charset=utf-8");
         headers.set("Cache-Control", "no-cache");
         headers.set("Connection", "keep-alive");
+        headers.set("X-Accel-Buffering", "no");
         exchange.sendResponseHeaders(200, 0);
         outRef.set(exchange.getResponseBody());
     }
@@ -402,11 +434,32 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
         String reason = textOrNull(node, "reason");
+        String modifiedJson;
+        try {
+            modifiedJson = extractModifiedArgumentsJson(node);
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, Map.of("error", ex.getMessage()));
+            return;
+        }
         final ApprovalDecision decision;
         switch (decisionRaw.trim().toUpperCase(Locale.ROOT)) {
-            case "APPROVE_ONCE" -> decision = ApprovalDecision.approveOnce();
-            case "APPROVE_SESSION" -> decision = ApprovalDecision.approveForSession();
-            case "REJECT" -> decision = ApprovalDecision.reject(reason);
+            case "APPROVE_ONCE" -> decision = modifiedJson != null
+                    ? ApprovalDecision.approveOnceWithModifiedArgs(modifiedJson)
+                    : ApprovalDecision.approveOnce();
+            case "APPROVE_SESSION" -> {
+                if (modifiedJson != null) {
+                    sendJson(exchange, 400, Map.of("error", "Modified arguments are only supported with APPROVE_ONCE"));
+                    return;
+                }
+                decision = ApprovalDecision.approveForSession();
+            }
+            case "REJECT" -> {
+                if (modifiedJson != null) {
+                    sendJson(exchange, 400, Map.of("error", "Modified arguments are only supported with APPROVE_ONCE"));
+                    return;
+                }
+                decision = ApprovalDecision.reject(reason);
+            }
             default -> {
                 sendJson(exchange, 400, Map.of("error", "Invalid decision: " + decisionRaw));
                 return;
@@ -514,6 +567,45 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         };
     }
 
+    private static String extractModifiedArgumentsJson(JsonNode node) {
+        boolean hasModObj = node.has("modifiedArguments") && !node.get("modifiedArguments").isNull();
+        boolean hasModStr = node.has("modifiedArgumentsJson") && !node.get("modifiedArgumentsJson").isNull();
+        if (hasModObj && hasModStr) {
+            throw new IllegalArgumentException("Specify either 'modifiedArguments' or 'modifiedArgumentsJson', not both");
+        }
+        if (hasModObj) {
+            JsonNode modNode = node.get("modifiedArguments");
+            if (!modNode.isObject()) {
+                throw new IllegalArgumentException("Field 'modifiedArguments' must be a JSON object");
+            }
+            try {
+                return AgUiSseCodec.objectMapper().writeValueAsString(modNode);
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Invalid 'modifiedArguments': " + e.getMessage(), e);
+            }
+        }
+        if (hasModStr) {
+            JsonNode strNode = node.get("modifiedArgumentsJson");
+            if (!strNode.isTextual()) {
+                throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must be a JSON string");
+            }
+            String raw = strNode.asText();
+            if (raw.isBlank()) {
+                throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must not be blank");
+            }
+            try {
+                JsonNode parsed = AgUiSseCodec.objectMapper().readTree(raw);
+                if (parsed == null || !parsed.isObject()) {
+                    throw new IllegalArgumentException("Field 'modifiedArgumentsJson' must encode a JSON object");
+                }
+                return AgUiSseCodec.objectMapper().writeValueAsString(parsed);
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Invalid 'modifiedArgumentsJson': " + e.getMessage(), e);
+            }
+        }
+        return null;
+    }
+
     private static String textOrNull(JsonNode node, String field) {
         JsonNode child = node.get(field);
         return (child != null && child.isTextual()) ? child.asText() : null;
@@ -526,6 +618,8 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         private Duration heartbeatInterval = Duration.ofSeconds(15);
         private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
         private AgUiHttpPrincipalResolver httpPrincipalResolver;
+        private AgUiRunOptionsResolver runOptionsResolver;
+        private AgUiInputTransformer inputTransformer;
         private int maxRequestBodyBytes = DEFAULT_MAX_REQUEST_BODY_BYTES;
 
         private Builder(AgUiRunner runner) {
@@ -534,6 +628,24 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
 
         public Builder principalResolver(AgUiHttpPrincipalResolver httpPrincipalResolver) {
             this.httpPrincipalResolver = httpPrincipalResolver;
+            return this;
+        }
+
+        /**
+         * Configures a per-request {@link AgUiRunOptionsResolver} for BYOK model/client binding,
+         * per-tenant permission policies, or per-request runtime overrides.
+         */
+        public Builder runOptionsResolver(AgUiRunOptionsResolver runOptionsResolver) {
+            this.runOptionsResolver = runOptionsResolver;
+            return this;
+        }
+
+        /**
+         * Configures an {@link AgUiInputTransformer} invoked after JSON parsing and before
+         * {@link AgUiRunOptionsResolver} and {@link AgUiRunner#run}.
+         */
+        public Builder inputTransformer(AgUiInputTransformer inputTransformer) {
+            this.inputTransformer = inputTransformer;
             return this;
         }
 

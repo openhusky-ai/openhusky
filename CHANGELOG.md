@@ -3,6 +3,30 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- **Multi-Tenant BYOK & Per-Run `RunOptions` (RFC-013)**:
+  - Added immutable `dev.openhusky.core.runtime.RunOptions` allowing per-run overrides of `llmClient`, `model`, `reasoningEffort`, `temperature`, `maxOutputTokens`, `permissionPolicy`, `systemPrompt` / `systemPromptSupplier`, `contextPipeline`, `maxRecentTurns`, budgets, timeouts, and whitelisted `toolAttributes` without mutating the shared `AgentRuntime` or writing `ModelChangeEntry` records.
+  - Made default `llmClient` and `modelSpec` optional on `AgentRuntime.Builder` for pure BYOK multi-tenant runtimes, with fail-fast validation before writing any session entries when unbound.
+  - Added monotonic `policyGenerationSeq` isolation on `AgentSession` so `APPROVE_SESSION` grants never leak across different per-run `PermissionPolicy` overrides.
+- **HITL Approve with Modified Arguments**:
+  - Extended `ApprovalDecision` with `approveOnceWithModifiedArgs(String | Map<String, Object>)` and `hasModifiedArguments()` (strictly restricted to `APPROVE_ONCE`), and extended `AgentEvent.ApprovalResolved` + `openhusky:approval_resolved` with `modified` and `effectiveArgumentsJson`.
+  - Enforced fail-closed JSON validation in `ToolInvocationRunner`, kept original `AssistantMessage.ToolCallBlock` immutable for auditability, prepended `[Approved with user-modified arguments: ...]` to the model-visible `ToolResult` to prevent re-planning hallucination, and persisted `"approvalModifications"` in `Message.ToolMessage.metadata()`.
+  - Added `modifiedArguments` / `modifiedArgumentsJson` support to `POST /approve` in both `AgUiJdkHttpHandler` and `OpenHuskyAgUiMvcController`.
+- **AG-UI DX, Replay Projector & Spring MVC Parity**:
+  - Added `AgUiContextKeys` (`STATE`, `CONTEXT`, `THREAD_ID`, `RUN_ID`) auto-injected by `AgUiRunner` into `ToolContext.attributes()` (never auto-injecting `forwardedProps`), plus typed `ToolContext.attribute(key, type)`.
+  - Added `AgUiSessionProjector` (`toMessages`, `toMessagesSnapshot`, `deriveTitle`) to replay full uncompacted `MessageEntry` history including persisted `ToolResult.details` (`ToolMessage.metadata().get("toolDetails")`) and `modifiedArguments`.
+  - Added `AgUiRunOptionsResolver`, `AgUiInputTransformer`, `SpringAgUiRunOptionsResolver`, typed `ConcurrentRunException` (`HTTP 409 Conflict`), and `X-Accel-Buffering: no` SSE headers.
+- **Sliding Context Window, Smart Endpoint Normalization & `LlmClient.ping()`**:
+  - Added pure in-memory `ContextPipeline.maxRecentTurns(int)` turn windowing prior to `ToolPairSanitizer` (keeping full history in `SessionStore`).
+  - Added idempotent endpoint URL normalization across OpenAI Chat, OpenAI Responses, Anthropic, and Google Gemini drivers (deduplicating `/v1`, `/v4`, `/v1beta`, and full terminal endpoints) and `http://`/`https://` scheme validation in `ProviderConfig`.
+  - Added non-throwing `LlmClient.ping(ModelSpec[, Duration])` with hard `AbortSignal` timeout and defensive secret redaction.
+  - Added `durationMs` on `RunResult` and `AgentEvent.RunFinished`, plus `modified` span event attribute in `openhusky-otel`.
+
+### Docs
+- Added [RFC-013](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md) and updated bilingual README & `openhusky.dev` guides with BYOK `RunOptions`, HITL argument editing, `ToolResult.details` persistence/replay, `AgUiSessionProjector`, `LlmClient.ping()`, and `maven-shade-plugin` Fat JAR packaging configuration.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added

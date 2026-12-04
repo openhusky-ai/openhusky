@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.3.1</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.3.1")
+implementation("dev.openhusky:openhusky-agui:0.4.0")
 ```
 
 :::
@@ -36,9 +36,9 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 | `ToolCallFinished` | (`TOOL_CALL_END`), `TOOL_CALL_RESULT` | Includes `metadata.isError`, `metadata.durationMs`, and `metadata.details`. |
 | `StateDelta` | `STATE_DELTA` | Converts each entry in `patch` to RFC 6902 `JsonPatchOp` under `/<namespace>/<key>` (`null` value → `"remove"`, non-null → `"add"`). |
 | `RunError` | `RUN_ERROR` | Closes all open blocks; sets `code` to exception class name. |
-| `RunFinished` | `RUN_FINISHED` | Closes all open blocks; sets `outcome` (`success` / `error` / `aborted`), `usage`, `metadata.terminationReason`, `metadata.contextTokens`. |
+| `RunFinished` | `RUN_FINISHED` | Closes all open blocks; sets `outcome` (`success` / `error` / `aborted`), `usage`, `metadata.terminationReason`, `metadata.contextTokens`, `metadata.durationMs`. |
 | `ApprovalRequested` | `CUSTOM` (`openhusky:approval_requested`) | `value`: `{ approvalId, toolCallId, toolName, argumentsJson, reason }`. |
-| `ApprovalResolved` | `CUSTOM` (`openhusky:approval_resolved`) | `value`: `{ approvalId, toolName, approved, reason }`. |
+| `ApprovalResolved` | `CUSTOM` (`openhusky:approval_resolved`) | `value`: `{ approvalId, toolName, approved, reason, modified, effectiveArgumentsJson? }`. |
 | `ToolCallProgress` | `CUSTOM` (`openhusky:tool_progress`) | `value`: `{ toolCallId, toolName, message }`. |
 | `SteeringApplied` | `CUSTOM` (`openhusky:steering_applied`) | `value`: `{ steeringText, skippedToolsCount }`. |
 | `CompactionApplied` | `CUSTOM` (`openhusky:compaction_applied`) | `value`: `{ messagesBefore, messagesAfter }`. |
@@ -55,9 +55,10 @@ implementation("dev.openhusky:openhusky-agui:0.3.1")
 `AgUiRunner` (`dev.openhusky.agui.AgUiRunner`) is a container-agnostic execution bridge connecting `AgUiRunInput` to `AgentRuntime`, `AgUiEventMapper`, and `AgUiApprovalBroker`:
 
 1. **Authentication & Session Access Verification**: Resolves `Principal` (using the explicitly authenticated `Principal` passed by the HTTP layer, or `Builder.principalResolver`), opens the session via `sessionResolver` (defaults to `runtime.openSession(threadId, principal)`), and verifies `runtime.sessionAccessPolicy().permits(...)`.
-2. **Single-Active-Run Protection**: Atomically registers `threadId` in `activeSessions`. Concurrent runs on the same `threadId` are rejected (`IllegalStateException` for the same principal, `SessionAccessDeniedException` across tenants).
-3. **Race-Free HITL Approvals (`AgUiApprovalBroker`)**: Implements `ApprovalDecision.Handler`, registering pending `CompletableFuture<ApprovalDecision>` entries in `prepareApproval(...)` **before** `openhusky:approval_requested` reaches the SSE stream, and cancelling pending futures automatically on `AbortSignal`, timeout (default `5m`), or `cancelForSession(...)`.
-4. **Control & Graceful Shutdown**: Exposes `steer(threadId, instruction, principal)`, `abort(threadId, reason, principal)`, `approve(approvalId, decision, principal)` (each verifying `SessionAccessPolicy`), `isRunning(threadId)`, and `abortAll(reason)` for JVM shutdown hooks.
+2. **Single-Active-Run Protection**: Atomically registers `threadId` in `activeSessions`. Concurrent runs on the same `threadId` throw `ConcurrentRunException` (mapped to HTTP `409 Conflict`, or `SessionAccessDeniedException` -> `403` across tenants).
+3. **Standard Context Attributes (`AgUiContextKeys`)**: Automatically injects `AgUiContextKeys.STATE` (`"agui.state"`), `CONTEXT` (`"agui.context"`), `THREAD_ID` (`"agui.threadId"`), and `RUN_ID` (`"agui.runId"`) into `ToolContext.attributes()`. Untrusted `forwardedProps` are **never** auto-injected.
+4. **Race-Free HITL Approvals (`AgUiApprovalBroker`)**: Implements `ApprovalDecision.Handler`, registering pending `CompletableFuture<ApprovalDecision>` entries in `prepareApproval(...)` **before** `openhusky:approval_requested` reaches the SSE stream, and cancelling pending futures automatically on `AbortSignal`, timeout (default `5m`), or `cancelForSession(...)`. `POST /approve` accepts optional `modifiedArguments` (JSON object) or `modifiedArgumentsJson` (JSON string) for `APPROVE_ONCE` (returning HTTP `400` on invalid JSON or when passed with `APPROVE_SESSION`/`REJECT`).
+5. **Control & Graceful Shutdown**: Exposes `steer(threadId, instruction, principal)`, `abort(threadId, reason, principal)`, `approve(approvalId, decision, principal)` (each verifying `SessionAccessPolicy`), `isRunning(threadId)`, and `abortAll(reason)` for JVM shutdown hooks.
 
 ---
 
@@ -111,10 +112,22 @@ server.start();
 | Builder Method | Default | Behavior |
 |---|---|---|
 | `principalResolver(AgUiHttpPrincipalResolver)` | `null` | Authenticates every `/run`, `/steer`, `/abort`, `/approve` request pre-stream. Returning `null` yields HTTP `401`; throwing `AgUiAuthException` yields `401` or `403`. |
-| `heartbeatInterval(Duration)` | `15s` | Emits `: keepalive\n\n` SSE comments while idle (`null` or `<= 0` disables). |
+| `runOptionsResolver(AgUiRunOptionsResolver)` | `null` | Resolves per-request `RunOptions` (BYOK `llmClient`/`model`, `permissionPolicy`, `systemPrompt`, budgets, `toolAttributes`) for `/run`. |
+| `inputTransformer(AgUiInputTransformer)` | `null` | Validates or transforms parsed `AgUiRunInput` before `runOptionsResolver` and `AgUiRunner.run(...)`. |
+| `heartbeatInterval(Duration)` | `15s` | Emits `: keepalive\n\n` SSE comments while idle (`null` or `<= 0` disables). SSE streams also emit `X-Accel-Buffering: no`. |
 | `disconnectPolicy(DisconnectPolicy)` | `DETACH` | `DETACH` stops SSE writes while letting the durable run finish and persist; `ABORT` cancels the active run immediately on client disconnect. |
 | `maxRequestBodyBytes(int)` | `4 MiB` (`4 * 1024 * 1024`) | Caps JSON request body size; larger payloads return HTTP `413 Payload Too Large`. |
 | `corsAllowOrigin(String)` / `corsAllowHeaders(String)` | `"*"` / `"Content-Type, Authorization, Accept"` | Configures CORS headers and `OPTIONS` preflight responses (`204`). |
+
+---
+
+## Thread Replay & Snapshots (`AgUiSessionProjector`)
+
+Use `AgUiSessionProjector` (`dev.openhusky.agui.AgUiSessionProjector`) to reconstruct AG-UI UI timelines from `session.history()` / `SessionStore.getActiveBranch(threadId)` without losing pre-compaction messages:
+
+- `AgUiSessionProjector.toMessages(branch)`: projects all `MessageEntry` nodes across compaction boundaries into AG-UI standard `user` (text/multimodal), `assistant` (`content`, `reasoning`, `{id, type:"function", function:{name, arguments}}`), and `tool` (`toolCallId`, `toolName`, `content`, `isError`, persisted `details`, `modifiedArguments`) maps.
+- `AgUiSessionProjector.toMessagesSnapshot(branch)`: wraps `toMessages(branch)` into an `AgUiEvent.MessagesSnapshot`.
+- `AgUiSessionProjector.deriveTitle(branch)`: returns the latest `SessionInfoEntry.title()`, falling back to the collapsed first real user prompt.
 
 ---
 

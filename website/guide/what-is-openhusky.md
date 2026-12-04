@@ -89,10 +89,10 @@ OpenHusky compiles against **Java 17** (`class version 61.0`) and automatically 
 
 ---
 
-## `0.3.1` Release Lineup
+## `0.4.0` Release Lineup
 
-::: info Maven Central (`dev.openhusky:0.3.1`)
-Twelve runtime, integration, BOM, and application artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.3.1`** (Java 17+ bytecode `61.0` with automatic JDK 21+ Virtual Threads).
+::: info Maven Central (`dev.openhusky:0.4.0`)
+Twelve runtime, integration, BOM, and application artifacts (`openhusky-bom`, `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-otel`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-spring-boot-starter`, `openhusky-harness`) plus `openhusky-parent` are published on **Maven Central** at version **`0.4.0`** (Java 17+ bytecode `61.0` with automatic JDK 21+ Virtual Threads).
 :::
 
 Key capabilities in `0.3.x` include full **JDK 17+ compatibility** via `HuskyExecutors` (auto-enabling native JDK 21+ Virtual Threads), `openhusky-bom`, `openhusky-spring-boot-starter` (AOP-safe `@OpenHuskyTools`, `AgentRuntimeCustomizer`, and fail-closed AG-UI Spring MVC streaming), `StructuredCompactor`, `OutputOffloadToolInterceptor` disk spill, and full `SubagentTool` session lineage and resume support.

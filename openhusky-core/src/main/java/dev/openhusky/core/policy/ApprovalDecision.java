@@ -1,15 +1,19 @@
 package dev.openhusky.core.policy;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.transport.ProviderConfig;
 
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Human-in-the-loop approval decision.
  */
 public record ApprovalDecision(
         Kind kind,
-        String reason
+        String reason,
+        String modifiedArgumentsJson
 ) {
     public enum Kind {
         APPROVE_ONCE,
@@ -17,20 +21,59 @@ public record ApprovalDecision(
         REJECT
     }
 
+    public ApprovalDecision {
+        kind = Objects.requireNonNull(kind, "kind");
+        if (modifiedArgumentsJson != null && !modifiedArgumentsJson.isBlank() && kind != Kind.APPROVE_ONCE) {
+            throw new IllegalArgumentException(
+                    "modifiedArgumentsJson is only supported with Kind.APPROVE_ONCE, got: " + kind);
+        }
+        modifiedArgumentsJson = (modifiedArgumentsJson == null || modifiedArgumentsJson.isBlank())
+                ? null
+                : modifiedArgumentsJson;
+    }
+
+    /**
+     * Backward-compatible 2-argument constructor without modified arguments.
+     */
+    public ApprovalDecision(Kind kind, String reason) {
+        this(kind, reason, null);
+    }
+
     public boolean isApproved() {
         return kind == Kind.APPROVE_ONCE || kind == Kind.APPROVE_SESSION;
     }
 
+    public boolean hasModifiedArguments() {
+        return kind == Kind.APPROVE_ONCE && modifiedArgumentsJson != null && !modifiedArgumentsJson.isBlank();
+    }
+
     public static ApprovalDecision approveOnce() {
-        return new ApprovalDecision(Kind.APPROVE_ONCE, null);
+        return new ApprovalDecision(Kind.APPROVE_ONCE, null, null);
+    }
+
+    public static ApprovalDecision approveOnceWithModifiedArgs(String modifiedArgumentsJson) {
+        if (modifiedArgumentsJson == null || modifiedArgumentsJson.isBlank()) {
+            throw new IllegalArgumentException("modifiedArgumentsJson must not be blank");
+        }
+        return new ApprovalDecision(Kind.APPROVE_ONCE, null, modifiedArgumentsJson);
+    }
+
+    public static ApprovalDecision approveOnceWithModifiedArgs(Map<String, Object> modifiedArguments) {
+        Objects.requireNonNull(modifiedArguments, "modifiedArguments");
+        try {
+            String json = ProviderConfig.sharedObjectMapper().writeValueAsString(modifiedArguments);
+            return new ApprovalDecision(Kind.APPROVE_ONCE, null, json);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Failed to serialize modifiedArguments: " + e.getMessage(), e);
+        }
     }
 
     public static ApprovalDecision approveForSession() {
-        return new ApprovalDecision(Kind.APPROVE_SESSION, null);
+        return new ApprovalDecision(Kind.APPROVE_SESSION, null, null);
     }
 
     public static ApprovalDecision reject(String reason) {
-        return new ApprovalDecision(Kind.REJECT, reason == null ? "Rejected by user" : reason);
+        return new ApprovalDecision(Kind.REJECT, reason == null ? "Rejected by user" : reason, null);
     }
 
     @FunctionalInterface

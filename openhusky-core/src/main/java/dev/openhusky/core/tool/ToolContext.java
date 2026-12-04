@@ -4,6 +4,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -33,5 +34,20 @@ public record ToolContext(
         if (statusMessage != null && !statusMessage.isBlank()) {
             progressEmitter.accept(statusMessage);
         }
+    }
+
+    /**
+     * Typed lookup helper for {@link #attributes()}.
+     */
+    public <T> Optional<T> attribute(String key, Class<T> type) {
+        Objects.requireNonNull(type, "type");
+        if (key == null) {
+            return Optional.empty();
+        }
+        Object value = attributes.get(key);
+        if (type.isInstance(value)) {
+            return Optional.of(type.cast(value));
+        }
+        return Optional.empty();
     }
 }

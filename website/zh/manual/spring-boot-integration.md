@@ -3,7 +3,7 @@
 OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免与项目现有的 Spring Boot、Jakarta Servlet、Reactor 或 Jackson 版本产生冲突。
 
 在 **Spring Boot 3.4+（JDK 17+；JDK 21+ 自动启用原生虚拟线程）** 中，官方提供两种集成模式：
-1. **自动装配模式（推荐）**：通过 `openhusky-bom` + `openhusky-spring-boot-starter`（`0.3.1`）获得完整的自动装配、AOP 代理安全的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 与默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。全部配置属性详情参见[配置属性参考](/zh/reference/configuration)。
+1. **自动装配模式（推荐）**：通过 `openhusky-bom` + `openhusky-spring-boot-starter`（`0.4.0`）获得完整的自动装配、AOP 代理安全的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 与默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。全部配置属性详情参见[配置属性参考](/zh/reference/configuration)。
 2. **手动装配模式**：仅引入 `openhusky-core`（及按需模块），通过自定义 `@Configuration` 与控制器显式托管 `AgentRuntime` 与 `AgUiRunner`。
 
 ---
@@ -12,7 +12,7 @@ OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免
 
 ### 1. 引入依赖
 
-导入 `openhusky-bom`（`0.3.1`）并按需引入 Starter 与可选插件（`openhusky-agui`、`openhusky-session-sqlite`、`openhusky-otel`、`spring-boot-starter-web`）：
+导入 `openhusky-bom`（`0.4.0`）并按需引入 Starter 与可选插件（`openhusky-agui`、`openhusky-session-sqlite`、`openhusky-otel`、`spring-boot-starter-web`）：
 
 ```xml
 <dependencyManagement>
@@ -20,7 +20,7 @@ OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.3.1</version>
+            <version>0.4.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -83,7 +83,7 @@ openhusky:
 
 `@OpenHuskyTools` 标注的 Bean 会由 `SpringAnnotatedToolScanner` 自动扫描——**当 Bean 被 Spring CGLIB 或 JDK 动态代理包装时，扫描器会自动穿透目标类提取 `@Tool` 与 `@ToolParam` 元数据，同时仍通过代理实例执行方法调用**，确保 `@Transactional`、`@Cacheable` 或自定义 `@Aspect` 切面正常生效。
 
-为激活自动装配的 `OpenHuskyAgUiMvcController`（默认拒绝未鉴权激活），需注册 `SpringAgUiPrincipalResolver` Bean：
+为激活自动装配的 `OpenHuskyAgUiMvcController`（默认拒绝未鉴权激活），需注册 `SpringAgUiPrincipalResolver` Bean；如需按请求注入 BYOK 模型、策略或 `RunOptions`，可额外注册一个 `SpringAgUiRunOptionsResolver` Bean（Controller 会自动在 SSE 响应中附带 `X-Accel-Buffering: no`，并在 `/agui/approve` 支持 `APPROVE_ONCE` 的 `modifiedArguments` / `modifiedArgumentsJson` 参数改写）：
 
 ```java
 @OpenHuskyTools

@@ -208,3 +208,41 @@ Runtime.getRuntime().addShutdownHook(new Thread(() -> {
     sessionStore.close();
 }, "openhusky-shutdown"));
 ```
+
+---
+
+## 5. Fat JAR 打包（`maven-shade-plugin`）
+
+使用 `maven-shade-plugin` 打包独立运行的非 Spring 服务时，务必过滤多版本 `module-info.class` 与签名文件，并使用 `ServicesResourceTransformer` 合并 `META-INF/services` SPI 描述符（如 SQLite JDBC 与 OpenTelemetry 扩展）：
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-shade-plugin</artifactId>
+    <version>3.6.0</version>
+    <executions>
+        <execution>
+            <phase>package</phase>
+            <goals>
+                <goal>shade</goal>
+            </goals>
+            <configuration>
+                <transformers>
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
+                </transformers>
+                <filters>
+                    <filter>
+                        <artifact>*:*</artifact>
+                        <excludes>
+                            <exclude>META-INF/versions/*/module-info.class</exclude>
+                            <exclude>META-INF/*.SF</exclude>
+                            <exclude>META-INF/*.DSA</exclude>
+                            <exclude>META-INF/*.RSA</exclude>
+                        </excludes>
+                    </filter>
+                </filters>
+            </configuration>
+        </execution>
+    </executions>
+</plugin>
+```
