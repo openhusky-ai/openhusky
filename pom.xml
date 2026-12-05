@@ -51,6 +51,7 @@
         <module>cluster/openhusky-cluster-jdbc</module>
         <module>openhusky-skills</module>
         <module>openhusky-sandbox</module>
+        <module>extensions/openhusky-sandbox-instabox</module>
         <module>openhusky-harness</module>
         <module>openhusky-spring-boot-starter</module>
         <module>openhusky-examples</module>
@@ -204,6 +205,11 @@
             <dependency>
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-sandbox</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-sandbox-instabox</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

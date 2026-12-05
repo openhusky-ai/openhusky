@@ -48,7 +48,7 @@ Three end-to-end applications built on the exact same `AgentRuntime` microkernel
 
 - **Control Plane & Execution Plane Separation**
   - `openhusky-core` is a zero-framework agent microkernel: loop orchestration, dual-queue live control, typed interceptors, fail-closed permissions, context compaction, and bounded subagents — with zero hardcoded I/O or domain assumptions.
-  - Concrete execution lives outside the core: file & shell primitives run through `openhusky-sandbox` (L0 in-memory, L1 host jail, L2 OS sandbox, L3 Docker), external tools connect via `openhusky-mcp`, domain instructions load progressively via `openhusky-skills`, and streaming clients connect via `openhusky-agui`.
+  - Concrete execution lives outside the core: file & shell primitives run through `openhusky-sandbox` (L0 in-memory, L1 host jail, L2 OS sandbox, L3 Docker, plus vendor-neutral L4 remote sandbox SPI with optional vendor extensions such as `extensions/openhusky-sandbox-instabox`), external tools connect via `openhusky-mcp`, domain instructions load progressively via `openhusky-skills`, and streaming clients connect via `openhusky-agui`.
 - **Durable, Steerable & Safe by Default**
   - **Append-Only Tree Sessions**: Every run persists to an event-sourced session tree supporting `fork`, `rewind`, and non-destructive context compaction. Storage is an open `SessionStore` SPI (In-Memory, JSONL, optional SQLite + FTS5, or your own database).
   - **Live Mid-Run Control**: Dual queues allow callers to interrupt and redirect a running agent (`steer`) or queue follow-up turns (`followUp`) without restarting sessions.
@@ -74,7 +74,8 @@ flowchart TD
     subgraph Capabilities["Outer Ring — Capabilities, Hand & Protocols"]
         MCP["openhusky-mcp<br/>MCP Client"]
         Skills["openhusky-skills<br/>Skills & AGENTS.md"]
-        Sandbox["openhusky-sandbox<br/>Sandbox (L0-L3)"]
+        Sandbox["openhusky-sandbox<br/>Sandbox (L0-L3 + L4 SPI)"]
+        InstaBox["openhusky-sandbox-instabox<br/>L4 Remote Sandbox Extension"]
         AGUI["openhusky-agui<br/>AG-UI SSE"]
         A2A["openhusky-a2a<br/>A2A Client & Server"]
         OTel["openhusky-otel<br/>OpenTelemetry GenAI"]
@@ -95,6 +96,7 @@ flowchart TD
     MCP --> Core
     Skills --> Core
     Sandbox --> Core
+    InstaBox --> Sandbox
     AGUI --> Core
     A2A --> Core
     OTel --> Core
@@ -161,7 +163,7 @@ Need isolated file/command execution, multi-tenant BYOK overrides, or a streamin
 - **BYOK & Per-Run Multi-Tenancy (`RunOptions`)**: Share a single `AgentRuntime` (even built without a default `llmClient`/`model`) and supply per-request `llmClient`, `model`, `permissionPolicy` (isolated `APPROVE_SESSION` scope), `systemPrompt`, `maxRecentTurns`, budgets, and `toolAttributes` via `session.prompt(msg, runOptions, listener)` or `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...)`.
 - **Modified HITL Arguments & Replay**: Approve tool calls with edited parameters via `ApprovalDecision.approveOnceWithModifiedArgs(...)` (or `/approve` `modifiedArguments`), persist `ToolResult.okWithDetails(...)` & `approvalModifications` on `Message.ToolMessage`, and replay full uncompacted threads with `AgUiSessionProjector`.
 - **Connectivity Probe & Turn Windowing**: Validate BYOK credentials non-destructively via `LlmClient.ping(model)` and bound active prompt windows in memory via `ContextPipeline.builder().maxRecentTurns(n)`.
-- **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
+- **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`, or an L4 `RemoteAgentSandbox` such as `extensions/openhusky-sandbox-instabox`).
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 - **Stateless Multi-Pod Kubernetes Deployment (RFC-014)**: Add `openhusky-session-jdbc` + `openhusky-cluster-jdbc` (PostgreSQL/MySQL, zero extra middleware) and set `openhusky.cluster.mode=jdbc` + `openhusky.cluster.approval-mode=suspend` in Spring Boot for fenced session leases, cross-pod `/steer`/`/follow-up`/`/abort`, suspended HITL `/approve` resume, `Last-Event-ID` SSE stream replay, and `SIGTERM` graceful draining.
 - **Cross-Service Agent2Agent Collaboration (RFC-015)**: Add `openhusky-a2a` to mount remote A2A agents directly as governed `AgentTool`s (`A2aToolkit.builder().addAgent("billing", uri).build()`) or expose any `AgentRuntime` as an A2A server (`A2aJdkHttpHandler` or Spring Boot auto-configured `/.well-known/agent-card.json` + JSON-RPC 2.0 / SSE `/a2a`).
@@ -193,13 +195,14 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **Cluster Coordination** | **`openhusky-cluster-jdbc`** | Pure-JDBC `SessionLeaseManager`, durable `RunControlPlane`, and resumable `EventStreamLog` for stateless multi-pod Kubernetes (`cluster/openhusky-cluster-jdbc`). | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
 | **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
 | **Observability** | **`openhusky-otel`** | Optional OpenTelemetry GenAI semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`) with virtual-thread span propagation for parallel tools and subagents. | [README](openhusky-otel/README.md) |
-| **Hand (Execution)** | **`openhusky-sandbox`** | Unified `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
+| **Hand (Execution)** | **`openhusky-sandbox`** | Vendor-neutral `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker, L4 Remote SPI) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
+| **L4 Sandbox Extension** | **`openhusky-sandbox-instabox`** | Optional pure-JDK Tier L4 `RemoteSandboxProvider` / `RemoteAgentSandbox` adapter for InstaBox (SSE streaming `exec`, `409` auto-wake retry, activity leases, credential-free `SandboxHandle` cross-pod reattach; located in `extensions/openhusky-sandbox-instabox`). | [README](extensions/openhusky-sandbox-instabox/README.md) |
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
 | **Protocol Adapter** | **`openhusky-a2a`** | Agent2Agent (A2A) Client & Server protocol adapter (`A2aToolkit` remote-agent tools, `A2aTaskRunner`, `A2aJdkHttpHandler`, JSON-RPC 2.0 + SSE, `input-required` ↔ HITL suspend/resume, located in `extensions/openhusky-a2a`). | [README](extensions/openhusky-a2a/README.md) |
 | **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/JDBC-Cluster/AG-UI/A2A MVC SSE bridges, and `SmartLifecycle` graceful shutdown. | [README](openhusky-spring-boot-starter/README.md) |
-| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 14 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
+| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 15 published `dev.openhusky` modules (18 reactor modules total). | [POM](openhusky-bom/pom.xml) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 

@@ -1,4 +1,4 @@
-package dev.openhusky.sandbox.remote;
+package dev.openhusky.sandbox.instabox;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.sandbox.SandboxException;
 import dev.openhusky.sandbox.SandboxPaths;
+import dev.openhusky.sandbox.remote.RemoteSandboxProvider;
+import dev.openhusky.sandbox.remote.RemoteSandboxSpec;
+import dev.openhusky.sandbox.remote.SandboxHandle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,7 +55,7 @@ public final class InstaBoxSandboxProvider implements RemoteSandboxProvider {
     static final String HEADER_API_KEY = "X-API-Key";
     static final String HEADER_IDEMPOTENCY_KEY = "Idempotency-Key";
     static final String HEADER_CONFIRM_DELETE = "X-Confirm-Delete";
-    static final String USER_AGENT = "openhusky-sandbox/0.4";
+    static final String USER_AGENT = "openhusky-sandbox-instabox/0.4";
 
     private static final Logger log = LoggerFactory.getLogger(InstaBoxSandboxProvider.class);
     private static final Pattern HTTP_SCHEME_PATTERN =

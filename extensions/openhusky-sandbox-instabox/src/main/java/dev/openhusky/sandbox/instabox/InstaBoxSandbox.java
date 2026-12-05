@@ -1,4 +1,4 @@
-package dev.openhusky.sandbox.remote;
+package dev.openhusky.sandbox.instabox;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -10,6 +10,8 @@ import dev.openhusky.sandbox.ExecResult;
 import dev.openhusky.sandbox.FileEntry;
 import dev.openhusky.sandbox.SandboxException;
 import dev.openhusky.sandbox.SandboxPaths;
+import dev.openhusky.sandbox.remote.RemoteAgentSandbox;
+import dev.openhusky.sandbox.remote.SandboxHandle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

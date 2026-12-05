@@ -1,4 +1,4 @@
-package dev.openhusky.sandbox.remote;
+package dev.openhusky.sandbox.instabox;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,6 +18,9 @@ import dev.openhusky.sandbox.ExecResult;
 import dev.openhusky.sandbox.FileEntry;
 import dev.openhusky.sandbox.SandboxException;
 import dev.openhusky.sandbox.SandboxToolkit;
+import dev.openhusky.sandbox.remote.RemoteSandboxProvider;
+import dev.openhusky.sandbox.remote.RemoteSandboxSpec;
+import dev.openhusky.sandbox.remote.SandboxHandle;
 import dev.openhusky.session.JsonlSessionStore;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;

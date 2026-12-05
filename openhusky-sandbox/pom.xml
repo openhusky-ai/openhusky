@@ -11,7 +11,7 @@
 
     <artifactId>openhusky-sandbox</artifactId>
     <name>openhusky-sandbox</name>
-    <description>Pure JDK 21 Unified Execution Plane SPI (InMemory, LocalHost, LocalOS bubblewrap/seatbelt, Docker CLI) and 6 core sandbox tools.</description>
+    <description>Pure JDK 17+ Vendor-Neutral Unified Execution Plane SPI (InMemory, LocalHost, LocalOS bubblewrap/seatbelt, Docker CLI, L4 Remote Sandbox SPI) and 6 core sandbox tools.</description>
 
     <dependencies>
         <dependency>

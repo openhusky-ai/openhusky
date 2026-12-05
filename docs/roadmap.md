@@ -26,7 +26,7 @@
 | **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`extensions/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
 | **流式 Eager Tool Execution & 细粒度耗时埋点** | ⚠️ 已有 `StreamEvent.ToolCallEnd`，但 `AgentLoop` 等整轮流结束后才派发工具 | **P2（RFC-016）** |
 | **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ⚠️ 有 OTel 与三轨拦截器底座，缺开箱即用的录制器与防副作用回放桩 | **P3（RFC-017）** |
-| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI & InstaBox 已内置**（`openhusky-sandbox` `dev.openhusky.sandbox.remote`：`SandboxHandle` / `RemoteAgentSandbox` / `RemoteSandboxProvider` / 纯 JDK `InstaBoxSandbox`）；跨会话记忆按需演进 | **P4（L4 基础已落地，后续可扩展 E2B/Daytona/K8s 等 Provider）** |
+| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `extensions/openhusky-sandbox-instabox`，已收录至 15 模块 BOM / 18 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
 | **重型内置 DAG / Dynamic Workflow 或确定性回放引擎** | 🚫 刻意不做进微内核 | 保持克制；编排留给普通 Java 代码或外环适配器 |
 
 ---
@@ -102,8 +102,9 @@
 
 ### P4 · 后续探索专项（按业务诉求择机启动）
 
-1. **L4 远端弹性沙箱 SPI 与纯 JDK 适配器（✅ 已在 `openhusky-sandbox` `dev.openhusky.sandbox.remote` 落地基础能力）**：
-   - 已定义凭证无关、可序列化入 `SessionStore` / `StatePatchEntry` 的 `SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`（`suspend`/`resume`/`isRunning`）与 `RemoteSandboxProvider`（`create`/`attach`/`destroy`），并内置纯 JDK 零新增依赖的 **`InstaBoxSandbox` / `InstaBoxSandboxProvider`**（支持异步 `operations` 轮询、SSE `exec` + `AbortSignal` 协作取消、`409` 自动唤醒重试与严格 `SandboxPaths` 路径隔离），使代码执行类 Agent 可在无状态多 Pod 间无缝漂移；后续可按同一 SPI 扩展 E2B / Daytona / K8s `agent-sandbox`。
+1. **L4 远端弹性沙箱 SPI 与纯 JDK 扩展模块（✅ 已完成 SPI 与厂商扩展解耦）**：
+   - `openhusky-sandbox`（`dev.openhusky.sandbox.remote`）保持 100% 厂商中立，定义凭证无关、可序列化入 `SessionStore` / `StatePatchEntry` 的 `SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`（`suspend`/`resume`/`isRunning`）与 `RemoteSandboxProvider`（`create`/`attach`/`destroy`）及 `SandboxPaths` 远端 POSIX 路径隔离工具；
+   - 首个官方纯 JDK 零新增依赖适配器独立于 **`extensions/openhusky-sandbox-instabox`**（`dev.openhusky.sandbox.instabox.InstaBoxSandbox` / `InstaBoxSandboxProvider`，支持异步 `operations` 轮询、SSE `exec` + `AbortSignal` 协作取消、`409` 自动唤醒重试与活动租约），使代码执行类 Agent 可在无状态多 Pod 间无缝漂移，并作为后续扩展 Daytona / Runloop / E2B / K8s `agent-sandbox` 的标准模板。
 2. **跨会话长期记忆参考模块（外环可选）**：
    - 保持 `openhusky-core` 不绑定记忆模型，在可选模块或 `openhusky-examples` 中沉淀按 `Principal` / `tenantId` 隔离的长期记忆最佳实践。
 
@@ -126,8 +127,8 @@
      └── openhusky-cluster-redis/     # RFC-014 Phase 2：Redis Lua Lease + PubSub + Streams
    extensions/                        # 后续新增协议、评测与远端执行外环扩展
      ├── openhusky-a2a/               # RFC-015：A2A 协议适配器（Client + Server）
-     ├── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
-     └── openhusky-sandbox-remote/    # P4：L4 远端弹性沙箱池适配器
+     ├── openhusky-sandbox-instabox/  # P4：L4 远端沙箱 InstaBox 纯 JDK 扩展（15 BOM / 18 Reactor）
+     └── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
    ```
 
 ---

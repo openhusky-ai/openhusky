@@ -5,11 +5,12 @@ import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import org.junit.jupiter.api.Test;
 
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 
 /**
- * Automated architecture guardrails ensuring {@code husky-sandbox} stays a pure JDK 21
- * Execution Plane module with zero framework or sibling-module compile-time coupling.
+ * Automated architecture guardrails ensuring {@code openhusky-sandbox} stays a pure JDK 17+
+ * vendor-neutral Execution Plane module with zero framework or sibling-module compile-time coupling.
  */
 class SandboxArchitectureGuardrailTest {
 
@@ -39,14 +40,29 @@ class SandboxArchitectureGuardrailTest {
     }
 
     @Test
-    void sandboxMainSourcesMustNotDependOnSkillsMcpAguiOrSqliteSession() {
+    void sandboxMainSourcesMustNotDependOnSiblingOrDownstreamModules() {
         noClasses()
                 .that().resideInAPackage("dev.openhusky.sandbox..")
                 .should().dependOnClassesThat().resideInAnyPackage(
                         "dev.openhusky.skills..",
                         "dev.openhusky.mcp..",
                         "dev.openhusky.agui..",
-                        "dev.openhusky.session.sqlite..")
+                        "dev.openhusky.a2a..",
+                        "dev.openhusky.cluster..",
+                        "dev.openhusky.harness..",
+                        "dev.openhusky.session.jdbc..",
+                        "dev.openhusky.session.sqlite..",
+                        "dev.openhusky.spring..")
+                .check(classes);
+    }
+
+    @Test
+    void sandboxMustRemainVendorNeutralWithinCoreAndRemoteSpiPackages() {
+        classes()
+                .that().resideInAPackage("dev.openhusky.sandbox..")
+                .should().resideInAnyPackage(
+                        "dev.openhusky.sandbox",
+                        "dev.openhusky.sandbox.remote")
                 .check(classes);
     }
 }

@@ -1,4 +1,4 @@
-package dev.openhusky.sandbox.remote;
+package dev.openhusky.sandbox.instabox;
 
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.tool.AgentTool;
@@ -9,6 +9,7 @@ import dev.openhusky.sandbox.ExecRequest;
 import dev.openhusky.sandbox.ExecResult;
 import dev.openhusky.sandbox.FileEntry;
 import dev.openhusky.sandbox.SandboxToolkit;
+import dev.openhusky.sandbox.remote.SandboxHandle;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;

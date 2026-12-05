@@ -2,12 +2,12 @@ package dev.openhusky.sandbox.remote;
 
 /**
  * Vendor-agnostic factory and lifecycle provider for Tier L4 remote sandboxes
- * (e.g. InstaBox, E2B, Daytona, Kubernetes Agent Sandbox).
+ * (e.g. cloud microVMs, E2B, Daytona, Runloop, Kubernetes Agent Sandbox).
  */
 public interface RemoteSandboxProvider {
 
     /**
-     * Stable provider identifier matching {@link SandboxHandle#provider()} (e.g. {@code "instabox"}).
+     * Stable provider identifier matching {@link SandboxHandle#provider()} (e.g. {@code "daytona"}, {@code "e2b"}).
      */
     String providerId();
 
