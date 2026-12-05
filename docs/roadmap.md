@@ -110,34 +110,97 @@
 
 ---
 
-## 三、仓库多模块目录组织规范（随模块增长演进）
+## 三、仓库多模块目录组织规范与全仓重组计划
 
-随着外环扩展模块从 13 个增长至 20+ 个，为避免根目录无限平铺膨胀，自 **RFC-014** 起遵循以下 Maven 多模块分组约定：
+随着外环扩展模块从最初的 13 个增长至 18+ 个（未来至 20+ 个），为避免根目录无限平铺膨胀，OpenHusky 采用**两阶段目录演进策略**：
 
-1. **采用纯目录分组（Virtual Grouping，无多余中间聚合 POM）**：
-   - 根 `pom.xml` 直接声明 `<module>cluster/openhusky-session-jdbc</module>` 等子路径；
-   - 子模块 `<parent>` 通过 `<relativePath>../../pom.xml</relativePath>` 直接继承 `openhusky-parent`；
-   - 发布到 Maven Central 的制品坐标保持平级简洁（如 `dev.openhusky:openhusky-session-jdbc`），不发布无意义的中间父 POM，且统一由 `openhusky-bom` 管理版本。
-2. **既有 13 个核心模块本阶段不搬家**：避免扰动现有文档、CI 与 git 历史；待未来 `1.0.0` 大版本按需统一收拢（对外 Maven 坐标零破坏）。
-3. **新增外环能力模块按能力域归组**：
-   ```text
-   cluster/                           # 分布式存储与多 Pod 集群协调
-     ├── openhusky-session-jdbc/      # RFC-014：纯 JDBC SessionStore（仅依赖 openhusky-session）
-     ├── openhusky-cluster-jdbc/      # RFC-014：JDBC Lease + ControlPlane + EventStreamLog
-     └── openhusky-cluster-redis/     # RFC-014 Phase 2：Redis Lua Lease + PubSub + Streams
-   extensions/                        # 后续新增协议、评测与远端执行外环扩展
-     ├── openhusky-a2a/               # RFC-015：A2A 协议适配器（Client + Server）
-     ├── openhusky-sandbox-instabox/  # P4：L4 远端沙箱 InstaBox 纯 JDK 扩展（15 BOM / 18 Reactor）
-     └── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
-   ```
+### 1. 不变原则（Virtual Grouping，对外零破坏）
+- **纯目录分组（无多余中间聚合 POM）**：根 `pom.xml` 直接声明 `<module>dir/openhusky-xxx</module>` 子路径，子模块 `<parent>` 通过 `<relativePath>../../pom.xml</relativePath>` 直接继承 `openhusky-parent`；
+- **Maven 坐标与包名完全不变**：发布到 Maven Central 的制品坐标始终保持平级简洁（如 `dev.openhusky:openhusky-core`、`dev.openhusky:openhusky-sandbox-instabox`），不发布无意义的中间父 POM，统一由 `openhusky-bom` 管理版本；
+- **ArchUnit 架构护栏基于 Java 包名守卫**：目录移动不影响任何包边界与编译/运行行为。
+
+### 2. 当前过渡布局（`0.4.x`，已执行）
+- 既有 13 个顶层模块在 `0.4.x` 迭代期内暂不搬家，避免在密集推进 RFC-014 ~ RFC-017 期间频繁扰动文档链接、PR diff 与 git blame；
+- 所有新增外环模块直接按能力域归入 `cluster/` 与 `extensions/`：
+  ```text
+  cluster/                           # 分布式存储与多 Pod 集群协调
+    ├── openhusky-session-jdbc/      # RFC-014：纯 JDBC SessionStore（仅依赖 openhusky-session）
+    ├── openhusky-cluster-jdbc/      # RFC-014：JDBC Lease + ControlPlane + EventStreamLog + A2A TaskStore
+    └── openhusky-cluster-redis/     # RFC-014 Phase 2：Redis Lua Lease + PubSub + Streams
+  extensions/                        # 新增协议、远端执行与评测外环扩展
+    ├── openhusky-a2a/               # RFC-015：A2A 协议适配器（Client + Server）
+    ├── openhusky-sandbox-instabox/  # P4：L4 远端沙箱 InstaBox 纯 JDK 扩展
+    └── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
+  ```
+
+### 3. 全仓既有模块统一收拢方案（Phase 5 · `1.0.0` 前专项重构）
+
+在 RFC-016 / RFC-017 稳定后（`1.0.0` 发布前），执行一次性、纯结构性的目录收拢提交（`refactor(repo): organize all modules by capability domain`），将根目录平铺的 13 个既有模块与外环模块统一收敛为 6 个能力域目录 + 3 个顶层入口，目标目录树如下：
+
+```text
+openhusky/
+├── pom.xml                                  # openhusky-parent（全仓唯一聚合父 POM）
+├── openhusky-bom/                           # Maven BOM（保留顶层，业界惯例）
+│
+├── core/                                    # 零框架微内核（Model / Session / Runtime）
+│   ├── openhusky-ai/                        # 跨协议 LLM 传输层 + HuskyExecutors
+│   ├── openhusky-session/                   # Append-Only 树形会话 + Compaction + ContextPipeline
+│   └── openhusky-core/                      # AgentLoop / Tooling / Permissions / Cluster SPI
+│
+├── protocols/                               # 开放协议与可观测适配层（零框架，彼此隔离）
+│   ├── openhusky-mcp/                       # Model Context Protocol (stdio + Streamable HTTP)
+│   ├── openhusky-agui/                      # AG-UI SSE 协议 + 可续传事件流 + 独立 HTTP Handler
+│   ├── openhusky-a2a/                       # Agent2Agent 协议（Client + Server）
+│   ├── openhusky-skills/                    # Agent Skills（agentskills.io）渐进式披露
+│   └── openhusky-otel/                      # OpenTelemetry GenAI 语义约定埋点
+│
+├── sandbox/                                 # 执行面（L0–L3 本地/容器 + L4 厂商中立 SPI + 厂商适配）
+│   ├── openhusky-sandbox/                   # 100% 厂商中立核心与 L4 SPI
+│   ├── openhusky-sandbox-instabox/          # InstaBox Firecracker 纯 JDK 适配器
+│   └── openhusky-sandbox-<vendor>/          # 后续按需扩展（Daytona / Runloop / E2B / K8s 等）
+│
+├── cluster/                                 # 持久化 SessionStore 与多 Pod 分布式集群实现
+│   ├── openhusky-session-sqlite/            # 单机嵌入式 SQLite SessionStore
+│   ├── openhusky-session-jdbc/              # 多 Pod 关系型数据库 SessionStore（PG / MySQL / H2）
+│   ├── openhusky-cluster-jdbc/              # JDBC 租约 / 控制面 / 可续传事件流 / A2A TaskStore
+│   └── openhusky-cluster-redis/             # 可选 Redis Lua 租约 + PubSub + Streams 加速
+│
+├── extensions/                              # 质量评测与可选生态外环扩展
+│   └── openhusky-eval/                      # RFC-017：轨迹录制、防副作用回放与混沌故障注入
+│
+├── integrations/                            # 外部应用框架集成（与微内核严格隔离）
+│   └── openhusky-spring-boot-starter/       # Spring Boot 3.x 自动装配与 MVC 端点（未来可并列 Quarkus 等）
+│
+├── openhusky-harness/                       # 顶层 Coding Agent 工作台 + Web UI（不进 BOM）
+├── openhusky-examples/                      # 端到端参考示例（不进 BOM）
+├── docs/                                    # Roadmap 与 RFC 规范文档
+└── website/                                 # 官网与文档站
+```
+
+#### 迁移执行任务清单（Checklist）
+1. **独立重构提交（禁止混入功能改动）**：使用 `git mv` 批量迁移模块目录，最大限度保留 `git log --follow` 历史。
+2. **Maven 构建文件更新**：
+   - 更新根 [pom.xml](../pom.xml) `<modules>` 路径顺序（维持依赖拓扑序）；
+   - 将所有迁入二级目录的模块 `pom.xml` 中 `<parent><relativePath>` 统一调整为 `../../pom.xml`；
+   - 核验 [openhusky-bom/pom.xml](../openhusky-bom/pom.xml) 坐标完全不变。
+3. **CI / 发布流水线与模板同步**：
+   - 核查 `.github/workflows/ci.yml`、`.github/workflows/release.yml` 及 `.github/ISSUE_TEMPLATE/` 中的路径引用（若 `openhusky-harness/` 留在顶层则前端 CI 路径零改动；若调整则同步更新 `working-directory` 与 `cache-dependency-path`）。
+4. **文档与 Agent 规则链接刷新**：
+   - 批量更新 [AGENTS.md](../AGENTS.md)、各模块 `AGENTS.md`、[README.md](../README.md)、[README.zh-CN.md](../README.zh-CN.md)、`docs/rfc/*.md` 及 `website/` 中指向旧顶层模块目录的相对链接与命令示例（如 `-pl` 路径）。
+5. **全量验证门槛**：
+   - JDK 17 与 JDK 21 双版本通过 `./mvnw -B -ntp clean verify`（全量单元测试 + 全部 ArchUnit 架构护栏）；
+   - `openhusky-harness/web` 通过 `pnpm run build`；
+   - 执行 `./mvnw -B -ntp -Prelease -DskipTests package` 验证源码包、Javadoc 包与 BOM 打包正常；
+   - 确认发布至本地仓库（`install`）后的所有 `dev.openhusky:openhusky-*` 坐标与重构前 100% 一致。
 
 ---
 
 ## 四、推进节奏
 
 ```text
-Phase 1 (核心必做)  ──►  ✅ RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
-Phase 2 (协议闭环)  ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
-Phase 3 (体验打磨)  ──►  RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点
-Phase 4 (质量闭环)  ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
+Phase 1 (核心必做)     ──►  ✅ RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
+Phase 2 (协议闭环)     ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
+Phase 3 (体验打磨)     ──►  RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点
+Phase 4 (质量闭环)     ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
+Phase 5 (结构收拢)     ──►  1.0.0 仓库全量模块目录统一重组（Virtual Grouping，零 Maven 坐标破坏）
 ```
