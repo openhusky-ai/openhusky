@@ -79,6 +79,7 @@ flowchart TD
         AGUI["openhusky-agui<br/>AG-UI SSE"]
         A2A["openhusky-a2a<br/>A2A Client & Server"]
         OTel["openhusky-otel<br/>OpenTelemetry GenAI"]
+        Eval["openhusky-eval<br/>Trajectory Record, Replay & Eval"]
     end
 
     subgraph Kernel["Brain — Pure Microkernel"]
@@ -100,6 +101,7 @@ flowchart TD
     AGUI --> Core
     A2A --> Core
     OTel --> Core
+    Eval --> Core
     Core --> AI
     Core --> Session
     SQLite --> Session
@@ -167,6 +169,7 @@ Need isolated file/command execution, multi-tenant BYOK overrides, or a streamin
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 - **Stateless Multi-Pod Kubernetes Deployment (RFC-014)**: Add `openhusky-session-jdbc` + `openhusky-cluster-jdbc` (PostgreSQL/MySQL, zero extra middleware) and set `openhusky.cluster.mode=jdbc` + `openhusky.cluster.approval-mode=suspend` in Spring Boot for fenced session leases, cross-pod `/steer`/`/follow-up`/`/abort`, suspended HITL `/approve` resume, `Last-Event-ID` SSE stream replay, and `SIGTERM` graceful draining.
 - **Cross-Service Agent2Agent Collaboration (RFC-015)**: Add `openhusky-a2a` to mount remote A2A agents directly as governed `AgentTool`s (`A2aToolkit.builder().addAgent("billing", uri).build()`) or expose any `AgentRuntime` as an A2A server (`A2aJdkHttpHandler` or Spring Boot auto-configured `/.well-known/agent-card.json` + JSON-RPC 2.0 / SSE `/a2a`).
+- **Lossless Trajectory Recording, Fail-Closed Replay & Eval (RFC-017)**: Add `openhusky-eval` (`extensions/openhusky-eval`) to record redacted JSONL trajectories with tail-based sampling and OTel `_ref` correlation, replay tool & streaming LLM calls offline with fail-closed side-effect protection and chaos `FaultInjector`, export ATIF v1.2 / OpenAI RL JSONL, and run deterministic `pass@k` / `pass^k` evaluations.
 
 ### 3. Build Locally or Try the Interactive Demos
 
@@ -194,7 +197,8 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **Cluster Storage** | **`openhusky-session-jdbc`** | Pure-JDBC `SessionStore` for PostgreSQL/MySQL/H2 with row-level `FOR UPDATE` CAS and monotonic fencing epochs (`cluster/openhusky-session-jdbc`). | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
 | **Cluster Coordination** | **`openhusky-cluster-jdbc`** | Pure-JDBC `SessionLeaseManager`, durable `RunControlPlane`, and resumable `EventStreamLog` for stateless multi-pod Kubernetes (`cluster/openhusky-cluster-jdbc`). | [RFC-014](docs/rfc/014-distributed-stateless-runtime.md) |
 | **Brain** | **`openhusky-core`** | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](openhusky-core/README.md) |
-| **Observability** | **`openhusky-otel`** | Optional OpenTelemetry GenAI semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`) with virtual-thread span propagation for parallel tools and subagents. | [README](openhusky-otel/README.md) |
+| **Observability** | **`openhusky-otel`** | Optional OpenTelemetry GenAI 2025-2026 semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`, opt-in `ContentCaptureMode` / `parts[]` / `gen_ai.truncated`, and trajectory `_ref` correlation) with virtual-thread span propagation for parallel tools and subagents. | [README](openhusky-otel/README.md) |
+| **Trajectory & Eval** | **`openhusky-eval`** | Pure-JDK lossless trajectory recording (redaction + tail-based sampling + zero-OTel `TraceContextSupplier`), fail-closed side-effect-free tool & streaming LLM replay, chaos `FaultInjector`, ATIF v1.2 & OpenAI/RL JSONL exporters, and deterministic `pass@k` / `pass^k` eval runner (`extensions/openhusky-eval`). | [README](extensions/openhusky-eval/README.md) |
 | **Hand (Execution)** | **`openhusky-sandbox`** | Vendor-neutral `AgentSandbox` execution plane (L0 In-Memory, L1 Host Jail, L2 OS Sandbox `bwrap`/Seatbelt, L3 Docker, L4 Remote SPI) and 6 sandboxed primitives (`read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `shell_exec`). | [README](openhusky-sandbox/README.md) |
 | **L4 Sandbox Extension** | **`openhusky-sandbox-instabox`** | Optional pure-JDK Tier L4 `RemoteSandboxProvider` / `RemoteAgentSandbox` adapter for InstaBox (SSE streaming `exec`, `409` auto-wake retry, activity leases, credential-free `SandboxHandle` cross-pod reattach; located in `extensions/openhusky-sandbox-instabox`). | [README](extensions/openhusky-sandbox-instabox/README.md) |
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
@@ -202,7 +206,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
 | **Protocol Adapter** | **`openhusky-a2a`** | Agent2Agent (A2A) Client & Server protocol adapter (`A2aToolkit` remote-agent tools, `A2aTaskRunner`, `A2aJdkHttpHandler`, JSON-RPC 2.0 + SSE, `input-required` ↔ HITL suspend/resume, located in `extensions/openhusky-a2a`). | [README](extensions/openhusky-a2a/README.md) |
 | **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/JDBC-Cluster/AG-UI/A2A MVC SSE bridges, and `SmartLifecycle` graceful shutdown. | [README](openhusky-spring-boot-starter/README.md) |
-| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 15 published `dev.openhusky` modules (18 reactor modules total). | [POM](openhusky-bom/pom.xml) |
+| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 16 published `dev.openhusky` modules (19 reactor modules total). | [POM](openhusky-bom/pom.xml) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
@@ -228,6 +232,8 @@ Detailed design specs live in [`docs/rfc/`](docs/rfc/):
 - [RFC-013: Multi-Tenant `RunOptions`, BYOK Runtime, Modified HITL Arguments & AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
 - [RFC-014: Stateless Multi-Pod Distributed Runtime, Suspended HITL & Resumable AG-UI Streams](docs/rfc/014-distributed-stateless-runtime.md)
 - [RFC-015: `extensions/openhusky-a2a` — Agent2Agent (A2A) Protocol Adapter (Client & Server)](docs/rfc/015-openhusky-a2a-spec.md)
+- [RFC-016: Opt-in Streaming Eager Tool Execution, Fine-Grained Timing & Cancel Telemetry, and `NO_PROGRESS`](docs/rfc/016-eager-tool-execution-and-telemetry.md)
+- [RFC-017: Lossless Trajectory Recording, Fail-Closed Replay, Chaos Fault Injection & OTel GenAI 2025-2026 Unification](docs/rfc/017-trajectory-recording-replay-and-eval.md)
 
 ---
 

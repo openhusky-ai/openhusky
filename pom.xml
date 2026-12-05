@@ -52,6 +52,7 @@
         <module>openhusky-skills</module>
         <module>openhusky-sandbox</module>
         <module>extensions/openhusky-sandbox-instabox</module>
+        <module>extensions/openhusky-eval</module>
         <module>openhusky-harness</module>
         <module>openhusky-spring-boot-starter</module>
         <module>openhusky-examples</module>
@@ -210,6 +211,11 @@
             <dependency>
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-sandbox-instabox</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-eval</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

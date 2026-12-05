@@ -10,6 +10,8 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmInterceptor;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.api.trace.SpanKind;
@@ -32,6 +34,7 @@ import java.util.function.Consumer;
 public final class OtelLlmInterceptor implements LlmInterceptor {
 
     static final String EVENT_FIRST_TOKEN = "gen_ai.client.first_token";
+    static final String EVENT_INFERENCE_OPERATION_DETAILS = "gen_ai.client.inference.operation.details";
 
     static final AttributeKey<String> GEN_AI_OPERATION_NAME = AttributeKey.stringKey("gen_ai.operation.name");
     static final AttributeKey<String> GEN_AI_PROVIDER_NAME = AttributeKey.stringKey("gen_ai.provider.name");
@@ -45,6 +48,11 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
     static final AttributeKey<Long> GEN_AI_USAGE_OUTPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.output_tokens");
     static final AttributeKey<Long> GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.cache_read.input_tokens");
     static final AttributeKey<Long> GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.cache_creation.input_tokens");
+    static final AttributeKey<String> GEN_AI_SYSTEM_INSTRUCTIONS = AttributeKey.stringKey("gen_ai.system_instructions");
+    static final AttributeKey<String> GEN_AI_TOOL_DEFINITIONS = AttributeKey.stringKey("gen_ai.tool.definitions");
+    static final AttributeKey<String> GEN_AI_INPUT_MESSAGES = AttributeKey.stringKey("gen_ai.input.messages");
+    static final AttributeKey<String> GEN_AI_OUTPUT_MESSAGES = AttributeKey.stringKey("gen_ai.output.messages");
+    static final AttributeKey<Boolean> GEN_AI_TRUNCATED = AttributeKey.booleanKey("gen_ai.truncated");
     static final AttributeKey<Long> OPENHUSKY_LLM_TTFT_MS = AttributeKey.longKey("openhusky.llm.ttft_ms");
     static final AttributeKey<Long> OPENHUSKY_LLM_GENERATION_MS = AttributeKey.longKey("openhusky.llm.generation_ms");
     static final AttributeKey<Long> OPENHUSKY_LLM_TOTAL_MS = AttributeKey.longKey("openhusky.llm.total_ms");
@@ -91,9 +99,10 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
         };
         try (Scope ignored = span.makeCurrent()) {
             ChatResponse response = next.proceed(request, signal, wrappedOnEvent);
-            recordChatResponse(span, request, response);
+            recordChatResponse(span, config, request, response);
             return response;
         } catch (Throwable t) {
+            recordInferenceDetailsEventIfEnabled(span, config, request, null);
             recordFailure(span, t);
             throw t;
         } finally {
@@ -153,29 +162,111 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
             if (request.maxOutputTokens() != null) {
                 sb.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, request.maxOutputTokens().longValue());
             }
+            if (config.captureContentOnSpans()) {
+                int maxChars = config.maxCapturedChars();
+                boolean truncated = false;
+                OtelGenAiContentMapper.BoundedValue sys = OtelGenAiContentMapper.systemInstructions(request, maxChars);
+                if (sys != null) {
+                    sb.setAttribute(GEN_AI_SYSTEM_INSTRUCTIONS, sys.value());
+                    truncated |= sys.truncated();
+                }
+                OtelGenAiContentMapper.BoundedValue tools = OtelGenAiContentMapper.toolDefinitions(request, maxChars);
+                if (tools != null) {
+                    sb.setAttribute(GEN_AI_TOOL_DEFINITIONS, tools.value());
+                    truncated |= tools.truncated();
+                }
+                OtelGenAiContentMapper.BoundedValue inputs = OtelGenAiContentMapper.inputMessages(request, maxChars);
+                if (inputs != null) {
+                    sb.setAttribute(GEN_AI_INPUT_MESSAGES, inputs.value());
+                    truncated |= inputs.truncated();
+                }
+                if (truncated) {
+                    sb.setAttribute(GEN_AI_TRUNCATED, true);
+                }
+            }
         }
         return sb.startSpan();
     }
 
     static void recordChatResponse(Span span, ChatRequest request, ChatResponse response) {
-        if (response == null) {
-            return;
-        }
-        String responseModel = !response.modelId().isBlank()
-                ? response.modelId()
-                : (request != null && request.model() != null ? request.model().id() : "");
-        if (!responseModel.isBlank()) {
-            span.setAttribute(GEN_AI_RESPONSE_MODEL, responseModel);
-        }
-        if (response.stopReason() != null) {
-            span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS,
-                    List.of(response.stopReason().name().toLowerCase(Locale.ROOT)));
-            if (response.stopReason() == StopReason.ERROR) {
-                span.setAttribute(ERROR_TYPE, "model_error");
-                span.setStatus(StatusCode.ERROR, "Model returned stopReason=ERROR");
+        recordChatResponse(span, OpenHuskyOtelConfig.defaults(), request, response);
+    }
+
+    static void recordChatResponse(Span span, OpenHuskyOtelConfig config, ChatRequest request, ChatResponse response) {
+        if (response != null) {
+            String responseModel = !response.modelId().isBlank()
+                    ? response.modelId()
+                    : (request != null && request.model() != null ? request.model().id() : "");
+            if (!responseModel.isBlank()) {
+                span.setAttribute(GEN_AI_RESPONSE_MODEL, responseModel);
+            }
+            if (response.stopReason() != null) {
+                span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS,
+                        List.of(response.stopReason().name().toLowerCase(Locale.ROOT)));
+                if (response.stopReason() == StopReason.ERROR) {
+                    span.setAttribute(ERROR_TYPE, "model_error");
+                    span.setStatus(StatusCode.ERROR, "Model returned stopReason=ERROR");
+                }
+            }
+            recordUsage(span, response.usage());
+            if (config != null && config.captureContentOnSpans()) {
+                OtelGenAiContentMapper.BoundedValue outputs =
+                        OtelGenAiContentMapper.outputMessages(response, config.maxCapturedChars());
+                if (outputs != null) {
+                    span.setAttribute(GEN_AI_OUTPUT_MESSAGES, outputs.value());
+                    if (outputs.truncated()) {
+                        span.setAttribute(GEN_AI_TRUNCATED, true);
+                    }
+                }
             }
         }
-        recordUsage(span, response.usage());
+        recordInferenceDetailsEventIfEnabled(span, config, request, response);
+    }
+
+    static void recordInferenceDetailsEventIfEnabled(
+            Span span,
+            OpenHuskyOtelConfig config,
+            ChatRequest request,
+            ChatResponse response
+    ) {
+        if (config == null || !config.captureContentAsEvents()) {
+            return;
+        }
+        int maxChars = config.maxCapturedChars();
+        AttributesBuilder attrs = Attributes.builder();
+        boolean truncated = false;
+        boolean hasAny = false;
+
+        OtelGenAiContentMapper.BoundedValue sys = OtelGenAiContentMapper.systemInstructions(request, maxChars);
+        if (sys != null) {
+            attrs.put(GEN_AI_SYSTEM_INSTRUCTIONS, sys.value());
+            truncated |= sys.truncated();
+            hasAny = true;
+        }
+        OtelGenAiContentMapper.BoundedValue tools = OtelGenAiContentMapper.toolDefinitions(request, maxChars);
+        if (tools != null) {
+            attrs.put(GEN_AI_TOOL_DEFINITIONS, tools.value());
+            truncated |= tools.truncated();
+            hasAny = true;
+        }
+        OtelGenAiContentMapper.BoundedValue inputs = OtelGenAiContentMapper.inputMessages(request, maxChars);
+        if (inputs != null) {
+            attrs.put(GEN_AI_INPUT_MESSAGES, inputs.value());
+            truncated |= inputs.truncated();
+            hasAny = true;
+        }
+        OtelGenAiContentMapper.BoundedValue outputs = OtelGenAiContentMapper.outputMessages(response, maxChars);
+        if (outputs != null) {
+            attrs.put(GEN_AI_OUTPUT_MESSAGES, outputs.value());
+            truncated |= outputs.truncated();
+            hasAny = true;
+        }
+        if (truncated) {
+            attrs.put(GEN_AI_TRUNCATED, true);
+        }
+        if (hasAny) {
+            span.addEvent(EVENT_INFERENCE_OPERATION_DETAILS, attrs.build());
+        }
     }
 
     static void recordUsage(Span span, TokenUsage usage) {

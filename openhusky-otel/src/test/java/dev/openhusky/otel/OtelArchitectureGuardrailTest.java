@@ -37,6 +37,7 @@ class OtelArchitectureGuardrailTest {
                         "dev.openhusky.agui..",
                         "dev.openhusky.skills..",
                         "dev.openhusky.sandbox..",
+                        "dev.openhusky.eval..",
                         "dev.openhusky.studio..",
                         "dev.openhusky.harness..")
                 .check(classes);

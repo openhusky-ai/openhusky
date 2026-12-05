@@ -25,8 +25,8 @@
 | **无状态多 Pod + 无状态网关集群部署** | ✅ **已实现（RFC-014）**：`cluster/openhusky-session-jdbc` + `cluster/openhusky-cluster-jdbc` + `ApprovalMode.SUSPEND` + 可续传 `EventStreamLog` + Spring Boot 集群自动装配 | **P0（RFC-014，已完成，详见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
 | **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`extensions/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
 | **流式 Eager Tool Execution & 细粒度耗时埋点** | ✅ **已实现（RFC-016）**：`OpenAiChatCompletionsProvider` 流中 `ToolCallEnd` + `AbortSignal.abortedAt()` + 可开关 `EagerToolDispatcher` + `StepFinished`/`ToolCallFinished`/`CancelTiming` 细粒度耗时与三阶段取消埋点 + `RunTerminationReason.NO_PROGRESS` + `openhusky-otel` Span 属性/事件 | **P2（RFC-016，已完成，详见 [016-eager-tool-execution-and-telemetry.md](rfc/016-eager-tool-execution-and-telemetry.md)）** |
-| **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ⚠️ 有 OTel 与三轨拦截器底座，缺开箱即用的录制器与防副作用回放桩 | **P3（RFC-017）** |
-| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `extensions/openhusky-sandbox-instabox`，已收录至 15 模块 BOM / 18 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
+| **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ✅ **已实现（RFC-017）**：`openhusky-otel` OTel GenAI 2025-2026 `ContentCaptureMode`/`parts[]`/轨迹 `_ref` 关联 + 独立外环模块 `extensions/openhusky-eval`（无损 JSONL 录制与尾采样脱敏、Fail-Closed 回放与混沌故障注入、ATIF v1.2 / OpenAI RL JSONL 导出、确定性断言与 `pass@k`/`pass^k` 评测） | **P3（RFC-017，已完成，详见 [017-trajectory-recording-replay-and-eval.md](rfc/017-trajectory-recording-replay-and-eval.md)）** |
+| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `extensions/openhusky-sandbox-instabox`，已收录至 16 模块 BOM / 19 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
 | **重型内置 DAG / Dynamic Workflow 或确定性回放引擎** | 🚫 刻意不做进微内核 | 保持克制；编排留给普通 Java 代码或外环适配器 |
 
 ---
@@ -88,15 +88,17 @@
 
 ---
 
-### P3 · RFC-017：轨迹录制、防副作用回放与故障回归套件
+### P3 · RFC-017：轨迹录制、防副作用回放与故障回归套件（✅ 已实现；详细设计：[RFC-017](rfc/017-trajectory-recording-replay-and-eval.md)）
 
 #### 1. 核心能力
-1. **`TrajectoryRecorder`（基于三轨拦截器）**：
-   - 挂载于 `StepInterceptor` + `ToolInterceptor`，录制每步**真实渲染后的完整 `ChatRequest`**（含动态 `systemPrompt`、实际可见 `tools` schema、裁剪后 `messages`、采样参数）+ `ChatResponse` + 工具原始入参/出参/`stateDelta`/审批决策与耗时，落盘标准 JSONL。
-2. **`ReplayToolInterceptor`（防副作用工具回放桩）**：
-   - 按 `(toolName, canonicalArgs)` 命中录制轨迹里的真实返回与 `stateDelta`，阻断对数据库/支付/外部 API/Shell 的真实写操作；未命中默认 Fail-Closed；内置故障注入钩子（迟到、超时、取消竞态）用于 CI 混沌回归。
-3. **标准轨迹导出器（Eval / RL Rollout）**：
-   - 导出通用 multi-turn JSONL 轨迹，便于业务方无缝接入离线评测或强化学习后训练管线（如 RELAX 等）。
+1. **OTel GenAI 2025-2026 双平面关联（`openhusky-otel`）**：
+   - 新增 `ContentCaptureMode`（`NO_CONTENT` / `SPAN_ONLY` / `EVENT_ONLY` / `SPAN_AND_EVENT`）、官方 `parts[]` 结构化消息/工具定义序列化、`gen_ai.truncated` 截断标记，以及 `openhusky.trajectory.uri` / `openhusky.trajectory.id` 轨迹 `_ref` 关联属性。
+2. **`TrajectoryRecorder`（基于三轨拦截器，`extensions/openhusky-eval`）**：
+   - 挂载于 `StepInterceptor` + `ToolInterceptor` + `eventListener`，录制每步**真实渲染后的完整 `ChatRequest`**（含动态 `systemPrompt`、实际可见 `tools` schema、裁剪后 `messages`、采样参数）+ `ChatResponse` + 工具原始/规范/改写参数、完整 `ToolResult`（含保留 `null` 删除语义的 `stateDelta`）、审批决策与 RFC-016 耗时；内置敏感字段默认脱敏、尾采样过滤器（`errorsOrSampled` / `errorsOrSlow`）与零 OTel 依赖 `TraceContextSupplier` SPI，落盘 crash-safe 追加式 JSONL。
+3. **`ReplayToolInterceptor` & `ReplayLlmProvider`（防副作用回放与混沌故障注入）**：
+   - 按 `(toolName, canonicalArgs(ignoredPaths))` 命中录制轨迹的 FIFO 返回与 `stateDelta`，阻断对数据库/支付/外部 API/Shell 的真实写操作；未命中默认 Fail-Closed（`FAIL_CLOSED_THROW` / `FAIL_CLOSED_ERROR`，仅白名单显式放行）；内置 `FaultInjector`（可协作取消的延迟、错误、异常、中止竞态）及流式 `ReplayLlmProvider` 用于 100% 离线 CI 回归。
+4. **标准轨迹导出器 & 轻量评测引擎（Eval / RL Rollout）**：
+   - 支持 **ATIF v1.2** JSON 导出、`OpenAiJsonlTrajectoryExporter`（`FINAL_TURN` & `PER_STEP` 保留压缩切点）、`SessionTrajectoryImporter`，以及零依赖确定性断言（`EXACT` / `IN_ORDER` / `ANY_ORDER`）与 `EvalRunner`（`pass@k` / `pass^k`）。
 
 ---
 
@@ -201,6 +203,6 @@ openhusky/
 Phase 1 (核心必做)     ──►  ✅ RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
 Phase 2 (协议闭环)     ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
 Phase 3 (体验打磨)     ──►  ✅ RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点 + NO_PROGRESS
-Phase 4 (质量闭环)     ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
+Phase 4 (质量闭环)     ──►  ✅ RFC-017：OTel GenAI 2025-2026 升级 + 轨迹录制、防副作用回放、混沌注入与 pass@k/pass^k 评测套件
 Phase 5 (结构收拢)     ──►  1.0.0 仓库全量模块目录统一重组（Virtual Grouping，零 Maven 坐标破坏）
 ```

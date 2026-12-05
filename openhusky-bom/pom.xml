@@ -83,6 +83,11 @@
             </dependency>
             <dependency>
                 <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-eval</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-harness</artifactId>
                 <version>${project.version}</version>
             </dependency>

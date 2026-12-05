@@ -693,6 +693,191 @@ class OpenHuskyOtelTest {
         assertEquals("NO_PROGRESS", attr(noProgressInvoke, "openhusky.termination.reason"));
     }
 
+    @Test
+    void supportsContentCaptureModesPartsSerializationTruncationAndTrajectoryCorrelation() throws Exception {
+        OpenTelemetry openTelemetry = OTEL.getOpenTelemetry();
+        var mapper = dev.openhusky.ai.transport.ProviderConfig.sharedObjectMapper();
+
+        // Verify backward-compatible 4-arg constructor
+        OpenHuskyOtelConfig legacyOn = new OpenHuskyOtelConfig("legacy-agent", true, true, false);
+        assertEquals(OpenHuskyOtelConfig.ContentCaptureMode.SPAN_ONLY, legacyOn.contentCaptureMode());
+        assertTrue(legacyOn.captureContent());
+        assertEquals(OpenHuskyOtelConfig.DEFAULT_MAX_CAPTURED_CHARS, legacyOn.maxCapturedChars());
+
+        OpenHuskyOtelConfig legacyOff = new OpenHuskyOtelConfig("legacy-agent", false, true, true);
+        assertEquals(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT, legacyOff.contentCaptureMode());
+        assertFalse(legacyOff.captureContent());
+
+        AgentTool calcTool = simpleTool("calc", ToolExecutionMode.SEQUENTIAL,
+                (ctx, args) -> ToolResult.ok("{\"answer\":42}"));
+
+        // 1. SPAN_ONLY + trajectoryUriResolver
+        OTEL.clearSpans();
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            if (step.incrementAndGet() == 1) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(
+                                        ContentBlock.ThinkingBlock.of("Let me calculate."),
+                                        new ContentBlock.ToolCallBlock("tc-1", "calc", "{\"expr\":\"6*7\"}")
+                                ),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE,
+                        new TokenUsage(20, 10, 0, 0),
+                        MODEL.id()
+                );
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("The answer is 42."),
+                    StopReason.END_TURN,
+                    new TokenUsage(30, 8, 0, 0),
+                    MODEL.id()
+            );
+        };
+
+        AgentRuntime.Builder spanOnlyBuilder = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .systemPrompt("You are a math assistant.")
+                .tool(calcTool)
+                .permissionPolicy(PermissionPolicy.allowAll());
+        OpenHuskyOtel.install(spanOnlyBuilder, openTelemetry, OpenHuskyOtelConfig.builder()
+                .agentName("math-agent")
+                .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.SPAN_ONLY)
+                .trajectoryUriResolver(runId -> "s3://trajectories/prod/" + runId + ".jsonl")
+                .build());
+
+        RunResult spanOnlyResult = spanOnlyBuilder.build()
+                .openSession("otel-span-only", Principal.anonymous())
+                .prompt("What is 6*7?");
+        assertEquals("The answer is 42.", spanOnlyResult.finalText());
+
+        List<SpanData> spanOnlySpans = OTEL.getSpans();
+        SpanData invoke = findSingle(spanOnlySpans, "invoke_agent math-agent");
+        assertEquals("s3://trajectories/prod/" + spanOnlyResult.runId() + ".jsonl",
+                attr(invoke, "openhusky.trajectory.uri"));
+        assertEquals(spanOnlyResult.runId(), attr(invoke, "openhusky.trajectory.id"));
+
+        SpanData step1Chat = spanOnlySpans.stream()
+                .filter(s -> s.getName().equals("chat gpt-4o-test")
+                        && Long.valueOf(1L).equals(s.getAttributes().get(AttributeKey.longKey("openhusky.step.index"))))
+                .findFirst().orElseThrow();
+        var sysNode = mapper.readTree(attr(step1Chat, "gen_ai.system_instructions"));
+        assertEquals("text", sysNode.get(0).get("type").asText());
+        assertEquals("You are a math assistant.", sysNode.get(0).get("content").asText());
+
+        var toolsNode = mapper.readTree(attr(step1Chat, "gen_ai.tool.definitions"));
+        assertEquals("function", toolsNode.get(0).get("type").asText());
+        assertEquals("calc", toolsNode.get(0).get("name").asText());
+
+        var inNode = mapper.readTree(attr(step1Chat, "gen_ai.input.messages"));
+        assertEquals("user", inNode.get(0).get("role").asText());
+        assertEquals("What is 6*7?", inNode.get(0).get("parts").get(0).get("content").asText());
+
+        var outNode = mapper.readTree(attr(step1Chat, "gen_ai.output.messages"));
+        assertEquals("assistant", outNode.get(0).get("role").asText());
+        assertEquals("tool_use", outNode.get(0).get("finish_reason").asText());
+        assertEquals("reasoning", outNode.get(0).get("parts").get(0).get("type").asText());
+        assertEquals("tool_call", outNode.get(0).get("parts").get(1).get("type").asText());
+        assertEquals("calc", outNode.get(0).get("parts").get(1).get("name").asText());
+        assertNull(step1Chat.getAttributes().get(AttributeKey.booleanKey("gen_ai.truncated")));
+        assertTrue(step1Chat.getEvents().stream()
+                .noneMatch(e -> e.getName().equals("gen_ai.client.inference.operation.details")));
+
+        SpanData step2Chat = spanOnlySpans.stream()
+                .filter(s -> s.getName().equals("chat gpt-4o-test")
+                        && Long.valueOf(2L).equals(s.getAttributes().get(AttributeKey.longKey("openhusky.step.index"))))
+                .findFirst().orElseThrow();
+        var step2Inputs = mapper.readTree(attr(step2Chat, "gen_ai.input.messages"));
+        assertEquals("tool", step2Inputs.get(2).get("role").asText());
+        assertEquals("tool_call_response", step2Inputs.get(2).get("parts").get(0).get("type").asText());
+        assertEquals("tc-1", step2Inputs.get(2).get("parts").get(0).get("id").asText());
+
+        // 2. EVENT_ONLY keeps chat & tool span attributes lean and emits operation.details event
+        OTEL.clearSpans();
+        step.set(0);
+        AgentRuntime.Builder eventOnlyBuilder = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .systemPrompt("Event-only prompt.")
+                .tool(calcTool)
+                .permissionPolicy(PermissionPolicy.allowAll());
+        OpenHuskyOtel.install(eventOnlyBuilder, openTelemetry, OpenHuskyOtelConfig.builder()
+                .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.EVENT_ONLY)
+                .build());
+        eventOnlyBuilder.build().openSession("otel-event-only", Principal.anonymous()).prompt("6*7?");
+
+        List<SpanData> eventOnlySpans = OTEL.getSpans();
+        SpanData eventOnlyChat = eventOnlySpans.stream()
+                .filter(s -> s.getName().equals("chat gpt-4o-test"))
+                .findFirst().orElseThrow();
+        assertNull(attr(eventOnlyChat, "gen_ai.system_instructions"));
+        assertNull(attr(eventOnlyChat, "gen_ai.tool.definitions"));
+        assertNull(attr(eventOnlyChat, "gen_ai.input.messages"));
+        assertNull(attr(eventOnlyChat, "gen_ai.output.messages"));
+        EventData detailsEvent = eventOnlyChat.getEvents().stream()
+                .filter(e -> e.getName().equals("gen_ai.client.inference.operation.details"))
+                .findFirst().orElseThrow();
+        assertNotNull(detailsEvent.getAttributes().get(AttributeKey.stringKey("gen_ai.input.messages")));
+        assertNotNull(detailsEvent.getAttributes().get(AttributeKey.stringKey("gen_ai.output.messages")));
+        assertNotNull(detailsEvent.getAttributes().get(AttributeKey.stringKey("gen_ai.system_instructions")));
+        assertNotNull(detailsEvent.getAttributes().get(AttributeKey.stringKey("gen_ai.tool.definitions")));
+
+        SpanData eventOnlyTool = findSingle(eventOnlySpans, "execute_tool calc");
+        assertNull(attr(eventOnlyTool, "gen_ai.tool.call.arguments"));
+        assertNull(attr(eventOnlyTool, "gen_ai.tool.call.result"));
+
+        // 3. SPAN_AND_EVENT + truncation sets gen_ai.truncated=true on both span and event
+        OTEL.clearSpans();
+        LlmClient truncatedClient = LlmClient.of((req, sig, onEvent) -> new ChatResponse(
+                        Message.AssistantMessage.text("R".repeat(300)),
+                        StopReason.END_TURN,
+                        new TokenUsage(50, 20, 0, 0),
+                        MODEL.id()))
+                .withInterceptor(OpenHuskyOtel.llmInterceptor(openTelemetry, OpenHuskyOtelConfig.builder()
+                        .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.SPAN_AND_EVENT)
+                        .maxCapturedChars(64)
+                        .build()));
+
+        ChatRequest multimodalReq = ChatRequest.builder(MODEL)
+                .systemPrompt("S".repeat(120))
+                .messages(List.of(new Message.UserMessage(
+                        List.of(
+                                new ContentBlock.TextBlock("U".repeat(120)),
+                                ContentBlock.ImageBlock.fromUrl("https://example.com/a.png"),
+                                ContentBlock.ImageBlock.fromBase64("image/png", "QUJD")
+                        ), Map.of())))
+                .build();
+        truncatedClient.complete(multimodalReq, AbortSignal.none());
+
+        SpanData bothSpan = findSingle(OTEL.getSpans(), "chat gpt-4o-test");
+        assertEquals(Boolean.TRUE, bothSpan.getAttributes().get(AttributeKey.booleanKey("gen_ai.truncated")));
+        assertTrue(attr(bothSpan, "gen_ai.input.messages").length() <= 64);
+        assertTrue(attr(bothSpan, "gen_ai.output.messages").endsWith("...[truncated]"));
+        EventData bothEvent = bothSpan.getEvents().stream()
+                .filter(e -> e.getName().equals("gen_ai.client.inference.operation.details"))
+                .findFirst().orElseThrow();
+        assertEquals(Boolean.TRUE, bothEvent.getAttributes().get(AttributeKey.booleanKey("gen_ai.truncated")));
+        assertTrue(bothEvent.getAttributes().get(AttributeKey.stringKey("gen_ai.output.messages")).length() <= 64);
+
+        // 4. NO_CONTENT emits neither span content attributes nor inference details event
+        OTEL.clearSpans();
+        LlmClient noContentClient = LlmClient.of((req, sig, onEvent) -> new ChatResponse(
+                        Message.AssistantMessage.text("secret"),
+                        StopReason.END_TURN, TokenUsage.ZERO, MODEL.id()))
+                .withInterceptor(OpenHuskyOtel.llmInterceptor(openTelemetry, OpenHuskyOtelConfig.builder()
+                        .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT)
+                        .build()));
+        noContentClient.complete(multimodalReq, AbortSignal.none());
+        SpanData noContentSpan = findSingle(OTEL.getSpans(), "chat gpt-4o-test");
+        assertNull(attr(noContentSpan, "gen_ai.input.messages"));
+        assertNull(attr(noContentSpan, "gen_ai.output.messages"));
+        assertNull(attr(noContentSpan, "gen_ai.system_instructions"));
+        assertTrue(noContentSpan.getEvents().stream()
+                .noneMatch(e -> e.getName().equals("gen_ai.client.inference.operation.details")));
+    }
+
     private static void sleepQuietly(long ms) {
         try {
             Thread.sleep(ms);

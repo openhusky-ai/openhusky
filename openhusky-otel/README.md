@@ -17,10 +17,12 @@ AgentRuntime.Builder builder = AgentRuntime.builder()
         .toolsFrom(myTools);
 
 OpenHuskyOtel.install(builder, openTelemetry);
-// Or with custom configuration:
+// Or with custom configuration (including opt-in OTel GenAI parts[] capture & trajectory correlation):
 // OpenHuskyOtel.install(builder, openTelemetry, OpenHuskyOtelConfig.builder()
 //         .agentName("support-agent")
-//         .captureContent(false)
+//         .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.EVENT_ONLY)
+//         .maxCapturedChars(4096)
+//         .trajectoryUriResolver(runId -> "s3://trajectories/" + runId + ".jsonl")
 //         .build());
 
 AgentRuntime runtime = builder.build();
@@ -40,6 +42,9 @@ LlmClient client = LlmClient.of(myProvider)
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `agentName` | `null` | When non-blank, sets `gen_ai.agent.name` and names run spans `"invoke_agent <agentName>"`. |
-| `captureContent` | `false` | Fail-safe against PII leakage; when `true`, attaches bounded (max 4,096 chars) `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`. |
-| `recordLifecycleSpanEvents` | `true` | Records compaction, steering, approval, doom-loop, and retry events as Span Events on the active `invoke_agent` span. |
+| `contentCaptureMode` | `NO_CONTENT` | Controls bounded OTel GenAI `parts[]` capture: `NO_CONTENT` (PII-safe default), `SPAN_ONLY` (attaches `gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`/`result` + `gen_ai.truncated`), `EVENT_ONLY` (emits `gen_ai.client.inference.operation.details` span events while keeping span attributes lean), or `SPAN_AND_EVENT`. |
+| `captureContent` | `false` | Backward-compatible toggle mapping `true` → `SPAN_ONLY` and `false` → `NO_CONTENT`. |
+| `maxCapturedChars` | `4096` | Per-field character limit for bounded content capture; triggers `gen_ai.truncated = true` when exceeded. |
+| `trajectoryUriResolver` | `null` | Optional `Function<String, String>` resolving `runId` → external lossless trajectory URI (`openhusky.trajectory.uri` + `openhusky.trajectory.id` on `invoke_agent` spans) for zero-coupling correlation with `openhusky-eval`. |
+| `recordLifecycleSpanEvents` | `true` | Records compaction, steering, approval, doom-loop, retry, and first-token events as Span Events. |
 | `emitLegacyGenAiSystem` | `true` | Emits legacy `gen_ai.system` alongside `gen_ai.provider.name`. |

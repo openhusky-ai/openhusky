@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * Coordinates per-run {@code invoke_agent} spans across virtual-thread tool executions without
@@ -34,8 +35,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class OtelRunState {
 
-    static final int MAX_CAPTURED_CHARS = 4096;
-    private static final String TRUNCATION_SUFFIX = "...[truncated]";
+    static final int MAX_CAPTURED_CHARS = OpenHuskyOtelConfig.DEFAULT_MAX_CAPTURED_CHARS;
 
     private static final AttributeKey<String> GEN_AI_AGENT_NAME = AttributeKey.stringKey("gen_ai.agent.name");
     private static final AttributeKey<String> GEN_AI_CONVERSATION_ID = AttributeKey.stringKey("gen_ai.conversation.id");
@@ -59,6 +59,8 @@ final class OtelRunState {
     private static final AttributeKey<Long> OPENHUSKY_TOOL_APPROVAL_WAIT_MS = AttributeKey.longKey("openhusky.tool.approval_wait_ms");
     private static final AttributeKey<Long> OPENHUSKY_TOOL_EXECUTION_MS = AttributeKey.longKey("openhusky.tool.execution_ms");
     private static final AttributeKey<Boolean> OPENHUSKY_TOOL_EAGER = AttributeKey.booleanKey("openhusky.tool.eager");
+    private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_URI = AttributeKey.stringKey("openhusky.trajectory.uri");
+    private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_ID = AttributeKey.stringKey("openhusky.trajectory.id");
 
     private record ActiveRun(Span span, Context context, EventContext eventContext) {}
 
@@ -126,7 +128,7 @@ final class OtelRunState {
             AttributesBuilder attrs = Attributes.builder()
                     .put("skipped_tools_count", (long) e.skippedToolsCount());
             if (config.captureContent() && e.steeringText() != null) {
-                attrs.put("steering_text", truncateContent(e.steeringText()));
+                attrs.put("steering_text", truncateContent(e.steeringText(), config.maxCapturedChars()).value());
             }
             recordLifecycleEvent(e.runId(), "openhusky.steering_applied", attrs.build());
         } else if (event instanceof AgentEvent.ApprovalRequested e) {
@@ -199,9 +201,10 @@ final class OtelRunState {
             }
             try (Scope ignored = span.makeCurrent()) {
                 ChatResponse response = next.proceed(ctx);
-                OtelLlmInterceptor.recordChatResponse(span, request, response);
+                OtelLlmInterceptor.recordChatResponse(span, config, request, response);
                 return response;
             } catch (Throwable t) {
+                OtelLlmInterceptor.recordInferenceDetailsEventIfEnabled(span, config, request, null);
                 OtelLlmInterceptor.recordFailure(span, t);
                 throw t;
             } finally {
@@ -237,9 +240,13 @@ final class OtelRunState {
                     .setAttribute(OPENHUSKY_TENANT_ID, tc.principal().tenantId())
                     .setAttribute(OPENHUSKY_TOOL_APPROVAL_WAIT_MS, approvalWaitMs)
                     .setAttribute(OPENHUSKY_TOOL_EAGER, eager);
-            if (config.captureContent()) {
-                sb.setAttribute(GEN_AI_TOOL_CALL_ARGUMENTS,
-                        truncateContent(Objects.toString(invocation.arguments(), "{}")));
+            if (config.captureContentOnSpans()) {
+                OtelGenAiContentMapper.BoundedValue argsVal = truncateContent(
+                        Objects.toString(invocation.arguments(), "{}"), config.maxCapturedChars());
+                sb.setAttribute(GEN_AI_TOOL_CALL_ARGUMENTS, argsVal.value());
+                if (argsVal.truncated()) {
+                    sb.setAttribute(OtelLlmInterceptor.GEN_AI_TRUNCATED, true);
+                }
             }
             Span span = sb.startSpan();
             long execStartNanos = System.nanoTime();
@@ -247,12 +254,18 @@ final class OtelRunState {
                 ToolResult result = next.proceed(invocation);
                 if (result != null) {
                     String plain = result.plainText();
-                    if (config.captureContent()) {
-                        span.setAttribute(GEN_AI_TOOL_CALL_RESULT, truncateContent(plain));
+                    if (config.captureContentOnSpans()) {
+                        OtelGenAiContentMapper.BoundedValue resVal = truncateContent(plain, config.maxCapturedChars());
+                        span.setAttribute(GEN_AI_TOOL_CALL_RESULT, resVal.value());
+                        if (resVal.truncated()) {
+                            span.setAttribute(OtelLlmInterceptor.GEN_AI_TRUNCATED, true);
+                        }
                     }
                     if (result.isError()) {
                         span.setAttribute(OtelLlmInterceptor.ERROR_TYPE, "tool_error");
-                        span.setStatus(StatusCode.ERROR, plain.isBlank() ? "Tool returned error" : truncateContent(plain));
+                        span.setStatus(StatusCode.ERROR, plain.isBlank()
+                                ? "Tool returned error"
+                                : truncateContent(plain, config.maxCapturedChars()).value());
                     }
                 }
                 return result;
@@ -304,6 +317,7 @@ final class OtelRunState {
         }
 
         Span runSpan = sb.startSpan();
+        attachTrajectoryRef(runSpan, rs.runId());
         activeRuns.put(rs.runId(), new ActiveRun(runSpan, parentCtx.with(runSpan), eventContext));
     }
 
@@ -333,6 +347,7 @@ final class OtelRunState {
             return;
         }
         Span runSpan = active.span();
+        attachTrajectoryRef(runSpan, rf.runId());
         OtelLlmInterceptor.recordUsage(runSpan, rf.totalUsage());
         runSpan.setAttribute(OPENHUSKY_RUN_DURATION_MS, rf.durationMs());
         if (rf.terminationReason() != null) {
@@ -361,6 +376,22 @@ final class OtelRunState {
         runSpan.end();
     }
 
+    private void attachTrajectoryRef(Span span, String runId) {
+        Function<String, String> resolver = config.trajectoryUriResolver();
+        if (resolver == null || runId == null || runId.isBlank()) {
+            return;
+        }
+        try {
+            String uri = resolver.apply(runId);
+            if (uri != null && !uri.isBlank()) {
+                span.setAttribute(OPENHUSKY_TRAJECTORY_URI, uri.trim());
+                span.setAttribute(OPENHUSKY_TRAJECTORY_ID, runId);
+            }
+        } catch (RuntimeException ignored) {
+            // Never allow telemetry correlation lookup to disrupt agent execution.
+        }
+    }
+
     private void recordLifecycleEvent(String runId, String eventName, Attributes attributes) {
         if (!config.recordLifecycleSpanEvents() || runId == null) {
             return;
@@ -372,13 +403,11 @@ final class OtelRunState {
     }
 
     static String truncateContent(String value) {
-        if (value == null) {
-            return "";
-        }
-        if (value.length() <= MAX_CAPTURED_CHARS) {
-            return value;
-        }
-        return value.substring(0, MAX_CAPTURED_CHARS - TRUNCATION_SUFFIX.length()) + TRUNCATION_SUFFIX;
+        return truncateContent(value, MAX_CAPTURED_CHARS).value();
+    }
+
+    static OtelGenAiContentMapper.BoundedValue truncateContent(String value, int maxChars) {
+        return OtelGenAiContentMapper.truncate(value, maxChars);
     }
 
     private static String nonNull(String value) {
