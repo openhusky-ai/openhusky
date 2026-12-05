@@ -71,3 +71,17 @@ CREATE TABLE IF NOT EXISTS openhusky_run_events (
 
 CREATE INDEX IF NOT EXISTS idx_oh_run_events_created
     ON openhusky_run_events (created_at);
+
+-- 6. Distributed A2A task store (optional, used by JdbcA2aTaskStore for stateless multi-pod A2A servers)
+CREATE TABLE IF NOT EXISTS openhusky_a2a_tasks (
+    task_id              VARCHAR(128) PRIMARY KEY,
+    context_id           VARCHAR(128) NOT NULL,
+    state                VARCHAR(32)  NOT NULL,
+    owner_principal_json TEXT,
+    task_json            TEXT         NOT NULL,
+    created_at           TIMESTAMP    NOT NULL,
+    updated_at           TIMESTAMP    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oh_a2a_tasks_context
+    ON openhusky_a2a_tasks (context_id, updated_at DESC);

@@ -1,8 +1,10 @@
 package dev.openhusky.spring;
 
+import dev.openhusky.a2a.server.A2aTaskStore;
 import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
 import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
@@ -32,7 +34,9 @@ import javax.sql.DataSource;
         before = {
                 OpenHuskyAutoConfiguration.class,
                 OpenHuskyAgUiAutoConfiguration.class,
-                OpenHuskyAgUiMvcAutoConfiguration.class
+                OpenHuskyAgUiMvcAutoConfiguration.class,
+                OpenHuskyA2aAutoConfiguration.class,
+                OpenHuskyA2aMvcAutoConfiguration.class
         }
 )
 @ConditionalOnClass(DataSource.class)
@@ -120,6 +124,27 @@ public class OpenHuskyClusterAutoConfiguration {
             }
             if (cluster.getEventStreamPollInterval() != null) {
                 builder.pollInterval(cluster.getEventStreamPollInterval());
+            }
+            return builder.build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({A2aTaskStore.class, JdbcA2aTaskStore.class})
+    static class JdbcA2aTaskStoreConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(A2aTaskStore.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcA2aTaskStore openHuskyJdbcA2aTaskStore(
+                DataSource dataSource,
+                OpenHuskyProperties properties
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcA2aTaskStore.Builder builder = JdbcA2aTaskStore.builder(dataSource)
+                    .schemaAutoInit(cluster.isSchemaAutoInit());
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
             }
             return builder.build();
         }

@@ -9,8 +9,9 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 
 /**
  * Automated architecture guardrails ensuring {@code openhusky-cluster-jdbc} stays pure JDK JDBC
- * with zero Spring/Reactor/Netty/JPA/Harness contamination and keeps {@code openhusky-agui}
- * isolated to {@code dev.openhusky.cluster.jdbc.agui}.
+ * with zero Spring/Reactor/Netty/JPA/Harness contamination, keeps {@code openhusky-agui}
+ * isolated to {@code dev.openhusky.cluster.jdbc.agui}, and keeps {@code openhusky-a2a}
+ * isolated to {@code dev.openhusky.cluster.jdbc.a2a}.
  */
 class ClusterJdbcArchitectureGuardrailTest {
 
@@ -38,8 +39,16 @@ class ClusterJdbcArchitectureGuardrailTest {
     @Test
     void nonAgUiClusterJdbcClassesMustNotDependOnAgUi() {
         noClasses()
-                .that().resideInAPackage("dev.openhusky.cluster.jdbc")
+                .that().resideInAnyPackage("dev.openhusky.cluster.jdbc", "dev.openhusky.cluster.jdbc.a2a..")
                 .should().dependOnClassesThat().resideInAPackage("dev.openhusky.agui..")
+                .check(classes);
+    }
+
+    @Test
+    void nonA2aClusterJdbcClassesMustNotDependOnA2a() {
+        noClasses()
+                .that().resideInAnyPackage("dev.openhusky.cluster.jdbc", "dev.openhusky.cluster.jdbc.agui..")
+                .should().dependOnClassesThat().resideInAPackage("dev.openhusky.a2a..")
                 .check(classes);
     }
 }

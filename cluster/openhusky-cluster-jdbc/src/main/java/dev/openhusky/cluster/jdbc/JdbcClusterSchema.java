@@ -27,6 +27,7 @@ public final class JdbcClusterSchema {
         initLeaseTable(dataSource, dialect, tablePrefix);
         initControlPlaneTables(dataSource, dialect, tablePrefix);
         initEventStreamTables(dataSource, dialect, tablePrefix);
+        initA2aTaskTable(dataSource, dialect, tablePrefix);
     }
 
     public static void initLeaseTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
@@ -139,6 +140,34 @@ public final class JdbcClusterSchema {
                     "created_at");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC event-stream schema", e);
+        }
+    }
+
+    public static void initA2aTaskTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        JdbcDialect effectiveDialect = dialect != null ? dialect : JdbcDialect.detect(dataSource);
+        String prefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+        String textType = effectiveDialect.textTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String tasksTable = prefix + "a2a_tasks";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS " + tasksTable + " ("
+                    + "task_id VARCHAR(128) PRIMARY KEY, "
+                    + "context_id VARCHAR(128) NOT NULL, "
+                    + "state VARCHAR(32) NOT NULL, "
+                    + "owner_principal_json " + textType + ", "
+                    + "task_json " + textType + " NOT NULL, "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL"
+                    + ")");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "a2a_tasks_context",
+                    tasksTable,
+                    "context_id, updated_at DESC");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC A2A task schema", e);
         }
     }
 }

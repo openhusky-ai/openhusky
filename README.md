@@ -23,7 +23,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://openhusky.dev/guide/getting-started">Quickstart</a> · <a href="https://openhusky.dev/manual/spring-boot-integration">Spring Boot Manual</a> · <a href="https://openhusky.dev/reference/api-core">API Reference</a> · <a href="https://demo.openhusky.dev">Live Demo</a>
 </p>
 
-OpenHusky provides the core runtime building blocks for production AI Agents in Java — streaming multi-provider LLM gateway, append-only tree sessions, steerable virtual-thread execution loop, fail-closed permissions & human-in-the-loop approvals, pluggable execution sandboxes, and open protocol adapters (MCP, Agent Skills, AG-UI).
+OpenHusky provides the core runtime building blocks for production AI Agents in Java — streaming multi-provider LLM gateway, append-only tree sessions, steerable virtual-thread execution loop, fail-closed permissions & human-in-the-loop approvals, pluggable execution sandboxes, and open protocol adapters (MCP, Agent Skills, AG-UI, A2A).
 
 Instead of locking you into a single vertical agent or a heavy application stack, OpenHusky gives Java teams a clean, modular runtime foundation so you can build **any** agent — coding, operations, customer support, e-commerce, data analysis, or enterprise workflow automation — and focus solely on your domain tools, skills, policies, and product experience.
 
@@ -76,6 +76,7 @@ flowchart TD
         Skills["openhusky-skills<br/>Skills & AGENTS.md"]
         Sandbox["openhusky-sandbox<br/>Sandbox (L0-L3)"]
         AGUI["openhusky-agui<br/>AG-UI SSE"]
+        A2A["openhusky-a2a<br/>A2A Client & Server"]
         OTel["openhusky-otel<br/>OpenTelemetry GenAI"]
     end
 
@@ -95,6 +96,7 @@ flowchart TD
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
+    A2A --> Core
     OTel --> Core
     Core --> AI
     Core --> Session
@@ -126,7 +128,7 @@ Pick only the modules your agent needs (`dev.openhusky:0.4.0` on Maven Central; 
     <version>0.4.0</version>
 </dependency>
 
-<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, openhusky-agui, or openhusky-spring-boot-starter as needed -->
+<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, openhusky-agui, openhusky-a2a, or openhusky-spring-boot-starter as needed -->
 ```
 
 > **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.4.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md).
@@ -162,6 +164,7 @@ Need isolated file/command execution, multi-tenant BYOK overrides, or a streamin
 - **Add a Sandbox ("Hand")**: `.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))` (or `LocalHostSandbox`, `DockerSandbox`, `InMemorySandbox`).
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 - **Stateless Multi-Pod Kubernetes Deployment (RFC-014)**: Add `openhusky-session-jdbc` + `openhusky-cluster-jdbc` (PostgreSQL/MySQL, zero extra middleware) and set `openhusky.cluster.mode=jdbc` + `openhusky.cluster.approval-mode=suspend` in Spring Boot for fenced session leases, cross-pod `/steer`/`/follow-up`/`/abort`, suspended HITL `/approve` resume, `Last-Event-ID` SSE stream replay, and `SIGTERM` graceful draining.
+- **Cross-Service Agent2Agent Collaboration (RFC-015)**: Add `openhusky-a2a` to mount remote A2A agents directly as governed `AgentTool`s (`A2aToolkit.builder().addAgent("billing", uri).build()`) or expose any `AgentRuntime` as an A2A server (`A2aJdkHttpHandler` or Spring Boot auto-configured `/.well-known/agent-card.json` + JSON-RPC 2.0 / SSE `/a2a`).
 
 ### 3. Build Locally or Try the Interactive Demos
 
@@ -194,8 +197,9 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **External Tools** | **`openhusky-mcp`** | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](openhusky-mcp/README.md) |
 | **Domain Knowledge** | **`openhusky-skills`** | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](openhusky-skills/README.md) |
 | **Protocol Adapter** | **`openhusky-agui`** | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](openhusky-agui/README.md) |
-| **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/JDBC-Cluster/AG-UI MVC SSE bridge, and `SmartLifecycle` graceful shutdown. | [README](openhusky-spring-boot-starter/README.md) |
-| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 13 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
+| **Protocol Adapter** | **`openhusky-a2a`** | Agent2Agent (A2A) Client & Server protocol adapter (`A2aToolkit` remote-agent tools, `A2aTaskRunner`, `A2aJdkHttpHandler`, JSON-RPC 2.0 + SSE, `input-required` ↔ HITL suspend/resume, located in `extensions/openhusky-a2a`). | [README](extensions/openhusky-a2a/README.md) |
+| **Spring Integration** | **`openhusky-spring-boot-starter`** | Thin Spring Boot 3.4+ auto-configuration, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, optional OTel/SQLite/JDBC-Cluster/AG-UI/A2A MVC SSE bridges, and `SmartLifecycle` graceful shutdown. | [README](openhusky-spring-boot-starter/README.md) |
+| **Dependency BOM** | **`openhusky-bom`** | Maven Bill of Materials managing compatible versions across all 14 published `dev.openhusky` modules. | [POM](openhusky-bom/pom.xml) |
 | **Reference App** | **`openhusky-harness`** | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management. | [README](openhusky-harness/README.md) |
 | **Reference App** | **`openhusky-examples`** | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk** with Skills, HITL, sidecar memory, structured triage, and live OTel traces) plus minimal CLI examples (not published to Maven Central). | [README](openhusky-examples/README.md) |
 
@@ -220,6 +224,7 @@ Detailed design specs live in [`docs/rfc/`](docs/rfc/):
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: Multi-Tenant `RunOptions`, BYOK Runtime, Modified HITL Arguments & AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
 - [RFC-014: Stateless Multi-Pod Distributed Runtime, Suspended HITL & Resumable AG-UI Streams](docs/rfc/014-distributed-stateless-runtime.md)
+- [RFC-015: `extensions/openhusky-a2a` — Agent2Agent (A2A) Protocol Adapter (Client & Server)](docs/rfc/015-openhusky-a2a-spec.md)
 
 ---
 

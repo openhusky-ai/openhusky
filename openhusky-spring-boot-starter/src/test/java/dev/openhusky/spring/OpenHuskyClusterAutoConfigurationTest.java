@@ -1,5 +1,8 @@
 package dev.openhusky.spring;
 
+import dev.openhusky.a2a.server.A2aTaskRunner;
+import dev.openhusky.a2a.server.A2aTaskStore;
+import dev.openhusky.a2a.server.InMemoryA2aTaskStore;
 import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.ai.model.ChatResponse;
@@ -9,6 +12,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
 import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
@@ -46,7 +50,8 @@ class OpenHuskyClusterAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(
                     OpenHuskyClusterAutoConfiguration.class,
                     OpenHuskyAutoConfiguration.class,
-                    OpenHuskyAgUiAutoConfiguration.class
+                    OpenHuskyAgUiAutoConfiguration.class,
+                    OpenHuskyA2aAutoConfiguration.class
             ));
 
     private static DataSource newH2DataSource(String name) {
@@ -80,6 +85,8 @@ class OpenHuskyClusterAutoConfigurationTest {
                     assertThat(context).doesNotHaveBean(SessionLeaseManager.class);
                     assertThat(context).doesNotHaveBean(RunControlPlane.class);
                     assertThat(context).doesNotHaveBean(EventStreamLog.class);
+                    assertThat(context.getBean(A2aTaskStore.class)).isInstanceOf(InMemoryA2aTaskStore.class);
+                    assertThat(context).doesNotHaveBean(JdbcA2aTaskStore.class);
 
                     AgentRuntime runtime = context.getBean(AgentRuntime.class);
                     assertThat(runtime.approvalMode()).isEqualTo(ApprovalMode.BLOCKING);
@@ -115,6 +122,10 @@ class OpenHuskyClusterAutoConfigurationTest {
                     assertThat(context.getBean(SessionLeaseManager.class)).isInstanceOf(JdbcSessionLeaseManager.class);
                     assertThat(context.getBean(RunControlPlane.class)).isInstanceOf(JdbcRunControlPlane.class);
                     assertThat(context.getBean(EventStreamLog.class)).isInstanceOf(JdbcEventStreamLog.class);
+                    assertThat(context.getBean(A2aTaskStore.class)).isInstanceOf(JdbcA2aTaskStore.class);
+
+                    JdbcA2aTaskStore a2aTaskStore = context.getBean(JdbcA2aTaskStore.class);
+                    assertThat(a2aTaskStore.tablePrefix()).isEqualTo("oh_test_");
 
                     JdbcSessionStore store = context.getBean(JdbcSessionStore.class);
                     assertThat(store.tablePrefix()).isEqualTo("oh_test_");
@@ -132,6 +143,9 @@ class OpenHuskyClusterAutoConfigurationTest {
                     AgUiRunner runner = context.getBean(AgUiRunner.class);
                     assertThat(runner.eventStreamLog()).isSameAs(context.getBean(EventStreamLog.class));
 
+                    A2aTaskRunner a2aRunner = context.getBean(A2aTaskRunner.class);
+                    assertThat(a2aRunner.taskStore()).isSameAs(a2aTaskStore);
+
                     // Execute a real turn backed by H2 JDBC session + lease + control plane
                     RunResult res = runtime.openSession("jdbc-s1", Principal.of("alice", "acme"))
                             .prompt("Hello cluster");
@@ -145,6 +159,7 @@ class OpenHuskyClusterAutoConfigurationTest {
         DataSource ds = newH2DataSource("jdbc_backoff");
         SessionLeaseManager customLeases = new InMemorySessionLeaseManager();
         RunControlPlane customControl = new InMemoryRunControlPlane();
+        A2aTaskStore customA2aStore = new InMemoryA2aTaskStore(64);
 
         contextRunner
                 .withPropertyValues(
@@ -155,11 +170,14 @@ class OpenHuskyClusterAutoConfigurationTest {
                 .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
                 .withBean(SessionLeaseManager.class, () -> customLeases)
                 .withBean(RunControlPlane.class, () -> customControl)
+                .withBean(A2aTaskStore.class, () -> customA2aStore)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context.getBean(SessionStore.class)).isInstanceOf(JdbcSessionStore.class);
                     assertThat(context.getBean(SessionLeaseManager.class)).isSameAs(customLeases);
                     assertThat(context.getBean(RunControlPlane.class)).isSameAs(customControl);
+                    assertThat(context.getBean(A2aTaskStore.class)).isSameAs(customA2aStore);
+                    assertThat(context.getBean(A2aTaskRunner.class).taskStore()).isSameAs(customA2aStore);
                     assertThat(context.getBean(AgentRuntime.class).leaseManager()).isSameAs(customLeases);
                     assertThat(context.getBean(AgentRuntime.class).controlPlane()).isSameAs(customControl);
                 });
@@ -174,7 +192,9 @@ class OpenHuskyClusterAutoConfigurationTest {
                         JdbcSessionLeaseManager.class,
                         JdbcRunControlPlane.class,
                         JdbcEventStreamLog.class,
-                        AgUiRunner.class
+                        JdbcA2aTaskStore.class,
+                        AgUiRunner.class,
+                        A2aTaskRunner.class
                 ))
                 .withPropertyValues("openhusky.cluster.mode=jdbc")
                 .withBean(DataSource.class, () -> ds)
@@ -182,6 +202,27 @@ class OpenHuskyClusterAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context.getBean(SessionStore.class)).isInstanceOf(InMemorySessionStore.class);
+                    assertThat(context).hasSingleBean(AgentRuntime.class);
+                });
+    }
+
+    @Test
+    void jdbcModeStartsCleanlyWhenOpenHuskyA2aIsAbsentFromClasspath() {
+        DataSource ds = newH2DataSource("jdbc_missing_a2a");
+        contextRunner
+                .withClassLoader(new FilteredClassLoader("dev.openhusky.a2a"))
+                .withPropertyValues(
+                        "openhusky.cluster.mode=jdbc",
+                        "openhusky.cluster.schema-auto-init=true"
+                )
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(JdbcSessionStore.class);
+                    assertThat(context.getBean(SessionLeaseManager.class)).isInstanceOf(JdbcSessionLeaseManager.class);
+                    assertThat(context.getBean(RunControlPlane.class)).isInstanceOf(JdbcRunControlPlane.class);
+                    assertThat(context.getBean(EventStreamLog.class)).isInstanceOf(JdbcEventStreamLog.class);
                     assertThat(context).hasSingleBean(AgentRuntime.class);
                 });
     }

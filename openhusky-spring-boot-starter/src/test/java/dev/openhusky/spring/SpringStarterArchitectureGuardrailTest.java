@@ -41,6 +41,7 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.otel..",
                         "dev.openhusky.mcp..",
                         "dev.openhusky.agui..",
+                        "dev.openhusky.a2a..",
                         "dev.openhusky.skills..",
                         "dev.openhusky.sandbox..",
                         "dev.openhusky.cluster..",
@@ -57,6 +58,7 @@ class SpringStarterArchitectureGuardrailTest {
                 .that().haveNameMatching("dev\\.openhusky\\.spring\\.OpenHuskyProperties(\\$.*)?")
                 .should().dependOnClassesThat().resideInAnyPackage(
                         "dev.openhusky.agui..",
+                        "dev.openhusky.a2a..",
                         "dev.openhusky.otel..",
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.session.jdbc..",

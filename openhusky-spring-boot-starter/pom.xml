@@ -11,7 +11,7 @@
 
     <artifactId>openhusky-spring-boot-starter</artifactId>
     <name>openhusky-spring-boot-starter</name>
-    <description>Thin Spring Boot 3.x auto-configuration starter for OpenHusky AgentRuntime, AOP-aware @Tool scanning, OpenTelemetry, SQLite, and AG-UI Spring MVC SSE.</description>
+    <description>Thin Spring Boot 3.x auto-configuration starter for OpenHusky AgentRuntime, AOP-aware @Tool scanning, OpenTelemetry, SQLite, JDBC cluster, AG-UI, and A2A Spring MVC SSE.</description>
 
     <dependencyManagement>
         <dependencies>
@@ -54,6 +54,11 @@
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-agui</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-a2a</artifactId>
             <optional>true</optional>
         </dependency>
         <dependency>

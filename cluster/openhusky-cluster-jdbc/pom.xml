@@ -12,7 +12,7 @@
 
     <artifactId>openhusky-cluster-jdbc</artifactId>
     <name>openhusky-cluster-jdbc</name>
-    <description>Pure JDBC distributed coordination (SessionLeaseManager, RunControlPlane, and optional AG-UI EventStreamLog) for stateless multi-pod OpenHusky deployments.</description>
+    <description>Pure JDBC distributed coordination (SessionLeaseManager, RunControlPlane, optional AG-UI EventStreamLog, and optional A2A A2aTaskStore) for stateless multi-pod OpenHusky deployments.</description>
 
     <dependencies>
         <dependency>
@@ -26,6 +26,11 @@
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-agui</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-a2a</artifactId>
             <optional>true</optional>
         </dependency>
         <dependency>

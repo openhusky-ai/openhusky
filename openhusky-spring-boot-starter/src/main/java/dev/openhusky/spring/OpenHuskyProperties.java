@@ -30,6 +30,7 @@ public class OpenHuskyProperties {
     private final Tools tools = new Tools();
     private final Otel otel = new Otel();
     private final Agui agui = new Agui();
+    private final A2a a2a = new A2a();
     private final Cluster cluster = new Cluster();
 
     public boolean isEnabled() {
@@ -66,6 +67,10 @@ public class OpenHuskyProperties {
 
     public Agui getAgui() {
         return agui;
+    }
+
+    public A2a getA2a() {
+        return a2a;
     }
 
     public Cluster getCluster() {
@@ -771,6 +776,164 @@ public class OpenHuskyProperties {
 
         public void setEventStreamPollInterval(Duration eventStreamPollInterval) {
             this.eventStreamPollInterval = eventStreamPollInterval;
+        }
+    }
+
+    public static class A2a {
+        /**
+         * Enables A2A AgentCard, A2aTaskStore, and A2aTaskRunner auto-configuration when openhusky-a2a is present.
+         */
+        private boolean enabled = true;
+
+        /**
+         * Enables the Spring MVC A2A JSON-RPC + SSE controller when spring-boot-starter-web is present and auth is configured.
+         */
+        private boolean mvcEnabled = true;
+
+        /**
+         * JSON-RPC 2.0 endpoint path for A2A requests.
+         */
+        private String rpcPath = "/a2a";
+
+        /**
+         * Agent name advertised in the auto-configured AgentCard.
+         */
+        private String agentName = "openhusky-agent";
+
+        /**
+         * Agent description advertised in the auto-configured AgentCard.
+         */
+        private String agentDescription = "OpenHusky AI Agent";
+
+        /**
+         * Agent version advertised in the auto-configured AgentCard.
+         */
+        private String agentVersion = "1.0.0";
+
+        /**
+         * Public RPC endpoint URL advertised in the AgentCard; when blank, falls back to rpcPath / request base URL.
+         */
+        private String publicUrl = "";
+
+        /**
+         * Advertises and enables A2A message/stream SSE support.
+         */
+        private boolean streamingEnabled = true;
+
+        /**
+         * Whether /.well-known/agent-card.json and /.well-known/agent.json are publicly readable without authentication.
+         */
+        private boolean publicAgentCard = true;
+
+        /**
+         * Fail-closed by default: must be explicitly set to true when no SpringA2aPrincipalResolver bean is present.
+         */
+        private boolean allowAnonymous = false;
+
+        /**
+         * Periodic SSE keepalive comment interval (zero or negative disables heartbeats).
+         */
+        private Duration heartbeatInterval = Duration.ofSeconds(15);
+
+        /**
+         * Spring MVC SseEmitter timeout (Duration.ZERO disables emitter timeout, matching AG-UI MVC).
+         */
+        private Duration sseTimeout = Duration.ZERO;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isMvcEnabled() {
+            return mvcEnabled;
+        }
+
+        public void setMvcEnabled(boolean mvcEnabled) {
+            this.mvcEnabled = mvcEnabled;
+        }
+
+        public String getRpcPath() {
+            return rpcPath;
+        }
+
+        public void setRpcPath(String rpcPath) {
+            this.rpcPath = rpcPath;
+        }
+
+        public String getAgentName() {
+            return agentName;
+        }
+
+        public void setAgentName(String agentName) {
+            this.agentName = agentName;
+        }
+
+        public String getAgentDescription() {
+            return agentDescription;
+        }
+
+        public void setAgentDescription(String agentDescription) {
+            this.agentDescription = agentDescription;
+        }
+
+        public String getAgentVersion() {
+            return agentVersion;
+        }
+
+        public void setAgentVersion(String agentVersion) {
+            this.agentVersion = agentVersion;
+        }
+
+        public String getPublicUrl() {
+            return publicUrl;
+        }
+
+        public void setPublicUrl(String publicUrl) {
+            this.publicUrl = publicUrl;
+        }
+
+        public boolean isStreamingEnabled() {
+            return streamingEnabled;
+        }
+
+        public void setStreamingEnabled(boolean streamingEnabled) {
+            this.streamingEnabled = streamingEnabled;
+        }
+
+        public boolean isPublicAgentCard() {
+            return publicAgentCard;
+        }
+
+        public void setPublicAgentCard(boolean publicAgentCard) {
+            this.publicAgentCard = publicAgentCard;
+        }
+
+        public boolean isAllowAnonymous() {
+            return allowAnonymous;
+        }
+
+        public void setAllowAnonymous(boolean allowAnonymous) {
+            this.allowAnonymous = allowAnonymous;
+        }
+
+        public Duration getHeartbeatInterval() {
+            return heartbeatInterval;
+        }
+
+        public void setHeartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+        }
+
+        public Duration getSseTimeout() {
+            return sseTimeout;
+        }
+
+        public void setSseTimeout(Duration sseTimeout) {
+            this.sseTimeout = sseTimeout;
         }
     }
 }

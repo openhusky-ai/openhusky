@@ -47,6 +47,7 @@
         <module>openhusky-otel</module>
         <module>openhusky-mcp</module>
         <module>openhusky-agui</module>
+        <module>extensions/openhusky-a2a</module>
         <module>cluster/openhusky-cluster-jdbc</module>
         <module>openhusky-skills</module>
         <module>openhusky-sandbox</module>
@@ -188,6 +189,11 @@
             <dependency>
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-agui</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-a2a</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

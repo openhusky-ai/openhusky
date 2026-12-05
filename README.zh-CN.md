@@ -23,7 +23,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://openhusky.dev/zh/guide/getting-started">快速开始</a> · <a href="https://openhusky.dev/zh/manual/spring-boot-integration">Spring Boot 手册</a> · <a href="https://openhusky.dev/zh/reference/api-core">接口文档</a> · <a href="https://demo.openhusky.dev">在线演示</a>
 </p>
 
-OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI 开放协议适配层。
+OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI / A2A 开放协议适配层。
 
 OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层应用架构。它的目标是成为 Java 团队构建**各类**生产级 Agent（研发助手、运维排查、智能客服、电商导购、数据分析、企业流程自动化等）的通用底座——让你无需反复重造运行时轮子，只需专注在自己的领域工具、Skills、权限规则与产品体验上。
 
@@ -76,6 +76,7 @@ flowchart TD
         Skills["openhusky-skills<br/>Skills / AGENTS.md"]
         Sandbox["openhusky-sandbox<br/>执行沙箱 L0-L3"]
         AGUI["openhusky-agui<br/>AG-UI SSE 协议"]
+        A2A["openhusky-a2a<br/>A2A 客户端与服务端"]
         OTel["openhusky-otel<br/>OTel GenAI 追踪"]
     end
 
@@ -95,6 +96,7 @@ flowchart TD
     Skills --> Core
     Sandbox --> Core
     AGUI --> Core
+    A2A --> Core
     OTel --> Core
     Core --> AI
     Core --> Session
@@ -126,7 +128,7 @@ flowchart TD
     <version>0.4.0</version>
 </dependency>
 
-<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-spring-boot-starter -->
+<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-a2a / openhusky-spring-boot-starter -->
 ```
 
 > **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.4.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [openhusky-spring-boot-starter/README.md](openhusky-spring-boot-starter/README.md)。
@@ -162,6 +164,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **接入执行沙箱（手）**：`.tools(SandboxToolkit.tools(LocalOsSandbox.builder(workspace).build()))`（可自由切换 `InMemorySandbox` / `LocalHostSandbox` / `LocalOsSandbox` / `DockerSandbox`）。
 - **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
 - **无状态多 Pod Kubernetes 部署（RFC-014）**：按需引入 `openhusky-session-jdbc` + `openhusky-cluster-jdbc`（纯 JDBC，支持 PostgreSQL/MySQL，无需额外中间件），在 Spring Boot 中启用 `openhusky.cluster.mode=jdbc` 与 `openhusky.cluster.approval-mode=suspend`，即可获得带 Fencing 租约的跨 Pod 会话协调、跨 Pod `/steer`/`/follow-up`/`/abort`、挂起恢复式 HITL `/approve`、`Last-Event-ID` 断线续传与 `SIGTERM` 优雅停机。
+- **跨服务 Agent2Agent 协作（RFC-015）**：引入 `openhusky-a2a`，既可通过 `A2aToolkit` 将远端 A2A Agent 直接挂载为受 `PermissionPolicy` 与 `AbortSignal` 管控的标准 `AgentTool`，也可通过 `A2aJdkHttpHandler` 或 Spring Boot 自动装配一键暴露 `/.well-known/agent-card.json` 与 JSON-RPC 2.0 / SSE `/a2a` 服务。
 
 ### 3. 本地构建测试或启动交互式演示
 
@@ -194,8 +197,9 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **外部工具** | **`openhusky-mcp`** | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](openhusky-mcp/README.md) |
 | **领域知识** | **`openhusky-skills`** | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](openhusky-skills/README.md) |
 | **对外协议** | **`openhusky-agui`** | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、阻塞与挂起恢复式 HITL 审批、可续传 `EventStreamLog`、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](openhusky-agui/README.md) |
-| **Spring 集成** | **`openhusky-spring-boot-starter`** | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，可选 OTel / SQLite / JDBC 集群 / AG-UI MVC SSE 桥接与 `SmartLifecycle` 优雅停机。 | [README](openhusky-spring-boot-starter/README.md) |
-| **依赖管理 BOM** | **`openhusky-bom`** | 统一管理全部 13 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
+| **对外协议** | **`openhusky-a2a`** | Agent2Agent（A2A）客户端与服务端协议适配层（`A2aToolkit` 远端 Agent 工具桥接、`A2aTaskRunner`、`A2aJdkHttpHandler`、JSON-RPC 2.0 + SSE、`input-required` ↔ 挂起恢复式 HITL，位于 `extensions/openhusky-a2a`）。 | [README](extensions/openhusky-a2a/README.md) |
+| **Spring 集成** | **`openhusky-spring-boot-starter`** | 超薄 Spring Boot 3.4+ 自动装配：`@OpenHuskyTools`（支持 CGLIB/JDK AOP 代理）、`AgentRuntimeCustomizer`，可选 OTel / SQLite / JDBC 集群 / AG-UI / A2A MVC SSE 桥接与 `SmartLifecycle` 优雅停机。 | [README](openhusky-spring-boot-starter/README.md) |
+| **依赖管理 BOM** | **`openhusky-bom`** | 统一管理全部 14 个可发布 `dev.openhusky` 模块版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **参考应用** | **`openhusky-harness`** | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理。 | [README](openhusky-harness/README.md) |
 | **参考应用** | **`openhusky-examples`** | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**，串联多租户 403、Skills、HITL 审批、旁路记忆、结构化输出与实时 OTel Trace）及精简 CLI 样例（不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
@@ -220,6 +224,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: 多租户 `RunOptions`、BYOK 运行时、HITL 参数改写与 AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)
 - [RFC-014: 无状态多 Pod 分布式运行时、挂起式 HITL 与可续传 AG-UI 流](docs/rfc/014-distributed-stateless-runtime.md)
+- [RFC-015: `extensions/openhusky-a2a` — Agent2Agent（A2A）协议适配器（客户端与服务端）](docs/rfc/015-openhusky-a2a-spec.md)
 
 ---
 

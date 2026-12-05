@@ -22,8 +22,8 @@
 | **Skill 渐进式披露 & Prompt Cache 友好** | ✅ 已完备（`openhusky-skills` / `agentskills.io`） | 持续维护 |
 | **流式首包保护重试 + 并行读/串行写 + 死循环守卫** | ✅ 已完备（`RetryInterceptor`、`ToolBatchExecutor`、`DoomLoopGuardInterceptor`） | 升级流式 Eager 触发与细粒度耗时埋点 |
 | **单会话实时调控（`steer` / `followUp` / `fork` / `rewind`）** | ✅ 已领先（`AgUiJdkHttpHandler` 已支持 `DisconnectPolicy`） | 升级为跨 Pod 分布式控制面与可续传 SSE |
-| **无状态多 Pod + 无状态网关集群部署** | ⚠️ 仅单机互斥（`SessionExecutionCoordinator`、`AgUiApprovalBroker`、`sessionApprovedToolGenerations` 均在 JVM 内存） | **P0（RFC-014，最高优先级，详细设计见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
-| **跨服务 Agent 协作（A2A 协议）** | ❌ 仅在 RFC-002 预留定位，未实现 | **P1（RFC-015）** |
+| **无状态多 Pod + 无状态网关集群部署** | ✅ **已实现（RFC-014）**：`cluster/openhusky-session-jdbc` + `cluster/openhusky-cluster-jdbc` + `ApprovalMode.SUSPEND` + 可续传 `EventStreamLog` + Spring Boot 集群自动装配 | **P0（RFC-014，已完成，详见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
+| **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`extensions/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
 | **流式 Eager Tool Execution & 细粒度耗时埋点** | ⚠️ 已有 `StreamEvent.ToolCallEnd`，但 `AgentLoop` 等整轮流结束后才派发工具 | **P2（RFC-016）** |
 | **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ⚠️ 有 OTel 与三轨拦截器底座，缺开箱即用的录制器与防副作用回放桩 | **P3（RFC-017）** |
 | **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ⚠️ 已有 `AgentSandbox` SPI，内置 L0–L3 本地/Docker | **P4（后续专项）** |
@@ -33,7 +33,7 @@
 
 ## 二、分阶段演进计划
 
-### P0 · RFC-014：无状态多 Pod 分布式运行时（详细设计：[RFC-014](rfc/014-distributed-stateless-runtime.md)）
+### P0 · RFC-014：无状态多 Pod 分布式运行时（✅ 已实现；详细设计：[RFC-014](rfc/014-distributed-stateless-runtime.md)）
 
 #### 1. 核心架构选择：业界验证的 Hybrid（B + A）模型
 - **活跃执行期（Archetype A）**：Pod A 抢占带单调递增 **`fencingToken` (`epoch`)** 和独立后台心跳续租的分布式 Lease；跨 Pod 的 `/abort`、`/steer`、`/follow-up` 采用 **Durable Write + Ephemeral Nudge（耐久写入真源 + 易失快速唤醒 + 步边界兜底检查）**，彻底消除纯 Pub/Sub 丢消息与 PgBouncer 失效风险。
@@ -61,7 +61,7 @@
 
 ---
 
-### P1 · RFC-015：`openhusky-a2a` 协议适配器（跨服务多 Agent 协作）
+### P1 · RFC-015：`openhusky-a2a` 协议适配器（✅ 已实现；详细设计：[RFC-015](rfc/015-openhusky-a2a-spec.md)）
 
 #### 1. 目标与价值
 补齐 OpenHusky 的开放协议矩阵：**MCP（调工具）+ AG-UI（接前端）+ Agent Skills（接知识）+ OTel GenAI（接观测）+ A2A（Agent 互调）**，兑现 [RFC-002](rfc/002-protocol-and-events.md#L27) 预留的跨服务 Agent 协作能力。
@@ -135,8 +135,8 @@
 ## 四、推进节奏
 
 ```text
-Phase 1 (核心必做)  ──►  RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
-Phase 2 (协议闭环)  ──►  RFC-015：openhusky-a2a 协议适配器（Client + Server）
+Phase 1 (核心必做)  ──►  ✅ RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
+Phase 2 (协议闭环)  ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
 Phase 3 (体验打磨)  ──►  RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点
 Phase 4 (质量闭环)  ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
 ```
