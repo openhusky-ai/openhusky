@@ -1,6 +1,6 @@
 # Core Runtime & AI API Reference
 
-Contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.4.0`** (JDK 17+ compatible; native Virtual Threads auto-enabled on JDK 21+ via `dev.openhusky.ai.util.HuskyExecutors`). For exhaustive method-level signatures, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
+Contract reference for `openhusky-core` (`dev.openhusky.core.*`) and `openhusky-ai` (`dev.openhusky.ai.*`) at **`0.5.0`** (JDK 17+ compatible; native Virtual Threads auto-enabled on JDK 21+ via `dev.openhusky.ai.util.HuskyExecutors`). For exhaustive method-level signatures, see [Javadoc](https://javadoc.io/doc/dev.openhusky/openhusky-core).
 
 ---
 
@@ -12,8 +12,8 @@ Package: `dev.openhusky.core.runtime` · Implements `AutoCloseable` (thread-safe
 
 | Method | Required / Default | Description |
 |---|---|---|
-| `llmClient(LlmClient)` / `provider(LlmProvider)` | **Required** | Model gateway client (or raw `LlmProvider` wrapped in `LlmClient.of(...)`). |
-| `model(ModelSpec)` | **Required** | Default model spec (`ModelCatalog.defaults().require(...)` or `ModelSpec.custom(...)`). |
+| `llmClient(LlmClient)` / `provider(LlmProvider)` | Optional (for pure BYOK via `RunOptions`) | Default model gateway client (or raw `LlmProvider` wrapped in `LlmClient.of(...)`). |
+| `model(ModelSpec)` | Optional (for pure BYOK via `RunOptions`) | Default model spec (`ModelCatalog.defaults().require(...)` or `ModelSpec.custom(...)`). |
 | `systemPrompt(String)` | `""` | Static system prompt prepended to every session. |
 | `systemPromptSupplier(Function<SessionContext, String>)` | `null` | Dynamic per-step system prompt builder receiving `SessionContext(sessionId, principal, model, state)`. |
 | `temperature(Double)` | `null` (provider default) | Sampling temperature. |
@@ -38,6 +38,14 @@ Package: `dev.openhusky.core.runtime` · Implements `AutoCloseable` (thread-safe
 | `toolInterceptor(ToolInterceptor)` | empty | Appends a tool execution waterfall interceptor (e.g., `OutputOffloadToolInterceptor`). |
 | `eventListener(Consumer<AgentEvent>)` / `BiConsumer<EventContext, AgentEvent>` | empty | Runtime-wide observer across all sessions (used by `openhusky-otel` and sidecars). |
 | `toolExecutor(ExecutorService)` | Virtual-thread-per-task | Custom executor (externally supplied executors are **not** closed by `runtime.close()`). |
+| `eagerToolExecution(boolean)` | `false` | Opt-in RFC-016 streaming eager execution: dispatches `PARALLEL_SAFE` + `ALLOW` tools mid-stream on `ToolCallEnd` (also overridable in `RunOptions`). |
+| `leaseManager(SessionLeaseManager)` | `InMemorySessionLeaseManager` | Exclusive session lease coordinator with monotonic `fencingToken` (`JdbcSessionLeaseManager` for multi-pod K8s). |
+| `controlPlane(RunControlPlane)` | `InMemoryRunControlPlane` | Durable cross-pod `Abort` / `Steer` / `FollowUp` inbox & atomic `tryClaimApproval` (`JdbcRunControlPlane` for multi-pod K8s). |
+| `leaseTtl(Duration)` | `Duration.ofSeconds(30)` | Exclusive lease TTL (renewed in background every `ttl / 3`). |
+| `approvalMode(ApprovalMode)` | `BLOCKING` (when handler set) | `BLOCKING` (virtual-thread wait) or `SUSPEND` (zero-secret `PendingApprovalEntry` checkpoint + cross-pod `resumeApproval`). |
+| `concurrentRunPolicy(ConcurrentRunPolicy)` | `REJECT` | Conflict handling on active session lease: `REJECT`, `STEER`, `FOLLOW_UP`, `INTERRUPT` (overridable in `RunOptions`). |
+| `pendingApprovalPolicy(PendingApprovalPolicy)` | `SUPERSEDE_AND_CONTINUE` | Behavior when a new prompt arrives while a suspended approval is pending (`SUPERSEDE_AND_CONTINUE` or `REJECT_UNTIL_RESOLVED`). |
+| `modelBindingResolver(ModelBindingResolver)` | `null` | Auto-rehydrates per-session `ModelBinding` on cold pod hops from `SessionProjection.activeModel()`. |
 
 ### Runtime Methods
 
@@ -48,20 +56,22 @@ Package: `dev.openhusky.core.runtime` · Implements `AutoCloseable` (thread-safe
 | `List<SessionSummary> listSessions(Principal principal)` | Lists sessions visible to `principal` under the configured `SessionAccessPolicy`. |
 | `List<SessionSummary> listSessions(Principal principal, SessionQuery query)` | Scoped session query (throws `SessionAccessDeniedException` if `query` requests another tenant/principal). |
 | `Builder toBuilder()` | Clones the immutable runtime configuration into a mutable `Builder`. |
+| `void shutdownGracefully(Duration gracePeriod)` | Rejects new runs (`RuntimeShuttingDownException` / `503`), drains active runs at step boundaries up to `gracePeriod`, aborts stragglers, and releases cluster leases. |
 | `void close()` | Shuts down the internally owned virtual-thread tool executor. |
 
 ---
 
 ## `AgentSession` (Control Track)
 
-Package: `dev.openhusky.core.runtime` · Single-active-run lease per `sessionId`.
+Package: `dev.openhusky.core.runtime` · Exclusive leased execution per `sessionId` via `SessionLeaseManager`.
 
-### Execution & Structured Output
+### Execution, `RunOptions`, Suspended HITL & Structured Output
 
 | Method | Returns | Description |
 |---|---|---|
 | `prompt(String)` / `prompt(String, Consumer<AgentEvent>)` | `RunResult` | Runs a user turn synchronously (designed for virtual threads), optionally streaming events to a per-run listener. |
-| `prompt(Message.UserMessage)` / `prompt(Message.UserMessage, Consumer<AgentEvent>)` | `RunResult` | Multimodal user turn (text + `ImageBlock`). |
+| `prompt(String \| Message.UserMessage, RunOptions, Consumer<AgentEvent>)` | `RunResult` | Runs a turn with immutable per-run BYOK `RunOptions` overrides (`llmClient`, `model`, `permissionPolicy`, `eagerToolExecution`, `concurrentRunPolicy`, `maxRecentTurns`, budgets, `toolAttributes`). |
+| `resumeApproval(String approvalId, ApprovalDecision, RunOptions, AbortSignal, Consumer<AgentEvent>)` | `RunResult` | Resumes a suspended `PendingApprovalEntry` on *any* pod with cluster-wide exactly-once claiming (`tryClaimApproval`) and fail-closed `PermissionPolicy` re-evaluation. |
 | `promptStructured(String, Class<T>)` | `StructuredRunResult<T>` | Generates JSON Schema from `Class<T>`, enforces `ResponseFormat`, validates & retries (`StructuredOutputOptions.defaults()`). |
 | `promptStructured(String, Class<T>, StructuredOutputOptions, Consumer<AgentEvent>)` | `StructuredRunResult<T>` | Full overload supporting custom schema name, strictness, retry count (`maxValidationRetries`), and event listener. |
 | `promptStructured(String, TypeReference<T>, ...)` | `StructuredRunResult<T>` | Generic type overload (e.g., `List<Item>`). |
@@ -86,10 +96,11 @@ Package: `dev.openhusky.core.runtime` · Single-active-run lease per `sessionId`
 
 ---
 
-## `RunResult`, `StructuredRunResult<T>`, `RunTerminationReason` & `StructuredOutputOptions`
+## `RunResult`, `CancelTiming`, `StructuredRunResult<T>`, `RunTerminationReason` & `StructuredOutputOptions`
 
-- **`RunResult`**: `record(String sessionId, String runId, Message.AssistantMessage finalMessage, StopReason stopReason, RunTerminationReason terminationReason, TokenUsage totalUsage, int turnsExecuted, int stepsExecuted)` with helpers `finalText()` and `finalMessageOptional()`.
-- **`RunTerminationReason`**: `COMPLETED`, `MAX_STEPS`, `TOKEN_BUDGET_EXHAUSTED`, `DURATION_BUDGET_EXHAUSTED`, `MODEL_MAX_TOKENS`, `ABORTED`, `ERROR`.
+- **`RunResult`**: exposes `sessionId()`, `runId()`, `finalMessage()`, `stopReason()`, `terminationReason()`, `totalUsage()`, `turnsExecuted()`, `stepsExecuted()`, `durationMs()`, `pendingApproval()` (`Optional<PendingApprovalInfo>`), `cancelTimingOptional()` (`Optional<CancelTiming>`), `finalText()`, and `finalMessageOptional()`.
+- **`CancelTiming`** *(RFC-016)*: `record(Instant cancelAcceptedAt, Instant outputStoppedAt, Instant cleanupCompletedAt)` with `stopLatencyMs()` and `cleanupLatencyMs()` — populated whenever `terminationReason == ABORTED`.
+- **`RunTerminationReason`**: `COMPLETED`, `SUSPENDED_WAITING_APPROVAL`, `NO_PROGRESS` (doom-loop `BREAK`), `MAX_STEPS`, `TOKEN_BUDGET_EXHAUSTED`, `DURATION_BUDGET_EXHAUSTED`, `MODEL_MAX_TOKENS`, `ABORTED`, `ERROR`.
 - **`StructuredRunResult<T>`**: `record(T value, RunResult runResult)` with convenience accessors `sessionId()`, `runId()`, `totalUsage()`, `stepsExecuted()`, `turnsExecuted()`, and `rawText()`.
 - **`StructuredOutputOptions`**: `StructuredOutputOptions.builder().schemaName(...).schemaDescription(...).strict(true).maxValidationRetries(2).build()`. On exhaustion or early termination, `promptStructured` throws `StructuredOutputException` containing `rawText()` and `runResult()`.
 
@@ -104,18 +115,18 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
 | **Run / Turn** | `RunStarted` | `runId` |
 | | `TurnStarted` | `runId`, `turnIndex`, `userPrompt` |
 | | `TurnFinished` | `runId`, `turnIndex`, `finalMessage`, `usage` |
-| | `RunFinished` | `runId`, `stopReason`, `terminationReason`, `totalUsage` |
+| | `RunFinished` | `runId`, `stopReason`, `terminationReason`, `totalUsage`, `durationMs`, `cancelTiming` |
 | | `RunError` | `runId`, `message`, `cause` |
 | **LLM Steps** | `StepStarted` | `runId`, `stepIndex` |
-| | `StepFinished` | `runId`, `stepIndex`, `usage` |
+| | `StepFinished` | `runId`, `stepIndex`, `usage`, `ttftMs`, `generationMs`, `totalMs` |
 | | `TextDelta` | `runId`, `delta` |
 | | `ThinkingDelta` | `runId`, `delta` |
 | | `ToolCallDelta` | `runId`, `toolCallId`, `toolName`, `argumentsDelta` |
 | **Tools** | `ToolCallStarted` | `runId`, `toolCallId`, `toolName`, `argumentsJson` |
 | | `ToolCallProgress` | `runId`, `toolCallId`, `toolName`, `message` |
-| | `ToolCallFinished` | `runId`, `toolCallId`, `toolName`, `outputPreview`, `isError`, `durationMs`, `details` |
+| | `ToolCallFinished` | `runId`, `toolCallId`, `toolName`, `outputPreview`, `isError`, `durationMs`, `details`, `approvalWaitMs`, `executionMs`, `eagerlyExecuted` |
 | **HITL & Policy** | `ApprovalRequested` | `runId`, `approvalId`, `toolCallId`, `toolName`, `argumentsJson`, `reason` |
-| | `ApprovalResolved` | `runId`, `approvalId`, `toolName`, `approved`, `reason` |
+| | `ApprovalResolved` | `runId`, `approvalId`, `toolName`, `approved`, `reason`, `modified`, `effectiveArgumentsJson` |
 | | `PermissionPolicyChanged` | `runId`, `modeName` |
 | **State & Control** | `StateDelta` | `runId`, `namespace`, `patch` (`null` deletes key) |
 | | `SteeringApplied` | `runId`, `steeringText`, `skippedToolsCount` |
@@ -130,7 +141,7 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
 
 ### `AgentTool`, `ToolContext` & `ToolResult` (`dev.openhusky.core.tool`)
 - `AgentTool`: implement `spec()`, `execute(ToolContext, Map<String, Object>)`, and optionally override `executionMode()` (`SEQUENTIAL` default or `PARALLEL_SAFE`), `readOnly()` (`false` default), and `timeout()` (`null` inherits runtime timeout).
-- `ToolContext`: `record(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes)` with `emitProgress(String)`.
+- `ToolContext`: exposes `sessionId()`, `runId()`, `toolCallId()`, `idempotencyKey()` (`sessionId:runId:toolCallId`), `principal()`, `abortSignal()`, `emitProgress(String)`, `attributes()`, and typed `attribute(String key, Class<T> type)`.
 - `ToolResult` factories:
   - `ToolResult.ok(String text)` / `ok(List<ContentBlock>)` / `ok(List<ContentBlock>, Map<String, Object> details)`
   - `ToolResult.okWithDetails(String text, Map<String, Object> details)`
@@ -140,7 +151,7 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
 ### `PermissionPolicy` & `ApprovalDecision` (`dev.openhusky.core.policy`)
 - Evaluation precedence (fail-closed): **`deny`** → **`requireApproval`** → **`allow`** → **`readOnlyDefault` / `writeDefault`** (both default to `DENY`). Supports exact names and prefix wildcards (`"mcp__docs__*"`).
 - Presets: `PermissionPolicy.failClosed()`, `readOnly()`, `requireApprovalForWrites()`, `allowAll()`.
-- `ApprovalDecision` factories: `approveOnce()`, `approveForSession()`, `reject(String reason)`.
+- `ApprovalDecision` factories: `approveOnce()`, `approveOnceWithModifiedArgs(String | Map<String, Object>)`, `approveForSession()`, `reject(String reason)`.
 - `ApprovalDecision.Handler`: implement `requestApproval(Request, AbortSignal)`; async brokers can also override `prepareApproval(Request)` and `cancelApproval(String approvalId, String reason)`.
 
 ### Interceptors
@@ -161,5 +172,6 @@ Package: `dev.openhusky.core.event` · Exhaustive `switch` pattern matching over
   - `ollama()` / `ollama(baseUrl)`
   - `litellm(baseUrl, apiKey)` / `litellm(baseUrl, apiKey, defaultHeaders)`
   - `forConfig(ModelSpec.Protocol, ProviderConfig)`
-- **`LlmClient`**: `LlmClient.of(provider).withInterceptor(RetryInterceptor.defaults()).withInterceptor(costTracker)`.
+- **`LlmClient`**: `LlmClient.of(provider).withInterceptor(RetryInterceptor.defaults()).withInterceptor(costTracker)`, plus non-throwing `ping(ModelSpec[, Duration])` returning `PingResult`.
+- **`AbortSignal`**: `AbortSignal.create()`, `createLinked(parent)`, `abortedAt()` (`Optional<Instant>`).
 - **`ModelSpec`**: `ModelCatalog.defaults().require("gpt-4.1")` or `ModelSpec.custom(id, contextWindow, maxOutputTokens)`.

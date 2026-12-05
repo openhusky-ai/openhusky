@@ -62,7 +62,11 @@ ApprovalDecision.Handler cliHandler = (req, signal) -> {
 };
 ```
 
-For web and SSE applications, use `AgUiApprovalBroker` from `openhusky-agui`, which maps `approvalId` to a `CompletableFuture<ApprovalDecision>` resolved via `POST /approve`.
+For web and SSE applications, use `AgUiApprovalBroker` (`ApprovalMode.BLOCKING`) for single-node deployments, or **`ApprovalMode.SUSPEND`** (RFC-014) for stateless multi-pod Kubernetes deployments:
+
+- **`ApprovalMode.SUSPEND` (Zero-Secret Cross-Pod HITL)**: When a tool requires approval, `ToolBatchExecutor` appends a zero-secret `SessionEntry.PendingApprovalEntry` checkpoint (never persisting `LlmClient`, API keys, or bearer tokens), returns `RunTerminationReason.SUSPENDED_WAITING_APPROVAL`, and immediately releases the virtual thread, SSE stream, and session lease. Any pod in the cluster later resumes execution via `AgentSession.resumeApproval(...)` after claiming `approvalId` exactly once (`RunControlPlane.tryClaimApproval`), re-resolving BYOK `RunOptions`, and re-evaluating `PermissionPolicy` fail-closed.
+- **`PendingApprovalPolicy`**: Defaults to `SUPERSEDE_AND_CONTINUE` (automatically marking ignored approvals `SUPERSEDED` and closing dangling tool batches if the user sends a new prompt) or `REJECT_UNTIL_RESOLVED` to block new turns until resolved.
+- **Cluster-Wide `APPROVE_SESSION` Isolation**: Session-scoped grants persist as `SessionEntry.ApprovalGrantEntry` tagged with `policyFingerprint`, preventing cross-policy leakage even across pod hops. See [Multi-Pod Cluster & JDBC](/integrations/cluster).
 
 ---
 
@@ -120,8 +124,8 @@ Key invariants:
 
 Never trust unauthenticated client headers in production. Derive `Principal` from verified JWTs, OAuth2 tokens, or Spring Security `Authentication` objects via:
 
-- **`AgUiHttpPrincipalResolver`** (`openhusky-agui` for JDK `HttpServer`)
-- **`SpringAgUiPrincipalResolver`** (`openhusky-spring-boot-starter` for Spring MVC)
+- **`AgUiHttpPrincipalResolver`** & **`A2aHttpPrincipalResolver`** (`openhusky-agui` / `openhusky-a2a` for JDK `HttpServer`)
+- **`SpringAgUiPrincipalResolver`** & **`SpringA2aPrincipalResolver`** (`openhusky-spring-boot-starter` for Spring MVC — both fail-closed by default until registered or `allow-anonymous=true` is explicitly enabled)
 
 ```java
 AgUiHttpPrincipalResolver resolver = exchange -> {
@@ -150,5 +154,6 @@ AgUiHttpPrincipalResolver resolver = exchange -> {
 3. Inject `Principal` and `ToolContext` directly into `@Tool` signatures instead of accepting `userId` or `tenantId` as LLM-controlled `@ToolParam` strings.
 4. Keep `SessionAccessPolicy.TENANT_ISOLATED` or `PRINCIPAL_ISOLATED` enabled on shared stores.
 5. Configure a `SpringAgUiPrincipalResolver` or `AgUiHttpPrincipalResolver` bean; note that `OpenHuskyAgUiMvcAutoConfiguration` is fail-closed and refuses to expose MVC endpoints without one unless `openhusky.agui.mvc.allow-anonymous=true` is explicitly set.
-6. Set `openhusky.otel.capture-content=false` (default) unless PII-redacted tracing of prompts and tool payloads is explicitly approved.
+6. Keep `openhusky-otel` on `ContentCaptureMode.NO_CONTENT` (`openhusky.otel.capture-content=false` default) unless PII-redacted tracing is approved, and keep `openhusky-eval`'s default `DefaultSensitiveKeyRedactor` enabled when recording production trajectories.
 7. For MCP servers, keep `trustReadOnlyHint = false` (default) unless the remote MCP server is trusted to self-report read-only tools accurately.
+8. In multi-pod deployments, keep `ApprovalMode.SUSPEND` + `openhusky.cluster.schema-auto-init=false` and never persist BYOK secrets inside `SessionEntry` or `SandboxHandle`.

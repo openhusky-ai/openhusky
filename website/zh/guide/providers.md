@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-ai</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-ai:0.4.0")
+implementation("dev.openhusky:openhusky-ai:0.5.0")
 ```
 
 :::
@@ -28,7 +28,7 @@ implementation("dev.openhusky:openhusky-ai:0.4.0")
 
 | 驱动实现类 | `ModelSpec.Protocol` | 默认端点与路径 | 鉴权请求头 | 思考 / 推理支持 | 缓存、多模态与结构化输出 |
 |---|---|---|---|---|---|
-| `OpenAiChatCompletionsProvider` | `OPENAI_CHAT_COMPLETIONS` / `LITELLM_PROXY` | `/v1/chat/completions`（Zhipu 默认 `/chat/completions`） | `Authorization: Bearer <key>` | 由 `OpenAiCompat.ThinkingFormat` 驱动（`reasoning_effort` / `enable_thinking` / `thinking` / `reasoning`） | 支持 `stream_options.include_usage`、`prompt_cache_key`、图像多模态与 `response_format` |
+| `OpenAiChatCompletionsProvider` | `OPENAI_CHAT_COMPLETIONS` / `LITELLM_PROXY` | `/v1/chat/completions`（Zhipu 默认 `/chat/completions`） | `Authorization: Bearer <key>` | 由 `OpenAiCompat.ThinkingFormat` 驱动（`reasoning_effort` / `enable_thinking` / `thinking` / `reasoning`） | 支持 `stream_options.include_usage`、`prompt_cache_key`、流式中途 `StreamEvent.ToolCallEnd`、图像多模态与 `response_format` |
 | `OpenAiResponsesProvider` | `OPENAI_RESPONSES` | `/v1/responses` | `Authorization: Bearer <key>` | 原生 `reasoning.effort` 与加密 `encrypted_content` 往返保真 | 支持 `prompt_cache_key`、图像输入与 `text.format` 严格 JSON Schema |
 | `AnthropicMessagesProvider` | `ANTHROPIC_MESSAGES` | `/v1/messages` | `x-api-key: <key>` + `anthropic-version` | 原生扩展 `thinking` 块与加密 `signature` 保真回传（含 `redacted` 思考块） | 自动注入 `cache_control: ephemeral` 缓存断点、支持多模态工具结果与结构化输出 |
 | `GoogleGeminiProvider` | `GOOGLE_GEMINI` | `:streamGenerateContent?alt=sse` / `:generateContent` | `x-goog-api-key: <key>` | 支持 Gemini 2.5 `thinkingBudget` 与 Gemini 3/4 `thinkingLevel`，完整保留 `thoughtSignature` | 支持多模态内容、工具调用与 `responseSchema` |
@@ -208,3 +208,4 @@ ChatResponse resp = client.stream(req, AbortSignal.none(), event -> {
 - **`ContextOverflowDetector`**：覆盖 20+ 种主流厂商（OpenAI、Anthropic、DeepSeek、LiteLLM、OpenRouter、vLLM、Google、Bedrock、Groq、Ollama、DashScope 等）的显式上下文溢出报错模式，并通过 `NON_OVERFLOW_PATTERNS` 排除限流文案误判；同时支持静默溢出（`input + cacheRead > contextWindow`）与零输出截断检测。
 - **`HttpErrorClassifier`**：将 HTTP 状态码、响应体与 `retry-after-ms` / `Retry-After` 头（含秒数、RFC-1123 与 ISO 时间格式）精准分类为强类型 `LlmException` 子类（详见[测试、异常体系与故障排查](/zh/manual/testing-and-troubleshooting)）。
 - **`EnvProxySelector`**：`ProviderConfig` 默认连接池与 `StreamableHttpMcpTransport` 均内置该代理选择器，自动解析 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 与 `NO_PROXY`（支持域名后缀、端口与 `*` 通配），对 `localhost`、`127.0.0.1`、`::1` 始终直连绕过代理，遇到不支持的协议（如 SOCKS）时安全降级为直连。
+- **`AbortSignal.abortedAt()`**：记录首次触发取消的精确 `Instant`（`Optional<Instant>`），为 RFC-016 三阶段取消耗时（`CancelTiming`）提供精准起点。

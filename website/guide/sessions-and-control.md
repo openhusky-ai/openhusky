@@ -16,16 +16,19 @@ Every OpenHusky session is backed by an **append-only, event-sourced tree** rath
 | `ModelChangeEntry` | Records `providerId`, `modelId`, and `ReasoningEffort` switches along the branch. |
 | `SessionInfoEntry` | Append-only session title and metadata updates. |
 | `CustomEntry` | Extension payload; when `modelVisible = true`, projects as a `UserMessage` into the LLM prompt. |
+| `ApprovalGrantEntry` | Persists cluster-wide `APPROVE_SESSION` grants scoped by `policyFingerprint` (reset whenever `cleared = true`). |
+| `PendingApprovalEntry` | Zero-secret durable checkpoint for `ApprovalMode.SUSPEND` HITL (`PENDING`, `RESOLVED`, `SUPERSEDED`, `CANCELLED`). |
 
-`SessionProjector.project(branch)` folds the root-to-leaf entry list in a single pass into `SessionProjection(messages, state, title, activeModel)`.
+`SessionProjector.project(branch)` folds the root-to-leaf entry list in a single pass into `SessionProjection` (`messages`, `state`, `title`, `activeModel`, `approvedToolsByPolicy`, and `activePendingApproval`). `SessionStore` also provides atomic fenced/CAS defaults (`appendToLeafIfMatch`, `appendToLeafFenced`, throwing `StaleSessionWriteException`) to protect multi-pod writers against stale writes.
 
 ### Built-In `SessionStore` Implementations & `SessionQuery`
 
 | Store | Module | Persistence & Features |
 |---|---|---|
-| `InMemorySessionStore` | `openhusky-session` | Lock-free / concurrent in-memory store for tests, ephemeral tasks, and stateless gateways. |
-| `JsonlSessionStore` | `openhusky-session` | Zero-JDBC `<baseDir>/<sessionId>.jsonl` files with atomic `create`/`fork` and `lenientTrailingLine` crash recovery. |
-| `SqliteSessionStore` | `openhusky-session-sqlite` | Production WAL-mode SQLite (`sessions`, `session_entries`, `session_entries_fts` with `tokenize='unicode61'`), `ReentrantLock` write serialization, and `SqliteSessionStore.fromDataSource(DataSource)`. |
+| `InMemorySessionStore` | `openhusky-session` | Concurrent in-memory store with monotonic fencing epoch tracking for tests and ephemeral tasks. |
+| `JsonlSessionStore` | `openhusky-session` | Zero-JDBC `<baseDir>/<sessionId>.jsonl` files with atomic `create`/`fork`, fencing epoch validation, and `lenientTrailingLine` crash recovery. |
+| `SqliteSessionStore` | `openhusky-session-sqlite` | Single-node WAL-mode SQLite (`sessions`, `session_entries`, `session_entries_fts` with `tokenize='unicode61'`), `ReentrantLock` write serialization, and `SqliteSessionStore.fromDataSource(DataSource)`. |
+| `JdbcSessionStore` | `openhusky-session-jdbc` | Multi-pod PostgreSQL / MySQL / H2 store with row-level `SELECT ... FOR UPDATE` CAS, monotonic `fencing_epoch`, and versioned `V1__openhusky_session.sql` migrations. See [Multi-Pod Cluster & JDBC](/integrations/cluster). |
 
 Filter and paginate sessions with `SessionQuery` (default `limit = 50`, `offset = 0`, `includeForkedChildren = true`):
 
@@ -77,18 +80,18 @@ Long-running agents accumulate tool outputs and reasoning steps that approach mo
 
 ---
 
-## Live Mid-Run Control & Hot Switching
+## Live Mid-Run Control, Multi-Pod Leases & 3-Stage Cancellation
 
-`AgentSession` enforces a **single-active-run lease** per `sessionId`. While `session.prompt(...)` runs on one virtual thread, another thread (or an AG-UI `/steer` or `/abort` request) can safely control execution:
+`AgentSession` acquires an exclusive, time-bounded lease via `SessionLeaseManager` (`InMemorySessionLeaseManager` by default, or `JdbcSessionLeaseManager` for stateless multi-pod clusters) and routes live signals through `RunControlPlane` (`InMemoryRunControlPlane` or `JdbcRunControlPlane`). While `session.prompt(...)` runs, another thread or another pod in the cluster can safely control execution:
 
 ```java
 // 1. Mid-run steering: drained at the next tool boundary (synthesizing skipped ToolResultBlocks)
 session.steer("Skip heavyweight fleece jackets and show only ultralight trail shells.");
 
-// 2. Follow-up queue: automatically runs as a new turn after the current turn completes
+// 2. Follow-up queue: durably queued and drained before lease release (zero evaporation across pods)
 session.followUp("Summarize the top pick in 2 bullet points.");
 
-// 3. Cooperative cancellation via linked AbortSignal
+// 3. Cooperative cancellation via linked AbortSignal (captures 3-stage CancelTiming on RunFinished/RunResult)
 session.abort("User cancelled run");
 
 // 4. Mid-session model & reasoning effort hot-switching (atomically snapshotted per step)
@@ -96,11 +99,18 @@ session.setModel(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"));
 session.setReasoningEffort(ReasoningEffort.HIGH);
 
 // 5. Cold-reload binding restoration (updates in-memory binding WITHOUT writing a phantom ModelChangeEntry)
+//    Or configure ModelBindingResolver on AgentRuntime.Builder for automatic cross-pod rehydration
 session.restoreModelBinding(rehydratedModel, llmClient, ReasoningEffort.MEDIUM);
 
-// 6. Dynamic permission policy switch (clears prior APPROVE_SESSION grants)
+// 6. Dynamic permission policy switch (appends cleared ApprovalGrantEntry & clears prior grants)
 session.setPermissionPolicy(PermissionPolicy.readOnly(), "read-only");
 ```
+
+### Concurrent Run Policies, 3-Stage `CancelTiming` & Graceful Shutdown
+
+- **`ConcurrentRunPolicy`** (`REJECT`, `STEER`, `FOLLOW_UP`, `INTERRUPT`): Configures how `AgentSession.prompt(...)` reacts when another thread or pod holds an active lease on the same `sessionId` (default `REJECT`, overridable per request via `RunOptions`).
+- **3-Stage `CancelTiming` (RFC-016)**: Whenever a run terminates with `RunTerminationReason.ABORTED`, `RunResult.cancelTimingOptional()` and `AgentEvent.RunFinished.cancelTiming()` report monotonically ordered timestamps `cancelAcceptedAt <= outputStoppedAt <= cleanupCompletedAt` along with `stopLatencyMs()` and `cleanupLatencyMs()`.
+- **Graceful Shutdown (`AgentRuntime.shutdownGracefully(Duration)`)**: Rejects new runs with `RuntimeShuttingDownException` (`HTTP 503`), drains active runs at step boundaries up to the grace window, aborts remaining stragglers, and releases all leases held by the exiting node.
 
 ---
 
@@ -109,8 +119,8 @@ session.setPermissionPolicy(PermissionPolicy.readOnly(), "read-only");
 OpenHusky exposes three synchronous waterfall interceptor SPIs plus runtime-wide event listeners:
 
 - **`LlmInterceptor`** (`openhusky-ai`): `RetryInterceptor`, `CostTrackerInterceptor`, `OtelLlmInterceptor`, or custom request/response hooks.
-- **`StepInterceptor`** (`openhusky-core`): Wraps each LLM step. Built-in `DoomLoopGuardInterceptor` detects both single-tool repeats (`A, A, A`) and periodic cycles (`A, B, A, B` up to `maxCyclePeriod = 4`), injecting a corrective nudge at `nudgeThreshold = 3` and halting cleanly at `breakThreshold = 5` while emitting `AgentEvent.DoomLoopDetected`.
-- **`ToolInterceptor`** (`openhusky-core`): Wraps each tool invocation. Built-in `OutputOffloadToolInterceptor` truncates oversized text outputs in-memory or spills them to disk (`spillingTo(Path, int)`).
+- **`StepInterceptor`** (`openhusky-core`): Wraps each LLM step. Built-in `DoomLoopGuardInterceptor` detects both single-tool repeats (`A, A, A`) and periodic cycles (`A, B, A, B` up to `maxCyclePeriod = 4`), injecting a corrective nudge at `nudgeThreshold = 3` and halting cleanly at `breakThreshold = 5` with **`RunTerminationReason.NO_PROGRESS`** while emitting `AgentEvent.DoomLoopDetected`.
+- **`ToolInterceptor`** (`openhusky-core`): Wraps each tool invocation. Built-in `OutputOffloadToolInterceptor` truncates oversized text outputs in-memory or spills them to disk (`spillingTo(Path, int)`), and `ReplayToolInterceptor` (`openhusky-eval`) enables fail-closed offline replay.
 - **Runtime `eventListener(...)`**: Subscribes to `(EventContext, AgentEvent)` across all sessions in the runtime—used by `openhusky-otel` and sidecar memory/audit sinks:
 
 ```java

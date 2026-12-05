@@ -13,7 +13,7 @@ const copy = computed(() =>
     ? {
         eyebrow: '交互式全栈参考应用 · 支持离线与 BYOK 模式',
         heading: '交互式双场景参考应用',
-        sub: '基于纯 JDK 17+ HTTP 服务运行（JDK 21+ 自动启用虚拟线程），支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
+        sub: '基于标准 JDK 17+ HTTP 服务运行（JDK 21+ 自动启用虚拟线程），支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
         cta: '启动在线演示 ↗',
         guideLink: '/zh/guide/examples-and-harness',
         guideLabel: '查看架构解析',

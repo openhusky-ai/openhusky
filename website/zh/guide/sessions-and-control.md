@@ -6,24 +6,22 @@ OpenHusky 将每一次会话建模为**事件溯源会话树（Event-Sourced Tre
 
 ## 只追加事件溯源会话树（`openhusky-session`）
 
-每条记录实现 `sealed interface SessionEntry`，通过 `(id, parentId, timestamp)` 构成有向无环树。全量 6 种密封条目类型如下：
+每条记录实现 `sealed interface SessionEntry`，通过 `(id, parentId, timestamp)` 构成有向无环树。全量 8 种密封条目类型如下：
 
 | `SessionEntry` 子类型 | 核心载荷 | 职责说明 |
 |---|---|---|
 | `MessageEntry` | `Message`（`SystemMessage`、`UserMessage`、`AssistantMessage`、`ToolMessage`） | 无损存储对话消息，完整保留 `ThinkingBlock`（含加密 `signature`）、`ImageBlock`、`ToolCallBlock`（含 `thoughtSignature`）、`ToolResultBlock`、`TokenUsage` 与 `StopReason`。 |
 | `CompactionEntry` | `summary`、`firstKeptEntryId`、`tokensBefore`、`metadata` | 非破坏性上下文压缩锚点。压缩点之前的历史条目仍完整保留在树中用于审计、`fork` 与 `rewindTo`；投影器从此摘要锚点向后展开上下文。 |
 | `StatePatchEntry` | `namespace`、`patch`（保 `null` 的 `Map<String, Object>`） | 持久化共享领域或 UI 状态增量（对齐 AG-UI `STATE_DELTA`）。`null` 值表示从对应命名空间中删除该键。 |
-| `ModelChangeEntry` | `providerId`、`modelId`、`reasoningEffort` | 记录会话分支上的模型与推理深度切换，确保进程重启后可通过 `SessionProjection.activeModel()` 准确恢复。 |
+| `ModelChangeEntry` | `providerId`、`modelId`、`reasoningEffort` | 记录会话分支上的模型与推理深度切换，确保进程重启或跨 Pod 切换后可通过 `SessionProjection.activeModel()` 与 `ModelBindingResolver` 自动恢复。 |
 | `SessionInfoEntry` | `title`、`metadata` | 只追加的会话标题与扩展元数据更新（同一分支以最后一条为准）。 |
 | `CustomEntry` | `type`、`payload`、`modelVisible` | 插件或业务扩展条目；当 `modelVisible == true` 时，`SessionProjector` 会将其投影为一条 `UserMessage` 注入模型上下文。 |
+| `ApprovalGrantEntry` | `toolName`、`policyFingerprint`、`cleared` | 将 `APPROVE_SESSION` 会话级授权按策略指纹持久化到会话树中，支持跨 Pod 共享且隔离不同 `PermissionPolicy`。 |
+| `PendingApprovalEntry` | `approvalId`、`status`、待批工具与已完成的批内结果 | 面向 `ApprovalMode.SUSPEND` 的零密钥持久化挂起检查点（`PENDING` / `RESOLVED` / `SUPERSEDED` / `CANCELLED`），绝不落盘任何 API Key。 |
 
-### 单遍折叠投影（`SessionProjector`）
+### 单遍折叠投影（`SessionProjector`）与 Fencing CAS 写入
 
-`SessionProjector.project(branch)` 对从根节点到当前活跃叶子节点的有序条目执行一次线性遍历，输出不可变 `SessionProjection`：
-
-- `messages()`：若分支上存在 `CompactionEntry`，自动定位最近一次压缩锚点，将其 `summary` 包装为 `<compacted_history>` 消息，并拼接从 `firstKeptEntryId` 起的后续消息。
-- `state()`：按顺序折叠所有 `StatePatchEntry`，对 `null` 键值执行删除语义，返回 `Map<String, Map<String, Object>>`。
-- `title()` 与 `activeModel()`：取活跃分支上最后一次出现的标题与模型配置。
+`SessionProjector.project(branch)` 对从根节点到当前活跃叶子节点的有序条目执行一次线性遍历，输出不可变 `SessionProjection`（包含 `messages()`、`state()`、`title()`、`activeModel()`、`approvedToolsByPolicy()` 与 `activePendingApproval()`）。`SessionStore` 同时提供原子 `appendToLeafIfMatch(...)` 与 `appendToLeafFenced(...)`（冲突抛出 `StaleSessionWriteException`），彻底阻断多 Pod 脑裂脏写。
 
 ---
 
@@ -31,9 +29,10 @@ OpenHusky 将每一次会话建模为**事件溯源会话树（Event-Sourced Tre
 
 | 实现类 | 所属模块 | 并发与持久化机制 | 适用场景 |
 |---|---|---|---|
-| `InMemorySessionStore` | `openhusky-session` | `ConcurrentHashMap` + 分段锁 | 单元测试、临时会话、内存级低延迟服务 |
-| `JsonlSessionStore` | `openhusky-session` | 单会话单文件 `<baseDir>/<sessionId>.jsonl`，按 `sessionId` 分配 `ReentrantLock`（不固定虚拟线程），原子临时文件写入 | 零 JDBC 单机持久化，支持 `lenientTrailingLine = true` 崩溃尾行容错恢复 |
+| `InMemorySessionStore` | `openhusky-session` | `ConcurrentHashMap` + 分段锁 + 单调 Fencing Epoch | 单元测试、临时会话、内存级低延迟服务 |
+| `JsonlSessionStore` | `openhusky-session` | 单会话单文件 `<baseDir>/<sessionId>.jsonl`，按 `sessionId` 分配 `ReentrantLock`、Fencing Epoch 校验、原子临时文件写入 | 零 JDBC 单机持久化，支持 `lenientTrailingLine = true` 崩溃尾行容错恢复 |
 | `SqliteSessionStore` | `openhusky-session-sqlite` | SQLite `WAL` 模式 + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON` + `FTS5`（`unicode61` 分词），`ReentrantLock` 串行写事务；支持 `open(Path)` 与 `fromDataSource(DataSource)` | 单节点生产持久化、桌面工作台与内置全文检索 |
+| `JdbcSessionStore` | `openhusky-session-jdbc` | PostgreSQL / MySQL / H2 纯 JDBC 实现，行级 `SELECT ... FOR UPDATE` CAS 与单调递增 `fencing_epoch`，附带版本化 `V1__openhusky_session.sql` | 无状态多 Pod Kubernetes 生产部署（详见[多 Pod 集群与 JDBC](/zh/integrations/cluster)） |
 
 ### 多租户条件查询与全文检索（`SessionQuery`）
 
@@ -104,22 +103,24 @@ boolean compacted = session.compactNow();
 
 ---
 
-## 运行中实时纠偏（Steering）、后续指令队列（Follow-Up）与并发租约
+## 运行中实时纠偏、多 Pod 租约与三阶段取消观测
 
-`SessionExecutionCoordinator` 在 `(SessionStore, sessionId)` 粒度维护执行租约互斥锁：同一会话同一时刻仅允许一个活跃的 `prompt`、`compactNow` 或 `rewindTo` 操作，跨多个 `AgentSession` 句柄同样生效，并发冲突时立即抛出 `IllegalStateException`。
-
-当会话正在虚拟线程上运行 `prompt(...)` 时，外部控制线程可随时投递三类指令：
+`AgentSession` 通过 `SessionLeaseManager`（默认 `InMemorySessionLeaseManager`，集群模式换用 `JdbcSessionLeaseManager`）获取带单调 `fencingToken` 的独占租约，并经 `RunControlPlane` 路由跨线程与跨 Pod 控制指令：
 
 ```java
 // 1. 运行中实时纠偏（Steering）：在下一工具边界立即排空并注入模型，同时安全跳过未执行的排队工具
 session.steer("无需再查询历史订单，仅聚焦当前订单 #1042 的退款资格。");
 
-// 2. 后续指令队列（Follow-Up）：当前轮次完整结束后自动开启新一轮对话
+// 2. 后续指令队列（Follow-Up）：持久化入队并在释放租约前原子消费（多 Pod 下零蒸发）
 session.followUp("请将最终结论整理为 3 条简明要点。");
 
-// 3. 协作式取消（Abort）：通过联动 AbortSignal 立即中断流式传输、挂起的工具与审批等待
+// 3. 协作式取消（Abort）：触发联动 AbortSignal，并在 RunFinished / RunResult 记录三阶段 CancelTiming
 session.abort("用户主动取消请求");
 ```
+
+- **并发运行策略（`ConcurrentRunPolicy`）**：支持 `REJECT`（默认返回 `ConcurrentRunException` / HTTP 409）、`STEER`、`FOLLOW_UP` 与 `INTERRUPT`，均可在 `RunOptions` 中按请求覆盖。
+- **三阶段取消埋点（`CancelTiming`，RFC-016）**：当运行以 `RunTerminationReason.ABORTED` 终止时，`RunResult.cancelTimingOptional()` 与 `AgentEvent.RunFinished.cancelTiming()` 精确给出单调递进的 `cancelAcceptedAt <= outputStoppedAt <= cleanupCompletedAt` 及 `stopLatencyMs()` / `cleanupLatencyMs()`。
+- **优雅停机（`AgentRuntime.shutdownGracefully(Duration)`）**：收到 K8s `SIGTERM` 时立即以 `RuntimeShuttingDownException`（HTTP 503）拒绝新请求，在 Step 边界优雅排空活跃运行，超时后中止剩余任务并释放当前节点持有的全部租约。
 
 ---
 
@@ -157,8 +158,8 @@ session.setPermissionPolicy(PermissionPolicy.readOnly(), "read-only");
 | 扩展点 | 包路径 | 内置实现 | 典型用途 |
 |---|---|---|---|
 | `LlmInterceptor` | `dev.openhusky.ai.provider` | `RetryInterceptor`、`CostTrackerInterceptor`、`OtelLlmInterceptor` | 传输层重试、美元成本核算、链路追踪与自定义请求头 |
-| `StepInterceptor` | `dev.openhusky.core.interceptor` | `DoomLoopGuardInterceptor` | 基于消息历史检测连续重复或周期性死循环工具调用（默认第 3 次注入纠偏提示 `NUDGE`，第 5 次以 `END_TURN` 安全熔断 `BREAK`；周期上限 `maxCyclePeriod = 4`） |
-| `ToolInterceptor` | `dev.openhusky.core.interceptor` | `OutputOffloadToolInterceptor` | 工具执行审计、限流、敏感数据脱敏、大输出截断与磁盘溢写 |
+| `StepInterceptor` | `dev.openhusky.core.interceptor` | `DoomLoopGuardInterceptor` | 基于消息历史检测连续重复或周期性死循环工具调用（默认第 3 次注入纠偏提示 `NUDGE`，第 5 次以 **`RunTerminationReason.NO_PROGRESS`** 安全熔断 `BREAK`；周期上限 `maxCyclePeriod = 4`） |
+| `ToolInterceptor` | `dev.openhusky.core.interceptor` | `OutputOffloadToolInterceptor`、`ReplayToolInterceptor` | 工具执行审计、限流、敏感数据脱敏、大输出截断溢写与 Fail-Closed 离线回放 |
 | `eventListener` | `AgentRuntime.Builder` | `OpenHuskyOtel` | 全局订阅 `(EventContext, AgentEvent)`，驱动跨会话记忆旁路、计量与实时监控 |
 
 ```java

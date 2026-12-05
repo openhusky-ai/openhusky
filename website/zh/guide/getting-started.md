@@ -49,7 +49,7 @@ tasks.withType<JavaCompile> {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -63,7 +63,7 @@ tasks.withType<JavaCompile> {
         <artifactId>openhusky-core</artifactId>
     </dependency>
 
-    <!-- 可选：SQLite WAL + FTS5 会话持久化插件 -->
+    <!-- 可选：SQLite WAL + FTS5 会话持久化插件（多 Pod 部署可换用 openhusky-session-jdbc + openhusky-cluster-jdbc） -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-session-sqlite</artifactId>
@@ -73,7 +73,7 @@ tasks.withType<JavaCompile> {
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.4.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.5.0"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-session-sqlite")
 }
@@ -210,9 +210,9 @@ public class QuickstartApp {
 
 ---
 
-## 路径二：Spring Boot 3.4+ 集成（`openhusky-spring-boot-starter` `0.4.0`） <VersionBadge />
+## 路径二：Spring Boot 3.4+ 集成（`openhusky-spring-boot-starter` `0.5.0`）
 
-在 Spring Boot 应用中，引入 `openhusky-bom` 与 `openhusky-spring-boot-starter` 即可自动装配 `LlmProvider`、`LlmClient`、`ModelSpec`、`SessionStore`、`PermissionPolicy`、`AgentRuntime` 及可选的 AG-UI MVC 流式接口。
+在 Spring Boot 应用中，引入 `openhusky-bom` 与 `openhusky-spring-boot-starter` 即可自动装配 `LlmProvider`、`LlmClient`、`ModelSpec`、`SessionStore`、`PermissionPolicy`、`AgentRuntime` 及可选的 JDBC 多 Pod 集群、AG-UI 与 A2A MVC 流式接口。
 
 ### 1. 添加 Maven 依赖
 
@@ -222,7 +222,7 @@ public class QuickstartApp {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -342,7 +342,7 @@ public class SupportAgentService {
 git clone https://github.com/openhusky-ai/openhusky.git
 cd openhusky
 
-# 运行全部 13 个模块的离线测试与 ArchUnit 架构守卫（支持 JDK 17+；JDK 21+ 自动启用虚拟线程）
+# 运行全部 19 个 Reactor 模块的离线测试与 ArchUnit 架构守卫（支持 JDK 17+；JDK 21+ 自动启用虚拟线程）
 ./mvnw -B -ntp test
 
 # 启动统一交互式 Showcase（http://localhost:8080，默认离线剧本模式；设置任意厂商 API Key 后自动切换真实模型）

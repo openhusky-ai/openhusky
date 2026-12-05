@@ -8,35 +8,44 @@ OpenHusky 不绑定单一垂直场景，也不强制捆绑特定 Web 或响应�
 
 传统 Agent 框架常将模型调用、提示词工程、会话持久化以及本地文件或命令执行耦合在单一执行链中。OpenHusky 采用严格分层的微内核架构，并通过 ArchUnit 自动化测试守护全部模块间的依赖方向：
 
-- **Agent 运行时微内核（`openhusky-core`）**：兼容 JDK 17+ 且在 JDK 21+ 自动启用虚拟线程的纯执行内核，负责 `AgentLoop` 推理步与工具调度循环、运行中实时纠偏（Steering）与后续指令队列（Follow-Up）、同步拦截器责任链、默认拒绝（Fail-Closed）权限控制与人工审批（HITL）、切点安全上下文压缩、强类型结构化输出以及有界子 Agent 委派（`SubagentTool`）。微内核本身不包含任何硬编码的本地 I/O 或业务假设。
-- **基础能力底座（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`）**：覆盖 4 种原生线协议的统一流式模型网关，以及只追加、事件溯源会话树 `SessionStore` SPI（内置内存、`JsonlSessionStore` 与 SQLite WAL + FTS5 实现，并可接入任意关系型数据库）。
-- **可插拔协议与沙箱执行层**：按业务边界按需引入独立适配器模块：
-  - `openhusky-agui`：AG-UI v1.0 标准 SSE 流式协议、RFC 6902 `STATE_DELTA` 状态增量与 HTTP 审批协调器
-  - `openhusky-mcp`：外部 MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 OAuth 2.1 PKCE）
-  - `openhusky-skills`：符合 [`agentskills.io`](https://agentskills.io) 规范的渐进式 `SKILL.md` 与层级化 `AGENTS.md` 指令加载
-  - `openhusky-sandbox`：沙箱执行层（L0 内存工作区至 L3 Docker 容器隔离与 `SandboxToolkit` 6 项原语）
-  - `openhusky-otel`：OpenTelemetry GenAI 语义规范分布式链路追踪
-  - `openhusky-spring-boot-starter` <VersionBadge /> 与 `openhusky-bom` <VersionBadge />：超薄 Spring Boot 3.4+ 自动装配与版本清单管理
+- **Agent 运行时微内核（`core/openhusky-core`）**：兼容 JDK 17+ 且在 JDK 21+ 自动启用虚拟线程的轻量执行内核，负责 `AgentLoop` 推理步与工具调度循环、可选流式提前工具执行（`eagerToolExecution`）、双队列实时纠偏与追问、分布式租约与控制面 SPI、默认拒绝（Fail-Closed）权限策略与阻塞/挂起式 HITL 审批、细粒度耗时与三阶段 `CancelTiming`、切点安全上下文压缩、强类型结构化输出以及有界子 Agent 委派（`SubagentTool`）。微内核本身不包含任何硬编码的本地 I/O 或业务假设。
+- **基础底座与集群层（`core/` 与 `cluster/`）**：`openhusky-ai` 覆盖 4 种原生线协议的统一流式模型网关；`openhusky-session` 提供支持 Fencing CAS 与挂起审批检查点的只追加事件溯源会话树 SPI；`openhusky-session-sqlite` 提供单机 SQLite WAL + FTS5；`openhusky-session-jdbc` 与 `openhusky-cluster-jdbc` 提供基于 PostgreSQL / MySQL / H2 的无状态多 Pod 集群持久化、单调 Fencing 租约、持久化控制面、可续传 SSE 日志与 `JdbcA2aTaskStore`。
+- **可插拔协议、沙箱与评测扩展层（`protocols/`、`sandbox/`、`extensions/`、`integrations/`）**：
+  - `protocols/openhusky-agui`：AG-UI v1.0 可续传 SSE 流式协议（`EventStreamLog` + `Last-Event-ID`）、RFC 6902 `STATE_DELTA` 状态增量与阻塞/挂起式 HTTP 审批协调器
+  - `protocols/openhusky-a2a` <VersionBadge />：Agent2Agent（A2A）客户端（`A2aClient` / `A2aToolkit`）与服务端（`A2aTaskRunner` / `A2aJdkHttpHandler` / `input-required` ↔ 挂起审批）
+  - `protocols/openhusky-mcp`：外部 MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 OAuth 2.1 PKCE）
+  - `protocols/openhusky-skills`：符合 [`agentskills.io`](https://agentskills.io) 规范的渐进式 `SKILL.md` 与层级化 `AGENTS.md` 指令加载
+  - `protocols/openhusky-otel`：OpenTelemetry GenAI 2025–2026 语义规范链路追踪（`ContentCaptureMode`、`parts[]` JSON、`gen_ai.truncated` 与轨迹 `_ref` 关联）
+  - `sandbox/openhusky-sandbox` 与 `sandbox/openhusky-sandbox-instabox` <VersionBadge />：100% 厂商中立的 L0–L3 沙箱与 L4 远端沙箱 SPI（`SandboxHandle` / `RemoteSandboxProvider`），附带 Firecracker 远端参考扩展
+  - `extensions/openhusky-eval` <VersionBadge />：无损 JSONL 轨迹录制（默认脱敏 + 尾采样）、Fail-Closed 零副作用回放、混沌 `FaultInjector`、ATIF v1.2 / OpenAI RL 导出及 `pass@k` / `pass^k` 评测引擎
+  - `integrations/openhusky-spring-boot-starter` 与 `openhusky-bom`：超薄 Spring Boot 3.4+ 自动装配（含 `SmartLifecycle` 优雅停机与 AG-UI / A2A / JDBC 集群装配）及统一管理 16 个发布制品的 Maven BOM
 
 ## 模块分层与 ArchUnit 边界不变量
 
 ```text
-                                ┌──  openhusky-mcp       ◄──┐
-openhusky-ai  ◄──  openhusky-session  ◄──  openhusky-core  ◄──  openhusky-agui   ◄──  openhusky-harness
-                    ▲                  ▲       ◄──  openhusky-skills ◄──┘
-         openhusky-session-sqlite    openhusky-examples◄──  openhusky-sandbox◄──┘
-                                       ▲
-                              openhusky-spring-boot-starter  (外围 Spring Boot 3.x 适配层)
-                              openhusky-bom                  (统一管理全部已发布模块版本)
+                                         ┌──  protocols/openhusky-mcp       ◄──┐
+core/openhusky-ai ◄── core/openhusky-session ◄── core/openhusky-core ◄── protocols/openhusky-agui   ◄── openhusky-harness
+                           ▲          ▲          ▲    ◄── protocols/openhusky-skills ◄──┘
+       cluster/openhusky-session-sqlite│          │    ◄── sandbox/openhusky-sandbox  ◄──┘
+       cluster/openhusky-session-jdbc  │          │                ▲
+                                                  │                └── sandbox/openhusky-sandbox-instabox
+                                                  │    ◄── protocols/openhusky-otel
+                                                  │    ◄── protocols/openhusky-a2a
+                                                  │    ◄── extensions/openhusky-eval
+                                                  │    ◄── cluster/openhusky-cluster-jdbc
+                                                  │
+                                         integrations/openhusky-spring-boot-starter (Spring Boot 3.x 外围适配层)
+                                         openhusky-bom (统一管理全部 16 个可发布制品版本；Reactor 共 19 模块)
 ```
 
-架构守护规则由以下核心不变量强制约束：
+全部 13 套 ArchUnit 架构守卫测试强制约束以下核心不变量：
 
-1. **核心与协议模块零框架依赖**：`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox` 与 `openhusky-harness` 严禁依赖 Spring、`reactor.*`、`io.netty.*`、LangGraph4j 或 `TransmittableThreadLocal`。
-2. **核心层零 JDBC 依赖**：`openhusky-session-sqlite` 之外的所有核心及协议模块严禁导入 `java.sql.*`、`javax.sql.*` 或 `org.sqlite.*`。
-3. **零 Servlet API 依赖**：`openhusky-agui` 与 `openhusky-harness` 的独立 HTTP 宿主仅使用标准 JDK 内置 `com.sun.net.httpserver`，不依赖 `jakarta.servlet.*`；Spring MVC 桥接严格隔离在 `openhusky-spring-boot-starter` 中。
+1. **核心、协议、沙箱、评测与集群模块零框架依赖**：`core/*`、`protocols/*`、`sandbox/*`、`cluster/*`、`extensions/*` 与 `openhusky-harness` 严禁依赖 Spring、`reactor.*`、`io.netty.*`、LangGraph4j、JPA/Hibernate 或 `TransmittableThreadLocal`。
+2. **核心与协议层零 JDBC 依赖**：纯 JDBC 仅允许出现在 `cluster/openhusky-session-sqlite`、`cluster/openhusky-session-jdbc` 与 `cluster/openhusky-cluster-jdbc`。
+3. **零 Servlet API 依赖**：`openhusky-agui`、`openhusky-a2a`、`openhusky-eval` 与 `openhusky-harness` 仅使用标准 JDK 内置 `com.sun.net.httpserver`，严禁导入 `jakarta.servlet.*`；Spring MVC 桥接严格隔离在 `openhusky-spring-boot-starter`。
 4. **领域知识与执行隔离**：`openhusky-skills` 严禁依赖 `org.yaml.snakeyaml.*`、`ProcessBuilder` 或 `Runtime.exec`；进程执行职责严格归属 `openhusky-sandbox`。
-5. **原生 JDK 容器调度**：`openhusky-sandbox` 仅使用标准 JDK `ProcessBuilder` 与 `docker` CLI，不引入 `docker-java` 或 `zt-exec` 等重型 SDK。
+5. **零重型容器 SDK**：`sandbox/*` 仅使用标准 JDK `ProcessBuilder` / `HttpClient` / `HuskyExecutors` 与 `docker` CLI，严禁引入 `docker-java` 或 `zt-exec`。
+6. **遥测与评测零耦合**：`openhusky-eval` 主源码严禁依赖 `io.opentelemetry.*` 或 JUnit，`openhusky-otel` 严禁依赖 `openhusky-eval`。
 
 ## 三轨正交运行时模型
 
@@ -81,17 +90,17 @@ OpenHusky 以 **JDK 17（`class version 61.0`）** 为编译基线，并通过 `
 - **零载体线程固定（Zero Pinning）**：所有涉及网络 I/O、数据库事务、子进程读写或文件落盘的临界区（如 `SqliteSessionStore`、`JsonlSessionStore`、`StdioMcpTransport`、`StreamableHttpMcpTransport`、`AgUiEventMapper`、`AgUiJdkHttpHandler`）均采用 `ReentrantLock` 或无锁并发结构，严禁在 `synchronized` 块内执行阻塞操作。
 - **确定性协作取消**：`AbortSignal` 支持父子级联注册（`AbortSignal.createLinked(parent)`），在 HTTP 断连、用户中止或父 Agent 终止时同步关闭活跃 SSE 流、终止子进程并释放挂起的审批等待。
 
-## `0.4.0` 发布矩阵概览
+## `0.5.0` 发布矩阵概览
 
-::: info Maven Central 坐标（`dev.openhusky:0.4.0`）
-OpenHusky `0.4.0` 已在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程） 发布全部 12 个公共制品（`openhusky-bom`、`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-spring-boot-starter`、`openhusky-harness`）及父 POM；仓库内另包含参考样例模块 `openhusky-examples`。
+::: info Maven Central 坐标（`dev.openhusky:0.5.0`）
+OpenHusky `0.5.0` 在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程）发布全部 **16 个 BOM 管理的公共制品**（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-session-jdbc`、`openhusky-cluster-jdbc`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-a2a`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-sandbox-instabox`、`openhusky-eval`、`openhusky-harness`、`openhusky-spring-boot-starter`）及 `openhusky-bom` / `openhusky-parent`（Reactor 共 19 个模块，仓库内另含不发布的 `openhusky-examples`）。
 
-标注 <VersionBadge /> 的能力为 `0.3.0` 版本新增特性，涵盖 `openhusky-bom`、支持 Spring AOP 代理的 `@OpenHuskyTools`、`AgentRuntimeCustomizer` 与默认拒绝的 AG-UI Spring MVC 流式控制器。
+标注 <VersionBadge /> 的能力为 `0.5.0` 核心新增特性，涵盖无状态多 Pod JDBC 集群（RFC-014）、A2A 协议适配器（RFC-015）、可选流式提前工具执行与细粒度耗时/取消观测（RFC-016）、OTel GenAI 2025–2026 升级与 `openhusky-eval` 无损回放评测（RFC-017），以及 L4 远端沙箱 SPI 与 InstaBox 参考实现。
 :::
 
 ## 下一步
 
 - [快速开始](/zh/guide/getting-started) — 基于标准 Java 17+ 或 Spring Boot 3.4+ 在 5 分钟内运行首个持久化 Agent。
-- [模型网关 (`openhusky-ai`)](/zh/guide/providers) — 深入了解 4 种原生线协议、故障转移路由与跨模型消息归一化。
-- [AG-UI v1.0 流式协议](/zh/integrations/ag-ui) — 接入容器无关的 SSE 事件流、状态增量与 HTTP 人工审批。
-- [13 模块全景矩阵](/zh/reference/modules) — 查阅全部模块的 Maven 坐标、Javadoc 与核心类型。
+- [无状态多 Pod 集群与 JDBC](/zh/integrations/cluster) — 无需粘性会话，使用 PostgreSQL/MySQL 部署高可用多副本 Agent。
+- [AG-UI v1.0 流式协议](/zh/integrations/ag-ui) — 接入可续传 SSE 事件流、状态增量与阻塞/挂起式 HTTP 审批。
+- [19 模块矩阵（16 BOM）](/zh/reference/modules) — 查阅全部模块的能力域分组、Maven 坐标、Javadoc 与核心类型。

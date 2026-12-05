@@ -56,6 +56,10 @@ try (AgentRuntime runtime = AgentRuntime.builder()
 }
 ```
 
+### Fail-Closed Cassette Replay, Chaos Injection & `pass@k` Evaluation (`openhusky-eval`)
+
+For regression suites over real production conversations, add `dev.openhusky:openhusky-eval` (RFC-017) to record redacted JSONL cassettes (`TrajectoryRecorder`), replay tool and streaming LLM calls 100% offline with fail-closed side-effect protection (`ReplayToolInterceptor` + `ReplayLlmProvider`), inject deterministic tool delays/errors (`FaultInjector`), and grade `pass@k` / `pass^k` stability with zero JUnit dependency (`EvalRunner` + `TrajectoryAssertions`). See [Trajectory Replay & Eval](/integrations/eval).
+
 ### Testing Mid-Run Steering & HITL Deterministically
 
 For `steer()` or `ApprovalDecision.Handler` tests, synchronize with a `CountDownLatch`:
@@ -143,12 +147,18 @@ All OpenHusky runtime exceptions are unchecked (`RuntimeException`) and organize
 | `openhusky-session` | `SessionException` | `RuntimeException` | — | Root storage/projection failure (duplicate session ID, SQLite I/O error, closed store). |
 | `openhusky-session` | `SessionCorruptionException` | `SessionException` | — | Malformed JSONL/payload, missing required fields, or unsafe `sessionId` (`..`, `/`, `\`, control chars). |
 | `openhusky-session` | `SessionFormatException` | `SessionException` | — | Persisted session `version > SessionHeader.CURRENT_FORMAT_VERSION` (fail-closed version gate). |
+| `openhusky-session` | `StaleSessionWriteException` | `SessionException` | — | Fenced or CAS append conflict (`appendToLeafIfMatch` / `appendToLeafFenced`); indicates another pod took over the session lease. |
 | `openhusky-core` | `SessionAccessDeniedException` | `RuntimeException` | — | Caller `Principal` violated `SessionAccessPolicy` (`TENANT_ISOLATED` / `PRINCIPAL_ISOLATED`). Map to HTTP `403 Forbidden`. |
+| `openhusky-core` | `ConcurrentRunException` | `RuntimeException` | — | Active session lease conflict under `ConcurrentRunPolicy.REJECT`. Mapped to HTTP `409 Conflict`. |
+| `openhusky-core` | `PendingApprovalConflictException` | `RuntimeException` | — | New prompt rejected under `PendingApprovalPolicy.REJECT_UNTIL_RESOLVED` while an approval is pending. |
+| `openhusky-core` | `RuntimeShuttingDownException` | `RuntimeException` | — | New run rejected after `AgentRuntime.shutdownGracefully(...)` began. Mapped to HTTP `503 Service Unavailable`. |
 | `openhusky-core` | `StructuredOutputException` | `RuntimeException` | — | `promptStructured(...)` exhausted `maxValidationRetries` or terminated early. Inspect `rawText()` and `runResult()`. |
 | `openhusky-agui` | `AgUiAuthException` | `RuntimeException` | — | Thrown by `AgUiHttpPrincipalResolver` / `SpringAgUiPrincipalResolver`; carries `statusCode()` (`401` or `403`). |
+| `openhusky-a2a` | `A2aAuthException` | `RuntimeException` | — | Thrown by `A2aHttpPrincipalResolver` / `SpringA2aPrincipalResolver`; carries `statusCode()` (`401` or `403`). |
 | `openhusky-mcp` | `McpException` | `RuntimeException` | — | MCP protocol, stdio process, JSON-RPC, or HTTP failure carrying optional `jsonRpcCode()`, `httpStatus()`, `wwwAuthenticate()`. |
-| `openhusky-sandbox` | `SandboxException` | `RuntimeException` | — | Path jail violation, binary/oversized read, `LocalOsSandbox` unavailable under `FAIL_CLOSED`, or container failure. |
+| `openhusky-sandbox` | `SandboxException` | `RuntimeException` | — | Path jail violation, binary/oversized read, `LocalOsSandbox` unavailable under `FAIL_CLOSED`, or container/remote sandbox failure. |
 | `openhusky-skills` | `SkillException` | `RuntimeException` | — | Invalid `SKILL.md` frontmatter, path traversal, binary resource read, or `strict(true)` load failure. |
+| `openhusky-eval` | `ReplayMissException` | `RuntimeException` | — | Fail-closed tool replay miss (`ReplayMissPolicy.FAIL_CLOSED_THROW`) carrying expected-vs-actual argument diff. |
 
 ---
 

@@ -42,7 +42,7 @@ Any method parameter typed as one of the following is automatically excluded fro
 
 | Parameter Type | Source & Security Guarantee |
 |---|---|
-| `ToolContext` | Carries `sessionId()`, `runId()`, `toolCallId()`, `principal()`, `abortSignal()`, `emitProgress(String)`, `attributes()`, and typed `attribute(String key, Class<T> type)`. |
+| `ToolContext` | Carries `sessionId()`, `runId()`, `toolCallId()`, `idempotencyKey()` (`sessionId:runId:toolCallId`), `principal()`, `abortSignal()`, `emitProgress(String)`, `attributes()`, and typed `attribute(String key, Class<T> type)`. |
 | `Principal` | Authenticated caller identity (`id()`, `tenantId()`), guaranteed never to be spoofed by model-generated JSON arguments. |
 | `AbortSignal` | Cooperative cancellation token linked to the parent session/HTTP request. |
 
@@ -107,6 +107,14 @@ When a model step returns multiple `ToolCallBlock`s, `ToolBatchExecutor` partiti
 
 - **`PARALLEL_SAFE` + `ALLOW`** (when > 1 eligible call): Dispatched concurrently onto `AgentRuntime.toolExecutor()` (a virtual-thread-per-task executor by default). `BatchResultLedger` buffers completions and commits `ToolResultBlock`s and `StatePatchEntry` nodes deterministically in the exact order requested by the model.
 - **`SEQUENTIAL` or `REQUIRE_APPROVAL`**: Executed one at a time in order. If a `steer()` instruction arrives at a tool boundary, remaining queued tools are skipped cleanly with synthetic `ToolResultBlock`s so the session history remains protocol-valid.
+
+### Opt-In Streaming Eager Tool Execution (RFC-016)
+
+By default (`eagerToolExecution = false`), `AgentLoop` waits for the full LLM response stream to finish before dispatching tools. When latency matters and models stream multiple tool calls or trailing commentary, opt in via `AgentRuntime.Builder.eagerToolExecution(true)` or per-request `RunOptions.Builder.eagerToolExecution(true)`:
+
+- As soon as a provider emits `StreamEvent.ToolCallEnd` mid-stream (supported across Anthropic, OpenAI Responses, OpenAI Chat Completions, and Google Gemini), `EagerToolDispatcher` immediately dispatches eligible **`PARALLEL_SAFE` + `ALLOW`** tools onto `toolExecutor()`. (`SEQUENTIAL`, `REQUIRE_APPROVAL`, and `DENY` tools are **never** dispatched eagerly.)
+- **Zero pre-`StepFinished` side effects**: Progress events are buffered until `StepFinished`, and no `SessionStore` writes occur early. If the LLM step fails, retries, aborts, or receives steering, all eager tasks are cancelled and discarded cleanly.
+- **Deterministic reconciliation & telemetry**: Matched eager results commit in original `toolCalls` order alongside any remaining sequential or approval-gated tools, and `AgentEvent.ToolCallFinished` reports `approvalWaitMs`, `executionMs`, and `eagerlyExecuted = true`.
 
 ```java
 public final class ShopTools {

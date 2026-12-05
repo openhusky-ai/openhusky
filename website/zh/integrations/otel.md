@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-otel</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-otel:0.4.0")
+implementation("dev.openhusky:openhusky-otel:0.5.0")
 ```
 
 :::
@@ -35,9 +35,11 @@ OpenTelemetry openTelemetry = GlobalOpenTelemetry.get();
 
 OpenHuskyOtelConfig otelConfig = OpenHuskyOtelConfig.builder()
         .agentName("support-desk")
-        .captureContent(false)              // 默认关闭，避免敏感 Prompt/工具参数进入遥测存储
-        .recordLifecycleSpanEvents(true)    // 记录纠偏、压缩、审批与死循环等 Span Events
-        .emitLegacyGenAiSystem(true)        // 同步输出 gen_ai.system 以兼容旧版后端看板
+        .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT) // 默认关闭，避免敏感 Prompt/参数进入遥测存储
+        .maxCapturedChars(4096)                                                // 超出时自动标记 gen_ai.truncated=true
+        .trajectoryUriResolver(runId -> "s3://trajectories/" + runId + ".jsonl") // 可选：与 openhusky-eval 轨迹双向关联
+        .recordLifecycleSpanEvents(true)                                       // 记录生命周期、首 Token 与取消三阶段 Span Events
+        .emitLegacyGenAiSystem(true)                                           // 同步输出 gen_ai.system 以兼容旧版看板
         .build();
 
 AgentRuntime.Builder builder = AgentRuntime.builder()
@@ -52,13 +54,16 @@ AgentRuntime runtime = builder.build();
 
 若仅单独使用 `openhusky-ai` 模型网关而未引入 `openhusky-core`，也可通过 `OpenHuskyOtel.llmInterceptor(openTelemetry, config)` 将 `OtelLlmInterceptor` 直接注册到 `LlmClient.withInterceptor(...)` 中独立采集 `chat <model>` Span。
 
-### `OpenHuskyOtelConfig` 全部选项
+### `OpenHuskyOtelConfig` 全部选项（OTel GenAI 2025–2026 升级，RFC-017）
 
 | 配置字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `agentName` | `String` | `null` | 设置后根 Span 名称为 `"invoke_agent " + agentName`，并写入 `gen_ai.agent.name` 属性。 |
-| `captureContent` | `boolean` | `false` | **隐私默认关闭**。启用后将在 Span 中记录工具入参、工具返回值与纠偏文本（截断上限 `4096` 字符）。 |
-| `recordLifecycleSpanEvents` | `boolean` | `true` | 是否在当前运行根 Span 上追加生命周期 Span Events。 |
+| `contentCaptureMode` | `ContentCaptureMode` | `NO_CONTENT` | 控制有界 OTel GenAI `parts[]` JSON 采集：`NO_CONTENT`（默认隐私安全）、`SPAN_ONLY`（写入 `gen_ai.system_instructions`、`gen_ai.tool.definitions`、`gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`/`result` 与 `gen_ai.truncated`）、`EVENT_ONLY`（仅在 `chat` 上发射 `gen_ai.client.inference.operation.details` Span Event 以保持 Span 属性精简），或 `SPAN_AND_EVENT`。 |
+| `captureContent` | `boolean` | `false` | 向后兼容开关：`true` 映射为 `SPAN_ONLY`，`false` 映射为 `NO_CONTENT`。 |
+| `maxCapturedChars` | `int` | `4096` | 单字段内容采集字符上限；触发截断时自动写入 `gen_ai.truncated = true`。 |
+| `trajectoryUriResolver` | `Function<String, String>` | `null` | 可选零耦合关联回调，将 `runId` 映射为外部无损轨迹 URI（在 `invoke_agent` 上写入 `openhusky.trajectory.uri` 与 `openhusky.trajectory.id`），与 [`openhusky-eval`](/zh/integrations/eval) 互补联动。 |
+| `recordLifecycleSpanEvents` | `boolean` | `true` | 是否记录生命周期、首 Token（`gen_ai.client.first_token`）与三阶段取消 Span Events。 |
 | `emitLegacyGenAiSystem` | `boolean` | `true` | 是否在输出新版 `gen_ai.provider.name` 的同时保留 `gen_ai.system` 属性。 |
 
 ---
@@ -86,20 +91,23 @@ invoke_agent <agentName>                 (SpanKind.INTERNAL)
 
 | Span 层级 | 采集属性 |
 |---|---|
-| **`invoke_agent`** | `gen_ai.operation.name="invoke_agent"`、`gen_ai.agent.name`、`gen_ai.conversation.id`、`gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`、`gen_ai.usage.cache_read.input_tokens`、`gen_ai.usage.cache_creation.input_tokens`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.principal.id`、`openhusky.tenant.id`、`openhusky.termination.reason`、`openhusky.stop.reason`、`error.type` |
-| **`chat <model>`** | `gen_ai.operation.name="chat"`、`gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.request.temperature`、`gen_ai.request.max_tokens`、`gen_ai.response.model`、`gen_ai.response.finish_reasons`、`gen_ai.usage.*`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.step.index`、`error.type` |
-| **`execute_tool <tool>`** | `gen_ai.operation.name="execute_tool"`、`gen_ai.tool.name`、`gen_ai.tool.call.id`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.tenant.id`；开启 `captureContent=true` 时额外记录 `gen_ai.tool.call.arguments` 与 `gen_ai.tool.call.result`；失败时记录 `error.type="tool_error"` 或异常类名。 |
+| **`invoke_agent`** | `gen_ai.operation.name="invoke_agent"`、`gen_ai.agent.name`、`gen_ai.conversation.id`、`gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.usage.*`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.principal.id`、`openhusky.tenant.id`、`openhusky.run.duration_ms`、`openhusky.run.termination_reason`（含 `NO_PROGRESS`、`SUSPENDED_WAITING_APPROVAL`）、`openhusky.stop.reason`、`openhusky.run.suspended`、`openhusky.lease.epoch`、`openhusky.cancel.stop_latency_ms`、`openhusky.cancel.cleanup_latency_ms`、`openhusky.trajectory.uri`、`openhusky.trajectory.id`、`error.type` |
+| **`chat <model>`** | `gen_ai.operation.name="chat"`、`gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.request.temperature`、`gen_ai.request.max_tokens`、`gen_ai.response.model`、`gen_ai.response.finish_reasons`、`gen_ai.usage.*`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.step.index`、`openhusky.llm.ttft_ms`、`openhusky.llm.generation_ms`、`openhusky.llm.total_ms`、可选 `parts[]` JSON（`gen_ai.system_instructions` / `gen_ai.tool.definitions` / `gen_ai.input.messages` / `gen_ai.output.messages` / `gen_ai.truncated`）、`error.type` |
+| **`execute_tool <tool>`** | `gen_ai.operation.name="execute_tool"`、`gen_ai.tool.name`、`gen_ai.tool.call.id`、`openhusky.session.id`、`openhusky.run.id`、`openhusky.tenant.id`、`openhusky.tool.approval_wait_ms`、`openhusky.tool.execution_ms`、`openhusky.tool.eager`；`SPAN_ONLY` / `SPAN_AND_EVENT` 时额外记录 `gen_ai.tool.call.arguments` 与 `gen_ai.tool.call.result`；失败时记录 `error.type="tool_error"` 或异常类名。 |
 
-### 记录的生命周期 Span Events
+### 记录的生命周期、内容与耗时 Span Events
 
-当 `recordLifecycleSpanEvents = true` 时，以下运行时控制事件会直接附着在对应 `invoke_agent` Span 上：
+当 `recordLifecycleSpanEvents = true` 时，以下结构化事件会附着在对应 Span 上：
 
+- `gen_ai.client.first_token`（`chat` Span 收到首个流式增量时记录）
+- `gen_ai.client.inference.operation.details`（`EVENT_ONLY` / `SPAN_AND_EVENT` 模式在 `chat` Span 上记录有界 `parts[]` JSON 与 `gen_ai.truncated`）
 - `openhusky.compaction_applied`（属性：`messages_before`、`messages_after`）
 - `openhusky.steering_applied`（属性：`skipped_tools_count`，启用内容采集时包含截断后的 `steering_text`）
 - `openhusky.approval_requested`（属性：`approval_id`、`tool_call_id`、`tool_name`）
-- `openhusky.approval_resolved`（属性：`approval_id`、`tool_name`、`approved`）
+- `openhusky.approval_resolved`（属性：`approval_id`、`tool_name`、`approved`、`modified`）
 - `openhusky.doom_loop_detected`（属性：`tool_name`、`consecutive_count`、`action`）
 - `openhusky.model_retry_scheduled`（属性：`attempt`、`max_retries`、`delay_ms`、`reason`）
+- `openhusky.cancel_accepted`、`openhusky.output_stopped`、`openhusky.cleanup_completed`（RFC-016 三阶段取消时间戳里程碑）
 
 ---
 

@@ -5,15 +5,25 @@
 ::: code-group
 
 ```xml [Maven]
+<!-- Vendor-neutral L0–L3 implementations + L4 Remote Sandbox SPI -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
+</dependency>
+
+<!-- Optional: Tier L4 Firecracker remote sandbox reference adapter (InstaBox) -->
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-sandbox-instabox</artifactId>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-sandbox:0.4.0")
+implementation("dev.openhusky:openhusky-sandbox:0.5.0")
+// Optional L4 remote adapter:
+implementation("dev.openhusky:openhusky-sandbox-instabox:0.5.0")
 ```
 
 :::
@@ -28,7 +38,7 @@ implementation("dev.openhusky:openhusky-sandbox:0.4.0")
 | **L1** | `LocalHostSandbox` | Host directory with `toRealPath()` jail, atomic temp+move writes, standard JDK `ProcessBuilder` | `true` | Local developer tools and trusted CI runners |
 | **L2** | `LocalOsSandbox` | Linux `bubblewrap` (`bwrap` with `--unshare-net`, `--ro-bind / /`, `--die-with-parent`) or macOS `sandbox-exec` (Seatbelt SBPL), **`FAIL_CLOSED` by default** | `true` | Coding agents and untrusted workspace inspection on Linux/macOS hosts |
 | **L3** | `DockerSandbox` | Ephemeral container via standard JDK `docker` CLI (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none` default, memory/CPU/PID limits) | `true` | Multi-tenant code execution and untrusted build/test workloads |
-| **L4** | Custom `AgentSandbox` | Implement `dev.openhusky.sandbox.AgentSandbox` SPI | Implementation-defined | Cloud micro-VMs & remote sandboxes (Kubernetes Pods, Firecracker, E2B, Modal, Daytona) |
+| **L4** | **Remote Sandbox SPI** (`dev.openhusky.sandbox.remote`) + `openhusky-sandbox-instabox` | 100% vendor-neutral L4 SPI (`SandboxHandle`, `RemoteSandboxSpec`, `RemoteAgentSandbox`, `RemoteSandboxProvider`, `SandboxPaths`) + pure-JDK Firecracker reference adapter (`InstaBoxSandboxProvider` / `InstaBoxSandbox`) | `true` | Stateless multi-pod K8s agents, cloud micro-VMs, suspend/resume & credential-free cross-pod reattach (InstaBox, E2B, Daytona, Runloop, K8s `agent-sandbox`) |
 
 ---
 
@@ -116,6 +126,43 @@ try (DockerSandbox sandbox = DockerSandbox.builder("eclipse-temurin:21-jdk")
             .approvalHandler(approvalHandler)
             .build();
 }
+```
+
+### Tier L4: Vendor-Neutral Remote Sandbox SPI & `openhusky-sandbox-instabox`
+
+`openhusky-sandbox` remains **100% vendor-neutral** and exposes the Tier L4 remote sandbox contract under `dev.openhusky.sandbox.remote` (`SandboxHandle`, `RemoteSandboxSpec`, `RemoteAgentSandbox`, `RemoteSandboxProvider`, and `SandboxPaths`). Vendor adapters live in separate extension modules under `sandbox/openhusky-sandbox-<vendor>`, starting with the official pure-JDK Firecracker reference adapter **`openhusky-sandbox-instabox`**:
+
+- **Credential-Free Cross-Pod Handoff**: Vendor API keys (`INSTABOX_API_KEY`) stay strictly in memory on `InstaBoxSandboxProvider` and are **never** serialized into `SandboxHandle` or `SessionStore`.
+- **Suspend, Resume & Auto-Wake**: `sandbox.close()` releases only local client state while keeping the remote VM suspended; Pod B restores `SandboxHandle.fromJson(...)` and calls `provider.attach(handle)` (with automatic `409 machine_not_running` wake retry, SSE streaming `exec`, activity leases, and symlink escape validation).
+
+```java
+import dev.openhusky.sandbox.instabox.InstaBoxSandbox;
+import dev.openhusky.sandbox.instabox.InstaBoxSandboxProvider;
+import dev.openhusky.sandbox.remote.RemoteSandboxSpec;
+import dev.openhusky.sandbox.remote.SandboxHandle;
+
+InstaBoxSandboxProvider provider = InstaBoxSandboxProvider.fromEnv();
+
+// Pod A: provision, run tools, suspend, persist credential-free SandboxHandle
+SandboxHandle handle;
+try (InstaBoxSandbox sandbox = provider.create(RemoteSandboxSpec.builder()
+        .name("coding-agent-ws")
+        .workspaceRoot("/data/home/workspace")
+        .vcpus(2)
+        .memoryMb(4096)
+        .autoSuspendAfterSeconds(1800)
+        .build())) {
+    // Mount SandboxToolkit.tools(sandbox) onto AgentRuntime
+    sandbox.suspend();
+    handle = sandbox.handle();
+}
+
+// Pod B: reattach from persisted handle.toJson() with zero secrets stored in SessionStore
+SandboxHandle restored = SandboxHandle.fromJson(handle.toJson());
+try (InstaBoxSandbox reattached = provider.attach(restored)) {
+    byte[] data = reattached.readBytes("notes.txt", 4096);
+}
+provider.destroy(restored);
 ```
 
 ---

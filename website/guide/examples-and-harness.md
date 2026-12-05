@@ -52,7 +52,7 @@ OpenHusky includes two first-party reference applications—`openhusky-examples`
 
 ## 2. Coding Agent Harness (`openhusky-harness`)
 
-`openhusky-harness` is a published (`dev.openhusky:openhusky-harness:0.4.0`) coding agent workbench combining a pure JDK 17+ HTTP daemon (auto-enabling JDK 21+ Virtual Threads) (`HarnessMain` / `HarnessServer`, SQLite WAL + FTS5, AG-UI v1.0) with a React 19 + TypeScript + Tailwind CSS web UI:
+`openhusky-harness` is a published (`dev.openhusky:openhusky-harness:0.5.0`) coding agent workbench combining a standard JDK 17+ HTTP daemon (auto-enabling JDK 21+ Virtual Threads) (`HarnessMain` / `HarnessServer`, SQLite WAL + FTS5, AG-UI v1.0) with a React 19 + TypeScript + Tailwind CSS web UI:
 
 - **Sandboxed Workspace Tools**: `LocalHostSandbox` or `LocalOsSandbox` (`--os-sandbox`) paired with `SandboxToolkit` (`read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`).
 - **Skills & `AGENTS.md` Mounting**: Discovers `.skills/` and `AGENTS.md` files via `openhusky-skills` and mounts bundled skill resources into the execution plane.

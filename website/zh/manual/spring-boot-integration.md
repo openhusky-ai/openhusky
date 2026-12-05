@@ -3,16 +3,16 @@
 OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免与项目现有的 Spring Boot、Jakarta Servlet、Reactor 或 Jackson 版本产生冲突。
 
 在 **Spring Boot 3.4+（JDK 17+；JDK 21+ 自动启用原生虚拟线程）** 中，官方提供两种集成模式：
-1. **自动装配模式（推荐）**：通过 `openhusky-bom` + `openhusky-spring-boot-starter`（`0.4.0`）获得完整的自动装配、AOP 代理安全的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer` 与默认拒绝（Fail-Closed）的 AG-UI Spring MVC 流式控制器。全部配置属性详情参见[配置属性参考](/zh/reference/configuration)。
+1. **自动装配模式（推荐）**：通过 `openhusky-bom` + `openhusky-spring-boot-starter`（`0.5.0`）获得完整的自动装配、AOP 代理安全的 `@OpenHuskyTools` 扫描、`AgentRuntimeCustomizer`、无状态多 Pod JDBC 集群装配、`SmartLifecycle` 优雅停机以及默认拒绝（Fail-Closed）的 AG-UI 与 A2A Spring MVC 流式控制器。全部配置属性详情参见[配置属性参考](/zh/reference/configuration)。
 2. **手动装配模式**：仅引入 `openhusky-core`（及按需模块），通过自定义 `@Configuration` 与控制器显式托管 `AgentRuntime` 与 `AgUiRunner`。
 
 ---
 
-## 方案 A：官方 `openhusky-spring-boot-starter` <VersionBadge />
+## 方案 A：官方 `openhusky-spring-boot-starter` (`0.5.0`)
 
 ### 1. 引入依赖
 
-导入 `openhusky-bom`（`0.4.0`）并按需引入 Starter 与可选插件（`openhusky-agui`、`openhusky-session-sqlite`、`openhusky-otel`、`spring-boot-starter-web`）：
+导入 `openhusky-bom`（`0.5.0`）并按需引入 Starter 与可选插件（`openhusky-agui`、`openhusky-a2a`、`openhusky-session-sqlite` 或 `openhusky-session-jdbc` + `openhusky-cluster-jdbc`、`openhusky-otel`、`spring-boot-starter-web`）：
 
 ```xml
 <dependencyManagement>
@@ -20,7 +20,7 @@ OpenHusky 核心运行时与协议模块保持**零框架强制依赖**，避免
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -83,7 +83,9 @@ openhusky:
 
 `@OpenHuskyTools` 标注的 Bean 会由 `SpringAnnotatedToolScanner` 自动扫描——**当 Bean 被 Spring CGLIB 或 JDK 动态代理包装时，扫描器会自动穿透目标类提取 `@Tool` 与 `@ToolParam` 元数据，同时仍通过代理实例执行方法调用**，确保 `@Transactional`、`@Cacheable` 或自定义 `@Aspect` 切面正常生效。
 
-为激活自动装配的 `OpenHuskyAgUiMvcController`（默认拒绝未鉴权激活），需注册 `SpringAgUiPrincipalResolver` Bean；如需按请求注入 BYOK 模型、策略或 `RunOptions`，可额外注册一个 `SpringAgUiRunOptionsResolver` Bean（Controller 会自动在 SSE 响应中附带 `X-Accel-Buffering: no`，并在 `/agui/approve` 支持 `APPROVE_ONCE` 的 `modifiedArguments` / `modifiedArgumentsJson` 参数改写）：
+为激活自动装配的 `OpenHuskyAgUiMvcController`（默认拒绝未鉴权激活，暴露 `POST /agui/{run,steer,follow-up,abort,approve}`、`GET /agui/runs/{runId}/stream` 与 `GET /agui/threads/{threadId}/status`），需注册 `SpringAgUiPrincipalResolver` Bean；如需按请求注入 BYOK 模型、策略或 `RunOptions`，可额外注册 `SpringAgUiRunOptionsResolver` Bean。
+
+同时，引入 `dev.openhusky:openhusky-a2a` 并注册 `SpringA2aPrincipalResolver` Bean（或本地设置 `openhusky.a2a.allow-anonymous=true`）即可自动暴露 `OpenHuskyA2aMvcController`（`GET /.well-known/agent-card.json`、`GET /.well-known/agent.json` 与 `POST ${openhusky.a2a.rpc-path:/a2a}`）；引入 `openhusky-session-jdbc` + `openhusky-cluster-jdbc` 并设置 `openhusky.cluster.mode=jdbc` 即可零样板代码启用无状态多 Pod 集群与 `SmartLifecycle` `SIGTERM` 优雅停机（详见[多 Pod 集群与 JDBC](/zh/integrations/cluster) 与 [Agent2Agent 协议](/zh/integrations/a2a)）：
 
 ```java
 @OpenHuskyTools

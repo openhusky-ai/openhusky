@@ -122,9 +122,13 @@ AgentRuntime parentRuntime = AgentRuntime.builder()
 
 ---
 
-## 3. 实现自定义 `SessionStore` SPI（接入 PostgreSQL / MySQL）
+## 3. 多 Pod 持久化（官方 `openhusky-session-jdbc` 或自定义 `SessionStore` SPI）
 
-在多实例无状态 Kubernetes 集群部署场景下，推荐实现 `dev.openhusky.session.SessionStore` 接口以接入 PostgreSQL、MySQL 或分布式存储引擎。
+::: tip `0.5.0` 已提供官方 PostgreSQL / MySQL / H2 分布式 JDBC 模块
+对于标准关系型数据库，已无需从零手写 JDBC `SessionStore`——直接引入 **`dev.openhusky:openhusky-session-jdbc`** 与 **`dev.openhusky:openhusky-cluster-jdbc`**（RFC-014）即可获得行锁 `FOR UPDATE` CAS、单调 `fencing_epoch`、`JdbcSessionLeaseManager`、`JdbcRunControlPlane`、`JdbcEventStreamLog`、`JdbcA2aTaskStore` 以及标准 `V1__openhusky_*.sql` 迁移脚本。详见[无状态多 Pod 集群与 JDBC](/zh/integrations/cluster)。
+:::
+
+如需对接专有数据库或 NoSQL 引擎（如 DynamoDB、MongoDB、TiKV 等），可参考以下契约实现 `dev.openhusky.session.SessionStore` SPI：
 
 ### 推荐关系型表结构（参考 `SqliteSessionStore`）
 
@@ -197,10 +201,11 @@ AgentRuntime runtime = AgentRuntime.builder()
 
 ### 优雅停机释放顺序
 
-当 JVM 进程或容器接收到 `SIGTERM` 时，严格按「中止活跃运行与挂起审批 → 关闭 `AgentRuntime` 虚拟线程工具执行器 → 关闭外部协议客户端与沙箱 → 关闭持久层存储」顺序回收资源：
+当 JVM 进程或容器接收到 `SIGTERM` 时，优先调用 `runtime.shutdownGracefully(Duration)`（Spring Boot 中已通过 `SmartLifecycle` 自动挂载）以 `HTTP 503` 拒绝新请求、在 Step 边界优雅排空在途运行并释放集群租约，再依次关闭协议客户端、沙箱与存储：
 
 ```java
 Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+    runtime.shutdownGracefully(Duration.ofSeconds(15));
     agUiRunner.abortAll("JVM shutting down");
     runtime.close();
     mcpToolkit.close();

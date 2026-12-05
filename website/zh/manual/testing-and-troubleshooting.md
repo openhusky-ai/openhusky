@@ -67,6 +67,10 @@ class OrderAgentTest {
 }
 ```
 
+### 基于真实生产轨迹的零副作用回放与 `pass@k` 评测（`openhusky-eval`）
+
+对于线上复杂对话的回归验证，推荐引入 `dev.openhusky:openhusky-eval`（RFC-017）：使用 `TrajectoryRecorder` 录制默认脱敏的 JSONL Cassette，通过 `ReplayToolInterceptor` + `ReplayLlmProvider` 100% 离线零副作用回放，并结合 `FaultInjector` 与零 JUnit 依赖的 `EvalRunner` / `TrajectoryAssertions` 评估 `pass@k` 与 `pass^k` 稳定性。详见[轨迹录制、回放与评测](/zh/integrations/eval)。
+
 ### 覆盖复杂场景的测试技巧
 
 - **验证 `steer()` 跳过未执行工具**：在脚本化 Provider 首次调用的 `SEQUENTIAL` 工具内部调用 `session.steer("新指令")`，`ToolBatchExecutor` 会跳过队列中下一个工具并合成跳过结果，在下一推理步检查 `req.messages()` 即可断言纠偏消息已注入。
@@ -152,12 +156,18 @@ mockMvc.perform(asyncDispatch(asyncResult))
 | `openhusky-session` | `SessionException` | 会话创建冲突、叶子不匹配、SQLite/IO 读写错误的根异常。 |
 | `openhusky-session` | `SessionCorruptionException` | 持久化 JSON/JSONL 格式损坏、缺少必填字段或 `sessionId` 含非法路径字符；`AgUiJdkHttpHandler` / MVC 映射为 `400`。 |
 | `openhusky-session` | `SessionFormatException` | 持久化文件或 SQLite `PRAGMA user_version` 高于当前运行时支持版本（Fail-Closed 版本门控）。 |
+| `openhusky-session` | `StaleSessionWriteException` | 乐观锁或 Fencing 写入冲突（`appendToLeafIfMatch` / `appendToLeafFenced`），表明会话租约已被其他 Pod 接管。 |
 | `openhusky-core` | `SessionAccessDeniedException` | 违反 `SessionAccessPolicy` 跨租户或跨主体访问/检索会话；消息隐去真实归属，HTTP 层映射为 `403 Forbidden`。 |
+| `openhusky-core` | `ConcurrentRunException` | `ConcurrentRunPolicy.REJECT` 下命中活跃会话并发冲突，HTTP 层映射为 `409 Conflict`。 |
+| `openhusky-core` | `PendingApprovalConflictException` | `PendingApprovalPolicy.REJECT_UNTIL_RESOLVED` 下存在未决挂起审批时拒绝新提问。 |
+| `openhusky-core` | `RuntimeShuttingDownException` | 调用 `AgentRuntime.shutdownGracefully(...)` 后拒绝新请求，HTTP 层映射为 `503 Service Unavailable`。 |
 | `openhusky-core` | `StructuredOutputException` | `promptStructured(...)` 重试耗尽仍无法通过校验或提前终止；携带 `rawText()` 与 `runResult()`。 |
 | `openhusky-agui` | `AgUiAuthException` | `AgUiHttpPrincipalResolver` / `SpringAgUiPrincipalResolver` 鉴权拒绝；通过 `unauthorized(...)`（`401`）或 `forbidden(...)`（`403`）构造。 |
+| `openhusky-a2a` | `A2aAuthException` | `A2aHttpPrincipalResolver` / `SpringA2aPrincipalResolver` 鉴权拒绝（`401` / `403`）。 |
 | `openhusky-mcp` | `McpException` | MCP 传输、JSON-RPC 或 HTTP 错误；携带 `jsonRpcCode()`、`httpStatus()` 与 `wwwAuthenticate()`。 |
 | `openhusky-skills` | `SkillException` | Frontmatter 校验失败、路径穿越（`..`）或二进制资源读取拒绝。 |
-| `openhusky-sandbox` | `SandboxException` | 工作区越界、路径非法、文件超限或 L2 OS 沙箱不可用（Fail-Closed）。 |
+| `openhusky-sandbox` | `SandboxException` | 工作区越界、路径非法、文件超限、L2 OS 沙箱不可用或 L4 远端沙箱调用失败。 |
+| `openhusky-eval` | `ReplayMissException` | Fail-Closed 工具回放未命中（`ReplayMissPolicy.FAIL_CLOSED_THROW`），携带期望与实际参数结构化 Diff。 |
 
 ---
 

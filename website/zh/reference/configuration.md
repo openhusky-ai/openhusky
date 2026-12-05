@@ -1,6 +1,6 @@
 # Spring Boot 配置属性参考（`openhusky.*`）
 
-本文档列出 `openhusky-spring-boot-starter`（`0.4.0`）中 `OpenHuskyProperties` 绑定的全部配置属性、Java 类型、默认值与生效条件（均已与 `OpenHuskyProperties.java` 及各 `OpenHusky*AutoConfiguration.java` 源码核对一致）。
+本文档列出 `openhusky-spring-boot-starter`（`0.5.0`）中 `OpenHuskyProperties` 绑定的全部配置属性、Java 类型、默认值与生效条件（均已与 `OpenHuskyProperties.java` 及各 `OpenHusky*AutoConfiguration.java` 源码核对一致）。
 
 ---
 
@@ -94,7 +94,47 @@
 | `openhusky.agui.approval-timeout` | `Duration` | `5m` (`PT5M`) | `AgUiApprovalBroker` 等待人工审批回调的最大超时时间（必须为正值）。 |
 | `openhusky.agui.emit-initial-state-snapshot` | `boolean` | `true` | 当会话已有投影状态时，是否在 `RUN_STARTED` 后立即发射 `STATE_SNAPSHOT`。 |
 | `openhusky.agui.mvc.enabled` | `boolean` | `true` | 当引入 `spring-boot-starter-web` 时启用 `OpenHuskyAgUiMvcController`。 |
-| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | AG-UI MVC 控制器的基础路由前缀（映射 `/run`、`/steer`、`/abort`、`/approve`）。 |
+| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | AG-UI MVC 控制器的基础路由前缀（映射 `/run`、`/steer`、`/follow-up`、`/abort`、`/approve`、`GET /runs/{runId}/stream`、`GET /threads/{threadId}/status`）。 |
 | `openhusky.agui.mvc.allow-anonymous` | `boolean` | `false` | **默认拒绝（Fail-Closed）安全开关**：当容器未注册 `SpringAgUiPrincipalResolver` Bean 时，仅当显式设为 `true` 才会激活 MVC 控制器。 |
 | `openhusky.agui.mvc.heartbeat-interval` | `Duration` | `15s` (`PT15S`) | SSE 周期性保活注释帧（`: keepalive`）间隔；零或负值禁用心跳。 |
 | `openhusky.agui.mvc.disconnect-policy` | `Agui.Mvc.DisconnectPolicy` | `DETACH` | 客户端 SSE 断连时的处理策略：`DETACH`（仅断开流写出，后台 Run 继续完成并持久化） \| `ABORT`（立即触发 `AbortSignal` 取消运行）。 |
+
+---
+
+## 无状态多 Pod 集群与 JDBC 配置（`openhusky.cluster.*`）
+
+当 `mode=jdbc` 且容器存在 `DataSource`、classpath 引入 `openhusky-session-jdbc` / `openhusky-cluster-jdbc` 时，`OpenHuskyClusterAutoConfiguration` 自动装配全部分布式 Bean。
+
+| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
+|---|---|---|---|
+| `openhusky.cluster.mode` | `Cluster.Mode` | `IN_MEMORY` | 协调后端：`in-memory`（单机默认） \| `jdbc`（无状态多 Pod K8s）。 |
+| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | HITL 审批模式：`blocking` \| `suspend`（多 Pod 推荐）；`null` 保持 `AgentRuntime` 默认值。 |
+| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | 活跃会话并发冲突策略：`reject` \| `steer` \| `follow-up` \| `interrupt`。 |
+| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | 存在挂起审批时收到新提问的策略：`supersede-and-continue` \| `reject-until-resolved`。 |
+| `openhusky.cluster.lease-ttl` | `Duration` | `30s` (`PT30S`) | 独占会话租约 TTL（后台每 `ttl / 3` 自动续约）。 |
+| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` (`PT15S`) | Spring `SmartLifecycle` 停机钩子调用 `AgentRuntime.shutdownGracefully(...)` 的最大排空时长。 |
+| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | 启动时是否自动建表（生产建议保持 `false`，使用 Flyway/Liquibase 执行 `V1__openhusky_*.sql`）。 |
+| `openhusky.cluster.table-prefix` | `String` | `null` | 可选表名前缀，应用于会话、租约、控制指令、事件流与 A2A 表。 |
+| `openhusky.cluster.control-poll-interval` | `Duration` | `200ms` (`PT0.2S`) | `JdbcRunControlPlane` 跨 Pod 控制指令轮询间隔。 |
+| `openhusky.cluster.event-stream-poll-interval` | `Duration` | `100ms` (`PT0.1S`) | `JdbcEventStreamLog` 跨 Pod SSE 续传拉取间隔。 |
+
+---
+
+## Agent2Agent 协议与 Spring MVC 配置（`openhusky.a2a.*`）
+
+当 classpath 存在 `openhusky-a2a` 时由 `OpenHuskyA2aAutoConfiguration` 与 `OpenHuskyA2aMvcAutoConfiguration` 激活。
+
+| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
+|---|---|---|---|
+| `openhusky.a2a.enabled` | `boolean` | `true` | 自动装配 `AgentCard`、`A2aTaskStore`（默认内存；`cluster.mode=jdbc` 时自动切换 `JdbcA2aTaskStore`）与 `A2aTaskRunner`。 |
+| `openhusky.a2a.mvc-enabled` | `boolean` | `true` | 引入 `spring-boot-starter-web` 且鉴权配置就绪时启用 `OpenHuskyA2aMvcController`。 |
+| `openhusky.a2a.rpc-path` | `String` | `"/a2a"` | JSON-RPC 2.0 端点路径（支持 `message/send`、`message/stream`、`tasks/get`、`tasks/cancel`）。 |
+| `openhusky.a2a.agent-name` | `String` | `"openhusky-agent"` | `/.well-known/agent-card.json` 中公布的 Agent 名称。 |
+| `openhusky.a2a.agent-description` | `String` | `"OpenHusky AI Agent"` | 自动装配 `AgentCard` 的描述信息。 |
+| `openhusky.a2a.agent-version` | `String` | `"1.0.0"` | 自动装配 `AgentCard` 的版本号。 |
+| `openhusky.a2a.public-url` | `String` | `""` | `AgentCard` 对外公布的公网 RPC 地址；留空时回退为 `rpc-path` 或请求基址。 |
+| `openhusky.a2a.streaming-enabled` | `boolean` | `true` | 是否声明并启用 A2A `message/stream` SSE 流式能力。 |
+| `openhusky.a2a.public-agent-card` | `boolean` | `true` | 是否允许无需鉴权直接访问 `/.well-known/agent-card.json` 与 `/.well-known/agent.json`。 |
+| `openhusky.a2a.allow-anonymous` | `boolean` | `false` | **默认拒绝（Fail-Closed）安全开关**：未注册 `SpringA2aPrincipalResolver` Bean 且未显式设为 `true` 时，控制器不激活。 |
+| `openhusky.a2a.heartbeat-interval` | `Duration` | `15s` (`PT15S`) | A2A SSE 保活注释帧间隔（`<= 0` 关闭）。 |
+| `openhusky.a2a.sse-timeout` | `Duration` | `0s` (`PT0S`) | Spring MVC `SseEmitter` 超时时间（`0s` 表示不设容器级超时）。 |

@@ -31,7 +31,7 @@ public final class AtifTrajectoryExporter {
 
     public static final String SCHEMA_VERSION = "ATIF-v1.2";
     private static final String DEFAULT_AGENT_NAME = "openhusky-agent";
-    private static final String DEFAULT_AGENT_VERSION = "0.4.1";
+    private static final String DEFAULT_AGENT_VERSION = "0.5.0";
 
     private static final ObjectMapper MAPPER = TrajectoryCodec.mapper();
 

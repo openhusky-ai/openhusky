@@ -86,10 +86,12 @@ flowchart TD
         Core["openhusky-core<br/>AgentLoop · Queues · Permissions · Compaction"]
     end
 
-    subgraph Foundation["Foundation — Model Gateway & Storage"]
+    subgraph Foundation["Foundation — Model Gateway, Storage & Cluster"]
         AI["openhusky-ai<br/>LLM Gateway"]
         Session["openhusky-session<br/>Tree Session & SPI"]
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
+        SessionJdbc["openhusky-session-jdbc<br/>PostgreSQL/MySQL SessionStore"]
+        ClusterJdbc["openhusky-cluster-jdbc<br/>Leases · ControlPlane · SSE Log"]
     end
 
     Harness --> Capabilities
@@ -102,9 +104,12 @@ flowchart TD
     A2A --> Core
     OTel --> Core
     Eval --> Core
+    ClusterJdbc --> Core
+    ClusterJdbc --> SessionJdbc
     Core --> AI
     Core --> Session
     SQLite --> Session
+    SessionJdbc --> Session
 ```
 
 > **`openhusky-harness` is a coding agent harness workbench built on top of OpenHusky, not the boundary of the framework.** Every module below it is independently consumable via Maven Central.
@@ -115,27 +120,27 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.4.0` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.5.0` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 
-<!-- Optional: SQLite WAL + FTS5 persistence -->
+<!-- Optional: SQLite WAL + FTS5 persistence (or openhusky-session-jdbc + openhusky-cluster-jdbc for multi-pod K8s) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 
-<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-mcp, openhusky-skills, openhusky-agui, openhusky-a2a, or openhusky-spring-boot-starter as needed -->
+<!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-sandbox-instabox, openhusky-mcp, openhusky-skills, openhusky-agui, openhusky-a2a, openhusky-eval, or openhusky-spring-boot-starter -->
 ```
 
-> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.4.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
+> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.5.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
 
 ### 2. Embed an Agent in Java
 
@@ -169,6 +174,7 @@ Need isolated file/command execution, multi-tenant BYOK overrides, or a streamin
 - **Expose AG-UI SSE over HTTP**: Mount `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` on JDK's `HttpServer` (or adapt `AgUiRunner` into any HTTP server).
 - **Stateless Multi-Pod Kubernetes Deployment (RFC-014)**: Add `openhusky-session-jdbc` + `openhusky-cluster-jdbc` (PostgreSQL/MySQL, zero extra middleware) and set `openhusky.cluster.mode=jdbc` + `openhusky.cluster.approval-mode=suspend` in Spring Boot for fenced session leases, cross-pod `/steer`/`/follow-up`/`/abort`, suspended HITL `/approve` resume, `Last-Event-ID` SSE stream replay, and `SIGTERM` graceful draining.
 - **Cross-Service Agent2Agent Collaboration (RFC-015)**: Add `openhusky-a2a` to mount remote A2A agents directly as governed `AgentTool`s (`A2aToolkit.builder().addAgent("billing", uri).build()`) or expose any `AgentRuntime` as an A2A server (`A2aJdkHttpHandler` or Spring Boot auto-configured `/.well-known/agent-card.json` + JSON-RPC 2.0 / SSE `/a2a`).
+- **Opt-in Streaming Eager Tool Execution & Telemetry (RFC-016)**: Enable `.eagerToolExecution(true)` on `AgentRuntime` or `RunOptions` to dispatch `PARALLEL_SAFE` + `ALLOW` tools mid-stream as soon as each `ToolCallEnd` arrives, alongside fine-grained TTFT/generation/approval/execution timings, 3-stage `CancelTiming`, and `RunTerminationReason.NO_PROGRESS`.
 - **Lossless Trajectory Recording, Fail-Closed Replay & Eval (RFC-017)**: Add `openhusky-eval` (`extensions/openhusky-eval`) to record redacted JSONL trajectories with tail-based sampling and OTel `_ref` correlation, replay tool & streaming LLM calls offline with fail-closed side-effect protection and chaos `FaultInjector`, export ATIF v1.2 / OpenAI RL JSONL, and run deterministic `pass@k` / `pass^k` evaluations.
 
 ### 3. Build Locally or Try the Interactive Demos

@@ -19,9 +19,9 @@ const copy = computed(() =>
         heading: '四层模块化微内核架构',
         sub: '所有底层模块均独立发布至 Maven Central，可按需组合引入。上层应用不会反向污染核心运行时。',
         appsTitle: 'L4 · 参考应用（第一方示例与工作台）',
-        outerTitle: 'L3 · 协议与沙箱执行扩展层（外圈适配层）',
-        coreTitle: 'L2 · Agent 运行时微内核',
-        foundTitle: 'L1 · 底层底座（多模型网关与事件溯源存储）',
+        outerTitle: 'L3 · 协议、沙箱、评测与框架适配层（protocols/ · sandbox/ · extensions/ · integrations/）',
+        coreTitle: 'L2 · Agent 运行时微内核（core/openhusky-core）',
+        foundTitle: 'L1 · 底层底座与分布式集群（core/ · cluster/）',
         apps: [
           {
             name: 'openhusky-harness',
@@ -35,25 +35,23 @@ const copy = computed(() =>
           },
         ],
         outer: [
+          { name: 'openhusky-agui', desc: 'AG-UI v1.0 可续传 SSE', anchor: '#openhusky-agui' },
+          { name: 'openhusky-a2a', desc: 'A2A 客户端与服务端', badge: 'v0.5.0', anchor: '#openhusky-a2a' },
           { name: 'openhusky-mcp', desc: 'MCP 2025-11-25 客户端', anchor: '#openhusky-mcp' },
           { name: 'openhusky-skills', desc: 'Skills & AGENTS.md', anchor: '#openhusky-skills' },
-          { name: 'openhusky-sandbox', desc: '执行沙箱 (L0 – L3)', anchor: '#openhusky-sandbox' },
-          { name: 'openhusky-agui', desc: 'AG-UI v1.0 SSE', anchor: '#openhusky-agui' },
-          {
-            name: 'openhusky-otel',
-            desc: 'OTel GenAI 追踪',
-            anchor: '#openhusky-otel',
-          },
+          { name: 'openhusky-sandbox', desc: '执行沙箱 (L0–L3 + L4 SPI)', anchor: '#openhusky-sandbox' },
+          { name: 'openhusky-sandbox-instabox', desc: 'L4 Firecracker 远端沙箱', badge: 'v0.5.0', anchor: '#openhusky-sandbox-instabox' },
+          { name: 'openhusky-otel', desc: 'OTel GenAI 2025–2026 追踪', anchor: '#openhusky-otel' },
+          { name: 'openhusky-eval', desc: '轨迹录制、防副作用回放与评测', badge: 'v0.5.0', anchor: '#openhusky-eval' },
           {
             name: 'openhusky-spring-boot-starter',
             desc: 'Spring Boot 3.4+ 薄自动装配',
-            badge: 'v0.3.0',
             anchor: '#openhusky-spring-boot-starter',
           },
         ],
         core: {
           name: 'openhusky-core',
-          desc: 'Virtual-Thread AgentLoop · 双队列 steer/followUp · Fail-Closed 权限 & HITL · 拦截器 · 切点安全压缩 · promptStructured · SubagentTool',
+          desc: 'Virtual-Thread AgentLoop · 可选流式提前工具执行 · 双队列 steer/followUp · 租约/控制面/挂起审批 SPI · Fail-Closed 权限 & HITL · 拦截器 · 切点安全压缩 · promptStructured · SubagentTool',
           anchor: '#openhusky-core',
         },
         foundation: [
@@ -64,24 +62,36 @@ const copy = computed(() =>
           },
           {
             name: 'openhusky-session',
-            desc: '只追加可分叉会话树 (fork / rewind) · SessionStore SPI (内存 & JSONL)',
+            desc: '只追加可分叉会话树 (fork / rewind / Fenced CAS) · SessionStore SPI (内存 & JSONL)',
             anchor: '#openhusky-session',
           },
           {
             name: 'openhusky-session-sqlite',
-            desc: 'SQLite WAL + FTS5 中英文全文检索插件',
+            desc: '单机 SQLite WAL + FTS5 中英文全文检索插件',
             anchor: '#openhusky-session-sqlite',
+          },
+          {
+            name: 'openhusky-session-jdbc',
+            desc: 'PostgreSQL / MySQL / H2 分布式会话存储（行锁 CAS + Fencing Epoch）',
+            badge: 'v0.5.0',
+            anchor: '#openhusky-session-jdbc',
+          },
+          {
+            name: 'openhusky-cluster-jdbc',
+            desc: '无状态多 Pod 租约 · 控制面收件箱 · 可续传 SSE · A2A 任务存储',
+            badge: 'v0.5.0',
+            anchor: '#openhusky-cluster-jdbc',
           },
         ],
       }
     : {
         eyebrow: 'Control Plane & Execution Plane Separation · ArchUnit Enforced',
         heading: 'Layered Microkernel Architecture',
-        sub: 'Every layer below the reference apps is independently consumable from Maven Central. Click any module to inspect its coordinates and APIs.',
+        sub: 'Every layer below the reference apps is independently consumable from Maven Central (16 BOM-managed artifacts, 19 reactor modules). Click any module to inspect its coordinates and APIs.',
         appsTitle: 'L4 · Reference Applications (First-Party Consumers)',
-        outerTitle: 'L3 · Protocol & Execution Adapters',
-        coreTitle: 'L2 · Agent Runtime Microkernel',
-        foundTitle: 'L1 · Foundation — Multi-Provider Gateway & Durable Storage',
+        outerTitle: 'L3 · Protocols, Sandboxes, Eval & Framework Adapters (protocols/ · sandbox/ · extensions/ · integrations/)',
+        coreTitle: 'L2 · Agent Runtime Microkernel (core/openhusky-core)',
+        foundTitle: 'L1 · Foundation & Multi-Pod Cluster (core/ · cluster/)',
         apps: [
           {
             name: 'openhusky-harness',
@@ -95,25 +105,23 @@ const copy = computed(() =>
           },
         ],
         outer: [
+          { name: 'openhusky-agui', desc: 'AG-UI v1.0 Resumable SSE', anchor: '#openhusky-agui' },
+          { name: 'openhusky-a2a', desc: 'A2A Client & Server', badge: 'v0.5.0', anchor: '#openhusky-a2a' },
           { name: 'openhusky-mcp', desc: 'MCP 2025-11-25 Client', anchor: '#openhusky-mcp' },
           { name: 'openhusky-skills', desc: 'Skills & AGENTS.md', anchor: '#openhusky-skills' },
-          { name: 'openhusky-sandbox', desc: 'Sandbox Plane (L0–L3)', anchor: '#openhusky-sandbox' },
-          { name: 'openhusky-agui', desc: 'AG-UI v1.0 SSE', anchor: '#openhusky-agui' },
-          {
-            name: 'openhusky-otel',
-            desc: 'OTel GenAI Tracing',
-            anchor: '#openhusky-otel',
-          },
+          { name: 'openhusky-sandbox', desc: 'Sandbox Plane (L0–L3 + L4 SPI)', anchor: '#openhusky-sandbox' },
+          { name: 'openhusky-sandbox-instabox', desc: 'L4 Firecracker Remote Sandbox', badge: 'v0.5.0', anchor: '#openhusky-sandbox-instabox' },
+          { name: 'openhusky-otel', desc: 'OTel GenAI 2025–2026 Tracing', anchor: '#openhusky-otel' },
+          { name: 'openhusky-eval', desc: 'Trajectory Record, Replay & Eval', badge: 'v0.5.0', anchor: '#openhusky-eval' },
           {
             name: 'openhusky-spring-boot-starter',
             desc: 'Thin Spring Boot 3.4+ Starter',
-            badge: 'v0.3.0',
             anchor: '#openhusky-spring-boot-starter',
           },
         ],
         core: {
           name: 'openhusky-core',
-          desc: 'Virtual-Thread AgentLoop · Dual-Queue steer/followUp · Fail-Closed Permissions & HITL · Interceptors · Cut-Point Compaction · promptStructured · SubagentTool',
+          desc: 'Virtual-Thread AgentLoop · Opt-in Eager Tool Execution · Dual-Queue steer/followUp · Lease / ControlPlane / Suspend HITL SPI · Fail-Closed Permissions · Interceptors · Cut-Point Compaction · promptStructured · SubagentTool',
           anchor: '#openhusky-core',
         },
         foundation: [
@@ -124,13 +132,25 @@ const copy = computed(() =>
           },
           {
             name: 'openhusky-session',
-            desc: 'Append-Only Tree Sessions (fork / rewind) · SessionStore SPI (In-Memory & JSONL)',
+            desc: 'Append-Only Tree Sessions (fork / rewind / Fenced CAS) · SessionStore SPI (In-Memory & JSONL)',
             anchor: '#openhusky-session',
           },
           {
             name: 'openhusky-session-sqlite',
-            desc: 'SQLite WAL + FTS5 Full-Text Search Plugin',
+            desc: 'Single-Node SQLite WAL + FTS5 Full-Text Search Plugin',
             anchor: '#openhusky-session-sqlite',
+          },
+          {
+            name: 'openhusky-session-jdbc',
+            desc: 'PostgreSQL / MySQL / H2 SessionStore (Row-Locked CAS + Fencing Epoch)',
+            badge: 'v0.5.0',
+            anchor: '#openhusky-session-jdbc',
+          },
+          {
+            name: 'openhusky-cluster-jdbc',
+            desc: 'Stateless Multi-Pod Leases · ControlPlane · Resumable SSE · A2A TaskStore',
+            badge: 'v0.5.0',
+            anchor: '#openhusky-cluster-jdbc',
           },
         ],
       }
@@ -206,7 +226,10 @@ const copy = computed(() =>
             :href="baseRef + item.anchor"
             class="oh-mod-card oh-mod-found"
           >
-            <div class="oh-mod-name">{{ item.name }}</div>
+            <div class="oh-mod-top">
+              <span class="oh-mod-name">{{ item.name }}</span>
+              <span v-if="item.badge" class="oh-mini-badge">{{ item.badge }}</span>
+            </div>
             <div class="oh-mod-desc">{{ item.desc }}</div>
           </a>
         </div>

@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-ai</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-ai:0.4.0")
+implementation("dev.openhusky:openhusky-ai:0.5.0")
 ```
 
 :::
@@ -28,7 +28,7 @@ OpenHusky implements four distinct streaming wire drivers (`dev.openhusky.ai.tra
 
 | Protocol Driver | `ModelSpec.Protocol` | Endpoint Path & Auth Header | Reasoning / Thinking & Caching Capabilities |
 |---|---|---|---|
-| `OpenAiChatCompletionsProvider` | `OPENAI_CHAT_COMPLETIONS` / `LITELLM_PROXY` | `POST /v1/chat/completions` (`Authorization: Bearer`) | `OpenAiCompat`-driven `reasoning_effort`, `enable_thinking`, `thinking`, `reasoning_content`, `prompt_cache_key`, `stream_options.include_usage`, multimodal `image_url`, structured `response_format` |
+| `OpenAiChatCompletionsProvider` | `OPENAI_CHAT_COMPLETIONS` / `LITELLM_PROXY` | `POST /v1/chat/completions` (`Authorization: Bearer`) | `OpenAiCompat`-driven `reasoning_effort`, `enable_thinking`, `thinking`, `reasoning_content`, `prompt_cache_key`, `stream_options.include_usage`, mid-stream `StreamEvent.ToolCallEnd`, multimodal `image_url`, structured `response_format` |
 | `OpenAiResponsesProvider` | `OPENAI_RESPONSES` | `POST /v1/responses` (`Authorization: Bearer`) | `reasoning.effort`, `prompt_cache_key`, `encrypted_content` reasoning item round-tripping, native JSON Schema text format |
 | `AnthropicMessagesProvider` | `ANTHROPIC_MESSAGES` | `POST /v1/messages` (`x-api-key` + `anthropic-version`) | Extended `thinking` (`budget_tokens`), cryptographic `signature` preservation, automatic `cache_control: ephemeral` breakpoints (`CacheRetention`), multimodal `ToolResultBlock` |
 | `GoogleGeminiProvider` | `GOOGLE_GEMINI` | `:streamGenerateContent?alt=sse` / `:generateContent` (`x-goog-api-key`) | Gemini 2.5 `thinkingBudget`, Gemini 3/4 `thinkingLevel`, `thoughtSignature` preservation, native `responseJsonSchema` |
@@ -169,3 +169,4 @@ ChatResponse resp = client.stream(req, AbortSignal.none(), event -> {
   - Maps HTTP status codes and response bodies into `ContextOverflowException` (400/413/422 matching 29 overflow regexes while excluding rate-limit strings via `NON_OVERFLOW_PATTERNS`), `AuthException` (401/403), `RateLimitException` (429), `TransientLlmException` (408/425/5xx/529), and `InvalidRequestException` (remaining 4xx).
   - `ContextOverflowDetector.isSilentOverflow(...)` also detects silent overflows where `inputTokens + cacheReadTokens > contextWindow` or `MAX_TOKENS` finishes with zero output at `>= 99%` of the context window.
 - **`EnvProxySelector`**: Shared `ProxySelector` honoring `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and lowercase variants) while bypassing loopback hosts (`localhost`, `127.0.0.1`, `::1`).
+- **`AbortSignal.abortedAt()`**: Records the exact `Instant` of the first abort transition (`Optional<Instant>`) to power RFC-016 3-stage `CancelTiming` observability.

@@ -86,10 +86,12 @@ flowchart TD
         Core["openhusky-core<br/>AgentLoop · 双队列 · 权限审批 · 压缩"]
     end
 
-    subgraph Foundation["底层底座 — 大模型网关与会话存储"]
+    subgraph Foundation["底层底座 — 大模型网关、会话存储与集群"]
         AI["openhusky-ai<br/>统一流式模型网关"]
         Session["openhusky-session<br/>会话树与存储 SPI"]
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
+        SessionJdbc["openhusky-session-jdbc<br/>PostgreSQL/MySQL 会话存储"]
+        ClusterJdbc["openhusky-cluster-jdbc<br/>租约 · 控制面 · 可续传 SSE"]
     end
 
     Harness --> Capabilities
@@ -102,9 +104,12 @@ flowchart TD
     A2A --> Core
     OTel --> Core
     Eval --> Core
+    ClusterJdbc --> Core
+    ClusterJdbc --> SessionJdbc
     Core --> AI
     Core --> Session
     SQLite --> Session
+    SessionJdbc --> Session
 ```
 
 > **`openhusky-harness` 是构建在 OpenHusky 底座之上的编程智能体工作台，而不是框架本身的边界。** 其下的每一个底层模块均已独立发布至 Maven Central，可按需组合引入。
@@ -115,27 +120,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.4.0`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
+按需引入所需模块（Maven Central `dev.openhusky:0.5.0`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 
-<!-- 可选：SQLite WAL + FTS5 持久化插件 -->
+<!-- 可选：SQLite WAL + FTS5 持久化插件（多 Pod 部署可换用 openhusky-session-jdbc + openhusky-cluster-jdbc） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 
-<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-a2a / openhusky-spring-boot-starter -->
+<!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-sandbox-instabox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-a2a / openhusky-eval / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.4.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.5.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入 Agent 运行时
 
@@ -169,6 +174,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **暴露标准 AG-UI SSE 接口**：将 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...).inputTransformer(...).build()` 挂载到 JDK 内置 `HttpServer`，或把容器无关的 `AgUiRunner` 适配进任意现有 HTTP 服务。
 - **无状态多 Pod Kubernetes 部署（RFC-014）**：按需引入 `openhusky-session-jdbc` + `openhusky-cluster-jdbc`（纯 JDBC，支持 PostgreSQL/MySQL，无需额外中间件），在 Spring Boot 中启用 `openhusky.cluster.mode=jdbc` 与 `openhusky.cluster.approval-mode=suspend`，即可获得带 Fencing 租约的跨 Pod 会话协调、跨 Pod `/steer`/`/follow-up`/`/abort`、挂起恢复式 HITL `/approve`、`Last-Event-ID` 断线续传与 `SIGTERM` 优雅停机。
 - **跨服务 Agent2Agent 协作（RFC-015）**：引入 `openhusky-a2a`，既可通过 `A2aToolkit` 将远端 A2A Agent 直接挂载为受 `PermissionPolicy` 与 `AbortSignal` 管控的标准 `AgentTool`，也可通过 `A2aJdkHttpHandler` 或 Spring Boot 自动装配一键暴露 `/.well-known/agent-card.json` 与 JSON-RPC 2.0 / SSE `/a2a` 服务。
+- **可选流式提前工具执行与细粒度观测（RFC-016）**：在 `AgentRuntime` 或 `RunOptions` 中开启 `.eagerToolExecution(true)`，可在流式响应收到每个 `ToolCallEnd` 时立即提前调度 `PARALLEL_SAFE` + `ALLOW` 工具；同时内置 TTFT/生成/审批等待/工具执行耗时、三阶段 `CancelTiming` 与 `RunTerminationReason.NO_PROGRESS`。
 - **无损轨迹录制、防副作用回放与评测（RFC-017）**：引入 `openhusky-eval`（`extensions/openhusky-eval`），支持默认敏感脱敏与尾采样的 JSONL 轨迹录制（与 `openhusky-otel` 双向 `_ref` 关联）、Fail-Closed 工具与流式 LLM 离线回放、混沌 `FaultInjector` 故障注入、ATIF v1.2 / OpenAI RL JSONL 导出及 `pass@k` / `pass^k` 确定性评测。
 
 ### 3. 本地构建测试或启动交互式演示

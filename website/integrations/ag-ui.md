@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.4.0")
+implementation("dev.openhusky:openhusky-agui:0.5.0")
 ```
 
 :::
@@ -58,7 +58,17 @@ implementation("dev.openhusky:openhusky-agui:0.4.0")
 2. **Single-Active-Run Protection**: Atomically registers `threadId` in `activeSessions`. Concurrent runs on the same `threadId` throw `ConcurrentRunException` (mapped to HTTP `409 Conflict`, or `SessionAccessDeniedException` -> `403` across tenants).
 3. **Standard Context Attributes (`AgUiContextKeys`)**: Automatically injects `AgUiContextKeys.STATE` (`"agui.state"`), `CONTEXT` (`"agui.context"`), `THREAD_ID` (`"agui.threadId"`), and `RUN_ID` (`"agui.runId"`) into `ToolContext.attributes()`. Untrusted `forwardedProps` are **never** auto-injected.
 4. **Race-Free HITL Approvals (`AgUiApprovalBroker`)**: Implements `ApprovalDecision.Handler`, registering pending `CompletableFuture<ApprovalDecision>` entries in `prepareApproval(...)` **before** `openhusky:approval_requested` reaches the SSE stream, and cancelling pending futures automatically on `AbortSignal`, timeout (default `5m`), or `cancelForSession(...)`. `POST /approve` accepts optional `modifiedArguments` (JSON object) or `modifiedArgumentsJson` (JSON string) for `APPROVE_ONCE` (returning HTTP `400` on invalid JSON or when passed with `APPROVE_SESSION`/`REJECT`).
-5. **Control & Graceful Shutdown**: Exposes `steer(threadId, instruction, principal)`, `abort(threadId, reason, principal)`, `approve(approvalId, decision, principal)` (each verifying `SessionAccessPolicy`), `isRunning(threadId)`, and `abortAll(reason)` for JVM shutdown hooks.
+5. **Control & Graceful Shutdown**: Exposes `steer(threadId, instruction, principal)`, `followUp(threadId, instruction, principal)`, `abort(threadId, reason, principal)`, `approve(approvalId, decision, principal)` (supporting both `BLOCKING` broker delivery and `SUSPEND` cross-pod `resumeApproval`), `threadStatus(threadId, principal)`, `isRunning(threadId)`, and `abortAll(reason)`.
+
+### Resumable SSE Streams & Multi-Pod Endpoints (RFC-014)
+
+`AgUiRunner`, `AgUiJdkHttpHandler`, and `OpenHuskyAgUiMvcController` support **gap-free cross-pod SSE reconnection** via the zero-JDBC `EventStreamLog` SPI (`InMemoryEventStreamLog` by default, or `JdbcEventStreamLog` from `openhusky-cluster-jdbc`):
+
+- Every SSE frame encoded by `AgUiSseCodec` emits `id: <seq>` when `sequenceId > 0`.
+- **`GET /runs/{runId}/stream`** (with `Last-Event-ID: <seq>` header or `?afterSeq=` query param): executes **subscribe-before-replay deduplication** so mobile/browser disconnects can re-attach to an active or recently finished run on *any* pod with zero lost tokens (falling back to `STATE_SNAPSHOT` + `MESSAGES_SNAPSHOT` if the cursor expired).
+- **`POST /follow-up`**: durably publishes a `RunControlPlane.Command.FollowUp` (`202 Accepted`) with atomic lease handoff if no pod is active.
+- **`GET /threads/{threadId}/status`**: returns `{"threadId", "state": "IDLE|RUNNING|SUSPENDED_WAITING_APPROVAL", "activeRunId", "pendingApproval": {...}}` so reconnecting UIs know whether to re-attach SSE or display a pending approval card.
+- **Suspended HITL `POST /approve`**: when `ApprovalMode.SUSPEND` is active, any pod receiving `POST /approve` claims `approvalId` once, resolves per-request `RunOptions`, resumes via `AgentSession.resumeApproval(...)`, and streams the resumed run (or returns `200 OK` JSON if `Accept: application/json`). See [Multi-Pod Cluster & JDBC](/integrations/cluster).
 
 ---
 
@@ -183,4 +193,4 @@ while (true) {
 }
 ```
 
-For Spring Boot servlet applications, `openhusky-spring-boot-starter` includes `OpenHuskyAgUiMvcController`, which exposes the exact same `/run`, `/steer`, `/abort`, and `/approve` contract over Spring MVC `SseEmitter`. See [Embedding in Spring Boot](/manual/spring-boot-integration) and [Session SPI & AG-UI HTTP API Reference](/reference/api-session-and-agui).
+For Spring Boot servlet applications, `openhusky-spring-boot-starter` includes `OpenHuskyAgUiMvcController`, which exposes the exact same `/run`, `/steer`, `/follow-up`, `/abort`, `/approve`, `GET /runs/{runId}/stream`, and `GET /threads/{threadId}/status` contract over Spring MVC `SseEmitter`. See [Multi-Pod Cluster & JDBC](/integrations/cluster), [Embedding in Spring Boot](/manual/spring-boot-integration), and [Session SPI & AG-UI HTTP API Reference](/reference/api-session-and-agui).

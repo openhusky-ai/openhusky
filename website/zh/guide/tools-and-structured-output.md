@@ -46,7 +46,7 @@ OpenHusky 将声明式 `@Tool` 注解扫描、虚拟线程并发调度、运行�
 
 | 注入类型 | 运行时来源 | 典型用途 |
 |---|---|---|
-| `ToolContext` | 当前工具调用上下文 | 调用 `ctx.emitProgress(...)` 实时推送进度；读取 `sessionId()`、`runId()`、`toolCallId()` 与 `attributes()`。 |
+| `ToolContext` | 当前工具调用上下文 | 调用 `ctx.emitProgress(...)` 实时推送进度；读取 `sessionId()`、`runId()`、`toolCallId()`、确定性幂等键 `idempotencyKey()`（`sessionId:runId:toolCallId`）与 `attributes()`。 |
 | `Principal` | 已鉴权会话的调用方主体 | 直接读取 `principal.id()` 与 `principal.tenantId()`，强制限定 SQL / API 查询租户边界。 |
 | `AbortSignal` | 当前工具链路的协作取消令牌 | 在耗时网络请求或轮询前调用 `signal.throwIfAborted()` 或注册 `signal.onAbort(...)`。 |
 
@@ -122,6 +122,14 @@ public final class DynamicSqlLookupTool implements AgentTool {
 1. **批内分类**：只有同时满足 `tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE` 且当前 `PermissionPolicy.evaluate(tool) == Decision.ALLOW` 的调用才会进入并行批；其余工具（包括 `SEQUENTIAL` 与需人工审批的 `REQUIRE_APPROVAL` 工具）全部进入串行队列。如果并行批仅包含 1 个调用，会自动走零额外包装的串行快速路径。
 2. **虚拟线程扇出与确定性序归集**：并行批提交至 `AgentRuntime.toolExecutor()`（默认虚拟线程执行器）并发执行，每个任务携带独立的超时看门狗与联动 `AbortSignal.Controller`；所有结果通过 `BatchResultLedger` 严格按照模型原始请求的 `toolCallId` 顺序汇总写入 `Message.ToolMessage`。
 3. **工具边界纠偏检查**：在执行完并行批后、以及每两个串行工具之间，调度器检查 `steeringQueue`。一旦发现纠偏指令，立即跳过尚未执行的串行工具（合成提示跳过的 `ToolResultBlock` 以保证协议配对完整性）并将纠偏指令注入下一推理步。
+
+### 可选流式提前工具执行（`eagerToolExecution`，RFC-016）
+
+默认情况下（`eagerToolExecution = false`），`AgentLoop` 会在整段 LLM 流式输出完成后再调度工具。在延迟敏感场景中，可通过 `AgentRuntime.Builder.eagerToolExecution(true)` 或按请求 `RunOptions.Builder.eagerToolExecution(true)` 显式开启流式提前执行：
+
+- 一旦底层模型在流式阶段发出 `StreamEvent.ToolCallEnd`（全面支持 Anthropic、OpenAI Responses、OpenAI Chat Completions 与 Google Gemini），`EagerToolDispatcher` 立即将满足 **`PARALLEL_SAFE` + `ALLOW`** 的工具提前派发至 `toolExecutor()` 并发运行（`SEQUENTIAL`、`REQUIRE_APPROVAL` 与 `DENY` 工具 **绝不** 提前执行）。
+- **零前置副作用保障**：在 `StepFinished` 之前，提前执行的进度事件先缓冲在内存中，且绝不写入 `SessionStore`；若流式响应报错、触发重试、被中止或收到 `steer()`，所有在途提前任务会立即取消并丢弃。
+- **保序归集与细粒度观测**：`StepFinished` 后按原始 `toolCalls` 顺序与同批其他串行/审批工具无缝混合归集，并在 `AgentEvent.ToolCallFinished` 中准确上报 `approvalWaitMs`、`executionMs` 与 `eagerlyExecuted = true`。
 
 ---
 

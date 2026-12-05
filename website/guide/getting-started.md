@@ -48,7 +48,7 @@ tasks.withType<JavaCompile> {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -69,7 +69,7 @@ tasks.withType<JavaCompile> {
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.4.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.5.0"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-session-sqlite")
 }
@@ -192,7 +192,7 @@ Completed in 2 step(s), tokens=412
 
 ### 1. Add Dependencies
 
-Import `openhusky-bom` (`0.4.0`) and add `openhusky-spring-boot-starter` alongside `openhusky-session-sqlite` or `openhusky-agui` as needed.
+Import `openhusky-bom` (`0.5.0`) and add `openhusky-spring-boot-starter` alongside `openhusky-session-sqlite` (or `openhusky-session-jdbc` + `openhusky-cluster-jdbc` for multi-pod Kubernetes), `openhusky-agui`, or `openhusky-a2a` as needed.
 
 ```xml
 <dependencyManagement>
@@ -200,7 +200,7 @@ Import `openhusky-bom` (`0.4.0`) and add `openhusky-spring-boot-starter` alongsi
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -297,7 +297,7 @@ Clone the repository to execute the full offline test suite or launch the Intera
 git clone https://github.com/openhusky-ai/openhusky.git
 cd openhusky
 
-# Run the offline test suite and ArchUnit guardrails across all 13 modules (JDK 17+; JDK 21+ enables native Virtual Threads)
+# Run the offline test suite and ArchUnit guardrails across all 19 reactor modules (JDK 17+; JDK 21+ enables native Virtual Threads)
 ./mvnw -B -ntp test
 
 # Launch the Unified Interactive Showcase (http://127.0.0.1:8080, zero API key required)

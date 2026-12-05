@@ -1,6 +1,6 @@
 # Spring Boot Configuration Properties (`openhusky.*`)
 
-Complete reference for `dev.openhusky.spring.OpenHuskyProperties` (`openhusky-spring-boot-starter:0.4.0`).
+Complete reference for `dev.openhusky.spring.OpenHuskyProperties` (`openhusky-spring-boot-starter:0.5.0`).
 
 ---
 
@@ -98,10 +98,50 @@ Active when `openhusky-agui` is on the classpath (`OpenHuskyAgUiAutoConfiguratio
 | `openhusky.agui.approval-timeout` | `Duration` | `5m` | Maximum wait duration for `AgUiApprovalBroker` before rejecting timed-out approvals. |
 | `openhusky.agui.emit-initial-state-snapshot` | `boolean` | `true` | Emits initial `STATE_SNAPSHOT` after `RUN_STARTED` when projected session state is non-empty. |
 | `openhusky.agui.mvc.enabled` | `boolean` | `true` | Enables `OpenHuskyAgUiMvcController` when `spring-boot-starter-web` and auth are configured. |
-| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | Base request mapping path for `/run`, `/steer`, `/abort`, and `/approve`. |
+| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | Base request mapping path for `/run`, `/steer`, `/follow-up`, `/abort`, `/approve`, `GET /runs/{runId}/stream`, and `GET /threads/{threadId}/status`. |
 | `openhusky.agui.mvc.allow-anonymous` | `boolean` | `false` | **Fail-closed**: controller refuses to activate without a `SpringAgUiPrincipalResolver` bean unless explicitly set to `true`. |
 | `openhusky.agui.mvc.heartbeat-interval` | `Duration` | `15s` | Periodic SSE `:keepalive` comment interval (`<= 0` disables). |
 | `openhusky.agui.mvc.disconnect-policy` | `DisconnectPolicy` | `DETACH` | Action on SSE client disconnect: `DETACH` (finish & persist run) or `ABORT` (cancel active run). |
+
+---
+
+## Stateless Multi-Pod Cluster & JDBC (`openhusky.cluster.*`)
+
+Active for runtime policies on every app; JDBC cluster beans (`JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcA2aTaskStore`) activate when `mode=jdbc`, a `DataSource` bean exists, and `openhusky-session-jdbc` / `openhusky-cluster-jdbc` are on the classpath (`OpenHuskyClusterAutoConfiguration`).
+
+| Property | Type | Default | Allowed Values & Behavior |
+|---|---|---|---|
+| `openhusky.cluster.mode` | `Cluster.Mode` | `IN_MEMORY` | Coordination backend: `in-memory` (single-node default) or `jdbc` (stateless multi-pod K8s). |
+| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | HITL mode: `blocking` or `suspend` (recommended for multi-pod). `null` keeps `AgentRuntime` default. |
+| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | Active lease conflict policy: `reject`, `steer`, `follow-up`, `interrupt`. |
+| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | Action when a new prompt arrives while a suspended approval is pending: `supersede-and-continue` or `reject-until-resolved`. |
+| `openhusky.cluster.lease-ttl` | `Duration` | `30s` | Exclusive session lease TTL (renewed in background every `ttl / 3`). |
+| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` | Max drain time passed to `AgentRuntime.shutdownGracefully(...)` via Spring `SmartLifecycle` on `SIGTERM`. |
+| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | Whether JDBC beans auto-run DDL on startup (keep `false` in prod; use `V1__openhusky_*.sql` via Flyway/Liquibase). |
+| `openhusky.cluster.table-prefix` | `String` | `null` | Optional table name prefix applied to all JDBC session, lease, control, event stream, and A2A tables. |
+| `openhusky.cluster.control-poll-interval` | `Duration` | `200ms` | Polling interval for `JdbcRunControlPlane` cross-pod commands. |
+| `openhusky.cluster.event-stream-poll-interval` | `Duration` | `100ms` | Polling interval for `JdbcEventStreamLog` cross-pod SSE tailers. |
+
+---
+
+## Agent2Agent Protocol & Spring MVC (`openhusky.a2a.*`)
+
+Active when `openhusky-a2a` is on the classpath (`OpenHuskyA2aAutoConfiguration` & `OpenHuskyA2aMvcAutoConfiguration`).
+
+| Property | Type | Default | Allowed Values & Behavior |
+|---|---|---|---|
+| `openhusky.a2a.enabled` | `boolean` | `true` | Auto-configures `AgentCard`, `A2aTaskStore` (`InMemoryA2aTaskStore`, or `JdbcA2aTaskStore` under `cluster.mode=jdbc`), and `A2aTaskRunner`. |
+| `openhusky.a2a.mvc-enabled` | `boolean` | `true` | Enables `OpenHuskyA2aMvcController` when `spring-boot-starter-web` and auth are configured. |
+| `openhusky.a2a.rpc-path` | `String` | `"/a2a"` | JSON-RPC 2.0 endpoint path (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`). |
+| `openhusky.a2a.agent-name` | `String` | `"openhusky-agent"` | Name advertised in `/.well-known/agent-card.json`. |
+| `openhusky.a2a.agent-description` | `String` | `"OpenHusky AI Agent"` | Description advertised in the auto-configured `AgentCard`. |
+| `openhusky.a2a.agent-version` | `String` | `"1.0.0"` | Version advertised in the auto-configured `AgentCard`. |
+| `openhusky.a2a.public-url` | `String` | `""` | Public RPC endpoint URL advertised in `AgentCard`; falls back to `rpc-path` / request URL when blank. |
+| `openhusky.a2a.streaming-enabled` | `boolean` | `true` | Advertises and enables A2A `message/stream` SSE streaming. |
+| `openhusky.a2a.public-agent-card` | `boolean` | `true` | Whether `/.well-known/agent-card.json` and `/.well-known/agent.json` are publicly readable without authentication. |
+| `openhusky.a2a.allow-anonymous` | `boolean` | `false` | **Fail-closed**: controller refuses to activate without a `SpringA2aPrincipalResolver` bean unless explicitly set to `true`. |
+| `openhusky.a2a.heartbeat-interval` | `Duration` | `15s` | Periodic SSE `: keepalive` interval (`<= 0` disables). |
+| `openhusky.a2a.sse-timeout` | `Duration` | `0s` | Spring MVC `SseEmitter` timeout (`0s` disables emitter timeout). |
 
 ---
 
@@ -140,6 +180,14 @@ openhusky:
   session:
     store: SQLITE
     path: ./data/sessions.db
+  cluster:
+    mode: jdbc
+    approval-mode: suspend
+    concurrent-run-policy: follow-up
+    pending-approval-policy: supersede-and-continue
+    lease-ttl: 30s
+    graceful-shutdown-timeout: 15s
+    schema-auto-init: false
   tools:
     auto-scan: true
   otel:
@@ -156,4 +204,12 @@ openhusky:
       allow-anonymous: false
       heartbeat-interval: 15s
       disconnect-policy: DETACH
+  a2a:
+    enabled: true
+    mvc-enabled: true
+    rpc-path: /a2a
+    agent-name: order-assistant
+    public-agent-card: true
+    streaming-enabled: true
+    allow-anonymous: false
 ```

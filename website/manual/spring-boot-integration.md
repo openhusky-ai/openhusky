@@ -3,16 +3,16 @@
 OpenHusky's core and protocol modules are intentionally **framework-free** so they never introduce conflicting Spring, Jakarta Servlet, Reactor, Netty, or Jackson transitive dependencies.
 
 You can integrate OpenHusky into **Spring Boot 3.4+ (JDK 17+; native Virtual Threads auto-enabled on JDK 21+)** in two ways:
-1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.4.0`) and add `openhusky-spring-boot-starter` (`0.4.0`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, and fail-closed AG-UI Spring MVC streaming.
+1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.5.0`) and add `openhusky-spring-boot-starter` (`0.5.0`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, stateless multi-pod JDBC cluster auto-configuration, `SmartLifecycle` graceful shutdown, and fail-closed AG-UI & A2A Spring MVC streaming.
 2. **Manual Bean Wiring**: Construct `AgentRuntime`, `AgUiRunner`, and `SseEmitter` endpoints explicitly without the starter when full manual control over bean wiring is preferred.
 
 ---
 
-## Option A: Official `openhusky-spring-boot-starter` (`0.4.0`)
+## Option A: Official `openhusky-spring-boot-starter` (`0.5.0`)
 
 ### 1. Dependencies
 
-Import `openhusky-bom` (`0.4.0`) and declare `openhusky-spring-boot-starter` along with optional adapters (`openhusky-agui`, `openhusky-session-sqlite`, `openhusky-otel`, `spring-boot-starter-web`):
+Import `openhusky-bom` (`0.5.0`) and declare `openhusky-spring-boot-starter` along with optional adapters (`openhusky-agui`, `openhusky-a2a`, `openhusky-session-sqlite` or `openhusky-session-jdbc` + `openhusky-cluster-jdbc`, `openhusky-otel`, `spring-boot-starter-web`):
 
 ::: code-group
 
@@ -22,7 +22,7 @@ Import `openhusky-bom` (`0.4.0`) and declare `openhusky-spring-boot-starter` alo
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.4.0</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -38,6 +38,7 @@ Import `openhusky-bom` (`0.4.0`) and declare `openhusky-spring-boot-starter` alo
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-agui</artifactId>
     </dependency>
+    <!-- Single-node persistence (or swap for openhusky-session-jdbc + openhusky-cluster-jdbc on K8s) -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-session-sqlite</artifactId>
@@ -51,7 +52,7 @@ Import `openhusky-bom` (`0.4.0`) and declare `openhusky-spring-boot-starter` alo
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.4.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.5.0"))
     implementation("dev.openhusky:openhusky-spring-boot-starter")
     implementation("dev.openhusky:openhusky-agui")
     implementation("dev.openhusky:openhusky-session-sqlite")
@@ -111,7 +112,13 @@ public class OrderTools {
 }
 ```
 
-`OpenHuskyAgUiMvcAutoConfiguration` is **fail-closed by default**: it refuses to register `OpenHuskyAgUiMvcController` (`/agui/{run,steer,abort,approve}`) unless either a `SpringAgUiPrincipalResolver` bean is present or `openhusky.agui.mvc.allow-anonymous=true` is explicitly configured. SSE responses include `X-Accel-Buffering: no`, `/agui/approve` supports optional `modifiedArguments` / `modifiedArgumentsJson` for `APPROVE_ONCE`, and registering an optional `SpringAgUiRunOptionsResolver` bean injects per-request BYOK `RunOptions` (such as tenant `llmClient`, `model`, `permissionPolicy`, and `maxRecentTurns`) automatically.
+`OpenHuskyAgUiMvcAutoConfiguration` is **fail-closed by default**: it refuses to register `OpenHuskyAgUiMvcController` (`POST /agui/{run,steer,follow-up,abort,approve}`, `GET /agui/runs/{runId}/stream`, `GET /agui/threads/{threadId}/status`) unless either a `SpringAgUiPrincipalResolver` bean is present or `openhusky.agui.mvc.allow-anonymous=true` is explicitly configured. SSE responses include `X-Accel-Buffering: no`, `/agui/approve` supports both blocking and suspended HITL resume (with optional `modifiedArguments` / `modifiedArgumentsJson` for `APPROVE_ONCE`), and registering an optional `SpringAgUiRunOptionsResolver` bean injects per-request BYOK `RunOptions` automatically.
+
+Similarly, adding `dev.openhusky:openhusky-a2a` enables `OpenHuskyA2aAutoConfiguration` and fail-closed `OpenHuskyA2aMvcController` (`GET /.well-known/agent-card.json`, `GET /.well-known/agent.json`, `POST ${openhusky.a2a.rpc-path:/a2a}`) once a `SpringA2aPrincipalResolver` bean is registered (or `openhusky.a2a.allow-anonymous=true` for local dev). See [Agent2Agent Protocol](/integrations/a2a).
+
+### 3.5. Stateless Multi-Pod Kubernetes & `SmartLifecycle` Graceful Shutdown
+
+Add `openhusky-session-jdbc` and `openhusky-cluster-jdbc` alongside your Spring Boot `DataSource` and set `openhusky.cluster.mode=jdbc` to auto-wire `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, and `JdbcA2aTaskStore`. `OpenHuskyAutoConfiguration` also registers a Spring `SmartLifecycle` bean that calls `AgentRuntime.shutdownGracefully(gracefulShutdownTimeout)` on `SIGTERM` to drain active runs cleanly at step boundaries. See [Multi-Pod Cluster & JDBC](/integrations/cluster).
 
 ```java
 @Bean

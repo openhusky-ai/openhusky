@@ -6,17 +6,18 @@ Java 生态已有 **Spring AI**、**LangChain4j** 与 **Google ADK (Java)** 等�
 
 ## 横向架构能力对比
 
-| 能力维度 | OpenHusky (`0.4.0`) | Spring AI | LangChain4j | Google ADK (Java) |
+| 能力维度 | OpenHusky (`0.5.0`) | Spring AI | LangChain4j | Google ADK (Java) |
 |---|---|---|---|---|
-| **核心架构定位** | 可嵌入 **Agent 运行时微内核**（循环调度、实时控制、HITL 审批、会话树、沙箱、协议适配） | Spring 生态 AI 集成层（`ChatClient`、Advisor、VectorStore、Starter） | 通用大模型 / RAG / `AiServices` 开发工具箱 | 面向多 Agent 编排与 Gemini 生态的 Java ADK |
-| **框架耦合度** | 核心与协议模块 **零 Spring / 零 Reactor / 零 Netty**（ArchUnit 守卫）；可选超薄 `openhusky-spring-boot-starter` | 深度绑定 Spring Framework / Spring Boot | 核心模块较轻，提供独立 Spring Boot Starter | 依赖 RxJava / Jackson 等特定生态栈 |
-| **并发模型** | **JDK 17+ 兼容**且在 **JDK 21+ 自动启用原生虚拟线程**（`HuskyExecutors`）+ `ReentrantLock` 零固定并发控制 | 兼顾阻塞式与 Reactor 响应式流 | 以同步阻塞与异步回调流为主 | 基于 RxJava 响应式事件流 |
-| **会话持久化模型** | **事件溯源会话树**（原生 `fork`、`rewindTo`、`StatePatchEntry`、切点安全压缩） | 扁平 `ChatMemory` 消息队列 | 扁平 `ChatMemory` 消息列表 | Session 事件列表与状态键值 |
-| **运行中实时控制** | **一等公民原语**：`steer()` 边界纠偏、`followUp()` 排队、`abort()` 联动取消与热切换模型 | 需业务自行实现队列与状态协调 | 需业务自行实现 | 支持运行中事件流控制，缺少双队列工具边界跳过合成 |
-| **权限与 HITL 审批** | **默认拒绝（Fail-Closed）`PermissionPolicy`** + 虚拟线程挂起审批 + 非竞态 `AgUiApprovalBroker` | 需通过自定义 Advisor 实现 | 需通过拦截器自行封装 | 提供工具确认回调机制 |
-| **多租户隔离** | 内置 `Principal(id, tenantId)` + `TENANT_ISOLATED` / `PRINCIPAL_ISOLATED` + `401`/`403` 鉴权 SPI | 需业务层自行维护租户隔离 | 需业务层自行维护 | 需结合上层网关自行实现 |
-| **前端流式协议** | 原生 **AG-UI v1.0** SSE + RFC 6902 `STATE_DELTA` + 工具进度推送 | 需自行设计 SSE/Flux 协议 | 需自行映射 `TokenStream` | 提供内置开发 UI 与自定义事件流 |
-| **沙箱执行层** | 内置 **L0–L4 `AgentSandbox`**（内存、宿主机路径约束、`bwrap`/Seatbelt、Docker） | 无内置多级隔离沙箱 | 仅提供有限代码执行工具 | 依赖外部容器/代码执行器集成 |
+| **核心架构定位** | 可嵌入 **Agent 运行时微内核**（循环调度、多 Pod 集群、实时控制、HITL 审批、会话树、沙箱、协议适配、回放评测） | Spring 生态 AI 集成层（`ChatClient`、Advisor、VectorStore、Starter） | 通用大模型 / RAG / `AiServices` 开发工具箱 | 面向多 Agent 编排与 Gemini 生态的 Java ADK |
+| **框架耦合度** | 核心、集群、评测与协议模块 **零 Spring / 零 Reactor / 零 Netty**（ArchUnit 守卫）；可选超薄 `openhusky-spring-boot-starter` | 深度绑定 Spring Framework / Spring Boot | 核心模块较轻，提供独立 Spring Boot Starter | 依赖 RxJava / Jackson 等特定生态栈 |
+| **并发模型** | **JDK 17+ 兼容**且在 **JDK 21+ 自动启用原生虚拟线程**（`HuskyExecutors`）+ 可选流式 `eagerToolExecution` + `ReentrantLock` 零固定并发控制 | 兼顾阻塞式与 Reactor 响应式流 | 以同步阻塞与异步回调流为主 | 基于 RxJava 响应式事件流 |
+| **会话持久化与多 Pod 集群** | **事件溯源会话树**（原生 `fork`、`rewindTo`、`StatePatchEntry`、切点安全压缩）+ **无状态多 Pod JDBC**（Fencing 租约、`RunControlPlane`、可续传 SSE） | 扁平 `ChatMemory` 消息队列 | 扁平 `ChatMemory` 消息列表 | Session 事件列表与状态键值 |
+| **运行中实时控制** | **一等公民原语**：单机与多 Pod 跨节点 `steer()` / `followUp()` / `abort()` + 三阶段 `CancelTiming` | 需业务自行实现队列与状态协调 | 需业务自行实现 | 支持运行中事件流控制，缺少双队列工具边界跳过合成 |
+| **权限与 HITL 审批** | **默认拒绝（Fail-Closed）`PermissionPolicy`** + 阻塞式与 **跨 Pod `ApprovalMode.SUSPEND` 挂起审批**（含参数改写）+ AG-UI `/approve` 与 A2A `input-required` | 需通过自定义 Advisor 实现 | 需通过拦截器自行封装 | 提供工具确认回调机制 |
+| **多租户隔离** | 内置 `Principal(id, tenantId)` + `TENANT_ISOLATED` / `PRINCIPAL_ISOLATED` + 按请求 BYOK `RunOptions` + `401`/`403` 鉴权 SPI | 需业务层自行维护租户隔离 | 需业务层自行维护 | 需结合上层网关自行实现 |
+| **前端流式与 Agent 协作协议** | 原生 **AG-UI v1.0** 可续传 SSE + RFC 6902 `STATE_DELTA` + **Agent2Agent（A2A）** 客户端与服务端 | 需自行设计 SSE/Flux 协议 | 需自行映射 `TokenStream` | 提供内置开发 UI 与 A2A |
+| **沙箱执行层** | 内置厂商中立 **L0–L4 `AgentSandbox`**（内存、宿主机路径约束、`bwrap`/Seatbelt、Docker、L4 远端 SPI + `openhusky-sandbox-instabox`） | 无内置多级隔离沙箱 | 仅提供有限代码执行工具 | 依赖外部容器/代码执行器集成 |
+| **轨迹回放与评测** | 内置 **`openhusky-eval`**（默认脱敏 JSONL、Fail-Closed 零副作用回放、混沌 `FaultInjector`、ATIF v1.2 / OpenAI RL 导出、`pass@k` / `pass^k`）+ OTel GenAI 2025–2026 | 需外部集成 | 需外部集成 | 内置 ADK 评测工具 |
 | **渐进式 Skills** | 原生 `agentskills.io` 三阶段 `SKILL.md` 与层级 `AGENTS.md` 加载 | 无内置支持 | 无内置支持 | 无内置 `agentskills.io` 规范支持 |
 | **MCP 协议支持** | 原生 **MCP `2025-11-25`** 客户端（Stdio + Streamable HTTP + OAuth 2.1 PKCE） | 支持（基于 MCP Java SDK） | 支持 | 支持 |
 | **RAG / 向量数据库** | 刻意留在微内核之外（可将任意检索服务包装为 `PARALLEL_SAFE` `@Tool`） | 内置丰富的 `VectorStore` 抽象与实现 | 内置丰富的 `EmbeddingStore` 生态 | 侧重检索工具扩展 |

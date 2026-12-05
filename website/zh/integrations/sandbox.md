@@ -5,15 +5,25 @@
 ::: code-group
 
 ```xml [Maven]
+<!-- 100% 厂商中立的 L0–L3 沙箱实现与 L4 远端沙箱 SPI -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
+</dependency>
+
+<!-- 可选：Tier L4 Firecracker 远端沙箱官方参考适配（InstaBox） -->
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-sandbox-instabox</artifactId>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-sandbox:0.4.0")
+implementation("dev.openhusky:openhusky-sandbox:0.5.0")
+// 可选 L4 远端沙箱适配：
+implementation("dev.openhusky:openhusky-sandbox-instabox:0.5.0")
 ```
 
 :::
@@ -30,7 +40,7 @@ implementation("dev.openhusky:openhusky-sandbox:0.4.0")
 | **L1** | `LocalHostSandbox` | 宿主机目录，通过 `toRealPath()` 强制边界校验、原子临时文件替换写入，并使用 标准 JDK `ProcessBuilder` 执行命令 | `true` | 本地开发调试、受信任内网 CI/CD 构建机 |
 | **L2** | `LocalOsSandbox` | Linux 下探测并使用 `bubblewrap` (`bwrap`) 只读系统挂载 + 隔离工作区绑定 + 可选 `--unshare-net`；macOS 下探测并使用 `/usr/bin/sandbox-exec`（Seatbelt SBPL Profile） | `true` | 生产单机编程工作台、本机不可信命令防护 |
 | **L3** | `DockerSandbox` | 基于 标准 JDK `ProcessBuilder` 调用 `docker` CLI 管理临时容器生命周期（零 `docker-java` / Netty 依赖），默认开启 `--network none`、`--cap-drop ALL`、`--security-opt no-new-privileges`、内存/CPU/PIDs 限制 | `true` | 多租户 SaaS 代码运行环境、强隔离不可信代码验证 |
-| **L4** | 自定义 `AgentSandbox` | 业务实现的远程微虚拟机 / 云沙箱适配器（如 Firecracker、Kubernetes Pod、E2B 等） | 由实现决定 | 超大规模云原生多租户隔离执行池 |
+| **L4** | **远端沙箱 SPI**（`dev.openhusky.sandbox.remote`）+ `openhusky-sandbox-instabox` | 100% 厂商中立 L4 SPI（`SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`、`RemoteSandboxProvider`、`SandboxPaths`）+ 标准 JDK Firecracker 参考实现（`InstaBoxSandboxProvider` / `InstaBoxSandbox`） | `true` | 无状态多 Pod K8s Agent、云微虚拟机、挂起恢复与无凭证跨 Pod 接管（InstaBox / E2B / Daytona / Runloop / K8s） |
 
 ::: warning L2 `LocalOsSandbox` 默认 Fail-Closed 策略
 `LocalOsSandbox` 在构造时探测 `bwrap` 或 `sandbox-exec` 可用性。若系统未安装对应隔离工具，调用 `exec(...)` 默认遵循 `FallbackPolicy.FAIL_CLOSED` 抛出 `SandboxException`，绝不会静默降级为无隔离的宿主机执行（仅当显式配置 `FallbackPolicy.ALLOW_HOST_FALLBACK` 时才会回退）。
@@ -106,6 +116,43 @@ try (DockerSandbox sandbox = DockerSandbox.builder("eclipse-temurin:21-jdk-alpin
     sandbox.start();
     // close() 时自动执行 docker rm -f <containerId> 清理容器
 }
+```
+
+### L4 厂商中立远端沙箱 SPI 与 `openhusky-sandbox-instabox`
+
+`openhusky-sandbox` 本身保持 **100% 厂商中立**，在 `dev.openhusky.sandbox.remote` 中定义了 `SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`、`RemoteSandboxProvider` 与 `SandboxPaths`。具体云厂商适配器位于 `sandbox/openhusky-sandbox-<vendor>`，官方提供基于标准 JDK `HttpClient` 的 Firecracker 参考实现 **`openhusky-sandbox-instabox`**：
+
+- **无凭证跨 Pod 接管**：`INSTABOX_API_KEY` 仅驻留在 `InstaBoxSandboxProvider` 内存中，**绝不**序列化进 `SandboxHandle` 或 `SessionStore`。
+- **挂起、自动唤醒与流式执行**：`sandbox.close()` 仅释放本地客户端状态而保持远端微虚拟机挂起；Pod B 通过 `SandboxHandle.fromJson(...)` 与 `provider.attach(handle)` 即可接管同一工作区（内置 SSE 流式 `exec`、`409 machine_not_running` 自动唤醒重试、活动租约与符号链接逃逸校验）。
+
+```java
+import dev.openhusky.sandbox.instabox.InstaBoxSandbox;
+import dev.openhusky.sandbox.instabox.InstaBoxSandboxProvider;
+import dev.openhusky.sandbox.remote.RemoteSandboxSpec;
+import dev.openhusky.sandbox.remote.SandboxHandle;
+
+InstaBoxSandboxProvider provider = InstaBoxSandboxProvider.fromEnv();
+
+// Pod A：创建远端沙箱、运行工具、挂起并持久化无凭证句柄
+SandboxHandle handle;
+try (InstaBoxSandbox sandbox = provider.create(RemoteSandboxSpec.builder()
+        .name("coding-agent-ws")
+        .workspaceRoot("/data/home/workspace")
+        .vcpus(2)
+        .memoryMb(4096)
+        .autoSuspendAfterSeconds(1800)
+        .build())) {
+    // 通过 SandboxToolkit.tools(sandbox) 挂载至 AgentRuntime
+    sandbox.suspend();
+    handle = sandbox.handle();
+}
+
+// Pod B：从持久化 JSON 还原句柄并无缝重新挂载（零密钥落盘）
+SandboxHandle restored = SandboxHandle.fromJson(handle.toJson());
+try (InstaBoxSandbox reattached = provider.attach(restored)) {
+    byte[] data = reattached.readBytes("notes.txt", 4096);
+}
+provider.destroy(restored);
 ```
 
 ---

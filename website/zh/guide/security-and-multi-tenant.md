@@ -57,6 +57,13 @@ PermissionPolicy policy = PermissionPolicy.failClosed()
 | `ApprovalDecision.approveForSession()` | `APPROVE_SESSION` | 放行本次调用，并在当前 `AgentSession` 的同一策略代次内对同名工具免除后续重复审批；当调用 `session.setPermissionPolicy(...)` 或单次传入不同 `RunOptions.permissionPolicy()` 时自动隔离失效。 |
 | `ApprovalDecision.reject(String reason)` | `REJECT` | 拒绝执行并返回 `ToolResult.error(...)`，告知模型操作被人工驳回及原因。 |
 
+### 跨 Pod 挂起恢复式 HITL（`ApprovalMode.SUSPEND`，RFC-014）
+
+在无状态多 Pod 集群中，推荐将 `ApprovalMode` 设为 `SUSPEND`（而非阻塞等待）：
+- **零密钥检查点**：触发审批时落盘 `SessionEntry.PendingApprovalEntry`（绝不持久化 `LlmClient` 或 BYOK API Key），以 `RunTerminationReason.SUSPENDED_WAITING_APPROVAL` 结束并立即释放虚拟线程、SSE 流与会话租约。
+- **全集群防重与复核恢复**：任意 Pod B 收到 `/approve` 后，通过 `RunControlPlane.tryClaimApproval` 保证全集群仅执行一次，重新解析当次 `RunOptions` 并复核 `PermissionPolicy` 后调用 `AgentSession.resumeApproval(...)` 续跑。
+- **悬空审批策略（`PendingApprovalPolicy`）**：默认 `SUPERSEDE_AND_CONTINUE` 自动关闭被用户忽略的旧审批，亦可选 `REJECT_UNTIL_RESOLVED`。详见[多 Pod 集群与 JDBC](/zh/integrations/cluster)。
+
 ---
 
 ## 多租户身份与隔离策略（`Principal` & `SessionAccessPolicy`）
@@ -115,8 +122,8 @@ OpenHusky 在容器无关层与 Spring MVC 层分别提供了默认拒绝的身�
 
 | 层级 | SPI 接口 | 失败映射行为 |
 |---|---|---|
-| JDK 内置 `HttpServer`（`openhusky-agui`） | `AgUiHttpPrincipalResolver`（`resolve(HttpExchange)`） | 返回 `null` 或抛出 `AgUiAuthException.unauthorized(...)` 返回 HTTP `401`；抛出 `AgUiAuthException.forbidden(...)` 返回 HTTP `403`。 |
-| Spring Boot MVC（`openhusky-spring-boot-starter`） | `SpringAgUiPrincipalResolver`（`resolve(HttpServletRequest)`） | 默认未注册该 Bean 时，Starter **自动拒绝激活 MVC 控制器**（除非显式设置 `openhusky.agui.mvc.allow-anonymous=true`）；鉴权失败在开启 SSE 流之前直接返回 JSON 错误响应 `401` / `403`。 |
+| JDK 内置 `HttpServer`（`openhusky-agui` / `openhusky-a2a`） | `AgUiHttpPrincipalResolver` / `A2aHttpPrincipalResolver` | 返回 `null` 或抛出 `unauthorized(...)` 返回 HTTP `401`；抛出 `forbidden(...)` 返回 HTTP `403`。 |
+| Spring Boot MVC（`openhusky-spring-boot-starter`） | `SpringAgUiPrincipalResolver` / `SpringA2aPrincipalResolver` | 默认未注册对应 Bean 时，Starter **自动拒绝激活 MVC 控制器**（除非显式设置 `allow-anonymous=true`）；鉴权失败在开启 SSE 流之前直接返回 JSON 错误响应 `401` / `403`。 |
 
 此外，`AgUiRunner` 会针对 `/run`、`/steer`、`/abort` 以及 `/approve` 全部控制端点执行 `SessionAccessPolicy` 归属校验：仅持有同一租户（或同一主体）凭证的调用方才能向运行中的 `threadId` 注入纠偏指令或提交 `approvalId` 审批决策，彻底阻断审批伪造与跨租户会话劫持。
 
@@ -142,5 +149,5 @@ AgUiHttpPrincipalResolver resolver = exchange -> {
 2. **确保 `Principal` 来源于可信服务端凭证**：仅从经过签名校验的 JWT、OAuth2 Token 或 Spring Security `Authentication` 提取 `Principal.of(userId, tenantId)`，切勿直接信任未验证的客户端自定义头。
 3. **在业务 `@Tool` 中注入 `Principal`**：对于访问数据库或下游微服务的工具方法，在方法签名中注入 `Principal` 作为数据权限过滤的最终防线。
 4. **保持默认 `SessionAccessPolicy`**：多租户服务保持 `TENANT_ISOLATED` 或升级至 `PRINCIPAL_ISOLATED`，并统一使用 `AgentRuntime.listSessions(principal, query)` 而非绕过运行时直接检索 `SessionStore`。
-5. **在容器/OS 隔离层启用沙箱**：若 Agent 需要访问文件或执行命令，优先选用 `LocalOsSandbox`（默认 `FallbackPolicy.FAIL_CLOSED`）或 `DockerSandbox`（默认 `--network none`、`--cap-drop ALL`、`no-new-privileges`）。
-6. **配置预算与超时护栏**：务必设置 `maxStepsPerTurn`、`maxTotalTokensPerRun`、`maxRunDuration`、`toolTimeout` 与 `approvalTimeout`，防止异常推理循环或挂起审批耗尽资源。
+5. **在容器/OS/远端隔离层启用沙箱**：若 Agent 需要访问文件或执行命令，优先选用 `LocalOsSandbox`（默认 `FallbackPolicy.FAIL_CLOSED`）、`DockerSandbox`（默认 `--network none`、`--cap-drop ALL`、`no-new-privileges`）或 L4 远端沙箱（凭证不进入 `SandboxHandle`）。
+6. **配置预算、脱敏与超时护栏**：务必设置 `maxStepsPerTurn`、`maxTotalTokensPerRun`、`maxRunDuration`、`toolTimeout` 与 `approvalTimeout`；保持 `openhusky-otel` 默认 `ContentCaptureMode.NO_CONTENT` 以及 `openhusky-eval` 默认 `DefaultSensitiveKeyRedactor` 敏感脱敏。

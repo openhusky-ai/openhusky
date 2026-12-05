@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-agui</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-agui:0.4.0")
+implementation("dev.openhusky:openhusky-agui:0.5.0")
 ```
 
 :::
@@ -68,7 +68,17 @@ implementation("dev.openhusky:openhusky-agui:0.4.0")
 - **单一活跃运行互斥**：通过 `ConcurrentHashMap<String, AgentSession>` 追踪当前运行中的 `threadId`。若对同一 `threadId` 并发发起第二个 `/run` 请求，立即拒绝（跨租户抛出 `SessionAccessDeniedException` 映射 HTTP `403`，同租户抛出 `ConcurrentRunException` 映射 HTTP `409 Conflict`）。
 - **默认注入上下文键（`AgUiContextKeys`）**：自动将 `AgUiContextKeys.STATE`（`"agui.state"`）、`CONTEXT`（`"agui.context"`）、`THREAD_ID`（`"agui.threadId"`）与 `RUN_ID`（`"agui.runId"`）注入 `ToolContext.attributes()`；不可信的 `forwardedProps` **绝不**自动注入。
 - **默认初始状态快照**：`emitInitialStateSnapshot` 默认为 `true`，在 `RUN_STARTED` 之后若会话分支已有 `projectedState()`，自动向客户端推送一条 `STATE_SNAPSHOT`，确保页面刷新重连后无需额外接口即可恢复共享状态。
-- **控制权校验与优雅停机**：`steer(threadId, instruction, principal)`、`abort(threadId, reason, principal)` 与 `approve(approvalId, decision, principal)` 均强制执行 `AgentRuntime.sessionAccessPolicy()` 校验；`POST /approve` 支持为 `APPROVE_ONCE` 传递可选 `modifiedArguments`（JSON 对象）或 `modifiedArgumentsJson`（JSON 字符串），非法请求返回 HTTP `400`。进程退出时调用 `runner.abortAll("Server shutting down")` 可一次性中止所有运行中的线程并取消全部待审批请求。
+- **控制权校验与优雅停机**：`steer`、`followUp`、`abort`、`approve`（同时支持 `BLOCKING` 协调器与 `SUSPEND` 跨 Pod 恢复）与 `threadStatus` 均强制执行 `AgentRuntime.sessionAccessPolicy()` 校验；`POST /approve` 支持为 `APPROVE_ONCE` 传递可选 `modifiedArguments`（JSON 对象）或 `modifiedArgumentsJson`（JSON 字符串），非法请求返回 HTTP `400`。进程退出时调用 `runner.abortAll("Server shutting down")` 可一次性中止所有运行中的线程并取消全部待审批请求。
+
+### 可续传 SSE 流与多 Pod 端点（RFC-014）
+
+`AgUiRunner`、`AgUiJdkHttpHandler` 与 `OpenHuskyAgUiMvcController` 通过零 JDBC 的 `EventStreamLog` SPI（默认 `InMemoryEventStreamLog`，多 Pod 集群切换 `openhusky-cluster-jdbc` 的 `JdbcEventStreamLog`）原生支持跨节点无漏帧断线续传：
+
+- `AgUiSseCodec` 在 `sequenceId > 0` 时为每帧 SSE 写入递增 `id: <seq>`。
+- **`GET /runs/{runId}/stream`**（通过 `Last-Event-ID` 请求头或 `?afterSeq=` 参数）：执行 **先订阅再回放去重** 算法，移动端切后台或页面刷新后可在集群任意 Pod 上无漏帧续传活跃或刚结束的 SSE 流（游标过期时自动回退下发 `STATE_SNAPSHOT` + `MESSAGES_SNAPSHOT`）。
+- **`POST /follow-up`**：向 `RunControlPlane` 持久化写入追问指令（返回 `202 Accepted`），并在无活跃租约时原子接管执行。
+- **`GET /threads/{threadId}/status`**：返回 `{"threadId", "state": "IDLE|RUNNING|SUSPENDED_WAITING_APPROVAL", "activeRunId", "pendingApproval": {...}}`，帮助重连前端准确恢复界面状态。
+- **挂起式 HITL `POST /approve`**：在 `ApprovalMode.SUSPEND` 模式下，任意收到回调的 Pod 防重认领 `approvalId`、解析当次 `RunOptions`、调用 `AgentSession.resumeApproval(...)` 并以 SSE 流式返回续跑结果（或按 `Accept: application/json` 返回 `200 OK` JSON）。详见[无状态多 Pod 集群与 JDBC](/zh/integrations/cluster)。
 
 ### `AgUiApprovalBroker`
 

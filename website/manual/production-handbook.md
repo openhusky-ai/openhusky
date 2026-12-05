@@ -109,9 +109,13 @@ AgentRuntime parentRuntime = AgentRuntime.builder()
 
 ---
 
-## 3. Implementing a Custom `SessionStore` SPI (PostgreSQL / MySQL)
+## 3. Multi-Pod Persistence (`openhusky-session-jdbc` or Custom `SessionStore` SPI)
 
-For horizontally scaled multi-replica deployments behind a load balancer, implement `dev.openhusky.session.SessionStore` over your shared relational database.
+::: tip Official PostgreSQL / MySQL / H2 Modules in `0.5.0`
+For standard relational databases, you no longer need to hand-roll a JDBC `SessionStore`—add **`dev.openhusky:openhusky-session-jdbc`** and **`dev.openhusky:openhusky-cluster-jdbc`** (RFC-014) for production-tested row-level `FOR UPDATE` CAS, monotonic `fencing_epoch`, distributed `JdbcSessionLeaseManager`, durable `JdbcRunControlPlane`, resumable `JdbcEventStreamLog`, `JdbcA2aTaskStore`, and versioned `V1__openhusky_*.sql` migrations. See [Multi-Pod Cluster & JDBC](/integrations/cluster).
+:::
+
+If you are integrating a proprietary or NoSQL database (e.g., DynamoDB, Cassandra, MongoDB), implement `dev.openhusky.session.SessionStore` directly following these SPI invariants:
 
 ### Recommended Relational Schema (Modeled on `SqliteSessionStore`)
 
@@ -174,10 +178,11 @@ AgentRuntime runtime = AgentRuntime.builder()
         .build();
 ```
 
-On JVM shutdown, abort active AG-UI runs and pending approvals first, then close `AgentRuntime`, external toolkits (`McpToolkit`), sandboxes (`AgentSandbox`), and `SessionStore`:
+On JVM shutdown (or Kubernetes `SIGTERM`), prefer `runtime.shutdownGracefully(Duration)` (automatically hooked via `SmartLifecycle` in Spring Boot) to reject new runs with `RuntimeShuttingDownException` (`503`), drain active runs at step boundaries, abort remaining stragglers, and release cluster leases before closing toolkits, sandboxes, and stores:
 
 ```java
 Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+    runtime.shutdownGracefully(Duration.ofSeconds(15));
     agUiRunner.abortAll("JVM shutting down");
     runtime.close();
     mcpToolkit.close();

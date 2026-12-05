@@ -86,35 +86,67 @@ System.out.println("Winner: " + comparison.winnerSku() + " — " + comparison.wi
 System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
       },
       {
-        id: 'guardrails',
-        title: '多租户隔离与生产防护',
-        file: 'SupportGateway.java',
-        proves: '原生多租户会话隔离（401/403）、AG-UI SSE 流式服务与 OpenTelemetry GenAI 并发虚拟线程追踪。',
-        code: `AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));
-
-AgentRuntime.Builder builder = AgentRuntime.builder()
+        id: 'cluster',
+        title: '多 Pod 集群与 A2A',
+        badge: 'v0.5.0',
+        file: 'StatelessClusterGateway.java',
+        proves: '基于纯 JDBC（PostgreSQL/MySQL）实现无状态多 Pod 租约、挂起恢复式 HITL、可选流式提前工具执行与远端 A2A Agent 协作。',
+        code: `try (A2aToolkit a2a = A2aToolkit.builder()
+        .addAgent("billing", URI.create("https://billing-agent.internal"))
+        .streaming(true)
+        .build();
+     AgentRuntime runtime = AgentRuntime.builder()
         .provider(Providers.anthropic(System.getenv("ANTHROPIC_API_KEY")))
         .model(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"))
-        .sessionStore(sharedSqliteStore)
-        .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
-        .toolsFrom(new SupportTools())
+        .sessionStore(JdbcSessionStore.builder(dataSource).build())
+        .leaseManager(JdbcSessionLeaseManager.builder(dataSource).build())
+        .controlPlane(JdbcRunControlPlane.builder(dataSource).build())
+        .approvalMode(ApprovalMode.SUSPEND)
+        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
+        .eagerToolExecution(true) // 流式收到 ToolCallEnd 即并行提前执行
+        .tools(a2a.tools())       // 挂载远端 A2A Agent 为受控 AgentTool
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allowReadOnlyTools()
-                .requireApproval("issue_refund", "escalate_to_human")
+                .allow("a2a__billing")
+                .requireApproval("issue_refund")
                 .build())
-        .approvalHandler(broker)
-        .eventListener((ctx, ev) -> auditLog.record(ctx.principal(), ev));
+        .build()) {
 
-OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
-        OpenHuskyOtelConfig.builder().agentName("support-desk").build());
+    AgentSession session = runtime.openSession("ticket-88", Principal.of("agent-1", "acme"));
+    RunResult res = session.prompt("核查账单 #INV-42 并按需发起退款审批。");
+    if (res.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+        // 虚拟线程与租约立即释放；数小时后可在集群任意 Pod B 上调用 resumeApproval()
+    }
+}`,
+      },
+      {
+        id: 'eval',
+        title: '无损回放与评测',
+        badge: 'v0.5.0',
+        file: 'OrderRegressionEval.java',
+        proves: '默认脱敏的 JSONL 轨迹录制、Fail-Closed 零副作用离线回放、混沌故障注入与 pass@k / pass^k 确定性评测。',
+        code: `// 1. 从生产轨迹文件加载脱敏后的无损 Cassette
+TrajectoryCassette golden = TrajectoryCodec.readAll(Path.of("trajectories/prod.jsonl")).get(0);
 
-AgUiRunner runner = AgUiRunner.builder(builder.build()).approvalBroker(broker).build();
-HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
-server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
-server.createContext("/agui", AgUiJdkHttpHandler.builder(runner)
-        .principalResolver(bearerJwtToPrincipalResolver)
-        .build());
-server.start();`,
+// 2. Fail-Closed 拦截真实工具副作用，叠加混沌延迟/错误注入
+ReplayToolInterceptor replayTools = ReplayToolInterceptor.builder()
+        .fromCassette(golden)
+        .ignoreArgPaths("timestamp", "meta.request_id")
+        .missPolicy(ReplayMissPolicy.FAIL_CLOSED_THROW)
+        .faultInjector(FaultInjector.builder()
+                .delay("lookup_order", 1, Duration.ofMillis(120))
+                .build())
+        .build();
+
+// 3. 零网络流式回放 LLM 并执行 pass@k / pass^k 确定性断言评测
+TrajectoryGrader grader = TrajectoryGrader.fromAssertion(c -> {
+    TrajectoryAssertions.assertTerminationReason(c, RunTerminationReason.COMPLETED);
+    TrajectoryAssertions.assertNeverCalled(c, "delete_account");
+    TrajectoryAssertions.assertMaxSteps(c, 5);
+});
+
+EvalCaseReport report = EvalRunner.sequential()
+        .run(EvalCase.of("order-regression", () -> runOfflineReplay(golden, replayTools), grader), 3);
+System.out.printf("pass@3=%s pass^3=%s%n", report.passAtK(), report.passPowerK());`,
       },
     ]
   }
@@ -183,35 +215,67 @@ System.out.println("Winner: " + comparison.winnerSku() + " — " + comparison.wi
 System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
     },
     {
-      id: 'guardrails',
-      title: 'Production Guardrails',
-      file: 'SupportGateway.java',
-      proves: 'Tenant-isolated sessions (401/403), AG-UI SSE streaming over JDK HttpServer, and OpenTelemetry GenAI virtual-thread spans.',
-      code: `AgUiApprovalBroker broker = new AgUiApprovalBroker(Duration.ofMinutes(5));
-
-AgentRuntime.Builder builder = AgentRuntime.builder()
+      id: 'cluster',
+      title: 'Multi-Pod & A2A',
+      badge: 'v0.5.0',
+      file: 'StatelessClusterGateway.java',
+      proves: 'Stateless multi-pod K8s over pure JDBC (PostgreSQL/MySQL), suspended HITL resume on any pod, opt-in eager tool execution, and remote A2A agent tools.',
+      code: `try (A2aToolkit a2a = A2aToolkit.builder()
+        .addAgent("billing", URI.create("https://billing-agent.internal"))
+        .streaming(true)
+        .build();
+     AgentRuntime runtime = AgentRuntime.builder()
         .provider(Providers.anthropic(System.getenv("ANTHROPIC_API_KEY")))
         .model(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"))
-        .sessionStore(sharedSqliteStore)
-        .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
-        .toolsFrom(new SupportTools())
+        .sessionStore(JdbcSessionStore.builder(dataSource).build())
+        .leaseManager(JdbcSessionLeaseManager.builder(dataSource).build())
+        .controlPlane(JdbcRunControlPlane.builder(dataSource).build())
+        .approvalMode(ApprovalMode.SUSPEND)
+        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
+        .eagerToolExecution(true) // Dispatch PARALLEL_SAFE + ALLOW tools mid-stream
+        .tools(a2a.tools())       // Mount remote A2A agents as governed AgentTools
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allowReadOnlyTools()
-                .requireApproval("issue_refund", "escalate_to_human")
+                .allow("a2a__billing")
+                .requireApproval("issue_refund")
                 .build())
-        .approvalHandler(broker)
-        .eventListener((ctx, ev) -> auditLog.record(ctx.principal(), ev));
+        .build()) {
 
-OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
-        OpenHuskyOtelConfig.builder().agentName("support-desk").build());
+    AgentSession session = runtime.openSession("ticket-88", Principal.of("agent-1", "acme"));
+    RunResult res = session.prompt("Verify invoice #INV-42 and request refund approval if eligible.");
+    if (res.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+        // Thread, SSE, and lease are released immediately; resume later on any Pod B!
+    }
+}`,
+    },
+    {
+      id: 'eval',
+      title: 'Replay & Eval',
+      badge: 'v0.5.0',
+      file: 'OrderRegressionEval.java',
+      proves: 'Redacted JSONL trajectory cassettes, fail-closed zero-side-effect tool replay, chaos FaultInjector, and deterministic pass@k / pass^k evaluation.',
+      code: `// 1. Load a redacted production trajectory cassette
+TrajectoryCassette golden = TrajectoryCodec.readAll(Path.of("trajectories/prod.jsonl")).get(0);
 
-AgUiRunner runner = AgUiRunner.builder(builder.build()).approvalBroker(broker).build();
-HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
-server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor());
-server.createContext("/agui", AgUiJdkHttpHandler.builder(runner)
-        .principalResolver(bearerJwtToPrincipalResolver)
-        .build());
-server.start();`,
+// 2. Fail-closed tool replay (zero real side effects) + chaos fault injection
+ReplayToolInterceptor replayTools = ReplayToolInterceptor.builder()
+        .fromCassette(golden)
+        .ignoreArgPaths("timestamp", "meta.request_id")
+        .missPolicy(ReplayMissPolicy.FAIL_CLOSED_THROW)
+        .faultInjector(FaultInjector.builder()
+                .delay("lookup_order", 1, Duration.ofMillis(120))
+                .build())
+        .build();
+
+// 3. Offline streaming LLM replay + deterministic pass@k / pass^k grading
+TrajectoryGrader grader = TrajectoryGrader.fromAssertion(c -> {
+    TrajectoryAssertions.assertTerminationReason(c, RunTerminationReason.COMPLETED);
+    TrajectoryAssertions.assertNeverCalled(c, "delete_account");
+    TrajectoryAssertions.assertMaxSteps(c, 5);
+});
+
+EvalCaseReport report = EvalRunner.sequential()
+        .run(EvalCase.of("order-regression", () -> runOfflineReplay(golden, replayTools), grader), 3);
+System.out.printf("pass@3=%s pass^3=%s%n", report.passAtK(), report.passPowerK());`,
     },
   ]
 })
@@ -245,7 +309,7 @@ const highlightedCode = computed(() => {
       )
       // Highlight key OpenHusky types
       html = html.replace(
-        /\b(AgentRuntime|AgentSession|RunResult|StructuredRunResult|SqliteSessionStore|PermissionPolicy|ApprovalDecision|ToolResult|ToolContext|ToolExecutionMode|Principal|ModelCatalog|LlmClient|Providers|RetryInterceptor|SessionAccessPolicy|AgUiApprovalBroker|AgUiRunner|AgUiJdkHttpHandler|OpenHuskyOtel|OpenHuskyOtelConfig|HttpServer|Duration|Path|List)\b/g,
+        /\b(AgentRuntime|AgentSession|RunResult|StructuredRunResult|RunTerminationReason|SqliteSessionStore|JdbcSessionStore|JdbcSessionLeaseManager|JdbcRunControlPlane|ApprovalMode|ConcurrentRunPolicy|PermissionPolicy|ApprovalDecision|ToolResult|ToolContext|ToolExecutionMode|Principal|ModelCatalog|LlmClient|Providers|RetryInterceptor|SessionAccessPolicy|AgUiApprovalBroker|AgUiRunner|AgUiJdkHttpHandler|A2aToolkit|OpenHuskyOtel|OpenHuskyOtelConfig|TrajectoryCassette|TrajectoryCodec|ReplayToolInterceptor|ReplayMissPolicy|FaultInjector|TrajectoryGrader|TrajectoryAssertions|EvalRunner|EvalCase|EvalCaseReport|HttpServer|Duration|Path|List|URI)\b/g,
         '<span class="tok-type">$1</span>'
       )
       return html
