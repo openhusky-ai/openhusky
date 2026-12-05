@@ -22,12 +22,12 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
 
     public static final int DEFAULT_MAX_TASKS = 10_000;
 
-    private record Entry(A2aTask task, Principal owner) {}
+    private record TaskEntry(A2aTask task, Principal owner) {}
 
     private final int maxTasks;
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<String, String> latestTaskByContext = new HashMap<>();
-    private final LinkedHashMap<String, Entry> tasks;
+    private final LinkedHashMap<String, TaskEntry> tasks;
 
     public InMemoryA2aTaskStore() {
         this(DEFAULT_MAX_TASKS);
@@ -40,7 +40,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         this.maxTasks = maxTasks;
         this.tasks = new LinkedHashMap<>(Math.min(maxTasks, 256), 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Entry> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<String, TaskEntry> eldest) {
                 if (size() > InMemoryA2aTaskStore.this.maxTasks) {
                     String ctx = eldest.getValue().task().contextId();
                     if (eldest.getKey().equals(latestTaskByContext.get(ctx))) {
@@ -68,9 +68,9 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         Principal effectiveOwner = owner == null ? Principal.anonymous() : owner;
         lock.lock();
         try {
-            Entry existing = tasks.get(task.id());
+            TaskEntry existing = tasks.get(task.id());
             Principal preservedOwner = existing != null ? existing.owner() : effectiveOwner;
-            tasks.put(task.id(), new Entry(task, preservedOwner));
+            tasks.put(task.id(), new TaskEntry(task, preservedOwner));
             latestTaskByContext.put(task.contextId(), task.id());
         } finally {
             lock.unlock();
@@ -84,7 +84,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry entry = tasks.get(taskId);
+            TaskEntry entry = tasks.get(taskId);
             return entry != null ? Optional.of(entry.task()) : Optional.empty();
         } finally {
             lock.unlock();
@@ -98,7 +98,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry entry = tasks.get(taskId);
+            TaskEntry entry = tasks.get(taskId);
             return entry != null ? Optional.of(entry.owner()) : Optional.empty();
         } finally {
             lock.unlock();
@@ -114,14 +114,14 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         try {
             String taskId = latestTaskByContext.get(contextId);
             if (taskId != null) {
-                Entry entry = tasks.get(taskId);
+                TaskEntry entry = tasks.get(taskId);
                 if (entry != null) {
                     return Optional.of(entry.task());
                 }
             }
             // Fallback scan in case the latest task was evicted while an older one remains
             A2aTask latest = null;
-            for (Entry entry : tasks.values()) {
+            for (TaskEntry entry : tasks.values()) {
                 if (contextId.equals(entry.task().contextId())) {
                     latest = entry.task();
                 }
@@ -143,7 +143,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry existing = tasks.get(taskId);
+            TaskEntry existing = tasks.get(taskId);
             if (existing == null) {
                 return Optional.empty();
             }
@@ -161,7 +161,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     history,
                     current.metadata()
             );
-            tasks.put(taskId, new Entry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
             latestTaskByContext.put(updated.contextId(), updated.id());
             return Optional.of(updated);
         } finally {
@@ -177,7 +177,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry existing = tasks.get(taskId);
+            TaskEntry existing = tasks.get(taskId);
             if (existing == null) {
                 return Optional.empty();
             }
@@ -204,7 +204,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     current.history(),
                     current.metadata()
             );
-            tasks.put(taskId, new Entry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
             return Optional.of(updated);
         } finally {
             lock.unlock();
@@ -218,7 +218,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry existing = tasks.get(taskId);
+            TaskEntry existing = tasks.get(taskId);
             if (existing == null) {
                 return Optional.empty();
             }
@@ -232,7 +232,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     history,
                     current.metadata()
             );
-            tasks.put(taskId, new Entry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
             return Optional.of(updated);
         } finally {
             lock.unlock();
@@ -246,12 +246,12 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         }
         lock.lock();
         try {
-            Entry existing = tasks.get(taskId);
+            TaskEntry existing = tasks.get(taskId);
             if (existing == null) {
                 return Optional.empty();
             }
             A2aTask updated = existing.task().withMetadata(extraMetadata);
-            tasks.put(taskId, new Entry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
             return Optional.of(updated);
         } finally {
             lock.unlock();
