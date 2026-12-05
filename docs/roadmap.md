@@ -23,10 +23,10 @@
 | **流式首包保护重试 + 并行读/串行写 + 死循环守卫** | ✅ 已完备（`RetryInterceptor`、`ToolBatchExecutor`、`DoomLoopGuardInterceptor`） | 升级流式 Eager 触发与细粒度耗时埋点 |
 | **单会话实时调控（`steer` / `followUp` / `fork` / `rewind`）** | ✅ 已领先（`AgUiJdkHttpHandler` 已支持 `DisconnectPolicy`） | 升级为跨 Pod 分布式控制面与可续传 SSE |
 | **无状态多 Pod + 无状态网关集群部署** | ✅ **已实现（RFC-014）**：`cluster/openhusky-session-jdbc` + `cluster/openhusky-cluster-jdbc` + `ApprovalMode.SUSPEND` + 可续传 `EventStreamLog` + Spring Boot 集群自动装配 | **P0（RFC-014，已完成，详见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
-| **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`extensions/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
+| **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`protocols/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
 | **流式 Eager Tool Execution & 细粒度耗时埋点** | ✅ **已实现（RFC-016）**：`OpenAiChatCompletionsProvider` 流中 `ToolCallEnd` + `AbortSignal.abortedAt()` + 可开关 `EagerToolDispatcher` + `StepFinished`/`ToolCallFinished`/`CancelTiming` 细粒度耗时与三阶段取消埋点 + `RunTerminationReason.NO_PROGRESS` + `openhusky-otel` Span 属性/事件 | **P2（RFC-016，已完成，详见 [016-eager-tool-execution-and-telemetry.md](rfc/016-eager-tool-execution-and-telemetry.md)）** |
-| **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ✅ **已实现（RFC-017）**：`openhusky-otel` OTel GenAI 2025-2026 `ContentCaptureMode`/`parts[]`/轨迹 `_ref` 关联 + 独立外环模块 `extensions/openhusky-eval`（无损 JSONL 录制与尾采样脱敏、Fail-Closed 回放与混沌故障注入、ATIF v1.2 / OpenAI RL JSONL 导出、确定性断言与 `pass@k`/`pass^k` 评测） | **P3（RFC-017，已完成，详见 [017-trajectory-recording-replay-and-eval.md](rfc/017-trajectory-recording-replay-and-eval.md)）** |
-| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `extensions/openhusky-sandbox-instabox`，已收录至 16 模块 BOM / 19 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
+| **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ✅ **已实现（RFC-017）**：`protocols/openhusky-otel` OTel GenAI 2025-2026 `ContentCaptureMode`/`parts[]`/轨迹 `_ref` 关联 + 独立外环模块 `extensions/openhusky-eval`（无损 JSONL 录制与尾采样脱敏、Fail-Closed 回放与混沌故障注入、ATIF v1.2 / OpenAI RL JSONL 导出、确定性断言与 `pass@k`/`pass^k` 评测） | **P3（RFC-017，已完成，详见 [017-trajectory-recording-replay-and-eval.md](rfc/017-trajectory-recording-replay-and-eval.md)）** |
+| **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`sandbox/openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `sandbox/openhusky-sandbox-instabox`，已收录至 16 模块 BOM / 19 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
 | **重型内置 DAG / Dynamic Workflow 或确定性回放引擎** | 🚫 刻意不做进微内核 | 保持克制；编排留给普通 Java 代码或外环适配器 |
 
 ---
@@ -105,8 +105,8 @@
 ### P4 · 后续探索专项（按业务诉求择机启动）
 
 1. **L4 远端弹性沙箱 SPI 与纯 JDK 扩展模块（✅ 已完成 SPI 与厂商扩展解耦）**：
-   - `openhusky-sandbox`（`dev.openhusky.sandbox.remote`）保持 100% 厂商中立，定义凭证无关、可序列化入 `SessionStore` / `StatePatchEntry` 的 `SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`（`suspend`/`resume`/`isRunning`）与 `RemoteSandboxProvider`（`create`/`attach`/`destroy`）及 `SandboxPaths` 远端 POSIX 路径隔离工具；
-   - 首个官方纯 JDK 零新增依赖适配器独立于 **`extensions/openhusky-sandbox-instabox`**（`dev.openhusky.sandbox.instabox.InstaBoxSandbox` / `InstaBoxSandboxProvider`，支持异步 `operations` 轮询、SSE `exec` + `AbortSignal` 协作取消、`409` 自动唤醒重试与活动租约），使代码执行类 Agent 可在无状态多 Pod 间无缝漂移，并作为后续扩展 Daytona / Runloop / E2B / K8s `agent-sandbox` 的标准模板。
+   - `sandbox/openhusky-sandbox`（`dev.openhusky.sandbox.remote`）保持 100% 厂商中立，定义凭证无关、可序列化入 `SessionStore` / `StatePatchEntry` 的 `SandboxHandle`、`RemoteSandboxSpec`、`RemoteAgentSandbox`（`suspend`/`resume`/`isRunning`）与 `RemoteSandboxProvider`（`create`/`attach`/`destroy`）及 `SandboxPaths` 远端 POSIX 路径隔离工具；
+   - 首个官方纯 JDK 零新增依赖适配器独立于 **`sandbox/openhusky-sandbox-instabox`**（`dev.openhusky.sandbox.instabox.InstaBoxSandbox` / `InstaBoxSandboxProvider`，支持异步 `operations` 轮询、SSE `exec` + `AbortSignal` 协作取消、`409` 自动唤醒重试与活动租约），使代码执行类 Agent 可在无状态多 Pod 间无缝漂移，并作为后续扩展 Daytona / Runloop / E2B / K8s `agent-sandbox` 的标准模板。
 2. **跨会话长期记忆参考模块（外环可选）**：
    - 保持 `openhusky-core` 不绑定记忆模型，在可选模块或 `openhusky-examples` 中沉淀按 `Principal` / `tenantId` 隔离的长期记忆最佳实践。
 
@@ -121,23 +121,12 @@
 - **Maven 坐标与包名完全不变**：发布到 Maven Central 的制品坐标始终保持平级简洁（如 `dev.openhusky:openhusky-core`、`dev.openhusky:openhusky-sandbox-instabox`），不发布无意义的中间父 POM，统一由 `openhusky-bom` 管理版本；
 - **ArchUnit 架构护栏基于 Java 包名守卫**：目录移动不影响任何包边界与编译/运行行为。
 
-### 2. 当前过渡布局（`0.4.x`，已执行）
-- 既有 13 个顶层模块在 `0.4.x` 迭代期内暂不搬家，避免在密集推进 RFC-014 ~ RFC-017 期间频繁扰动文档链接、PR diff 与 git blame；
-- 所有新增外环模块直接按能力域归入 `cluster/` 与 `extensions/`：
-  ```text
-  cluster/                           # 分布式存储与多 Pod 集群协调
-    ├── openhusky-session-jdbc/      # RFC-014：纯 JDBC SessionStore（仅依赖 openhusky-session）
-    ├── openhusky-cluster-jdbc/      # RFC-014：JDBC Lease + ControlPlane + EventStreamLog + A2A TaskStore
-    └── openhusky-cluster-redis/     # RFC-014 Phase 2：Redis Lua Lease + PubSub + Streams
-  extensions/                        # 新增协议、远端执行与评测外环扩展
-    ├── openhusky-a2a/               # RFC-015：A2A 协议适配器（Client + Server）
-    ├── openhusky-sandbox-instabox/  # P4：L4 远端沙箱 InstaBox 纯 JDK 扩展
-    └── openhusky-eval/              # RFC-017：轨迹录制与防副作用回放测试套件
-  ```
+### 2. 过渡布局（`0.4.x` 历史阶段，已由 Phase 5 统一收拢）
+- 既有 13 个顶层模块在 `0.4.x` 迭代期内曾暂留根目录，新增外环模块按能力域先行归入 `cluster/` 与 `extensions/`；现已通过 Phase 5 统一重组至下方正式能力域目录。
 
-### 3. 全仓既有模块统一收拢方案（Phase 5 · `1.0.0` 前专项重构）
+### 3. 全仓既有模块统一收拢方案（Phase 5 · ✅ 已完成）
 
-在 RFC-016 / RFC-017 稳定后（`1.0.0` 发布前），执行一次性、纯结构性的目录收拢提交（`refactor(repo): organize all modules by capability domain`），将根目录平铺的 13 个既有模块与外环模块统一收敛为 6 个能力域目录 + 3 个顶层入口，目标目录树如下：
+在 RFC-016 / RFC-017 稳定后，已完成一次性、纯结构性的目录收拢重构，将全部 19 个 Reactor 模块（16 个 BOM 发布模块）按能力域统一收敛为 6 个能力域目录 + 3 个顶层入口，当前正式目录树如下：
 
 ```text
 openhusky/
@@ -204,5 +193,5 @@ Phase 1 (核心必做)     ──►  ✅ RFC-014：无状态多 Pod 分布式�
 Phase 2 (协议闭环)     ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
 Phase 3 (体验打磨)     ──►  ✅ RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点 + NO_PROGRESS
 Phase 4 (质量闭环)     ──►  ✅ RFC-017：OTel GenAI 2025-2026 升级 + 轨迹录制、防副作用回放、混沌注入与 pass@k/pass^k 评测套件
-Phase 5 (结构收拢)     ──►  1.0.0 仓库全量模块目录统一重组（Virtual Grouping，零 Maven 坐标破坏）
+Phase 5 (结构收拢)     ──►  ✅ 已完成：全仓 19 模块按能力域目录统一重组（Virtual Grouping，零 Maven 坐标破坏）
 ```

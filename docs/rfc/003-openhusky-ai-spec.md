@@ -133,7 +133,7 @@ dev.openhusky.ai
 JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvnw -B -ntp test
 ```
 且包含以下硬门禁：
-1. `openhusky-core` 中 [`ArchitectureGuardrailTest.java`](../../openhusky-core/src/test/java/dev/openhusky/core/ArchitectureGuardrailTest.java) 全部通过（确保 `openhusky-ai` 未引入任何 Spring / Reactor / LangGraph4j / TTL 或非预期依赖）。
+1. `openhusky-core` 中 [`ArchitectureGuardrailTest.java`](../../core/openhusky-core/src/test/java/dev/openhusky/core/ArchitectureGuardrailTest.java) 全部通过（确保 `openhusky-ai` 未引入任何 Spring / Reactor / LangGraph4j / TTL 或非预期依赖）。
 2. `openhusky-session`、`openhusky-core`、`openhusky-examples` 既有全部测试保持 100% 绿灯无回退。
 
 ### 4.2 `openhusky-ai` 必须通过的离线测试清单（基于 JDK 内置 `com.sun.net.httpserver.HttpServer`，零外网依赖）

@@ -10,12 +10,15 @@ body:
       options:
         - openhusky-core
         - openhusky-ai
-        - openhusky-session / openhusky-session-sqlite
+        - openhusky-session / openhusky-session-sqlite / openhusky-session-jdbc
+        - openhusky-cluster-jdbc
         - openhusky-agui
+        - openhusky-a2a
         - openhusky-mcp
         - openhusky-skills
-        - openhusky-sandbox
+        - openhusky-sandbox / openhusky-sandbox-instabox
         - openhusky-otel
+        - openhusky-eval
         - openhusky-spring-boot-starter
         - openhusky-bom
         - openhusky-harness

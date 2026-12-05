@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **OpenHusky**!
 The default Maven build is **100% offline, deterministic, and pure JDK 17+** (it never invokes external LLM endpoints or Node/pnpm):
 
 ```bash
-# Run unit tests and ArchUnit guardrails across all 11 modules
+# Run unit tests and ArchUnit guardrails across all 19 reactor modules
 ./mvnw -B -ntp verify
 
 # Run the unified interactive showcase locally (zero API key required, http://localhost:8080)
@@ -39,8 +39,8 @@ pnpm run build
 
 Before opening a PR that adds dependencies or touches module boundaries, please review [AGENTS.md](AGENTS.md):
 
-1. **Zero-framework core**: `openhusky-ai`, `openhusky-session`, `openhusky-session-sqlite`, `openhusky-core`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, and `openhusky-harness` must never depend on Spring, Reactor, Netty, LangGraph4j, or Servlet APIs.
-2. **Strict layer direction**: `openhusky-ai` → `openhusky-session` → `openhusky-core` → outer adapters (`openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-otel`) → `openhusky-harness`.
+1. **Zero-framework core**: All modules in `core/`, `protocols/`, `sandbox/`, `cluster/`, `extensions/`, and `openhusky-harness` must never depend on Spring, Reactor, Netty, LangGraph4j, or Servlet APIs.
+2. **Strict layer direction**: `core/openhusky-ai` → `core/openhusky-session` → `core/openhusky-core` → outer adapters (`protocols/*`, `sandbox/*`, `cluster/*`, `extensions/*`) → `openhusky-harness` / `integrations/openhusky-spring-boot-starter`.
 3. **Virtual-thread safety**: Never hold `synchronized` locks across blocking network, subprocess, database, or file I/O—use `ReentrantLock`.
 4. **Offline-first tests**: Every default test must pass offline without external credentials or binaries. Tests calling live provider APIs must be annotated with `@Tag("live")` and guarded with `Assumptions.assumeTrue(...)`.
 5. **No unapproved third-party dependencies**: Open an issue or RFC before introducing new runtime dependencies in `pom.xml`.
