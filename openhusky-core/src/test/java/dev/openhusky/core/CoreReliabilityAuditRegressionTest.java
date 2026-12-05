@@ -717,6 +717,7 @@ class CoreReliabilityAuditRegressionTest {
             RunResult result = runtime.openSession("s-alt-loop", Principal.of("u1")).prompt("loop", events::add);
 
             assertEquals(StopReason.END_TURN, result.stopReason());
+            assertEquals(RunTerminationReason.NO_PROGRESS, result.terminationReason());
             assertTrue(result.finalText().contains("2-step tool cycle"), "Expected alternating cycle break message: " + result.finalText());
 
             List<AgentEvent.DoomLoopDetected> doomEvents = events.stream()

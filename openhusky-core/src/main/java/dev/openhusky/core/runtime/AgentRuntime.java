@@ -118,6 +118,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ApprovalMode approvalMode;
     private final PendingApprovalPolicy pendingApprovalPolicy;
     private final ModelBindingResolver modelBindingResolver;
+    private final boolean eagerToolExecution;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
 
@@ -185,6 +186,7 @@ public final class AgentRuntime implements AutoCloseable {
                 ? builder.pendingApprovalPolicy
                 : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         this.modelBindingResolver = builder.modelBindingResolver;
+        this.eagerToolExecution = builder.eagerToolExecution;
     }
 
     public static Builder builder() {
@@ -217,7 +219,8 @@ public final class AgentRuntime implements AutoCloseable {
                 .interruptGracePeriod(interruptGracePeriod)
                 .approvalMode(approvalMode)
                 .pendingApprovalPolicy(pendingApprovalPolicy)
-                .modelBindingResolver(modelBindingResolver);
+                .modelBindingResolver(modelBindingResolver)
+                .eagerToolExecution(eagerToolExecution);
         if (explicitLeaseManager) {
             builder.leaseManager(leaseManager);
         }
@@ -419,6 +422,7 @@ public final class AgentRuntime implements AutoCloseable {
     public ApprovalMode approvalMode() { return approvalMode; }
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
+    public boolean eagerToolExecution() { return eagerToolExecution; }
 
     public static final class Builder {
         private String instanceId;
@@ -454,6 +458,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ApprovalMode approvalMode = ApprovalMode.BLOCKING;
         private PendingApprovalPolicy pendingApprovalPolicy = PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         private ModelBindingResolver modelBindingResolver;
+        private boolean eagerToolExecution = false;
 
         public Builder instanceId(String instanceId) {
             this.instanceId = instanceId;
@@ -694,6 +699,17 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder modelBindingResolver(ModelBindingResolver modelBindingResolver) {
             this.modelBindingResolver = modelBindingResolver;
+            return this;
+        }
+
+        /**
+         * Opt-in toggle (default {@code false}) enabling streaming eager execution of
+         * {@link dev.openhusky.core.tool.ToolExecutionMode#PARALLEL_SAFE} tools whose effective
+         * permission decision is {@link PermissionPolicy.Decision#ALLOW} as soon as
+         * {@link dev.openhusky.ai.model.StreamEvent.ToolCallEnd} arrives mid-stream.
+         */
+        public Builder eagerToolExecution(boolean eagerToolExecution) {
+            this.eagerToolExecution = eagerToolExecution;
             return this;
         }
 

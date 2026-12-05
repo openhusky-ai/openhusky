@@ -104,7 +104,7 @@ class LlmClientPingTest {
             LlmClient client = LlmClient.of(Providers.openai("sk-test-secret-key", baseUrl));
 
             long t0 = System.nanoTime();
-            LlmClient.PingResult result = client.ping(MODEL, Duration.ofMillis(120));
+            LlmClient.PingResult result = client.ping(MODEL, Duration.ofMillis(350));
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
 
             assertFalse(result.ok());

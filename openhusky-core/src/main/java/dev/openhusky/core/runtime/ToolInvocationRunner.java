@@ -121,7 +121,8 @@ final class ToolInvocationRunner {
         AgentTool tool = runtime.tools().get(toolName);
         if (tool == null) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter),
+                    ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName),
+                            elapsedMillis(startNanos), 0L, 0L, false, emitter),
                     null);
         }
 
@@ -130,7 +131,8 @@ final class ToolInvocationRunner {
         PermissionPolicy.Decision decision = beforePolicy.policy().evaluate(tool);
         if (decision == PermissionPolicy.Decision.DENY) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter),
+                    ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName),
+                            elapsedMillis(startNanos), 0L, 0L, false, emitter),
                     null);
         }
 
@@ -141,12 +143,13 @@ final class ToolInvocationRunner {
             return new SingleToolOutcome(
                     ledger.commitAndEmit(runId, call,
                             ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
-                            startNanos, emitter),
+                            elapsedMillis(startNanos), 0L, 0L, false, emitter),
                     null);
         }
 
         Map<String, Object> effectiveArgs = parsedArgs;
         String modifiedCanonicalJson = null;
+        long approvalWaitMs = 0L;
 
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
         boolean approvedForCurrentPolicy = requiresApproval && isApprovedForSession(toolName, beforePolicy);
@@ -162,7 +165,7 @@ final class ToolInvocationRunner {
                 return new SingleToolOutcome(
                         ledger.commitAndEmit(runId, call,
                                 ToolResult.error("Tool '" + toolName + "' requires approval, but no ApprovalHandler is configured."),
-                                startNanos, emitter),
+                                elapsedMillis(startNanos), 0L, 0L, false, emitter),
                         null);
             }
             String approvalId = UUID.randomUUID().toString();
@@ -174,12 +177,15 @@ final class ToolInvocationRunner {
             handler.prepareApproval(approvalReq);
             boolean completed = false;
             final ApprovalDecision approval;
+            long approvalStartNanos = System.nanoTime();
             try {
                 AgentLoop.emit(emitter, new AgentEvent.ApprovalRequested(
                         sessionId, runId, approvalId, call.id(), toolName, call.argumentsJson(), reason, Instant.now()));
                 signal.throwIfAborted();
 
+                approvalStartNanos = System.nanoTime();
                 approval = invokeApprovalWithTimeout(handler, approvalReq, runConfig.approvalTimeout(), signal);
+                approvalWaitMs = elapsedMillis(approvalStartNanos);
                 completed = true;
             } finally {
                 if (!completed) {
@@ -197,7 +203,8 @@ final class ToolInvocationRunner {
                 AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                         sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
                 return new SingleToolOutcome(
-                        ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter),
+                        ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg),
+                                Math.max(approvalWaitMs, elapsedMillis(startNanos)), approvalWaitMs, 0L, false, emitter),
                         null);
             }
 
@@ -212,7 +219,8 @@ final class ToolInvocationRunner {
                     AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                             sessionId, runId, approvalId, toolName, false, errMsg, false, null, Instant.now()));
                     return new SingleToolOutcome(
-                            ledger.commitAndEmit(runId, call, ToolResult.error(errMsg), startNanos, emitter),
+                            ledger.commitAndEmit(runId, call, ToolResult.error(errMsg),
+                                    Math.max(approvalWaitMs, elapsedMillis(startNanos)), approvalWaitMs, 0L, false, emitter),
                             null);
                 }
             }
@@ -226,7 +234,8 @@ final class ToolInvocationRunner {
                     AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                             sessionId, runId, approvalId, toolName, false, policyMsg, false, null, Instant.now()));
                     return new SingleToolOutcome(
-                            ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg), startNanos, emitter),
+                            ledger.commitAndEmit(runId, call, ToolResult.error(policyMsg),
+                                    Math.max(approvalWaitMs, elapsedMillis(startNanos)), approvalWaitMs, 0L, false, emitter),
                             null);
                 }
                 if (!beforePolicy.perRunOverride()) {
@@ -249,14 +258,15 @@ final class ToolInvocationRunner {
             if (!approved) {
                 String rejectMsg = approval != null && approval.reason() != null ? approval.reason() : "Rejected by user";
                 return new SingleToolOutcome(
-                        ledger.commitAndEmit(runId, call, ToolResult.error("Approval rejected: " + rejectMsg), startNanos, emitter),
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Approval rejected: " + rejectMsg),
+                                Math.max(approvalWaitMs, elapsedMillis(startNanos)), approvalWaitMs, 0L, false, emitter),
                         null);
             }
         }
 
         ContentBlock.ToolResultBlock resultBlock = executeValidatedTool(
                 runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
-                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger, startNanos);
+                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger, startNanos, approvalWaitMs);
         return new SingleToolOutcome(resultBlock, null);
     }
 
@@ -272,7 +282,9 @@ final class ToolInvocationRunner {
                                                       Map<String, Object> inheritedAttributes,
                                                       Consumer<AgentEvent> emitter,
                                                       BatchResultLedger ledger,
-                                                      long startNanos) {
+                                                      long startNanos,
+                                                      long approvalWaitMs) {
+        long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
         String toolName = call.name();
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         Map<String, Map<String, Object>> projectedState =
@@ -281,7 +293,8 @@ final class ToolInvocationRunner {
         // Finding 3 Check #1: verify policy right before invoking tool execution (after ApprovalResolved & projection I/O).
         String preExecPolicyError = verifyPolicyBeforeExecution(tool, beforePolicy, requiresApproval, policyStateSupplier);
         if (preExecPolicyError != null) {
-            return ledger.commitAndEmit(runId, call, ToolResult.error(preExecPolicyError), startNanos, emitter);
+            return ledger.commitAndEmit(runId, call, ToolResult.error(preExecPolicyError),
+                    Math.max(safeApprovalWaitMs, elapsedMillis(startNanos)), safeApprovalWaitMs, 0L, false, emitter);
         }
 
         Map<String, Object> attrs = new LinkedHashMap<>();
@@ -292,8 +305,11 @@ final class ToolInvocationRunner {
             attrs.putAll(runConfig.toolAttributes());
         }
         attrs.put("projectedState", projectedState);
+        attrs.put(ToolContext.ATTR_APPROVAL_WAIT_MS, safeApprovalWaitMs);
+        attrs.put(ToolContext.ATTR_EAGER, Boolean.FALSE);
 
         Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
+        long execStartNanos = System.nanoTime();
         try (AbortSignal.Controller toolAbort = AbortSignal.createLinked(signal)) {
             ToolContext toolContext = new ToolContext(
                     sessionId,
@@ -306,31 +322,43 @@ final class ToolInvocationRunner {
                     attrs
             );
 
+            execStartNanos = System.nanoTime();
             ToolResult result = invokeWithOptionalTimeout(
                     tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
                     beforePolicy, requiresApproval, policyStateSupplier);
+            long executionMs = elapsedMillis(execStartNanos);
             if (modifiedCanonicalJson != null) {
                 result = prependModifiedArgsNote(result, modifiedCanonicalJson);
             }
+            long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, elapsedMillis(startNanos));
             // Commit completed tool's real ToolResult BEFORE checking signal.throwIfAborted() so we never discard completed work.
-            ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(runId, call, result, startNanos, emitter);
+            ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(
+                    runId, call, result, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
             signal.throwIfAborted();
             return committed;
         } catch (AbortSignal.AbortedException aborted) {
             if (signal.isAborted()) {
                 throw aborted;
             }
+            long executionMs = elapsedMillis(execStartNanos);
+            long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, elapsedMillis(startNanos));
             return ledger.commitAndEmit(runId, call,
                     ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
-                    startNanos, emitter);
+                    totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
         } catch (Exception ex) {
             if (signal.isAborted()) {
                 throw new AbortSignal.AbortedException(signal.reason());
             }
+            long executionMs = elapsedMillis(execStartNanos);
+            long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, elapsedMillis(startNanos));
             return ledger.commitAndEmit(runId, call,
                     ToolResult.error("Tool execution failed: " + ex.getMessage()),
-                    startNanos, emitter);
+                    totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
         }
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
     }
 
     static String serializeCanonicalArgs(Map<String, Object> parsedArgs) throws Exception {

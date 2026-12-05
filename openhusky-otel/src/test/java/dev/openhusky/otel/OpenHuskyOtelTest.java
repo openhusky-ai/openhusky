@@ -6,6 +6,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.StopReason;
+import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
@@ -516,6 +517,188 @@ class OpenHuskyOtelTest {
         assertEquals(StatusCode.ERROR, safeTool.getStatus().getStatusCode());
         assertNull(attr(safeTool, "gen_ai.tool.call.arguments"));
         assertNull(attr(safeTool, "gen_ai.tool.call.result"));
+    }
+
+    @Test
+    void recordsLlmTimingToolTimingEagerFlagCancelTelemetryAndNoProgress() throws Exception {
+        OpenTelemetry openTelemetry = OTEL.getOpenTelemetry();
+
+        // 1. Standalone OtelLlmInterceptor: ttft_ms, generation_ms, total_ms, gen_ai.client.first_token
+        LlmClient streamingClient = LlmClient.of((req, sig, onEvent) -> {
+            sleepQuietly(35);
+            onEvent.accept(new StreamEvent.TextDelta("hi "));
+            sleepQuietly(35);
+            onEvent.accept(new StreamEvent.TextDelta("there"));
+            return new ChatResponse(Message.AssistantMessage.text("hi there"),
+                    StopReason.END_TURN, new TokenUsage(10, 4, 0, 0), MODEL.id());
+        }).withInterceptor(OpenHuskyOtel.llmInterceptor(openTelemetry));
+
+        streamingClient.stream(
+                ChatRequest.builder(MODEL).messages(List.of(Message.UserMessage.of("hello"))).build(),
+                AbortSignal.none(),
+                ev -> {});
+
+        SpanData llmSpan = findSingle(OTEL.getSpans(), "chat gpt-4o-test");
+        Long llmTtft = llmSpan.getAttributes().get(AttributeKey.longKey("openhusky.llm.ttft_ms"));
+        Long llmGen = llmSpan.getAttributes().get(AttributeKey.longKey("openhusky.llm.generation_ms"));
+        Long llmTotal = llmSpan.getAttributes().get(AttributeKey.longKey("openhusky.llm.total_ms"));
+        assertNotNull(llmTtft);
+        assertNotNull(llmGen);
+        assertNotNull(llmTotal);
+        assertTrue(llmTtft >= 20L, "Expected openhusky.llm.ttft_ms >= 20, got " + llmTtft);
+        assertTrue(llmGen >= 20L, "Expected openhusky.llm.generation_ms >= 20, got " + llmGen);
+        assertEquals(llmTotal, llmTtft + llmGen);
+        assertTrue(llmSpan.getEvents().stream().anyMatch(e -> e.getName().equals("gen_ai.client.first_token")));
+
+        // 2. Full AgentRuntime: step timing + first_token, eager tool + approved sequential tool timing, run.duration_ms
+        OTEL.clearSpans();
+        AgentTool eagerRead = simpleTool("eager_read", ToolExecutionMode.PARALLEL_SAFE, (ctx, args) -> {
+            sleepQuietly(25);
+            return ToolResult.ok("read-ok");
+        });
+        AgentTool approvedWrite = simpleTool("approved_write", ToolExecutionMode.SEQUENTIAL, (ctx, args) -> {
+            sleepQuietly(25);
+            return ToolResult.ok("write-ok");
+        });
+
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider runtimeProvider = (req, sig, onEvent) -> {
+            if (step.incrementAndGet() == 1) {
+                ContentBlock.ToolCallBlock c1 = new ContentBlock.ToolCallBlock("c-eager", "eager_read", "{}");
+                ContentBlock.ToolCallBlock c2 = new ContentBlock.ToolCallBlock("c-write", "approved_write", "{}");
+                sleepQuietly(25);
+                onEvent.accept(new StreamEvent.ToolCallStart(0, c1.id(), c1.name()));
+                onEvent.accept(new StreamEvent.ToolCallEnd(0, c1));
+                sleepQuietly(25);
+                onEvent.accept(new StreamEvent.ToolCallStart(1, c2.id(), c2.name()));
+                onEvent.accept(new StreamEvent.ToolCallEnd(1, c2));
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(c1, c2), StopReason.TOOL_USE, new TokenUsage(20, 10, 0, 0), Map.of()),
+                        StopReason.TOOL_USE, new TokenUsage(20, 10, 0, 0), MODEL.id());
+            }
+            onEvent.accept(new StreamEvent.TextDelta("done"));
+            return new ChatResponse(Message.AssistantMessage.text("done"),
+                    StopReason.END_TURN, new TokenUsage(25, 5, 0, 0), MODEL.id());
+        };
+
+        AgentRuntime.Builder rtBuilder = AgentRuntime.builder()
+                .provider(runtimeProvider)
+                .model(MODEL)
+                .tools(eagerRead, approvedWrite)
+                .permissionPolicy(PermissionPolicy.failClosed()
+                        .allow("eager_read")
+                        .requireApproval("approved_write")
+                        .build())
+                .approvalHandler((req, sig) -> {
+                    sleepQuietly(45);
+                    return ApprovalDecision.approveOnce();
+                })
+                .eagerToolExecution(true);
+        OpenHuskyOtel.install(rtBuilder, openTelemetry);
+
+        try (AgentRuntime rt = rtBuilder.build()) {
+            RunResult res = rt.openSession("otel-timing-1", Principal.anonymous()).prompt("go");
+            assertEquals("done", res.finalText());
+        }
+
+        List<SpanData> rtSpans = OTEL.getSpans();
+        SpanData invokeSpan = findSingle(rtSpans, "invoke_agent");
+        Long runDurationMs = invokeSpan.getAttributes().get(AttributeKey.longKey("openhusky.run.duration_ms"));
+        assertNotNull(runDurationMs);
+        assertTrue(runDurationMs >= 0L);
+
+        SpanData step1Chat = rtSpans.stream()
+                .filter(s -> s.getName().equals("chat gpt-4o-test")
+                        && Long.valueOf(1L).equals(s.getAttributes().get(AttributeKey.longKey("openhusky.step.index"))))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(step1Chat.getAttributes().get(AttributeKey.longKey("openhusky.llm.ttft_ms")) >= 15L);
+        assertTrue(step1Chat.getAttributes().get(AttributeKey.longKey("openhusky.llm.generation_ms")) >= 15L);
+        assertTrue(step1Chat.getAttributes().get(AttributeKey.longKey("openhusky.llm.total_ms")) >= 30L);
+        assertTrue(step1Chat.getEvents().stream().anyMatch(e -> e.getName().equals("gen_ai.client.first_token")));
+
+        SpanData eagerToolSpan = findSingle(rtSpans, "execute_tool eager_read");
+        assertEquals(Boolean.TRUE, eagerToolSpan.getAttributes().get(AttributeKey.booleanKey("openhusky.tool.eager")));
+        assertEquals(0L, eagerToolSpan.getAttributes().get(AttributeKey.longKey("openhusky.tool.approval_wait_ms")));
+        assertTrue(eagerToolSpan.getAttributes().get(AttributeKey.longKey("openhusky.tool.execution_ms")) >= 15L);
+
+        SpanData approvedToolSpan = findSingle(rtSpans, "execute_tool approved_write");
+        assertEquals(Boolean.FALSE, approvedToolSpan.getAttributes().get(AttributeKey.booleanKey("openhusky.tool.eager")));
+        assertTrue(approvedToolSpan.getAttributes().get(AttributeKey.longKey("openhusky.tool.approval_wait_ms")) >= 35L);
+        assertTrue(approvedToolSpan.getAttributes().get(AttributeKey.longKey("openhusky.tool.execution_ms")) >= 15L);
+
+        // 3. Aborted run: cancel stop/cleanup latency attributes & 3 cancel span events
+        OTEL.clearSpans();
+        CountDownLatch entered = new CountDownLatch(1);
+        AgentTool waitTool = simpleTool("wait_cancel", ToolExecutionMode.SEQUENTIAL, (ctx, args) -> {
+            entered.countDown();
+            while (!ctx.abortSignal().isAborted()) {
+                sleepQuietly(5);
+            }
+            ctx.abortSignal().throwIfAborted();
+            return ToolResult.ok("never");
+        });
+        AgentRuntime.Builder cancelBuilder = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c-wait", "wait_cancel", "{}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id()))
+                .model(MODEL)
+                .tool(waitTool)
+                .permissionPolicy(PermissionPolicy.allowAll());
+        OpenHuskyOtel.install(cancelBuilder, openTelemetry);
+        try (AgentRuntime cancelRt = cancelBuilder.build()) {
+            AgentSession s = cancelRt.openSession("otel-cancel-1", Principal.anonymous());
+            Thread aborter = HuskyExecutors.startThread(() -> {
+                try {
+                    if (entered.await(2, TimeUnit.SECONDS)) {
+                        s.abort("cancel test");
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            RunResult aborted = s.prompt("go");
+            aborter.join(2000);
+            assertEquals(RunTerminationReason.ABORTED, aborted.terminationReason());
+        }
+
+        SpanData cancelInvoke = findSingle(OTEL.getSpans(), "invoke_agent");
+        assertNotNull(cancelInvoke.getAttributes().get(AttributeKey.longKey("openhusky.cancel.stop_latency_ms")));
+        assertNotNull(cancelInvoke.getAttributes().get(AttributeKey.longKey("openhusky.cancel.cleanup_latency_ms")));
+        List<String> cancelEvents = cancelInvoke.getEvents().stream().map(EventData::getName).toList();
+        assertTrue(cancelEvents.contains("openhusky.cancel_accepted"));
+        assertTrue(cancelEvents.contains("openhusky.output_stopped"));
+        assertTrue(cancelEvents.contains("openhusky.cleanup_completed"));
+
+        // 4. DoomLoop BREAK -> openhusky.run.termination_reason = "NO_PROGRESS"
+        OTEL.clearSpans();
+        AtomicInteger loopSeq = new AtomicInteger();
+        AgentTool loopTool = simpleTool("loop_tool", ToolExecutionMode.SEQUENTIAL, (ctx, args) -> ToolResult.ok("same"));
+        AgentRuntime.Builder noProgressBuilder = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("l-" + loopSeq.incrementAndGet(), "loop_tool", "{\"k\":1}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id()))
+                .model(MODEL)
+                .tool(loopTool)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .stepInterceptor(DoomLoopGuardInterceptor.builder().nudgeThreshold(2).breakThreshold(3).build());
+        OpenHuskyOtel.install(noProgressBuilder, openTelemetry);
+        try (AgentRuntime noProgressRt = noProgressBuilder.build()) {
+            RunResult noProgress = noProgressRt.openSession("otel-noprogress-1", Principal.anonymous()).prompt("loop");
+            assertEquals(RunTerminationReason.NO_PROGRESS, noProgress.terminationReason());
+        }
+
+        SpanData noProgressInvoke = findSingle(OTEL.getSpans(), "invoke_agent");
+        assertEquals("NO_PROGRESS", attr(noProgressInvoke, "openhusky.run.termination_reason"));
+        assertEquals("NO_PROGRESS", attr(noProgressInvoke, "openhusky.termination.reason"));
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static AgentTool simpleTool(

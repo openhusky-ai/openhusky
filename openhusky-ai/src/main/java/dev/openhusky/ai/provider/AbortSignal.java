@@ -1,6 +1,8 @@
 package dev.openhusky.ai.provider;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -13,6 +15,7 @@ public final class AbortSignal {
     private static final AbortSignal NEVER = new AbortSignal();
 
     private final AtomicBoolean aborted = new AtomicBoolean(false);
+    private final AtomicReference<Instant> abortedAt = new AtomicReference<>();
     private final AtomicReference<String> reason = new AtomicReference<>();
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
 
@@ -46,6 +49,14 @@ public final class AbortSignal {
         return reason.get();
     }
 
+    /**
+     * Returns the exact {@link Instant} when this signal first transitioned to aborted,
+     * or {@link Optional#empty()} if it has not been aborted.
+     */
+    public Optional<Instant> abortedAt() {
+        return Optional.ofNullable(abortedAt.get());
+    }
+
     public void throwIfAborted() {
         if (isAborted() || Thread.currentThread().isInterrupted()) {
             throw new AbortedException(reason.get() != null ? reason.get() : "Aborted");
@@ -71,8 +82,9 @@ public final class AbortSignal {
         if (this == NEVER) {
             return;
         }
-        if (aborted.compareAndSet(false, true)) {
+        if (abortedAt.compareAndSet(null, Instant.now())) {
             reason.set(abortReason != null ? abortReason : "Aborted");
+            aborted.set(true);
             for (Runnable listener : listeners) {
                 try {
                     listener.run();

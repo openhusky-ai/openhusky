@@ -80,31 +80,85 @@ final class ToolBatchExecutor {
                                       AbortSignal signal,
                                       Map<String, Object> inheritedAttributes,
                                       Consumer<AgentEvent> emitter,
-                                      long fencingToken) {
+                                      long fencingToken,
+                                      EagerToolDispatcher eagerDispatcher) {
         BatchResultLedger ledger = newLedger(fencingToken);
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
 
-        PermissionPolicy batchPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy();
-        List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
-        List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
-        for (ContentBlock.ToolCallBlock call : calls) {
-            AgentTool tool = runtime.tools().get(call.name());
-            PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
-            if (tool != null
-                    && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
-                    && perm == PermissionPolicy.Decision.ALLOW) {
-                parallelSafe.add(call);
-            } else {
-                sequential.add(call);
-            }
-        }
-
-        // Single-call fast path: execute directly on the sequential path with zero outer parallel wrapper.
-        if (parallelSafe.size() == 1) {
-            sequential.add(0, parallelSafe.remove(0));
-        }
-
         try {
+            signal.throwIfAborted();
+            String earlySteering = steeringDrainer.get();
+            if (earlySteering != null && !calls.isEmpty()) {
+                if (eagerDispatcher != null) {
+                    eagerDispatcher.cancelAndDiscard();
+                }
+                for (ContentBlock.ToolCallBlock call : calls) {
+                    ledger.recordSkipped(call);
+                }
+                return new ToolBatchOutcome(
+                        ledger.snapshotOrdered(calls), ledger.snapshotMetadata(), earlySteering, calls.size(), null);
+            }
+
+            List<EagerToolDispatcher.EagerTask> matchedEager = new ArrayList<>();
+            List<ContentBlock.ToolCallBlock> remainingCalls = new ArrayList<>(calls.size());
+            if (eagerDispatcher != null) {
+                for (ContentBlock.ToolCallBlock call : calls) {
+                    EagerToolDispatcher.EagerTask claimed = eagerDispatcher.claimMatched(call, policyStateSupplier);
+                    if (claimed != null) {
+                        matchedEager.add(claimed);
+                    } else {
+                        remainingCalls.add(call);
+                    }
+                }
+                eagerDispatcher.cancelRemaining();
+            } else {
+                remainingCalls.addAll(calls);
+            }
+
+            PermissionPolicy batchPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy();
+            List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
+            List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
+            for (ContentBlock.ToolCallBlock call : remainingCalls) {
+                AgentTool tool = runtime.tools().get(call.name());
+                PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
+                if (tool != null
+                        && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
+                        && perm == PermissionPolicy.Decision.ALLOW) {
+                    parallelSafe.add(call);
+                } else {
+                    sequential.add(call);
+                }
+            }
+
+            // Single-call fast path: execute directly on the sequential path with zero outer parallel wrapper.
+            if (parallelSafe.size() == 1) {
+                sequential.add(0, parallelSafe.remove(0));
+            }
+
+            if (!matchedEager.isEmpty()) {
+                for (EagerToolDispatcher.EagerTask task : matchedEager) {
+                    signal.throwIfAborted();
+                    ContentBlock.ToolCallBlock call = task.call();
+                    AgentLoop.emit(emitter, new AgentEvent.ToolCallStarted(
+                            sessionId, runId, call.id(), call.name(), call.argumentsJson(), Instant.now()));
+                    task.attachAndReplayProgress(emitter);
+                }
+                for (EagerToolDispatcher.EagerTask task : matchedEager) {
+                    signal.throwIfAborted();
+                    EagerToolDispatcher.EagerOutcome outcome = task.await(signal);
+                    ledger.commitAndEmit(
+                            runId,
+                            task.call(),
+                            outcome.result(),
+                            outcome.executionMs(),
+                            0L,
+                            outcome.executionMs(),
+                            true,
+                            emitter);
+                    signal.throwIfAborted();
+                }
+            }
+
             if (parallelSafe.size() > 1) {
                 List<PreparedParallelCall> runnableParallel = new ArrayList<>(parallelSafe.size());
                 List<ContentBlock.ToolCallBlock> movedToSequential = new ArrayList<>();
@@ -130,12 +184,14 @@ final class ToolBatchExecutor {
                     signal.throwIfAborted();
 
                     if (tool == null) {
-                        ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName), startNanos, emitter);
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName),
+                                elapsedMillis(startNanos), 0L, 0L, false, emitter);
                         signal.throwIfAborted();
                         continue;
                     }
                     if (decision == PermissionPolicy.Decision.DENY) {
-                        ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName), startNanos, emitter);
+                        ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName),
+                                elapsedMillis(startNanos), 0L, 0L, false, emitter);
                         signal.throwIfAborted();
                         continue;
                     }
@@ -146,7 +202,7 @@ final class ToolBatchExecutor {
                     } catch (Exception ex) {
                         ledger.commitAndEmit(runId, call,
                                 ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
-                                startNanos, emitter);
+                                elapsedMillis(startNanos), 0L, 0L, false, emitter);
                         signal.throwIfAborted();
                         continue;
                     }
@@ -185,6 +241,10 @@ final class ToolBatchExecutor {
             // without a matching ToolMessage.
             ledger.closeAndPersistAborted(calls);
             throw ex;
+        } finally {
+            if (eagerDispatcher != null) {
+                eagerDispatcher.cancelAndDiscard();
+            }
         }
     }
 
@@ -352,6 +412,8 @@ final class ToolBatchExecutor {
                     attrs.putAll(runConfig.toolAttributes());
                 }
                 attrs.put("projectedState", projectedState);
+                attrs.put(ToolContext.ATTR_APPROVAL_WAIT_MS, 0L);
+                attrs.put(ToolContext.ATTR_EAGER, Boolean.FALSE);
 
                 ContentBlock.ToolCallBlock call = prep.call();
                 AgentTool tool = prep.tool();
@@ -418,6 +480,7 @@ final class ToolBatchExecutor {
                 final Future<?> submitted;
                 try {
                     submitted = runtime.toolExecutor().submit(() -> {
+                        long execStartNanos = System.nanoTime();
                         try {
                             if (done.get()) {
                                 return;
@@ -429,21 +492,25 @@ final class ToolBatchExecutor {
                                 return;
                             }
 
+                            execStartNanos = System.nanoTime();
                             ToolResult result = toolRunner.invokeToolChain(
                                     new ToolInterceptor.Invocation(tool, toolContext, prep.parsedArgs()),
                                     prep.beforePolicy(),
                                     false,
                                     policyStateSupplier);
+                            long executionMs = elapsedMillis(execStartNanos);
                             // Do NOT discard a completed tool's normal ToolResult on concurrent abort.
                             if (signal.isAborted() || toolAbort.signal().isAborted()) {
                                 Thread.interrupted();
                             }
                             if (done.compareAndSet(false, true)) {
+                                long durationMs = Math.max(executionMs, elapsedMillis(prep.startNanos()));
                                 ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(
-                                        runId, call, result, prep.startNanos(), emitter);
+                                        runId, call, result, durationMs, 0L, executionMs, false, emitter);
                                 completion.complete(committed);
                             }
                         } catch (AbortSignal.AbortedException aborted) {
+                            long executionMs = elapsedMillis(execStartNanos);
                             if (signal.isAborted() || toolAbort.signal().isAborted()) {
                                 Thread.interrupted();
                             }
@@ -451,14 +518,16 @@ final class ToolBatchExecutor {
                                 if (signal.isAborted()) {
                                     completion.completeExceptionally(aborted);
                                 } else {
+                                    long durationMs = Math.max(executionMs, elapsedMillis(prep.startNanos()));
                                     ContentBlock.ToolResultBlock abortedBlock = ledger.commitAndEmit(
                                             runId, call,
                                             ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
-                                            prep.startNanos(), emitter);
+                                            durationMs, 0L, executionMs, false, emitter);
                                     completion.complete(abortedBlock);
                                 }
                             }
                         } catch (Throwable ex) {
+                            long executionMs = elapsedMillis(execStartNanos);
                             if (signal.isAborted() || toolAbort.signal().isAborted()) {
                                 Thread.interrupted();
                             }
@@ -468,10 +537,11 @@ final class ToolBatchExecutor {
                                 } else if (ex instanceof Error err) {
                                     completion.completeExceptionally(err);
                                 } else {
+                                    long durationMs = Math.max(executionMs, elapsedMillis(prep.startNanos()));
                                     ContentBlock.ToolResultBlock errBlock = ledger.commitAndEmit(
                                             runId, call,
                                             ToolResult.error("Tool execution failed: " + ex.getMessage()),
-                                            prep.startNanos(), emitter);
+                                            durationMs, 0L, executionMs, false, emitter);
                                     completion.complete(errBlock);
                                 }
                             }
@@ -615,6 +685,10 @@ final class ToolBatchExecutor {
         for (CompletableFuture<ContentBlock.ToolResultBlock> cf : completions) {
             cf.completeExceptionally(ae);
         }
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
     }
 
     record ToolBatchOutcome(

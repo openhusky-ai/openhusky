@@ -2,7 +2,9 @@ package dev.openhusky.ai.provider;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -76,6 +78,32 @@ class AbortSignalTest {
             fromNone.abort("local");
             assertTrue(fromNone.signal().isAborted());
             assertFalse(AbortSignal.none().isAborted());
+            assertTrue(AbortSignal.none().abortedAt().isEmpty());
         }
+    }
+
+    @Test
+    void recordsExactAbortedAtTimestampOnlyOnFirstAbort() throws Exception {
+        AbortSignal.Controller controller = AbortSignal.create();
+        AbortSignal signal = controller.signal();
+
+        assertTrue(signal.abortedAt().isEmpty());
+        AtomicReference<Instant> observedInListener = new AtomicReference<>();
+        signal.onAbort(() -> observedInListener.set(signal.abortedAt().orElse(null)));
+
+        Instant before = Instant.now();
+        controller.abort("first");
+        Instant after = Instant.now();
+
+        Instant firstAbortedAt = signal.abortedAt().orElseThrow();
+        assertFalse(firstAbortedAt.isBefore(before));
+        assertFalse(firstAbortedAt.isAfter(after));
+        assertEquals(firstAbortedAt, observedInListener.get());
+
+        Thread.sleep(5);
+        controller.abort("second");
+        assertEquals(firstAbortedAt, signal.abortedAt().orElseThrow(),
+                "Subsequent abort calls must not overwrite the initial abortedAt timestamp");
+        assertEquals("first", signal.reason());
     }
 }

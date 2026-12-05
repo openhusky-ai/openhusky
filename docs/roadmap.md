@@ -24,7 +24,7 @@
 | **单会话实时调控（`steer` / `followUp` / `fork` / `rewind`）** | ✅ 已领先（`AgUiJdkHttpHandler` 已支持 `DisconnectPolicy`） | 升级为跨 Pod 分布式控制面与可续传 SSE |
 | **无状态多 Pod + 无状态网关集群部署** | ✅ **已实现（RFC-014）**：`cluster/openhusky-session-jdbc` + `cluster/openhusky-cluster-jdbc` + `ApprovalMode.SUSPEND` + 可续传 `EventStreamLog` + Spring Boot 集群自动装配 | **P0（RFC-014，已完成，详见 [014-distributed-stateless-runtime.md](rfc/014-distributed-stateless-runtime.md)）** |
 | **跨服务 Agent 协作（A2A 协议）** | ✅ **已实现（RFC-015）**：`extensions/openhusky-a2a`（Client `A2aToolkit` + Server `A2aTaskRunner`/`A2aJdkHttpHandler`）+ Spring Boot MVC 自动装配 | **P1（RFC-015，已完成，详见 [015-openhusky-a2a-spec.md](rfc/015-openhusky-a2a-spec.md)）** |
-| **流式 Eager Tool Execution & 细粒度耗时埋点** | ⚠️ 已有 `StreamEvent.ToolCallEnd`，但 `AgentLoop` 等整轮流结束后才派发工具 | **P2（RFC-016）** |
+| **流式 Eager Tool Execution & 细粒度耗时埋点** | ✅ **已实现（RFC-016）**：`OpenAiChatCompletionsProvider` 流中 `ToolCallEnd` + `AbortSignal.abortedAt()` + 可开关 `EagerToolDispatcher` + `StepFinished`/`ToolCallFinished`/`CancelTiming` 细粒度耗时与三阶段取消埋点 + `RunTerminationReason.NO_PROGRESS` + `openhusky-otel` Span 属性/事件 | **P2（RFC-016，已完成，详见 [016-eager-tool-execution-and-telemetry.md](rfc/016-eager-tool-execution-and-telemetry.md)）** |
 | **线上轨迹录制 & 防副作用回放评测（Record / Replay）** | ⚠️ 有 OTel 与三轨拦截器底座，缺开箱即用的录制器与防副作用回放桩 | **P3（RFC-017）** |
 | **L4 远端弹性沙箱池 / 跨会话长期记忆参考模块** | ✅ **L4 Remote SPI 与独立扩展已落地**（`openhusky-sandbox` `dev.openhusky.sandbox.remote` 保持 100% 厂商中立：`SandboxHandle` / `RemoteSandboxSpec` / `RemoteAgentSandbox` / `RemoteSandboxProvider`；纯 JDK 适配器位于独立扩展模块 `extensions/openhusky-sandbox-instabox`，已收录至 15 模块 BOM / 18 模块 Reactor）；跨会话记忆按需演进 | **P4（L4 SPI 与参考扩展已落地，后续可按同一模式扩展 E2B/Daytona/Runloop/K8s 等 Provider）** |
 | **重型内置 DAG / Dynamic Workflow 或确定性回放引擎** | 🚫 刻意不做进微内核 | 保持克制；编排留给普通 Java 代码或外环适配器 |
@@ -73,7 +73,7 @@
 
 ---
 
-### P2 · RFC-016：流式 Eager Tool Execution 与细粒度耗时埋点
+### P2 · RFC-016：流式 Eager Tool Execution 与细粒度耗时埋点（✅ 已实现；详细设计：[RFC-016](rfc/016-eager-tool-execution-and-telemetry.md)）
 
 #### 1. 核心能力
 1. **流式 Eager Tool Execution（可开关，安全优先）**：
@@ -200,7 +200,7 @@ openhusky/
 ```text
 Phase 1 (核心必做)     ──►  ✅ RFC-014：无状态多 Pod 分布式运行时（内核 SPI + Suspend HITL + JDBC 集群实现）
 Phase 2 (协议闭环)     ──►  ✅ RFC-015：openhusky-a2a 协议适配器（Client + Server + Spring Boot Starter）
-Phase 3 (体验打磨)     ──►  RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点
+Phase 3 (体验打磨)     ──►  ✅ RFC-016：流式 Eager Tool Execution + 细粒度耗时埋点 + NO_PROGRESS
 Phase 4 (质量闭环)     ──►  RFC-017：轨迹录制 + 防副作用回放测试套件
 Phase 5 (结构收拢)     ──►  1.0.0 仓库全量模块目录统一重组（Virtual Grouping，零 Maven 坐标破坏）
 ```

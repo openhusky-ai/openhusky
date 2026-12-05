@@ -41,6 +41,7 @@ public final class RunOptions {
     private final ConcurrentRunPolicy concurrentRunPolicy;
     private final ApprovalMode approvalMode;
     private final PendingApprovalPolicy pendingApprovalPolicy;
+    private final Boolean eagerToolExecution;
     private final Map<String, Object> toolAttributes;
 
     private RunOptions(Builder builder) {
@@ -62,6 +63,7 @@ public final class RunOptions {
         this.concurrentRunPolicy = builder.concurrentRunPolicy;
         this.approvalMode = builder.approvalMode;
         this.pendingApprovalPolicy = builder.pendingApprovalPolicy;
+        this.eagerToolExecution = builder.eagerToolExecution;
         this.toolAttributes = builder.toolAttributes.isEmpty()
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(builder.toolAttributes));
@@ -95,6 +97,7 @@ public final class RunOptions {
                 .concurrentRunPolicy(concurrentRunPolicy)
                 .approvalMode(approvalMode)
                 .pendingApprovalPolicy(pendingApprovalPolicy)
+                .eagerToolExecution(eagerToolExecution)
                 .toolAttributes(toolAttributes);
     }
 
@@ -116,6 +119,7 @@ public final class RunOptions {
     public ConcurrentRunPolicy concurrentRunPolicy() { return concurrentRunPolicy; }
     public ApprovalMode approvalMode() { return approvalMode; }
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
+    public Boolean eagerToolExecution() { return eagerToolExecution; }
     public Map<String, Object> toolAttributes() { return toolAttributes; }
 
     public static final class Builder {
@@ -137,6 +141,7 @@ public final class RunOptions {
         private ConcurrentRunPolicy concurrentRunPolicy;
         private ApprovalMode approvalMode;
         private PendingApprovalPolicy pendingApprovalPolicy;
+        private Boolean eagerToolExecution;
         private final Map<String, Object> toolAttributes = new LinkedHashMap<>();
 
         private Builder() {}
@@ -237,6 +242,11 @@ public final class RunOptions {
 
         public Builder pendingApprovalPolicy(PendingApprovalPolicy pendingApprovalPolicy) {
             this.pendingApprovalPolicy = pendingApprovalPolicy;
+            return this;
+        }
+
+        public Builder eagerToolExecution(Boolean eagerToolExecution) {
+            this.eagerToolExecution = eagerToolExecution;
             return this;
         }
 

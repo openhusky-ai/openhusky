@@ -27,6 +27,7 @@ import dev.openhusky.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -211,63 +212,74 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
             acc.usage = parseUsage(choice.get("usage"));
         }
 
+        String chunkFinishReason = null;
         if (choice.hasNonNull("finish_reason")) {
-            acc.finishReason = choice.get("finish_reason").asText();
+            chunkFinishReason = choice.get("finish_reason").asText();
+            if (!chunkFinishReason.isBlank()) {
+                acc.finishReason = chunkFinishReason;
+            }
         }
 
         JsonNode delta = choice.get("delta");
-        if (delta == null || !delta.isObject()) {
-            return;
-        }
-
-        // Handle reasoning before content (per pi-ai: LiteLLM/proxies may merge both in one delta).
-        for (String field : REASONING_FIELDS) {
-            JsonNode rNode = delta.get(field);
-            if (rNode != null && rNode.isTextual() && !rNode.asText().isEmpty()) {
-                if (acc.thinkingField == null) {
-                    acc.thinkingField = field;
+        if (delta != null && delta.isObject()) {
+            // Handle reasoning before content (per pi-ai: LiteLLM/proxies may merge both in one delta).
+            for (String field : REASONING_FIELDS) {
+                JsonNode rNode = delta.get(field);
+                if (rNode != null && rNode.isTextual() && !rNode.asText().isEmpty()) {
+                    if (acc.thinkingField == null) {
+                        acc.thinkingField = field;
+                    }
+                    String thinkingDelta = rNode.asText();
+                    acc.thinkingBuf.append(thinkingDelta);
+                    sink.accept(new StreamEvent.ThinkingDelta(thinkingDelta));
+                    break;
                 }
-                String thinkingDelta = rNode.asText();
-                acc.thinkingBuf.append(thinkingDelta);
-                sink.accept(new StreamEvent.ThinkingDelta(thinkingDelta));
-                break;
+            }
+
+            JsonNode contentNode = delta.get("content");
+            if (contentNode != null && contentNode.isTextual() && !contentNode.asText().isEmpty()) {
+                String textDelta = contentNode.asText();
+                acc.textBuf.append(textDelta);
+                sink.accept(new StreamEvent.TextDelta(textDelta));
+            }
+
+            JsonNode toolCallsNode = delta.get("tool_calls");
+            if (toolCallsNode != null && toolCallsNode.isArray()) {
+                for (JsonNode tcDelta : toolCallsNode) {
+                    int index = tcDelta.has("index") ? tcDelta.get("index").asInt(0) : acc.nextFallbackIndex();
+                    if (acc.activeToolIndex != null && acc.activeToolIndex != index) {
+                        acc.endToolIfOpen(acc.activeToolIndex, sink);
+                    }
+                    acc.activeToolIndex = index;
+
+                    String id = tcDelta.hasNonNull("id") ? tcDelta.get("id").asText() : null;
+                    JsonNode fn = tcDelta.path("function");
+                    String name = fn.hasNonNull("name") ? fn.get("name").asText() : null;
+                    String argsDelta = fn.hasNonNull("arguments") ? fn.get("arguments").asText() : null;
+
+                    ToolCallAcc toolAcc = acc.toolCalls.get(index);
+                    if (toolAcc == null) {
+                        toolAcc = new ToolCallAcc(index, id != null ? id : "call_" + index, name != null ? name : "");
+                        acc.toolCalls.put(index, toolAcc);
+                        sink.accept(new StreamEvent.ToolCallStart(index, toolAcc.id, toolAcc.name));
+                    } else {
+                        if (id != null && !id.isEmpty() && toolAcc.id.startsWith("call_" + index)) {
+                            toolAcc.id = id;
+                        }
+                        if (name != null && !name.isEmpty() && toolAcc.name.isEmpty()) {
+                            toolAcc.name = name;
+                        }
+                    }
+                    if (argsDelta != null && !argsDelta.isEmpty()) {
+                        toolAcc.args.append(argsDelta);
+                        sink.accept(new StreamEvent.ToolCallDelta(index, toolAcc.id, argsDelta));
+                    }
+                }
             }
         }
 
-        JsonNode contentNode = delta.get("content");
-        if (contentNode != null && contentNode.isTextual() && !contentNode.asText().isEmpty()) {
-            String textDelta = contentNode.asText();
-            acc.textBuf.append(textDelta);
-            sink.accept(new StreamEvent.TextDelta(textDelta));
-        }
-
-        JsonNode toolCallsNode = delta.get("tool_calls");
-        if (toolCallsNode != null && toolCallsNode.isArray()) {
-            for (JsonNode tcDelta : toolCallsNode) {
-                int index = tcDelta.has("index") ? tcDelta.get("index").asInt(0) : acc.nextFallbackIndex();
-                String id = tcDelta.hasNonNull("id") ? tcDelta.get("id").asText() : null;
-                JsonNode fn = tcDelta.path("function");
-                String name = fn.hasNonNull("name") ? fn.get("name").asText() : null;
-                String argsDelta = fn.hasNonNull("arguments") ? fn.get("arguments").asText() : null;
-
-                ToolCallAcc toolAcc = acc.toolCalls.get(index);
-                if (toolAcc == null) {
-                    toolAcc = new ToolCallAcc(index, id != null ? id : "call_" + index, name != null ? name : "");
-                    acc.toolCalls.put(index, toolAcc);
-                    sink.accept(new StreamEvent.ToolCallStart(index, toolAcc.id, toolAcc.name));
-                } else {
-                    if (id != null && !id.isEmpty() && toolAcc.id.startsWith("call_" + index)) {
-                        toolAcc.id = id;
-                    }
-                    if (name != null && !name.isEmpty() && toolAcc.name.isEmpty()) {
-                        toolAcc.name = name;
-                    }
-                }
-                if (argsDelta != null && !argsDelta.isEmpty()) {
-                    toolAcc.args.append(argsDelta);
-                    sink.accept(new StreamEvent.ToolCallDelta(index, toolAcc.id, argsDelta));
-                }
-            }
+        if (chunkFinishReason != null && !chunkFinishReason.isBlank()) {
+            acc.endAllOpenTools(sink);
         }
     }
 
@@ -647,6 +659,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         String modelId;
         TokenUsage usage;
         int fallbackIndex = 0;
+        Integer activeToolIndex = null;
 
         StreamAccumulator(String defaultModelId) {
             this.modelId = defaultModelId;
@@ -659,13 +672,34 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
             return fallbackIndex++;
         }
 
+        void endToolIfOpen(int index, Consumer<StreamEvent> sink) {
+            ToolCallAcc prev = toolCalls.get(index);
+            if (prev != null && !prev.ended) {
+                prev.ended = true;
+                sink.accept(new StreamEvent.ToolCallEnd(prev.index, prev.toBlock()));
+            }
+        }
+
+        void endAllOpenTools(Consumer<StreamEvent> sink) {
+            if (toolCalls.isEmpty()) {
+                return;
+            }
+            List<ToolCallAcc> sorted = new ArrayList<>(toolCalls.values());
+            sorted.sort(Comparator.comparingInt(tc -> tc.index));
+            for (ToolCallAcc tc : sorted) {
+                if (!tc.ended) {
+                    tc.ended = true;
+                    sink.accept(new StreamEvent.ToolCallEnd(tc.index, tc.toBlock()));
+                }
+            }
+            activeToolIndex = null;
+        }
+
         List<ContentBlock.ToolCallBlock> finalizeTools(Consumer<StreamEvent> sink) {
+            endAllOpenTools(sink);
             List<ContentBlock.ToolCallBlock> result = new ArrayList<>(toolCalls.size());
             for (ToolCallAcc tc : toolCalls.values()) {
-                ContentBlock.ToolCallBlock block = new ContentBlock.ToolCallBlock(
-                        tc.id, tc.name, tc.args.isEmpty() ? "{}" : tc.args.toString());
-                result.add(block);
-                sink.accept(new StreamEvent.ToolCallEnd(tc.index, block));
+                result.add(tc.toBlock());
             }
             return result;
         }
@@ -680,11 +714,17 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         String id;
         String name;
         final StringBuilder args = new StringBuilder();
+        boolean ended = false;
 
         ToolCallAcc(int index, String id, String name) {
             this.index = index;
             this.id = id;
             this.name = name;
+        }
+
+        ContentBlock.ToolCallBlock toBlock() {
+            return new ContentBlock.ToolCallBlock(
+                    id, name, args.isEmpty() ? "{}" : args.toString());
         }
     }
 }

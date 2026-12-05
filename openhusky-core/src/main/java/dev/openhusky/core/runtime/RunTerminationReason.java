@@ -20,6 +20,8 @@ public enum RunTerminationReason {
     SUSPENDED_WAITING_APPROVAL,
     /** The incoming prompt was queued onto an already-active run via {@link ConcurrentRunPolicy}. */
     QUEUED,
+    /** The run was halted by loop/progress protection (e.g. {@code DoomLoopGuardInterceptor}) due to lack of progress. */
+    NO_PROGRESS,
     /** The run terminated with an unhandled error. */
     ERROR
 }

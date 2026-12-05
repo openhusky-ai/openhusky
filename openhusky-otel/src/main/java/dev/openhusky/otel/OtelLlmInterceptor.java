@@ -21,12 +21,17 @@ import io.opentelemetry.context.Scope;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
  * Standalone {@link LlmInterceptor} emitting OpenTelemetry GenAI {@code chat} client spans.
  */
 public final class OtelLlmInterceptor implements LlmInterceptor {
+
+    static final String EVENT_FIRST_TOKEN = "gen_ai.client.first_token";
 
     static final AttributeKey<String> GEN_AI_OPERATION_NAME = AttributeKey.stringKey("gen_ai.operation.name");
     static final AttributeKey<String> GEN_AI_PROVIDER_NAME = AttributeKey.stringKey("gen_ai.provider.name");
@@ -40,6 +45,9 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
     static final AttributeKey<Long> GEN_AI_USAGE_OUTPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.output_tokens");
     static final AttributeKey<Long> GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.cache_read.input_tokens");
     static final AttributeKey<Long> GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = AttributeKey.longKey("gen_ai.usage.cache_creation.input_tokens");
+    static final AttributeKey<Long> OPENHUSKY_LLM_TTFT_MS = AttributeKey.longKey("openhusky.llm.ttft_ms");
+    static final AttributeKey<Long> OPENHUSKY_LLM_GENERATION_MS = AttributeKey.longKey("openhusky.llm.generation_ms");
+    static final AttributeKey<Long> OPENHUSKY_LLM_TOTAL_MS = AttributeKey.longKey("openhusky.llm.total_ms");
     static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
 
     private final Tracer tracer;
@@ -62,16 +70,59 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
     @Override
     public ChatResponse intercept(ChatRequest request, AbortSignal signal, Consumer<StreamEvent> onEvent, Chain next) {
         Span span = startChatSpan(tracer, config, Context.current(), request);
+        AtomicLong startNanos = new AtomicLong(System.nanoTime());
+        AtomicLong firstTokenNanos = new AtomicLong(0L);
+        AtomicBoolean firstTokenEmitted = new AtomicBoolean(false);
+        Consumer<StreamEvent> wrappedOnEvent = event -> {
+            if (event instanceof StreamEvent.RetryScheduled) {
+                startNanos.set(System.nanoTime());
+                firstTokenNanos.set(0L);
+                firstTokenEmitted.set(false);
+            } else if (isFirstTokenEvent(event)) {
+                if (firstTokenNanos.compareAndSet(0L, System.nanoTime())
+                        && config.recordLifecycleSpanEvents()
+                        && firstTokenEmitted.compareAndSet(false, true)) {
+                    span.addEvent(EVENT_FIRST_TOKEN);
+                }
+            }
+            if (onEvent != null) {
+                onEvent.accept(event);
+            }
+        };
         try (Scope ignored = span.makeCurrent()) {
-            ChatResponse response = next.proceed(request, signal, onEvent);
+            ChatResponse response = next.proceed(request, signal, wrappedOnEvent);
             recordChatResponse(span, request, response);
             return response;
         } catch (Throwable t) {
             recordFailure(span, t);
             throw t;
         } finally {
+            recordLlmTimingFromNanos(span, startNanos.get(), firstTokenNanos.get(), System.nanoTime());
             span.end();
         }
+    }
+
+    static boolean isFirstTokenEvent(StreamEvent event) {
+        return event instanceof StreamEvent.TextDelta
+                || event instanceof StreamEvent.ThinkingDelta
+                || event instanceof StreamEvent.ToolCallStart
+                || event instanceof StreamEvent.ToolCallDelta
+                || event instanceof StreamEvent.ToolCallEnd;
+    }
+
+    static void recordLlmTimingFromNanos(Span span, long startNanos, long firstTokenNanos, long endNanos) {
+        long totalMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos));
+        long ttftMs = firstTokenNanos > 0L
+                ? Math.max(0L, Math.min(totalMs, TimeUnit.NANOSECONDS.toMillis(firstTokenNanos - startNanos)))
+                : totalMs;
+        long generationMs = Math.max(0L, totalMs - ttftMs);
+        recordLlmTiming(span, ttftMs, generationMs, totalMs);
+    }
+
+    static void recordLlmTiming(Span span, long ttftMs, long generationMs, long totalMs) {
+        span.setAttribute(OPENHUSKY_LLM_TTFT_MS, Math.max(0L, ttftMs));
+        span.setAttribute(OPENHUSKY_LLM_GENERATION_MS, Math.max(0L, generationMs));
+        span.setAttribute(OPENHUSKY_LLM_TOTAL_MS, Math.max(0L, totalMs));
     }
 
     static Span startChatSpan(Tracer tracer, OpenHuskyOtelConfig config, Context parentContext, ChatRequest request) {

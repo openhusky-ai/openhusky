@@ -3,6 +3,7 @@ package dev.openhusky.core.event;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.core.runtime.CancelTiming;
 import dev.openhusky.core.runtime.RunTerminationReason;
 
 import java.time.Instant;
@@ -50,10 +51,30 @@ public sealed interface AgentEvent permits
     record StepStarted(String sessionId, String runId, int stepIndex, Instant timestamp) implements AgentEvent {}
 
     /**
-     * Emitted after each LLM step completes with that single step's provider-reported {@link TokenUsage}.
+     * Emitted after each LLM step completes with that single step's provider-reported {@link TokenUsage}
+     * and fine-grained latency breakdown ({@code ttftMs}, {@code generationMs}, {@code totalMs}).
      * {@code usage.totalTokens()} reflects the actual context occupancy at the end of this step.
      */
-    record StepFinished(String sessionId, String runId, int stepIndex, TokenUsage usage, Instant timestamp) implements AgentEvent {}
+    record StepFinished(
+            String sessionId,
+            String runId,
+            int stepIndex,
+            TokenUsage usage,
+            long ttftMs,
+            long generationMs,
+            long totalMs,
+            Instant timestamp
+    ) implements AgentEvent {
+        public StepFinished {
+            ttftMs = Math.max(0L, ttftMs);
+            generationMs = Math.max(0L, generationMs);
+            totalMs = Math.max(0L, totalMs);
+        }
+
+        public StepFinished(String sessionId, String runId, int stepIndex, TokenUsage usage, Instant timestamp) {
+            this(sessionId, runId, stepIndex, usage, 0L, 0L, 0L, timestamp);
+        }
+    }
 
     record TextDelta(String sessionId, String runId, String delta, Instant timestamp) implements AgentEvent {}
 
@@ -74,9 +95,15 @@ public sealed interface AgentEvent permits
             boolean isError,
             long durationMs,
             Map<String, Object> details,
+            long approvalWaitMs,
+            long executionMs,
+            boolean eagerlyExecuted,
             Instant timestamp
     ) implements AgentEvent {
         public ToolCallFinished {
+            durationMs = Math.max(0L, durationMs);
+            approvalWaitMs = Math.max(0L, approvalWaitMs);
+            executionMs = Math.max(0L, executionMs);
             details = details == null || details.isEmpty()
                     ? Map.of()
                     : Collections.unmodifiableMap(new LinkedHashMap<>(details));
@@ -90,9 +117,25 @@ public sealed interface AgentEvent permits
                 String outputPreview,
                 boolean isError,
                 long durationMs,
+                Map<String, Object> details,
                 Instant timestamp
         ) {
-            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, Map.of(), timestamp);
+            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, details,
+                    0L, Math.max(0L, durationMs), false, timestamp);
+        }
+
+        public ToolCallFinished(
+                String sessionId,
+                String runId,
+                String toolCallId,
+                String toolName,
+                String outputPreview,
+                boolean isError,
+                long durationMs,
+                Instant timestamp
+        ) {
+            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, Map.of(),
+                    0L, Math.max(0L, durationMs), false, timestamp);
         }
     }
 
@@ -161,6 +204,7 @@ public sealed interface AgentEvent permits
             RunTerminationReason terminationReason,
             TokenUsage totalUsage,
             long durationMs,
+            CancelTiming cancelTiming,
             Instant timestamp
     ) implements AgentEvent {
         public RunFinished {
@@ -173,9 +217,21 @@ public sealed interface AgentEvent permits
                 StopReason stopReason,
                 RunTerminationReason terminationReason,
                 TokenUsage totalUsage,
+                long durationMs,
                 Instant timestamp
         ) {
-            this(sessionId, runId, stopReason, terminationReason, totalUsage, 0L, timestamp);
+            this(sessionId, runId, stopReason, terminationReason, totalUsage, durationMs, null, timestamp);
+        }
+
+        public RunFinished(
+                String sessionId,
+                String runId,
+                StopReason stopReason,
+                RunTerminationReason terminationReason,
+                TokenUsage totalUsage,
+                Instant timestamp
+        ) {
+            this(sessionId, runId, stopReason, terminationReason, totalUsage, 0L, null, timestamp);
         }
     }
 

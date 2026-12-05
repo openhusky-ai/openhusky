@@ -27,6 +27,7 @@ record EffectiveRunConfig(
         ConcurrentRunPolicy concurrentRunPolicy,
         ApprovalMode approvalMode,
         PendingApprovalPolicy pendingApprovalPolicy,
+        boolean eagerToolExecution,
         Map<String, Object> toolAttributes
 ) {
     static EffectiveRunConfig resolve(
@@ -59,6 +60,7 @@ record EffectiveRunConfig(
                 opts.concurrentRunPolicy() != null ? opts.concurrentRunPolicy() : runtime.concurrentRunPolicy(),
                 opts.approvalMode() != null ? opts.approvalMode() : runtime.approvalMode(),
                 opts.pendingApprovalPolicy() != null ? opts.pendingApprovalPolicy() : runtime.pendingApprovalPolicy(),
+                opts.eagerToolExecution() != null ? opts.eagerToolExecution() : runtime.eagerToolExecution(),
                 opts.toolAttributes()
         );
     }

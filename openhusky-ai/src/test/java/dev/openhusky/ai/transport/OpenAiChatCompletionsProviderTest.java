@@ -266,4 +266,93 @@ class OpenAiChatCompletionsProviderTest {
             aborter.join(1000);
         }
     }
+
+    @Test
+    void emitsToolCallEndMidStreamWhenNextToolStartsAndForRemainingToolsAtFinish() throws Exception {
+        CountDownLatch tool0EndObserved = new CountDownLatch(1);
+        CountDownLatch releaseTool1Tail = new CountDownLatch(1);
+
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                // Tool 0 starts and streams complete arguments
+                out.write(("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"read_a\",\"arguments\":\"{\\\"k\\\":\"}}]}}]}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.write(("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"v0\\\"}\"}}]}}]}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                // Tool 1 starts -> must immediately trigger ToolCallEnd for tool 0 mid-stream!
+                out.write(("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_b\",\"arguments\":\"{\\\"k\\\":\"}}]}}]}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.flush();
+
+                // Hold stream open until test confirms ToolCallEnd(0) arrived before tool 1 finished
+                releaseTool1Tail.await(3, TimeUnit.SECONDS);
+
+                out.write(("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"v1\\\"}\"}}]}}]}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.write(("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        ModelSpec model = ModelSpec.custom("gpt-4o", 128_000, 16_384);
+        OpenAiChatCompletionsProvider provider = Providers.openai("sk-test", baseUrl);
+
+        List<StreamEvent> events = new ArrayList<>();
+        ChatResponse response = provider.stream(
+                ChatRequest.builder(model).messages(List.of(Message.UserMessage.of("call both"))).build(),
+                AbortSignal.none(),
+                ev -> {
+                    events.add(ev);
+                    if (ev instanceof StreamEvent.ToolCallEnd tce && tce.index() == 0) {
+                        tool0EndObserved.countDown();
+                        releaseTool1Tail.countDown();
+                    }
+                });
+
+        assertTrue(tool0EndObserved.await(2, TimeUnit.SECONDS),
+                "ToolCallEnd for tool 0 must be emitted mid-stream as soon as tool 1 begins");
+
+        List<StreamEvent.ToolCallEnd> toolEnds = events.stream()
+                .filter(StreamEvent.ToolCallEnd.class::isInstance)
+                .map(StreamEvent.ToolCallEnd.class::cast)
+                .toList();
+        assertEquals(2, toolEnds.size(), "Must emit exactly one ToolCallEnd per tool call without duplicates");
+        assertEquals(0, toolEnds.get(0).index());
+        assertEquals("call_0", toolEnds.get(0).toolCall().id());
+        assertEquals("read_a", toolEnds.get(0).toolCall().name());
+        assertEquals("{\"k\":\"v0\"}", toolEnds.get(0).toolCall().argumentsJson());
+        assertEquals(1, toolEnds.get(1).index());
+        assertEquals("call_1", toolEnds.get(1).toolCall().id());
+        assertEquals("read_b", toolEnds.get(1).toolCall().name());
+        assertEquals("{\"k\":\"v1\"}", toolEnds.get(1).toolCall().argumentsJson());
+
+        // Verify ToolCallEnd(0) appeared strictly BEFORE ToolCallStart(1)
+        int end0Pos = -1;
+        int start1Pos = -1;
+        int end1Pos = -1;
+        int donePos = -1;
+        for (int i = 0; i < events.size(); i++) {
+            StreamEvent ev = events.get(i);
+            if (ev instanceof StreamEvent.ToolCallEnd tce && tce.index() == 0) {
+                end0Pos = i;
+            } else if (ev instanceof StreamEvent.ToolCallStart tcs && tcs.index() == 1) {
+                start1Pos = i;
+            } else if (ev instanceof StreamEvent.ToolCallEnd tce && tce.index() == 1) {
+                end1Pos = i;
+            } else if (ev instanceof StreamEvent.Done) {
+                donePos = i;
+            }
+        }
+        assertTrue(end0Pos >= 0 && start1Pos > end0Pos,
+                "ToolCallEnd(0) should precede ToolCallStart(1): end0=" + end0Pos + ", start1=" + start1Pos);
+        assertTrue(end1Pos > start1Pos && donePos > end1Pos,
+                "ToolCallEnd(1) should precede Done: end1=" + end1Pos + ", done=" + donePos);
+        assertEquals(2, response.message().toolCalls().size());
+    }
 }

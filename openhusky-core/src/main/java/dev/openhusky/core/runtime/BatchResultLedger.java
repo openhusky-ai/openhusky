@@ -126,7 +126,22 @@ final class BatchResultLedger {
                                                ToolResult rawResult,
                                                long startNanos,
                                                Consumer<AgentEvent> emitter) {
+        long durationMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        return commitAndEmit(runId, call, rawResult, durationMs, 0L, durationMs, false, emitter);
+    }
+
+    ContentBlock.ToolResultBlock commitAndEmit(String runId,
+                                               ContentBlock.ToolCallBlock call,
+                                               ToolResult rawResult,
+                                               long durationMs,
+                                               long approvalWaitMs,
+                                               long executionMs,
+                                               boolean eagerlyExecuted,
+                                               Consumer<AgentEvent> emitter) {
         ToolResult result = rawResult != null ? rawResult : ToolResult.ok("");
+        long safeDurationMs = Math.max(0L, durationMs);
+        long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
+        long safeExecutionMs = Math.max(0L, executionMs);
         ContentBlock.ToolResultBlock resultBlock = new ContentBlock.ToolResultBlock(
                 call.id(), call.name(), result.content(), result.isError());
         emitGate.readLock().lock();
@@ -150,11 +165,11 @@ final class BatchResultLedger {
                     stateDeltaEvent = new AgentEvent.StateDelta(
                             sessionId, runId, ns, result.stateDelta(), Instant.now());
                 }
-                long durationMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
                 String preview = truncate(result.plainText(), 240);
                 finishedEvent = new AgentEvent.ToolCallFinished(
                         sessionId, runId, call.id(), call.name(), preview, result.isError(),
-                        durationMs, result.details(), Instant.now());
+                        safeDurationMs, result.details(), safeApprovalWaitMs, safeExecutionMs,
+                        eagerlyExecuted, Instant.now());
             } finally {
                 stateLock.unlock();
             }

@@ -20,6 +20,12 @@ public record ToolContext(
         Consumer<String> progressEmitter,
         Map<String, Object> attributes
 ) {
+    /** Runtime-populated attribute key storing approval wait duration in milliseconds ({@link Long}). */
+    public static final String ATTR_APPROVAL_WAIT_MS = "openhusky.tool.approval_wait_ms";
+
+    /** Runtime-populated attribute key indicating whether the tool was dispatched eagerly ({@link Boolean}). */
+    public static final String ATTR_EAGER = "openhusky.tool.eager";
+
     public ToolContext {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
         runId = Objects.requireNonNull(runId, "runId");

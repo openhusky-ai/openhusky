@@ -24,7 +24,8 @@ public record RunResult(
         int turnsExecuted,
         int stepsExecuted,
         long durationMs,
-        PendingApprovalInfo pendingApprovalInfo
+        PendingApprovalInfo pendingApprovalInfo,
+        CancelTiming cancelTiming
 ) {
     public RunResult {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -44,10 +45,26 @@ public record RunResult(
             TokenUsage totalUsage,
             int turnsExecuted,
             int stepsExecuted,
+            long durationMs,
+            PendingApprovalInfo pendingApprovalInfo
+    ) {
+        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
+                turnsExecuted, stepsExecuted, durationMs, pendingApprovalInfo, null);
+    }
+
+    public RunResult(
+            String sessionId,
+            String runId,
+            Message.AssistantMessage finalMessage,
+            StopReason stopReason,
+            RunTerminationReason terminationReason,
+            TokenUsage totalUsage,
+            int turnsExecuted,
+            int stepsExecuted,
             long durationMs
     ) {
         this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
-                turnsExecuted, stepsExecuted, durationMs, null);
+                turnsExecuted, stepsExecuted, durationMs, null, null);
     }
 
     public RunResult(
@@ -61,7 +78,7 @@ public record RunResult(
             int stepsExecuted
     ) {
         this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
-                turnsExecuted, stepsExecuted, 0L, null);
+                turnsExecuted, stepsExecuted, 0L, null, null);
     }
 
     /**
@@ -77,6 +94,14 @@ public record RunResult(
      */
     public Optional<PendingApprovalInfo> pendingApproval() {
         return Optional.ofNullable(pendingApprovalInfo);
+    }
+
+    /**
+     * Returns 3-stage cancellation timing when {@link #terminationReason()} is
+     * {@link RunTerminationReason#ABORTED}.
+     */
+    public Optional<CancelTiming> cancelTimingOptional() {
+        return Optional.ofNullable(cancelTiming);
     }
 
     public String finalText() {

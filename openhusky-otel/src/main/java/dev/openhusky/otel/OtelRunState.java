@@ -7,6 +7,7 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
+import dev.openhusky.core.runtime.CancelTiming;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
@@ -23,6 +24,9 @@ import io.opentelemetry.context.Scope;
 
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Coordinates per-run {@code invoke_agent} spans across virtual-thread tool executions without
@@ -49,12 +53,46 @@ final class OtelRunState {
     private static final AttributeKey<String> OPENHUSKY_RUN_TERMINATION_REASON = AttributeKey.stringKey("openhusky.run.termination_reason");
     private static final AttributeKey<Boolean> OPENHUSKY_RUN_SUSPENDED = AttributeKey.booleanKey("openhusky.run.suspended");
     private static final AttributeKey<String> OPENHUSKY_STOP_REASON = AttributeKey.stringKey("openhusky.stop.reason");
+    private static final AttributeKey<Long> OPENHUSKY_RUN_DURATION_MS = AttributeKey.longKey("openhusky.run.duration_ms");
+    private static final AttributeKey<Long> OPENHUSKY_CANCEL_STOP_LATENCY_MS = AttributeKey.longKey("openhusky.cancel.stop_latency_ms");
+    private static final AttributeKey<Long> OPENHUSKY_CANCEL_CLEANUP_LATENCY_MS = AttributeKey.longKey("openhusky.cancel.cleanup_latency_ms");
+    private static final AttributeKey<Long> OPENHUSKY_TOOL_APPROVAL_WAIT_MS = AttributeKey.longKey("openhusky.tool.approval_wait_ms");
+    private static final AttributeKey<Long> OPENHUSKY_TOOL_EXECUTION_MS = AttributeKey.longKey("openhusky.tool.execution_ms");
+    private static final AttributeKey<Boolean> OPENHUSKY_TOOL_EAGER = AttributeKey.booleanKey("openhusky.tool.eager");
 
     private record ActiveRun(Span span, Context context, EventContext eventContext) {}
+
+    private static final class ActiveStep {
+        final Span span;
+        final boolean recordFirstTokenEvent;
+        final AtomicLong startNanos = new AtomicLong(System.nanoTime());
+        final AtomicLong firstTokenNanos = new AtomicLong(0L);
+        final AtomicBoolean firstTokenEmitted = new AtomicBoolean(false);
+
+        ActiveStep(Span span, boolean recordFirstTokenEvent) {
+            this.span = span;
+            this.recordFirstTokenEvent = recordFirstTokenEvent;
+        }
+
+        void onFirstToken() {
+            if (firstTokenNanos.compareAndSet(0L, System.nanoTime())
+                    && recordFirstTokenEvent
+                    && firstTokenEmitted.compareAndSet(false, true)) {
+                span.addEvent(OtelLlmInterceptor.EVENT_FIRST_TOKEN);
+            }
+        }
+
+        void onRetryScheduled() {
+            startNanos.set(System.nanoTime());
+            firstTokenNanos.set(0L);
+            firstTokenEmitted.set(false);
+        }
+    }
 
     private final Tracer tracer;
     private final OpenHuskyOtelConfig config;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ActiveStep> activeSteps = new ConcurrentHashMap<>();
 
     OtelRunState(Tracer tracer, OpenHuskyOtelConfig config) {
         this.tracer = Objects.requireNonNull(tracer, "tracer");
@@ -113,7 +151,19 @@ final class OtelRunState {
                             .put("consecutive_count", (long) e.consecutiveCount())
                             .put("action", nonNull(e.action()))
                             .build());
+        } else if (event instanceof AgentEvent.TextDelta td) {
+            markStepFirstToken(td.runId());
+        } else if (event instanceof AgentEvent.ThinkingDelta th) {
+            markStepFirstToken(th.runId());
+        } else if (event instanceof AgentEvent.ToolCallDelta tcd) {
+            markStepFirstToken(tcd.runId());
         } else if (event instanceof AgentEvent.ModelRetryScheduled e) {
+            if (e.runId() != null) {
+                ActiveStep step = activeSteps.get(e.runId());
+                if (step != null) {
+                    step.onRetryScheduled();
+                }
+            }
             recordLifecycleEvent(e.runId(), "openhusky.model_retry_scheduled",
                     Attributes.builder()
                             .put("attempt", (long) e.attempt())
@@ -122,7 +172,16 @@ final class OtelRunState {
                             .put("reason", nonNull(e.reason()))
                             .build());
         } else {
-            // High-frequency deltas and intermediate markers require no run-span mutation.
+            // Other intermediate markers require no run-span mutation.
+        }
+    }
+
+    private void markStepFirstToken(String runId) {
+        if (runId != null) {
+            ActiveStep step = activeSteps.get(runId);
+            if (step != null) {
+                step.onFirstToken();
+            }
         }
     }
 
@@ -134,6 +193,10 @@ final class OtelRunState {
                     .setAttribute(OPENHUSKY_SESSION_ID, ctx.sessionId())
                     .setAttribute(OPENHUSKY_RUN_ID, ctx.runId())
                     .setAttribute(OPENHUSKY_STEP_INDEX, (long) ctx.stepIndex());
+            ActiveStep activeStep = new ActiveStep(span, config.recordLifecycleSpanEvents());
+            if (ctx.runId() != null) {
+                activeSteps.put(ctx.runId(), activeStep);
+            }
             try (Scope ignored = span.makeCurrent()) {
                 ChatResponse response = next.proceed(ctx);
                 OtelLlmInterceptor.recordChatResponse(span, request, response);
@@ -142,6 +205,11 @@ final class OtelRunState {
                 OtelLlmInterceptor.recordFailure(span, t);
                 throw t;
             } finally {
+                if (ctx.runId() != null) {
+                    activeSteps.remove(ctx.runId(), activeStep);
+                }
+                OtelLlmInterceptor.recordLlmTimingFromNanos(
+                        span, activeStep.startNanos.get(), activeStep.firstTokenNanos.get(), System.nanoTime());
                 span.end();
             }
         };
@@ -152,6 +220,12 @@ final class OtelRunState {
             ToolContext tc = invocation.context();
             String toolName = invocation.tool().spec().name();
             Context parentCtx = contextOrCurrent(tc.runId());
+            long approvalWaitMs = tc.attribute(ToolContext.ATTR_APPROVAL_WAIT_MS, Number.class)
+                    .map(Number::longValue)
+                    .map(v -> Math.max(0L, v))
+                    .orElse(0L);
+            boolean eager = tc.attribute(ToolContext.ATTR_EAGER, Boolean.class).orElse(false);
+
             SpanBuilder sb = tracer.spanBuilder("execute_tool " + toolName)
                     .setSpanKind(SpanKind.INTERNAL)
                     .setParent(parentCtx)
@@ -160,12 +234,15 @@ final class OtelRunState {
                     .setAttribute(GEN_AI_TOOL_CALL_ID, tc.toolCallId())
                     .setAttribute(OPENHUSKY_SESSION_ID, tc.sessionId())
                     .setAttribute(OPENHUSKY_RUN_ID, tc.runId())
-                    .setAttribute(OPENHUSKY_TENANT_ID, tc.principal().tenantId());
+                    .setAttribute(OPENHUSKY_TENANT_ID, tc.principal().tenantId())
+                    .setAttribute(OPENHUSKY_TOOL_APPROVAL_WAIT_MS, approvalWaitMs)
+                    .setAttribute(OPENHUSKY_TOOL_EAGER, eager);
             if (config.captureContent()) {
                 sb.setAttribute(GEN_AI_TOOL_CALL_ARGUMENTS,
                         truncateContent(Objects.toString(invocation.arguments(), "{}")));
             }
             Span span = sb.startSpan();
+            long execStartNanos = System.nanoTime();
             try (Scope ignored = span.makeCurrent()) {
                 ToolResult result = next.proceed(invocation);
                 if (result != null) {
@@ -183,6 +260,8 @@ final class OtelRunState {
                 OtelLlmInterceptor.recordFailure(span, t);
                 throw t;
             } finally {
+                long executionMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - execStartNanos));
+                span.setAttribute(OPENHUSKY_TOOL_EXECUTION_MS, executionMs);
                 span.end();
             }
         };
@@ -255,6 +334,7 @@ final class OtelRunState {
         }
         Span runSpan = active.span();
         OtelLlmInterceptor.recordUsage(runSpan, rf.totalUsage());
+        runSpan.setAttribute(OPENHUSKY_RUN_DURATION_MS, rf.durationMs());
         if (rf.terminationReason() != null) {
             String reasonName = rf.terminationReason().name();
             runSpan.setAttribute(OPENHUSKY_TERMINATION_REASON, reasonName);
@@ -267,6 +347,16 @@ final class OtelRunState {
         }
         if (rf.stopReason() != null) {
             runSpan.setAttribute(OPENHUSKY_STOP_REASON, rf.stopReason().name());
+        }
+        CancelTiming cancelTiming = rf.cancelTiming();
+        if (cancelTiming != null) {
+            runSpan.setAttribute(OPENHUSKY_CANCEL_STOP_LATENCY_MS, cancelTiming.stopLatencyMs());
+            runSpan.setAttribute(OPENHUSKY_CANCEL_CLEANUP_LATENCY_MS, cancelTiming.cleanupLatencyMs());
+            if (config.recordLifecycleSpanEvents()) {
+                runSpan.addEvent("openhusky.cancel_accepted", cancelTiming.cancelAcceptedAt());
+                runSpan.addEvent("openhusky.output_stopped", cancelTiming.outputStoppedAt());
+                runSpan.addEvent("openhusky.cleanup_completed", cancelTiming.cleanupCompletedAt());
+            }
         }
         runSpan.end();
     }
