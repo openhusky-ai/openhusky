@@ -35,6 +35,36 @@ final class AnthropicRequestEncoder {
         ObjectNode root = mapper.createObjectNode();
         ModelSpec model = request.model();
 
+        root.put("model", model.id());
+        applyThinkingAndMaxTokens(root, request, model, streaming);
+
+        ObjectNode cacheControl = buildCacheControl(request.cacheRetention(), model.capabilities().promptCaching());
+        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        ObjectNode outputConfig = applySystemAndOutputConfig(
+                root, request, config, model, transformed, cacheControl, mapper);
+
+        ArrayNode messagesArray = root.putArray("messages");
+        appendConvertedMessages(messagesArray, transformed, model);
+        if (cacheControl != null && !messagesArray.isEmpty()) {
+            int targetIdx = messagesArray.size() >= 2 ? messagesArray.size() - 2 : 0;
+            applyCacheControlToMessage(messagesArray, targetIdx, cacheControl);
+        }
+
+        appendTools(root, request.tools(), cacheControl);
+        if (outputConfig != null) {
+            root.set("output_config", outputConfig);
+        }
+
+        TransportSupport.mergeExtraOptions(root, request.extraOptions());
+        return root;
+    }
+
+    private static void applyThinkingAndMaxTokens(
+            ObjectNode root,
+            ChatRequest request,
+            ModelSpec model,
+            boolean streaming
+    ) {
         int maxTokens = request.maxOutputTokens() != null
                 ? request.maxOutputTokens()
                 : (model.maxOutputTokens() > 0 ? model.maxOutputTokens() : DEFAULT_MAX_TOKENS);
@@ -51,7 +81,6 @@ final class AnthropicRequestEncoder {
             }
         }
 
-        root.put("model", model.id());
         root.put("max_tokens", maxTokens);
         root.put("stream", streaming);
 
@@ -63,10 +92,17 @@ final class AnthropicRequestEncoder {
         } else if (request.temperature() != null) {
             root.put("temperature", request.temperature());
         }
+    }
 
-        ObjectNode cacheControl = buildCacheControl(request.cacheRetention(), model.capabilities().promptCaching());
-
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+    private static ObjectNode applySystemAndOutputConfig(
+            ObjectNode root,
+            ChatRequest request,
+            ProviderConfig config,
+            ModelSpec model,
+            List<Message> transformed,
+            ObjectNode cacheControl,
+            ObjectMapper mapper
+    ) {
         String systemText = TransportSupport.collectSystemPrompt(request.systemPrompt(), transformed);
 
         ObjectNode outputConfig = null;
@@ -93,34 +129,24 @@ final class AnthropicRequestEncoder {
                 sysBlock.set("cache_control", cacheControl.deepCopy());
             }
         }
+        return outputConfig;
+    }
 
-        ArrayNode messagesArray = root.putArray("messages");
-        appendConvertedMessages(messagesArray, transformed, model);
-        if (cacheControl != null && !messagesArray.isEmpty()) {
-            int targetIdx = messagesArray.size() >= 2 ? messagesArray.size() - 2 : 0;
-            applyCacheControlToMessage(messagesArray, targetIdx, cacheControl);
+    private static void appendTools(ObjectNode root, List<ToolSpec> tools, ObjectNode cacheControl) {
+        if (tools.isEmpty()) {
+            return;
         }
-
-        if (!request.tools().isEmpty()) {
-            ArrayNode toolsArray = root.putArray("tools");
-            for (int i = 0; i < request.tools().size(); i++) {
-                ToolSpec tool = request.tools().get(i);
-                ObjectNode toolObj = toolsArray.addObject();
-                toolObj.put("name", tool.name());
-                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
-                toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
-                if (cacheControl != null && i == request.tools().size() - 1) {
-                    toolObj.set("cache_control", cacheControl.deepCopy());
-                }
+        ArrayNode toolsArray = root.putArray("tools");
+        for (int i = 0; i < tools.size(); i++) {
+            ToolSpec tool = tools.get(i);
+            ObjectNode toolObj = toolsArray.addObject();
+            toolObj.put("name", tool.name());
+            toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+            toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
+            if (cacheControl != null && i == tools.size() - 1) {
+                toolObj.set("cache_control", cacheControl.deepCopy());
             }
         }
-
-        if (outputConfig != null) {
-            root.set("output_config", outputConfig);
-        }
-
-        TransportSupport.mergeExtraOptions(root, request.extraOptions());
-        return root;
     }
 
     static boolean supportsNativeJsonSchema(String modelId, ProviderConfig config) {
@@ -182,115 +208,143 @@ final class AnthropicRequestEncoder {
             if (msg instanceof Message.SystemMessage) {
                 // Folded into top-level system blocks above.
             } else if (msg instanceof Message.UserMessage um) {
-                ArrayNode content = mapper.createArrayNode();
-                for (ContentBlock block : um.content()) {
-                    if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
-                        content.addObject().put("type", "text")
-                                .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                    } else if (block instanceof ContentBlock.ImageBlock ib) {
-                        content.add(buildImageBlock(ib));
-                    }
-                }
-                if (!content.isEmpty()) {
-                    ObjectNode userNode = out.addObject();
-                    userNode.put("role", "user");
-                    userNode.set("content", content);
-                }
+                appendUserMessage(out, um, mapper);
             } else if (msg instanceof Message.AssistantMessage am) {
-                ArrayNode content = mapper.createArrayNode();
-                for (ContentBlock block : am.content()) {
-                    if (block instanceof ContentBlock.ThinkingBlock th) {
-                        if (th.redacted() && th.signature() != null) {
-                            ObjectNode r = content.addObject();
-                            r.put("type", "redacted_thinking");
-                            r.put("data", th.signature());
-                        } else if (th.signature() != null && !th.signature().isBlank()) {
-                            ObjectNode t = content.addObject();
-                            t.put("type", "thinking");
-                            t.put("thinking", UnicodeSanitizer.sanitizeSurrogates(th.thinking()));
-                            t.put("signature", th.signature());
-                        }
-                    } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
-                        content.addObject().put("type", "text")
-                                .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                    } else if (block instanceof ContentBlock.ToolCallBlock tc) {
-                        ObjectNode tu = content.addObject();
-                        tu.put("type", "tool_use");
-                        tu.put("id", tc.id());
-                        tu.put("name", tc.name());
-                        tu.set("input", TransportSupport.parseJsonObjectOrEmpty(
-                                UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson())));
-                    }
-                }
-                if (!content.isEmpty()) {
-                    ObjectNode asstNode = out.addObject();
-                    asstNode.put("role", "assistant");
-                    asstNode.set("content", content);
-                }
+                appendAssistantMessage(out, am, mapper);
             } else if (msg instanceof Message.ToolMessage) {
-                ArrayNode content = mapper.createArrayNode();
-                List<ObjectNode> errorImages = new ArrayList<>();
-                int j = i;
-                while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
-                    for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                        ObjectNode resultBlock = content.addObject();
-                        resultBlock.put("type", "tool_result");
-                        resultBlock.put("tool_use_id", tr.toolCallId());
-                        if (tr.isError()) {
-                            resultBlock.put("is_error", true);
-                        }
-
-                        boolean hasImages = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                        if (hasImages && tr.isError() && model.capabilities().vision()) {
-                            // Anthropic rejects images inside is_error=true tool_result; place them after tool_results.
-                            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
-                            String withNote = text.isBlank()
-                                    ? "(image attached after the tool results)"
-                                    : text + "\n(image attached after the tool results)";
-                            resultBlock.put("content", withNote);
-                            errorImages.add(mapper.createObjectNode()
-                                    .put("type", "text")
-                                    .put("text", "Images from the error result of tool call "
-                                            + tr.toolCallId() + " (" + tr.toolName() + "):"));
-                            for (ContentBlock b : tr.content()) {
-                                if (b instanceof ContentBlock.ImageBlock ib) {
-                                    errorImages.add(buildImageBlock(ib));
-                                }
-                            }
-                        } else if (hasImages && model.capabilities().vision()) {
-                            ArrayNode trContent = resultBlock.putArray("content");
-                            boolean addedText = false;
-                            for (ContentBlock b : tr.content()) {
-                                if (b instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                                    trContent.addObject().put("type", "text")
-                                            .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                                    addedText = true;
-                                } else if (b instanceof ContentBlock.ImageBlock ib) {
-                                    trContent.add(buildImageBlock(ib));
-                                }
-                            }
-                            if (!addedText) {
-                                trContent.insertObject(0).put("type", "text").put("text", "(see attached image)");
-                            }
-                        } else {
-                            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
-                            resultBlock.put("content", !text.isBlank() ? text : "(no tool output)");
-                        }
-                    }
-                    j++;
-                }
-                i = j - 1;
-                for (ObjectNode extra : errorImages) {
-                    content.add(extra);
-                }
-                if (!content.isEmpty()) {
-                    ObjectNode userNode = out.addObject();
-                    userNode.put("role", "user");
-                    userNode.set("content", content);
-                }
+                i = appendToolMessageRun(out, messages, i, model, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
+        }
+    }
+
+    private static void appendUserMessage(ArrayNode out, Message.UserMessage um, ObjectMapper mapper) {
+        ArrayNode content = mapper.createArrayNode();
+        for (ContentBlock block : um.content()) {
+            if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
+                content.addObject().put("type", "text")
+                        .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+            } else if (block instanceof ContentBlock.ImageBlock ib) {
+                content.add(buildImageBlock(ib));
+            }
+        }
+        if (!content.isEmpty()) {
+            ObjectNode userNode = out.addObject();
+            userNode.put("role", "user");
+            userNode.set("content", content);
+        }
+    }
+
+    private static void appendAssistantMessage(ArrayNode out, Message.AssistantMessage am, ObjectMapper mapper) {
+        ArrayNode content = mapper.createArrayNode();
+        for (ContentBlock block : am.content()) {
+            if (block instanceof ContentBlock.ThinkingBlock th) {
+                if (th.redacted() && th.signature() != null) {
+                    ObjectNode r = content.addObject();
+                    r.put("type", "redacted_thinking");
+                    r.put("data", th.signature());
+                } else if (th.signature() != null && !th.signature().isBlank()) {
+                    ObjectNode t = content.addObject();
+                    t.put("type", "thinking");
+                    t.put("thinking", UnicodeSanitizer.sanitizeSurrogates(th.thinking()));
+                    t.put("signature", th.signature());
+                }
+            } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
+                content.addObject().put("type", "text")
+                        .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+            } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                ObjectNode tu = content.addObject();
+                tu.put("type", "tool_use");
+                tu.put("id", tc.id());
+                tu.put("name", tc.name());
+                tu.set("input", TransportSupport.parseJsonObjectOrEmpty(
+                        UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson())));
+            }
+        }
+        if (!content.isEmpty()) {
+            ObjectNode asstNode = out.addObject();
+            asstNode.put("role", "assistant");
+            asstNode.set("content", content);
+        }
+    }
+
+    private static int appendToolMessageRun(
+            ArrayNode out,
+            List<Message> messages,
+            int startIndex,
+            ModelSpec model,
+            ObjectMapper mapper
+    ) {
+        ArrayNode content = mapper.createArrayNode();
+        List<ObjectNode> errorImages = new ArrayList<>();
+        int j = startIndex;
+        while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
+            for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
+                appendToolResultBlock(content, errorImages, tr, model.capabilities().vision(), mapper);
+            }
+            j++;
+        }
+        for (ObjectNode extra : errorImages) {
+            content.add(extra);
+        }
+        if (!content.isEmpty()) {
+            ObjectNode userNode = out.addObject();
+            userNode.put("role", "user");
+            userNode.set("content", content);
+        }
+        return j - 1;
+    }
+
+    private static void appendToolResultBlock(
+            ArrayNode content,
+            List<ObjectNode> errorImages,
+            ContentBlock.ToolResultBlock tr,
+            boolean visionSupported,
+            ObjectMapper mapper
+    ) {
+        ObjectNode resultBlock = content.addObject();
+        resultBlock.put("type", "tool_result");
+        resultBlock.put("tool_use_id", tr.toolCallId());
+        if (tr.isError()) {
+            resultBlock.put("is_error", true);
+        }
+
+        boolean hasImages = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+        if (hasImages && tr.isError() && visionSupported) {
+            // Anthropic rejects images inside is_error=true tool_result; place them after tool_results.
+            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
+            String withNote = text.isBlank()
+                    ? "(image attached after the tool results)"
+                    : text + "\n(image attached after the tool results)";
+            resultBlock.put("content", withNote);
+            errorImages.add(mapper.createObjectNode()
+                    .put("type", "text")
+                    .put("text", "Images from the error result of tool call "
+                            + tr.toolCallId() + " (" + tr.toolName() + "):"));
+            for (ContentBlock b : tr.content()) {
+                if (b instanceof ContentBlock.ImageBlock ib) {
+                    errorImages.add(buildImageBlock(ib));
+                }
+            }
+        } else if (hasImages && visionSupported) {
+            ArrayNode trContent = resultBlock.putArray("content");
+            boolean addedText = false;
+            for (ContentBlock b : tr.content()) {
+                if (b instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                    trContent.addObject().put("type", "text")
+                            .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+                    addedText = true;
+                } else if (b instanceof ContentBlock.ImageBlock ib) {
+                    trContent.add(buildImageBlock(ib));
+                }
+            }
+            if (!addedText) {
+                trContent.insertObject(0).put("type", "text").put("text", "(see attached image)");
+            }
+        } else {
+            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
+            resultBlock.put("content", !text.isBlank() ? text : "(no tool output)");
         }
     }
 

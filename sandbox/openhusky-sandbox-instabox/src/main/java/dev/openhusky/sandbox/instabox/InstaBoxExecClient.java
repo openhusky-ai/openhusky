@@ -79,7 +79,35 @@ final class InstaBoxExecClient {
         }
         int effectiveMaxBytes = maxOutputBytes > 0 ? maxOutputBytes : ExecRequest.DEFAULT_MAX_OUTPUT_BYTES;
         String absCwd = SandboxPaths.resolveRemoteDirPath(workspaceRoot, relativeWorkingDir);
+        String jsonBody = buildExecRequestJson(cmd, argv, absCwd, env, effectiveTimeout, noHistory);
+        Duration httpHeaderTimeout = effectiveTimeout.plusSeconds(15L);
 
+        for (int attempt = 0; attempt < 2; attempt++) {
+            effectiveSignal.throwIfAborted();
+            ExecResult result = executeSingleAttempt(
+                    jsonBody,
+                    httpHeaderTimeout,
+                    effectiveMaxBytes,
+                    onOutputLine,
+                    effectiveSignal,
+                    attempt == 0
+            );
+            if (result != null) {
+                return result;
+            }
+            lifecycle.ensureRunning(null);
+        }
+        throw new SandboxException("InstaBox exec failed after auto-wake retry");
+    }
+
+    private static String buildExecRequestJson(
+            String cmd,
+            List<String> argv,
+            String absCwd,
+            Map<String, String> env,
+            Duration effectiveTimeout,
+            boolean noHistory
+    ) {
         int timeoutSec = (int) Math.max(
                 1L,
                 Math.min(MAX_INSTABOX_EXEC_TIMEOUT_SECONDS, (effectiveTimeout.toMillis() + 999L) / 1000L));
@@ -102,105 +130,118 @@ final class InstaBoxExecClient {
         if (noHistory) {
             payload.put("noHistory", true);
         }
-        String jsonBody = InstaBoxWireClient.writeJson(payload);
-        Duration httpHeaderTimeout = effectiveTimeout.plusSeconds(15L);
+        return InstaBoxWireClient.writeJson(payload);
+    }
 
-        for (int attempt = 0; attempt < 2; attempt++) {
-            effectiveSignal.throwIfAborted();
-            long startNanos = System.nanoTime();
+    private ExecResult executeSingleAttempt(
+            String jsonBody,
+            Duration httpHeaderTimeout,
+            int effectiveMaxBytes,
+            Consumer<String> onOutputLine,
+            AbortSignal effectiveSignal,
+            boolean allowAutoWakeRetry
+    ) {
+        long startNanos = System.nanoTime();
+        HttpRequest req = wireClient.newRequest("/v1/machines/" + encodedMachineId + "/exec", httpHeaderTimeout)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                .build();
 
-            HttpRequest req = wireClient.newRequest("/v1/machines/" + encodedMachineId + "/exec", httpHeaderTimeout)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-                    .build();
+        ExecHttpExchange exchange = awaitExecHttpResponse(req, httpHeaderTimeout, effectiveSignal);
+        if (exchange == null) {
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            return new ExecResult(124, "", "Exec timed out waiting for InstaBox response", durationMs, true, false);
+        }
 
-            AtomicBoolean abortedBySignal = new AtomicBoolean(false);
-            AtomicReference<InputStream> activeBodyStream = new AtomicReference<>();
-            CompletableFuture<HttpResponse<InputStream>> future =
-                    wireClient.httpClient().sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
+        InputStream tracked = null;
+        try {
+            tracked = streamTracker.apply(exchange.response().body());
+            exchange.activeBodyStream().set(tracked);
+            if (exchange.abortedBySignal().get() || effectiveSignal.isAborted()) {
+                InstaBoxWireClient.closeQuietly(tracked);
+                throw abortedException(effectiveSignal);
+            }
 
-            AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
-                abortedBySignal.set(true);
-                future.cancel(true);
-                InputStream s = activeBodyStream.getAndSet(null);
-                InstaBoxWireClient.closeQuietly(s);
-            });
-
-            HttpResponse<InputStream> resp = null;
-            InputStream tracked = null;
-            try {
-                try {
-                    resp = future.get(httpHeaderTimeout.toMillis(), TimeUnit.MILLISECONDS);
-                } catch (CancellationException e) {
-                    if (abortedBySignal.get() || effectiveSignal.isAborted()) {
-                        throw abortedException(effectiveSignal);
-                    }
-                    throw new SandboxException("InstaBox exec request was cancelled", e);
-                } catch (InterruptedException e) {
-                    future.cancel(true);
-                    Thread.currentThread().interrupt();
-                    if (abortedBySignal.get() || effectiveSignal.isAborted()) {
-                        throw abortedException(effectiveSignal);
-                    }
-                    throw new AbortSignal.AbortedException("Exec interrupted");
-                } catch (TimeoutException e) {
-                    future.cancel(true);
-                    long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                    return new ExecResult(124, "", "Exec timed out waiting for InstaBox response", durationMs, true, false);
-                } catch (ExecutionException e) {
-                    if (abortedBySignal.get() || effectiveSignal.isAborted()) {
-                        throw abortedException(effectiveSignal);
-                    }
-                    Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    throw new SandboxException("InstaBox exec HTTP request failed: " + cause.getMessage(), cause);
+            int status = exchange.response().statusCode();
+            if (status != 200) {
+                String errBody = InstaBoxWireClient.readAndCloseStream(tracked);
+                tracked = null;
+                exchange.activeBodyStream().set(null);
+                if (allowAutoWakeRetry && lifecycle.shouldAutoWake(status, errBody)) {
+                    return null;
                 }
+                throw InstaBoxWireClient.apiException("exec command", status, errBody);
+            }
 
-                tracked = streamTracker.apply(resp.body());
-                activeBodyStream.set(tracked);
-                if (abortedBySignal.get() || effectiveSignal.isAborted()) {
-                    InstaBoxWireClient.closeQuietly(tracked);
-                    throw abortedException(effectiveSignal);
-                }
+            String contentType = exchange.response().headers().firstValue("Content-Type").orElse("");
+            if (contentType.toLowerCase(Locale.ROOT).contains("text/event-stream")) {
+                return readSseExecResponse(
+                        tracked,
+                        startNanos,
+                        effectiveMaxBytes,
+                        onOutputLine,
+                        effectiveSignal,
+                        exchange.abortedBySignal()
+                );
+            }
+            String jsonResp = InstaBoxWireClient.readAndCloseStream(tracked);
+            tracked = null;
+            exchange.activeBodyStream().set(null);
+            return parseJsonExecResponse(jsonResp, startNanos, effectiveMaxBytes, onOutputLine);
+        } finally {
+            exchange.close(tracked);
+        }
+    }
 
-                int status = resp.statusCode();
-                if (status != 200) {
-                    String errBody = InstaBoxWireClient.readAndCloseStream(tracked);
-                    tracked = null;
-                    activeBodyStream.set(null);
-                    if (attempt == 0 && lifecycle.shouldAutoWake(status, errBody)) {
-                        lifecycle.ensureRunning(null);
-                        continue;
-                    }
-                    throw InstaBoxWireClient.apiException("exec command", status, errBody);
-                }
+    private ExecHttpExchange awaitExecHttpResponse(
+            HttpRequest req,
+            Duration httpHeaderTimeout,
+            AbortSignal effectiveSignal
+    ) {
+        AtomicBoolean abortedBySignal = new AtomicBoolean(false);
+        AtomicReference<InputStream> activeBodyStream = new AtomicReference<>();
+        CompletableFuture<HttpResponse<InputStream>> future =
+                wireClient.httpClient().sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
 
-                String contentType = resp.headers().firstValue("Content-Type").orElse("");
-                if (contentType.toLowerCase(Locale.ROOT).contains("text/event-stream")) {
-                    return readSseExecResponse(
-                            tracked,
-                            startNanos,
-                            effectiveMaxBytes,
-                            onOutputLine,
-                            effectiveSignal,
-                            abortedBySignal
-                    );
-                } else {
-                    String jsonResp = InstaBoxWireClient.readAndCloseStream(tracked);
-                    tracked = null;
-                    activeBodyStream.set(null);
-                    return parseJsonExecResponse(jsonResp, startNanos, effectiveMaxBytes, onOutputLine);
-                }
-            } finally {
+        AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
+            abortedBySignal.set(true);
+            future.cancel(true);
+            InputStream s = activeBodyStream.getAndSet(null);
+            InstaBoxWireClient.closeQuietly(s);
+        });
+
+        boolean handedOff = false;
+        try {
+            HttpResponse<InputStream> resp = future.get(httpHeaderTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            handedOff = true;
+            return new ExecHttpExchange(resp, abortReg, abortedBySignal, activeBodyStream);
+        } catch (CancellationException e) {
+            if (abortedBySignal.get() || effectiveSignal.isAborted()) {
+                throw abortedException(effectiveSignal);
+            }
+            throw new SandboxException("InstaBox exec request was cancelled", e);
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            if (abortedBySignal.get() || effectiveSignal.isAborted()) {
+                throw abortedException(effectiveSignal);
+            }
+            throw new AbortSignal.AbortedException("Exec interrupted");
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            return null;
+        } catch (ExecutionException e) {
+            if (abortedBySignal.get() || effectiveSignal.isAborted()) {
+                throw abortedException(effectiveSignal);
+            }
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            throw new SandboxException("InstaBox exec HTTP request failed: " + cause.getMessage(), cause);
+        } finally {
+            if (!handedOff) {
                 InstaBoxWireClient.closeQuietly(abortReg);
-                InputStream remaining = activeBodyStream.getAndSet(null);
-                InstaBoxWireClient.closeQuietly(remaining);
-                if (tracked != null && tracked != remaining) {
-                    InstaBoxWireClient.closeQuietly(tracked);
-                }
             }
         }
-        throw new SandboxException("InstaBox exec failed after auto-wake retry");
     }
 
     private ExecResult readSseExecResponse(
@@ -211,45 +252,15 @@ final class InstaBoxExecClient {
             AbortSignal abortSignal,
             AtomicBoolean abortedBySignal
     ) {
-        InstaBoxOutputBuffers.BoundedTailBuffer stdoutBuf = new InstaBoxOutputBuffers.BoundedTailBuffer(maxOutputBytes);
-        InstaBoxOutputBuffers.BoundedTailBuffer stderrBuf = new InstaBoxOutputBuffers.BoundedTailBuffer(maxOutputBytes);
-        InstaBoxOutputBuffers.LineEmitter stdoutLines =
-                onOutputLine != null ? new InstaBoxOutputBuffers.LineEmitter(onOutputLine) : null;
-        InstaBoxOutputBuffers.LineEmitter stderrLines =
-                onOutputLine != null ? new InstaBoxOutputBuffers.LineEmitter(onOutputLine) : null;
-
-        int exitCode = 0;
-        boolean timedOut = false;
-        boolean serverTruncated = false;
-        boolean sawExit = false;
-
+        SseExecAccumulator accumulator = new SseExecAccumulator(maxOutputBytes, onOutputLine);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String currentEvent = "";
-            StringBuilder dataBuf = new StringBuilder();
             String line;
             while ((line = reader.readLine()) != null) {
                 if (abortedBySignal.get() || abortSignal.isAborted()) {
                     throw abortedException(abortSignal);
                 }
                 if (line.isEmpty()) {
-                    if (!currentEvent.isEmpty() || dataBuf.length() > 0) {
-                        SseExit exit = dispatchSseEvent(
-                                currentEvent,
-                                dataBuf.toString(),
-                                stdoutBuf,
-                                stderrBuf,
-                                stdoutLines,
-                                stderrLines
-                        );
-                        if (exit != null) {
-                            exitCode = exit.exitCode();
-                            timedOut = exit.timedOut();
-                            serverTruncated = exit.truncated();
-                            sawExit = true;
-                        }
-                        currentEvent = "";
-                        dataBuf.setLength(0);
-                    }
+                    accumulator.flushPendingEvent();
                     continue;
                 }
                 if (line.charAt(0) == ':') {
@@ -257,30 +268,12 @@ final class InstaBoxExecClient {
                     continue;
                 }
                 if (line.startsWith("event:")) {
-                    currentEvent = stripSingleLeadingSpace(line.substring(6)).trim();
+                    accumulator.setEvent(stripSingleLeadingSpace(line.substring(6)).trim());
                 } else if (line.startsWith("data:")) {
-                    if (dataBuf.length() > 0) {
-                        dataBuf.append('\n');
-                    }
-                    dataBuf.append(stripSingleLeadingSpace(line.substring(5)));
+                    accumulator.appendData(stripSingleLeadingSpace(line.substring(5)));
                 }
             }
-            if (!currentEvent.isEmpty() || dataBuf.length() > 0) {
-                SseExit exit = dispatchSseEvent(
-                        currentEvent,
-                        dataBuf.toString(),
-                        stdoutBuf,
-                        stderrBuf,
-                        stdoutLines,
-                        stderrLines
-                );
-                if (exit != null) {
-                    exitCode = exit.exitCode();
-                    timedOut = exit.timedOut();
-                    serverTruncated = exit.truncated();
-                    sawExit = true;
-                }
-            }
+            accumulator.flushPendingEvent();
         } catch (IOException e) {
             if (abortedBySignal.get() || abortSignal.isAborted()) {
                 throw abortedException(abortSignal);
@@ -291,86 +284,7 @@ final class InstaBoxExecClient {
         if (abortedBySignal.get() || abortSignal.isAborted()) {
             throw abortedException(abortSignal);
         }
-        if (stdoutLines != null) {
-            stdoutLines.flush();
-        }
-        if (stderrLines != null) {
-            stderrLines.flush();
-        }
-        if (!sawExit) {
-            throw new SandboxException("InstaBox exec SSE stream closed without an exit event");
-        }
-
-        long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-        boolean truncated = serverTruncated || stdoutBuf.truncated() || stderrBuf.truncated();
-        return new ExecResult(
-                exitCode,
-                stdoutBuf.toUtf8String(),
-                stderrBuf.toUtf8String(),
-                durationMs,
-                timedOut,
-                truncated
-        );
-    }
-
-    private SseExit dispatchSseEvent(
-            String eventName,
-            String payload,
-            InstaBoxOutputBuffers.BoundedTailBuffer stdoutBuf,
-            InstaBoxOutputBuffers.BoundedTailBuffer stderrBuf,
-            InstaBoxOutputBuffers.LineEmitter stdoutLines,
-            InstaBoxOutputBuffers.LineEmitter stderrLines
-    ) {
-        if ("stdout".equals(eventName)) {
-            String chunk = extractStreamChunk(payload);
-            if (!chunk.isEmpty()) {
-                stdoutBuf.append(chunk);
-                if (stdoutLines != null) {
-                    stdoutLines.accept(chunk);
-                }
-            }
-            return null;
-        }
-        if ("stderr".equals(eventName)) {
-            String chunk = extractStreamChunk(payload);
-            if (!chunk.isEmpty()) {
-                stderrBuf.append(chunk);
-                if (stderrLines != null) {
-                    stderrLines.accept(chunk);
-                }
-            }
-            return null;
-        }
-        if ("exit".equals(eventName)) {
-            JsonNode node = InstaBoxWireClient.parseJson(payload, "SSE exit event");
-            String fallbackStdout = node.path("stdout").asText("");
-            String fallbackStderr = node.path("stderr").asText("");
-            if (stdoutBuf.isEmpty() && !fallbackStdout.isEmpty()) {
-                stdoutBuf.append(fallbackStdout);
-                if (stdoutLines != null) {
-                    stdoutLines.accept(fallbackStdout);
-                }
-            }
-            if (stderrBuf.isEmpty() && !fallbackStderr.isEmpty()) {
-                stderrBuf.append(fallbackStderr);
-                if (stderrLines != null) {
-                    stderrLines.accept(fallbackStderr);
-                }
-            }
-            return new SseExit(
-                    node.path("exitCode").asInt(0),
-                    node.path("timedOut").asBoolean(false),
-                    node.path("truncated").asBoolean(false)
-            );
-        }
-        if ("error".equals(eventName)) {
-            InstaBoxWireClient.ApiError err = InstaBoxWireClient.parseError(payload);
-            String msg = !err.code().isEmpty()
-                    ? "[" + err.code() + "] " + err.message()
-                    : (err.message().isEmpty() ? payload : err.message());
-            throw new SandboxException("InstaBox exec stream error: " + msg);
-        }
-        return null;
+        return accumulator.toExecResult(startNanos);
     }
 
     private ExecResult parseJsonExecResponse(
@@ -443,5 +357,134 @@ final class InstaBoxExecClient {
         return !s.isEmpty() && s.charAt(0) == ' ' ? s.substring(1) : s;
     }
 
-    private record SseExit(int exitCode, boolean timedOut, boolean truncated) {}
+    private record ExecHttpExchange(
+            HttpResponse<InputStream> response,
+            AutoCloseable abortReg,
+            AtomicBoolean abortedBySignal,
+            AtomicReference<InputStream> activeBodyStream
+    ) {
+        void close(InputStream tracked) {
+            InstaBoxWireClient.closeQuietly(abortReg);
+            InputStream remaining = activeBodyStream.getAndSet(null);
+            InstaBoxWireClient.closeQuietly(remaining);
+            if (tracked != null && tracked != remaining) {
+                InstaBoxWireClient.closeQuietly(tracked);
+            }
+        }
+    }
+
+    private static final class SseExecAccumulator {
+        private final InstaBoxOutputBuffers.BoundedTailBuffer stdoutBuf;
+        private final InstaBoxOutputBuffers.BoundedTailBuffer stderrBuf;
+        private final InstaBoxOutputBuffers.LineEmitter stdoutLines;
+        private final InstaBoxOutputBuffers.LineEmitter stderrLines;
+        private final StringBuilder dataBuf = new StringBuilder();
+        private String currentEvent = "";
+        private int exitCode;
+        private boolean timedOut;
+        private boolean serverTruncated;
+        private boolean sawExit;
+
+        SseExecAccumulator(int maxOutputBytes, Consumer<String> onOutputLine) {
+            this.stdoutBuf = new InstaBoxOutputBuffers.BoundedTailBuffer(maxOutputBytes);
+            this.stderrBuf = new InstaBoxOutputBuffers.BoundedTailBuffer(maxOutputBytes);
+            this.stdoutLines = onOutputLine != null ? new InstaBoxOutputBuffers.LineEmitter(onOutputLine) : null;
+            this.stderrLines = onOutputLine != null ? new InstaBoxOutputBuffers.LineEmitter(onOutputLine) : null;
+        }
+
+        void setEvent(String eventName) {
+            this.currentEvent = eventName;
+        }
+
+        void appendData(String dataLine) {
+            if (dataBuf.length() > 0) {
+                dataBuf.append('\n');
+            }
+            dataBuf.append(dataLine);
+        }
+
+        void flushPendingEvent() {
+            if (currentEvent.isEmpty() && dataBuf.length() == 0) {
+                return;
+            }
+            String eventName = currentEvent;
+            String payload = dataBuf.toString();
+            currentEvent = "";
+            dataBuf.setLength(0);
+            dispatchEvent(eventName, payload);
+        }
+
+        ExecResult toExecResult(long startNanos) {
+            if (stdoutLines != null) {
+                stdoutLines.flush();
+            }
+            if (stderrLines != null) {
+                stderrLines.flush();
+            }
+            if (!sawExit) {
+                throw new SandboxException("InstaBox exec SSE stream closed without an exit event");
+            }
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            boolean truncated = serverTruncated || stdoutBuf.truncated() || stderrBuf.truncated();
+            return new ExecResult(
+                    exitCode,
+                    stdoutBuf.toUtf8String(),
+                    stderrBuf.toUtf8String(),
+                    durationMs,
+                    timedOut,
+                    truncated
+            );
+        }
+
+        private void dispatchEvent(String eventName, String payload) {
+            if ("stdout".equals(eventName)) {
+                appendChunk(extractStreamChunk(payload), stdoutBuf, stdoutLines);
+                return;
+            }
+            if ("stderr".equals(eventName)) {
+                appendChunk(extractStreamChunk(payload), stderrBuf, stderrLines);
+                return;
+            }
+            if ("exit".equals(eventName)) {
+                applyExitEvent(payload);
+                return;
+            }
+            if ("error".equals(eventName)) {
+                InstaBoxWireClient.ApiError err = InstaBoxWireClient.parseError(payload);
+                String msg = !err.code().isEmpty()
+                        ? "[" + err.code() + "] " + err.message()
+                        : (err.message().isEmpty() ? payload : err.message());
+                throw new SandboxException("InstaBox exec stream error: " + msg);
+            }
+        }
+
+        private void applyExitEvent(String payload) {
+            JsonNode node = InstaBoxWireClient.parseJson(payload, "SSE exit event");
+            String fallbackStdout = node.path("stdout").asText("");
+            String fallbackStderr = node.path("stderr").asText("");
+            if (stdoutBuf.isEmpty()) {
+                appendChunk(fallbackStdout, stdoutBuf, stdoutLines);
+            }
+            if (stderrBuf.isEmpty()) {
+                appendChunk(fallbackStderr, stderrBuf, stderrLines);
+            }
+            this.exitCode = node.path("exitCode").asInt(0);
+            this.timedOut = node.path("timedOut").asBoolean(false);
+            this.serverTruncated = node.path("truncated").asBoolean(false);
+            this.sawExit = true;
+        }
+
+        private static void appendChunk(
+                String chunk,
+                InstaBoxOutputBuffers.BoundedTailBuffer buf,
+                InstaBoxOutputBuffers.LineEmitter emitter
+        ) {
+            if (!chunk.isEmpty()) {
+                buf.append(chunk);
+                if (emitter != null) {
+                    emitter.accept(chunk);
+                }
+            }
+        }
+    }
 }

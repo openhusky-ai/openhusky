@@ -123,6 +123,63 @@ final class ToolApprovalGate {
                     AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter));
         }
 
+        HandlerDecisionResult waited = awaitHandlerDecision(
+                runId, call, parsedArgs, reason, handler, runConfig.approvalTimeout(), signal, emitter);
+
+        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
+        // Re-verify policy generation after waiting for human approval (fail closed on mid-wait policy switch).
+        AgentSession.PolicyState afterPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
+        PermissionPolicy.Decision postDecision = afterPolicy.policy().evaluate(tool);
+        if (afterPolicy.generation() != beforePolicy.generation() || postDecision == PermissionPolicy.Decision.DENY) {
+            return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
+                    "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
+                    waited.approvalWaitMs(), startNanos, emitter, ledger);
+        }
+
+        ApprovalDecision approval = waited.decision();
+        boolean approved = approval != null && approval.isApproved();
+        ParsedModifiedArguments parsedModified = parseModifiedArguments(toolName, parsedArgs, approval, approved);
+        if (parsedModified.errorMessage() != null) {
+            return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
+                    parsedModified.errorMessage(), waited.approvalWaitMs(), startNanos, emitter, ledger);
+        }
+
+        if (!persistSessionApprovalGrant(toolName, approval, beforePolicy, policyStateSupplier, fencingToken)) {
+            return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
+                    "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
+                    waited.approvalWaitMs(), startNanos, emitter, ledger);
+        }
+
+        String modifiedCanonicalJson = parsedModified.modifiedCanonicalJson();
+        boolean modified = modifiedCanonicalJson != null;
+        AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                sessionId, runId, waited.approvalId(), toolName, approved,
+                approval != null ? approval.reason() : null,
+                modified, modifiedCanonicalJson, Instant.now()));
+        if (modified) {
+            ledger.recordApprovalModification(call.id(), modifiedCanonicalJson);
+        }
+        signal.throwIfAborted();
+
+        if (!approved) {
+            String rejectMsg = approval != null && approval.reason() != null ? approval.reason() : "Rejected by user";
+            return ApprovalOutcome.blocked(ledger.commitAndEmit(
+                    runId, call, ToolResult.error("Approval rejected: " + rejectMsg),
+                    Math.max(waited.approvalWaitMs(), AbortableTaskExecutor.elapsedMillis(startNanos)),
+                    waited.approvalWaitMs(), 0L, false, emitter));
+        }
+        return ApprovalOutcome.approved(parsedModified.effectiveArgs(), modifiedCanonicalJson, waited.approvalWaitMs());
+    }
+
+    private HandlerDecisionResult awaitHandlerDecision(String runId,
+                                                       ContentBlock.ToolCallBlock call,
+                                                       Map<String, Object> parsedArgs,
+                                                       String reason,
+                                                       ApprovalDecision.Handler handler,
+                                                       Duration approvalTimeout,
+                                                       AbortSignal signal,
+                                                       Consumer<AgentEvent> emitter) {
+        String toolName = call.name();
         String approvalId = UUID.randomUUID().toString();
         ApprovalDecision.Request approvalReq = new ApprovalDecision.Request(
                 approvalId, sessionId, runId, call.id(), toolName, parsedArgs, reason);
@@ -139,7 +196,7 @@ final class ToolApprovalGate {
             signal.throwIfAborted();
 
             long approvalStartNanos = System.nanoTime();
-            approval = invokeApprovalWithTimeout(handler, approvalReq, runConfig.approvalTimeout(), signal);
+            approval = invokeApprovalWithTimeout(handler, approvalReq, approvalTimeout, signal);
             approvalWaitMs = AbortableTaskExecutor.elapsedMillis(approvalStartNanos);
             completed = true;
         } finally {
@@ -149,69 +206,48 @@ final class ToolApprovalGate {
             }
         }
         signal.throwIfAborted();
+        return new HandlerDecisionResult(approvalId, approval, approvalWaitMs);
+    }
 
-        Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
-
-        // Re-verify policy generation after waiting for human approval (fail closed on mid-wait policy switch).
-        AgentSession.PolicyState afterPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
-        PermissionPolicy.Decision postDecision = afterPolicy.policy().evaluate(tool);
-        if (afterPolicy.generation() != beforePolicy.generation() || postDecision == PermissionPolicy.Decision.DENY) {
-            return blockWithApprovalResolved(runId, call, approvalId, toolName,
-                    "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
-                    approvalWaitMs, startNanos, emitter, ledger);
+    private static ParsedModifiedArguments parseModifiedArguments(String toolName,
+                                                                  Map<String, Object> originalArgs,
+                                                                  ApprovalDecision approval,
+                                                                  boolean approved) {
+        if (!approved || !approval.hasModifiedArguments()) {
+            return new ParsedModifiedArguments(originalArgs, null, null);
         }
-
-        Map<String, Object> effectiveArgs = parsedArgs;
-        String modifiedCanonicalJson = null;
-        boolean approved = approval != null && approval.isApproved();
-        if (approved && approval.hasModifiedArguments()) {
-            try {
-                Map<String, Object> parsedModified = ToolInvocationRunner.parseArgsStrict(approval.modifiedArgumentsJson());
-                modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(parsedModified);
-                effectiveArgs = parsedModified;
-            } catch (Exception ex) {
-                String errMsg = "Invalid modified JSON arguments for tool '" + toolName + "': " + ex.getMessage();
-                return blockWithApprovalResolved(runId, call, approvalId, toolName,
-                        errMsg, approvalWaitMs, startNanos, emitter, ledger);
-            }
+        try {
+            Map<String, Object> parsedModified = ToolInvocationRunner.parseArgsStrict(approval.modifiedArgumentsJson());
+            String modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(parsedModified);
+            return new ParsedModifiedArguments(parsedModified, modifiedCanonicalJson, null);
+        } catch (Exception ex) {
+            return new ParsedModifiedArguments(
+                    originalArgs, null,
+                    "Invalid modified JSON arguments for tool '" + toolName + "': " + ex.getMessage());
         }
+    }
 
-        if (approval != null && approval.kind() == ApprovalDecision.Kind.APPROVE_SESSION) {
-            sessionApprovedToolGenerations.put(toolName, beforePolicy.generation());
-            // Guard against concurrent policy mutation right between the check above and cache insertion.
-            if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
-                sessionApprovedToolGenerations.remove(toolName, beforePolicy.generation());
-                return blockWithApprovalResolved(runId, call, approvalId, toolName,
-                        "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
-                        approvalWaitMs, startNanos, emitter, ledger);
-            }
-            if (!beforePolicy.perRunOverride()) {
-                String fp = beforePolicy.policy().fingerprint();
-                runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
-                        new SessionEntry.ApprovalGrantEntry(
-                                UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
-            }
+    private boolean persistSessionApprovalGrant(String toolName,
+                                                ApprovalDecision approval,
+                                                AgentSession.PolicyState beforePolicy,
+                                                Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                                long fencingToken) {
+        if (approval == null || approval.kind() != ApprovalDecision.Kind.APPROVE_SESSION) {
+            return true;
         }
-
-        boolean modified = modifiedCanonicalJson != null;
-        AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
-                sessionId, runId, approvalId, toolName, approved,
-                approval != null ? approval.reason() : null,
-                modified, modifiedCanonicalJson, Instant.now()));
-        if (modified) {
-            ledger.recordApprovalModification(call.id(), modifiedCanonicalJson);
+        sessionApprovedToolGenerations.put(toolName, beforePolicy.generation());
+        // Guard against concurrent policy mutation right between the check above and cache insertion.
+        if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
+            sessionApprovedToolGenerations.remove(toolName, beforePolicy.generation());
+            return false;
         }
-        signal.throwIfAborted();
-
-        if (!approved) {
-            String rejectMsg = approval != null && approval.reason() != null ? approval.reason() : "Rejected by user";
-            return ApprovalOutcome.blocked(ledger.commitAndEmit(
-                    runId, call, ToolResult.error("Approval rejected: " + rejectMsg),
-                    Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(startNanos)),
-                    approvalWaitMs, 0L, false, emitter));
+        if (!beforePolicy.perRunOverride()) {
+            String fp = beforePolicy.policy().fingerprint();
+            runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                    new SessionEntry.ApprovalGrantEntry(
+                            UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
         }
-
-        return ApprovalOutcome.approved(effectiveArgs, modifiedCanonicalJson, approvalWaitMs);
+        return true;
     }
 
     private ApprovalOutcome blockWithApprovalResolved(String runId,
@@ -237,31 +273,39 @@ final class ToolApprovalGate {
                                                        AbortSignal parentSignal) {
         parentSignal.throwIfAborted();
         if (!AbortableTaskExecutor.hasPositiveTimeout(timeout)) {
-            try {
-                return AbortableTaskExecutor.runInterruptibleOnCurrentThread(parentSignal, () -> {
-                    try {
-                        ApprovalDecision decision = handler.requestApproval(request, parentSignal);
-                        parentSignal.throwIfAborted();
-                        return decision;
-                    } catch (AbortSignal.AbortedException ae) {
-                        throw ae;
-                    } catch (Exception ex) {
-                        if (parentSignal.isAborted()) {
-                            throw new AbortSignal.AbortedException(parentSignal.reason());
-                        }
-                        return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
-                    }
-                });
-            } catch (AbortSignal.AbortedException ae) {
-                throw ae;
-            } catch (Exception ex) {
-                if (parentSignal.isAborted()) {
-                    throw new AbortSignal.AbortedException(parentSignal.reason());
-                }
-                return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
-            }
+            return invokeUntimedApproval(handler, request, parentSignal);
         }
+        return invokeTimedApprovalOnVirtualThread(handler, request, timeout, parentSignal);
+    }
 
+    private ApprovalDecision invokeUntimedApproval(ApprovalDecision.Handler handler,
+                                                   ApprovalDecision.Request request,
+                                                   AbortSignal parentSignal) {
+        try {
+            return AbortableTaskExecutor.runInterruptibleOnCurrentThread(parentSignal, () -> {
+                try {
+                    ApprovalDecision decision = handler.requestApproval(request, parentSignal);
+                    parentSignal.throwIfAborted();
+                    return decision;
+                } catch (AbortSignal.AbortedException ae) {
+                    throw ae;
+                } catch (Exception ex) {
+                    rethrowIfParentAborted(parentSignal);
+                    return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
+                }
+            });
+        } catch (AbortSignal.AbortedException ae) {
+            throw ae;
+        } catch (Exception ex) {
+            rethrowIfParentAborted(parentSignal);
+            return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
+        }
+    }
+
+    private ApprovalDecision invokeTimedApprovalOnVirtualThread(ApprovalDecision.Handler handler,
+                                                                ApprovalDecision.Request request,
+                                                                Duration timeout,
+                                                                AbortSignal parentSignal) {
         // Run timed HITL approval on an isolated virtual thread so it NEVER consumes or starves runtime.toolExecutor().
         try (AbortSignal.Controller approvalAbort = AbortSignal.createLinked(parentSignal)) {
             CompletableFuture<ApprovalDecision> future = new CompletableFuture<>();
@@ -292,23 +336,17 @@ final class ToolApprovalGate {
             } catch (TimeoutException te) {
                 approvalAbort.abort("Approval timed out after " + timeout);
                 approvalThread.interrupt();
-                if (parentSignal.isAborted()) {
-                    throw new AbortSignal.AbortedException(parentSignal.reason());
-                }
+                rethrowIfParentAborted(parentSignal);
                 return ApprovalDecision.reject("Approval timed out after " + timeout);
             } catch (CancellationException ce) {
                 approvalAbort.abort("Approval cancelled");
                 approvalThread.interrupt();
-                if (parentSignal.isAborted()) {
-                    throw new AbortSignal.AbortedException(parentSignal.reason());
-                }
+                rethrowIfParentAborted(parentSignal);
                 return ApprovalDecision.reject("Approval cancelled");
             } catch (InterruptedException ie) {
                 approvalAbort.abort("Approval interrupted");
                 approvalThread.interrupt();
-                if (parentSignal.isAborted()) {
-                    throw new AbortSignal.AbortedException(parentSignal.reason());
-                }
+                rethrowIfParentAborted(parentSignal);
                 Thread.currentThread().interrupt();
                 return ApprovalDecision.reject("Approval interrupted");
             } catch (ExecutionException ee) {
@@ -319,19 +357,33 @@ final class ToolApprovalGate {
                     }
                     return ApprovalDecision.reject("Approval aborted: " + ae.getMessage());
                 }
-                if (parentSignal.isAborted()) {
-                    throw new AbortSignal.AbortedException(parentSignal.reason());
-                }
+                rethrowIfParentAborted(parentSignal);
                 return ApprovalDecision.reject("Approval handler failed: "
                         + (cause != null ? cause.getMessage() : ee.getMessage()));
             }
         } catch (AbortSignal.AbortedException ae) {
             throw ae;
         } catch (Exception ex) {
-            if (parentSignal.isAborted()) {
-                throw new AbortSignal.AbortedException(parentSignal.reason());
-            }
+            rethrowIfParentAborted(parentSignal);
             return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
         }
     }
+
+    private static void rethrowIfParentAborted(AbortSignal parentSignal) {
+        if (parentSignal.isAborted()) {
+            throw new AbortSignal.AbortedException(parentSignal.reason());
+        }
+    }
+
+    private record HandlerDecisionResult(
+            String approvalId,
+            ApprovalDecision decision,
+            long approvalWaitMs
+    ) {}
+
+    private record ParsedModifiedArguments(
+            Map<String, Object> effectiveArgs,
+            String modifiedCanonicalJson,
+            String errorMessage
+    ) {}
 }

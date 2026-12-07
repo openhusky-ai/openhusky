@@ -214,131 +214,159 @@ final class OpenAiChatRequestEncoder {
         for (int i = 0; i < messages.size(); i++) {
             Message msg = messages.get(i);
             if (msg instanceof Message.SystemMessage sm) {
-                String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
-                if (!text.isEmpty()) {
-                    ObjectNode node = out.addObject();
-                    node.put("role", instructionRole);
-                    node.put("content", text);
-                }
+                appendSystemMessage(out, sm, instructionRole);
             } else if (msg instanceof Message.UserMessage um) {
-                boolean hasImages = um.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                if (!hasImages) {
-                    ObjectNode node = out.addObject();
-                    node.put("role", "user");
-                    node.put("content", UnicodeSanitizer.sanitizeSurrogates(um.plainText()));
-                } else {
-                    ObjectNode node = out.addObject();
-                    node.put("role", "user");
-                    ArrayNode parts = node.putArray("content");
-                    for (ContentBlock block : um.content()) {
-                        if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                            ObjectNode part = parts.addObject();
-                            part.put("type", "text");
-                            part.put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                        } else if (block instanceof ContentBlock.ImageBlock ib) {
-                            ObjectNode part = parts.addObject();
-                            part.put("type", "image_url");
-                            part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
-                        }
-                    }
-                }
+                appendUserMessage(out, um);
             } else if (msg instanceof Message.AssistantMessage am) {
-                ObjectNode node = out.addObject();
-                node.put("role", "assistant");
-
-                StringBuilder text = new StringBuilder();
-                StringBuilder thinking = new StringBuilder();
-                String reasoningField = null;
-                List<ContentBlock.ToolCallBlock> toolCalls = new ArrayList<>();
-
-                for (ContentBlock block : am.content()) {
-                    if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                        text.append(tb.text());
-                    } else if (block instanceof ContentBlock.ThinkingBlock th && !th.thinking().isEmpty()) {
-                        if (!thinking.isEmpty()) {
-                            thinking.append('\n');
-                        }
-                        thinking.append(th.thinking());
-                        if (reasoningField == null && isReasoningFieldName(th.signature())) {
-                            reasoningField = th.signature();
-                        }
-                    } else if (block instanceof ContentBlock.ToolCallBlock tc) {
-                        toolCalls.add(tc);
-                    }
-                }
-
-                if (!text.isEmpty()) {
-                    node.put("content", UnicodeSanitizer.sanitizeSurrogates(text.toString()));
-                } else if (toolCalls.isEmpty()) {
-                    node.put("content", "");
-                } else {
-                    node.putNull("content");
-                }
-
-                if (!thinking.isEmpty()) {
-                    String field = reasoningField != null ? reasoningField : "reasoning_content";
-                    node.put(field, UnicodeSanitizer.sanitizeSurrogates(thinking.toString()));
-                } else if (compat.requiresThinkingReplayOnToolTurn()
-                        && model.capabilities().thinking()
-                        && !toolCalls.isEmpty()) {
-                    node.put("reasoning_content", "");
-                }
-
-                if (!toolCalls.isEmpty()) {
-                    ArrayNode tcArray = node.putArray("tool_calls");
-                    for (ContentBlock.ToolCallBlock tc : toolCalls) {
-                        ObjectNode tcObj = tcArray.addObject();
-                        tcObj.put("id", tc.id());
-                        tcObj.put("type", "function");
-                        ObjectNode fn = tcObj.putObject("function");
-                        fn.put("name", tc.name());
-                        fn.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
-                    }
-                }
+                appendAssistantMessage(out, am, model, compat);
             } else if (msg instanceof Message.ToolMessage) {
-                List<ContentBlock.ImageBlock> deferredImages = new ArrayList<>();
-                int j = i;
-                while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
-                    for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                        String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
-                        boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                        String wireText = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
-
-                        ObjectNode toolNode = out.addObject();
-                        toolNode.put("role", "tool");
-                        toolNode.put("tool_call_id", tr.toolCallId());
-                        if (compat.requiresToolResultName() && !tr.toolName().isBlank()) {
-                            toolNode.put("name", tr.toolName());
-                        }
-                        toolNode.put("content", wireText);
-
-                        if (hasImgs && model.capabilities().vision()) {
-                            for (ContentBlock b : tr.content()) {
-                                if (b instanceof ContentBlock.ImageBlock ib) {
-                                    deferredImages.add(ib);
-                                }
-                            }
-                        }
-                    }
-                    j++;
-                }
-                i = j - 1;
-                if (!deferredImages.isEmpty()) {
-                    ObjectNode imgUser = mapper.createObjectNode();
-                    imgUser.put("role", "user");
-                    ArrayNode parts = imgUser.putArray("content");
-                    parts.addObject().put("type", "text").put("text", "Attached image(s) from tool result:");
-                    for (ContentBlock.ImageBlock ib : deferredImages) {
-                        ObjectNode part = parts.addObject();
-                        part.put("type", "image_url");
-                        part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
-                    }
-                    out.add(imgUser);
-                }
+                i = appendToolMessageRun(out, messages, i, model, compat, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
+    }
+
+    private static void appendSystemMessage(ArrayNode out, Message.SystemMessage sm, String instructionRole) {
+        String text = UnicodeSanitizer.sanitizeSurrogates(sm.plainText());
+        if (!text.isEmpty()) {
+            ObjectNode node = out.addObject();
+            node.put("role", instructionRole);
+            node.put("content", text);
+        }
+    }
+
+    private static void appendUserMessage(ArrayNode out, Message.UserMessage um) {
+        boolean hasImages = um.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+        if (!hasImages) {
+            ObjectNode node = out.addObject();
+            node.put("role", "user");
+            node.put("content", UnicodeSanitizer.sanitizeSurrogates(um.plainText()));
+            return;
+        }
+        ObjectNode node = out.addObject();
+        node.put("role", "user");
+        ArrayNode parts = node.putArray("content");
+        for (ContentBlock block : um.content()) {
+            if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                ObjectNode part = parts.addObject();
+                part.put("type", "text");
+                part.put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+            } else if (block instanceof ContentBlock.ImageBlock ib) {
+                ObjectNode part = parts.addObject();
+                part.put("type", "image_url");
+                part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
+            }
+        }
+    }
+
+    private static void appendAssistantMessage(
+            ArrayNode out,
+            Message.AssistantMessage am,
+            ModelSpec model,
+            OpenAiCompat compat
+    ) {
+        ObjectNode node = out.addObject();
+        node.put("role", "assistant");
+
+        StringBuilder text = new StringBuilder();
+        StringBuilder thinking = new StringBuilder();
+        String reasoningField = null;
+        List<ContentBlock.ToolCallBlock> toolCalls = new ArrayList<>();
+
+        for (ContentBlock block : am.content()) {
+            if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                text.append(tb.text());
+            } else if (block instanceof ContentBlock.ThinkingBlock th && !th.thinking().isEmpty()) {
+                if (!thinking.isEmpty()) {
+                    thinking.append('\n');
+                }
+                thinking.append(th.thinking());
+                if (reasoningField == null && isReasoningFieldName(th.signature())) {
+                    reasoningField = th.signature();
+                }
+            } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                toolCalls.add(tc);
+            }
+        }
+
+        if (!text.isEmpty()) {
+            node.put("content", UnicodeSanitizer.sanitizeSurrogates(text.toString()));
+        } else if (toolCalls.isEmpty()) {
+            node.put("content", "");
+        } else {
+            node.putNull("content");
+        }
+
+        if (!thinking.isEmpty()) {
+            String field = reasoningField != null ? reasoningField : "reasoning_content";
+            node.put(field, UnicodeSanitizer.sanitizeSurrogates(thinking.toString()));
+        } else if (compat.requiresThinkingReplayOnToolTurn()
+                && model.capabilities().thinking()
+                && !toolCalls.isEmpty()) {
+            node.put("reasoning_content", "");
+        }
+
+        if (!toolCalls.isEmpty()) {
+            ArrayNode tcArray = node.putArray("tool_calls");
+            for (ContentBlock.ToolCallBlock tc : toolCalls) {
+                ObjectNode tcObj = tcArray.addObject();
+                tcObj.put("id", tc.id());
+                tcObj.put("type", "function");
+                ObjectNode fn = tcObj.putObject("function");
+                fn.put("name", tc.name());
+                fn.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
+            }
+        }
+    }
+
+    private static int appendToolMessageRun(
+            ArrayNode out,
+            List<Message> messages,
+            int startIndex,
+            ModelSpec model,
+            OpenAiCompat compat,
+            ObjectMapper mapper
+    ) {
+        List<ContentBlock.ImageBlock> deferredImages = new ArrayList<>();
+        int j = startIndex;
+        while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
+            for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
+                String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
+                boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+                String wireText = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
+
+                ObjectNode toolNode = out.addObject();
+                toolNode.put("role", "tool");
+                toolNode.put("tool_call_id", tr.toolCallId());
+                if (compat.requiresToolResultName() && !tr.toolName().isBlank()) {
+                    toolNode.put("name", tr.toolName());
+                }
+                toolNode.put("content", wireText);
+
+                if (hasImgs && model.capabilities().vision()) {
+                    for (ContentBlock b : tr.content()) {
+                        if (b instanceof ContentBlock.ImageBlock ib) {
+                            deferredImages.add(ib);
+                        }
+                    }
+                }
+            }
+            j++;
+        }
+        if (!deferredImages.isEmpty()) {
+            ObjectNode imgUser = mapper.createObjectNode();
+            imgUser.put("role", "user");
+            ArrayNode parts = imgUser.putArray("content");
+            parts.addObject().put("type", "text").put("text", "Attached image(s) from tool result:");
+            for (ContentBlock.ImageBlock ib : deferredImages) {
+                ObjectNode part = parts.addObject();
+                part.put("type", "image_url");
+                part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
+            }
+            out.add(imgUser);
+        }
+        return j - 1;
     }
 
     private static boolean isReasoningFieldName(String signature) {

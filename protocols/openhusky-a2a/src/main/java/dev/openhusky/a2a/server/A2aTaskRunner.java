@@ -66,6 +66,15 @@ public final class A2aTaskRunner {
             AbortSignal.Controller abortController
     ) {}
 
+    private record ResolvedTaskContext(
+            String taskId,
+            String contextId,
+            Principal principal,
+            A2aMessage normalizedIncoming,
+            boolean resumingExistingTask,
+            A2aApprovalParser.ResolvedApproval resolvedApproval
+    ) {}
+
     private final AgentRuntime runtime;
     private final AgentCard agentCard;
     private final A2aTaskStore taskStore;
@@ -209,15 +218,26 @@ public final class A2aTaskRunner {
         if (params == null || params.message() == null) {
             throw A2aException.invalidParams("Field 'message' is required");
         }
-        A2aMessage rawMessage = params.message();
-        Principal effectivePrincipal = authenticatedPrincipal != null
-                ? authenticatedPrincipal
-                : principalResolver.apply(params);
-        if (effectivePrincipal == null) {
-            effectivePrincipal = Principal.anonymous();
-        }
         RunOptions effectiveRunOptions = runOptions != null ? runOptions : RunOptions.empty();
         AbortSignal effectiveCallerSignal = callerSignal != null ? callerSignal : AbortSignal.none();
+
+        ResolvedTaskContext taskContext = resolveAndAuthorizeTask(params, authenticatedPrincipal);
+        persistInitialTaskRecord(taskContext, params.metadata());
+
+        // Open session (re-verifies SessionAccessPolicy)
+        AgentSession session = runtime.openSession(taskContext.contextId(), taskContext.principal());
+        Integer historyLength = params.configuration() != null ? params.configuration().historyLength() : null;
+        A2aTask finalTask = executeSessionForTask(
+                taskContext, session, effectiveRunOptions, effectiveCallerSignal, listener);
+        return finalTask.withHistoryLength(historyLength);
+    }
+
+    private ResolvedTaskContext resolveAndAuthorizeTask(
+            A2aSendParams params,
+            Principal authenticatedPrincipal
+    ) {
+        A2aMessage rawMessage = params.message();
+        Principal effectivePrincipal = resolveEffectivePrincipal(params, authenticatedPrincipal);
 
         // 1. Resolve existing task & contextId
         A2aTask existingTask = null;
@@ -227,21 +247,7 @@ public final class A2aTaskRunner {
             verifyTaskAccess(existingTask, effectivePrincipal);
         }
 
-        String contextId = firstNonBlank(
-                rawMessage.contextId(),
-                existingTask != null ? existingTask.contextId() : null,
-                UUID.randomUUID().toString()
-        );
-        try {
-            SessionHeader.requireSafeSessionId(contextId);
-        } catch (SessionCorruptionException ex) {
-            throw A2aException.invalidParams("Invalid contextId: " + ex.getMessage());
-        }
-
-        if (existingTask != null && !existingTask.contextId().equals(contextId)) {
-            throw A2aException.invalidParams(
-                    "Message contextId '" + contextId + "' does not match task '" + existingTask.id() + "' contextId");
-        }
+        String contextId = resolveAndValidateContextId(rawMessage, existingTask);
 
         // Enforce SessionAccessPolicy against any pre-existing session in SessionStore
         Optional<SessionHeader> existingHeader = runtime.sessionStore().getHeader(contextId);
@@ -283,101 +289,150 @@ public final class A2aTaskRunner {
         }
 
         A2aMessage normalizedIncoming = rawMessage.withContextAndTask(contextId, taskId);
+        return new ResolvedTaskContext(
+                taskId, contextId, effectivePrincipal, normalizedIncoming, resumingExistingTask, resolvedApproval);
+    }
 
-        if (resumingExistingTask) {
-            taskStore.appendHistory(taskId, normalizedIncoming);
+    private Principal resolveEffectivePrincipal(A2aSendParams params, Principal authenticatedPrincipal) {
+        Principal effectivePrincipal = authenticatedPrincipal != null
+                ? authenticatedPrincipal
+                : principalResolver.apply(params);
+        return effectivePrincipal != null ? effectivePrincipal : Principal.anonymous();
+    }
+
+    private static String resolveAndValidateContextId(A2aMessage rawMessage, A2aTask existingTask) {
+        String contextId = firstNonBlank(
+                rawMessage.contextId(),
+                existingTask != null ? existingTask.contextId() : null,
+                UUID.randomUUID().toString()
+        );
+        try {
+            SessionHeader.requireSafeSessionId(contextId);
+        } catch (SessionCorruptionException ex) {
+            throw A2aException.invalidParams("Invalid contextId: " + ex.getMessage());
+        }
+        if (existingTask != null && !existingTask.contextId().equals(contextId)) {
+            throw A2aException.invalidParams(
+                    "Message contextId '" + contextId + "' does not match task '" + existingTask.id() + "' contextId");
+        }
+        return contextId;
+    }
+
+    private void persistInitialTaskRecord(ResolvedTaskContext taskContext, Map<String, Object> metadata) {
+        if (taskContext.resumingExistingTask()) {
+            taskStore.appendHistory(taskContext.taskId(), taskContext.normalizedIncoming());
         } else {
             A2aTask submitted = new A2aTask(
-                    taskId,
-                    contextId,
+                    taskContext.taskId(),
+                    taskContext.contextId(),
                     A2aTaskStatus.of(A2aTaskState.SUBMITTED),
                     List.of(),
-                    List.of(normalizedIncoming),
-                    params.metadata()
+                    List.of(taskContext.normalizedIncoming()),
+                    metadata
             );
-            taskStore.save(submitted, effectivePrincipal);
+            taskStore.save(submitted, taskContext.principal());
         }
+    }
 
-        // Open session (re-verifies SessionAccessPolicy)
-        AgentSession session = runtime.openSession(contextId, effectivePrincipal);
-
+    private A2aTask executeSessionForTask(
+            ResolvedTaskContext taskContext,
+            AgentSession session,
+            RunOptions effectiveRunOptions,
+            AbortSignal effectiveCallerSignal,
+            Consumer<A2aStreamEvent> listener
+    ) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
         // Link caller signal into a per-task AbortSignal.Controller so cancelTask() and caller abort both work
         String streamArtifactId = "artifact-" + taskId;
         StringBuilder streamedText = new StringBuilder();
-        Integer historyLength = params.configuration() != null ? params.configuration().historyLength() : null;
 
         try (AbortSignal.Controller taskAbort = AbortSignal.createLinked(effectiveCallerSignal)) {
             ActiveTaskRun activeRun = new ActiveTaskRun(taskId, contextId, session, taskAbort);
             activeTasks.put(taskId, activeRun);
 
             try (AutoCloseable abortReg = taskAbort.signal().onAbort(() -> session.abort(taskAbort.signal().reason()))) {
-                // Transition to WORKING and emit initial status update
-                A2aTaskStatus workingStatus = A2aTaskStatus.of(
-                        A2aTaskState.WORKING,
-                        resolvedApproval != null
-                                ? A2aMessage.agentText("Resuming approval " + resolvedApproval.approvalId(), contextId, taskId)
-                                : null
-                );
-                taskStore.updateStatus(taskId, workingStatus);
-                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                        taskId, contextId, workingStatus, false, Map.of()));
-
-                Consumer<AgentEvent> eventHandler = event -> {
-                    A2aStreamEvent mapped = A2aMessageMapper.mapAgentEvent(
-                            taskId, contextId, streamArtifactId, streamedText, event);
-                    if (mapped != null) {
-                        emit(listener, mapped);
-                    }
-                };
-
-                final RunResult runResult;
-                if (resolvedApproval != null) {
-                    runResult = session.resumeApproval(
-                            resolvedApproval.approvalId(),
-                            resolvedApproval.decision(),
-                            effectiveRunOptions,
-                            taskAbort.signal(),
-                            eventHandler
-                    );
-                } else {
-                    Message.UserMessage userMessage = A2aMessageMapper.toUserMessage(normalizedIncoming);
-                    Map<String, Object> inheritedAttributes = new LinkedHashMap<>();
-                    inheritedAttributes.put("a2a.taskId", taskId);
-                    inheritedAttributes.put("a2a.contextId", contextId);
-                    runResult = session.promptWithParentSignal(
-                            userMessage,
-                            effectiveRunOptions,
-                            taskAbort.signal(),
-                            inheritedAttributes,
-                            eventHandler
-                    );
-                }
-
-                A2aTask finalTask = finalizeFromRunResult(
+                transitionToWorking(taskContext, listener);
+                RunResult runResult = invokeSession(
+                        taskContext, session, effectiveRunOptions, taskAbort.signal(),
+                        streamArtifactId, streamedText, listener);
+                return finalizeFromRunResult(
                         taskId, contextId, streamArtifactId, streamedText, runResult, listener);
-                return finalTask.withHistoryLength(historyLength);
             } catch (AbortSignal.AbortedException aborted) {
-                A2aTask canceled = markCanceled(taskId, contextId, aborted.getMessage(), listener);
-                return canceled.withHistoryLength(historyLength);
+                return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, aborted.getMessage(), listener);
             } catch (SessionAccessDeniedException | A2aException ex) {
                 throw ex;
             } catch (SessionBusyException busy) {
-                A2aTask failed = markFailed(taskId, contextId, busy.getMessage(), listener);
-                return failed.withHistoryLength(historyLength);
+                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, busy.getMessage(), listener);
             } catch (RuntimeShuttingDownException shuttingDown) {
-                A2aTask failed = markFailed(taskId, contextId, shuttingDown.getMessage(), listener);
-                return failed.withHistoryLength(historyLength);
+                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, shuttingDown.getMessage(), listener);
             } catch (Exception ex) {
                 log.debug("A2A task '{}' execution failed: {}", taskId, ex.getMessage(), ex);
                 String msg = (ex.getMessage() != null && !ex.getMessage().isBlank())
                         ? ex.getMessage()
                         : ex.getClass().getSimpleName();
-                A2aTask failed = markFailed(taskId, contextId, msg, listener);
-                return failed.withHistoryLength(historyLength);
+                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, msg, listener);
             } finally {
                 activeTasks.remove(taskId, activeRun);
             }
         }
+    }
+
+    private void transitionToWorking(ResolvedTaskContext taskContext, Consumer<A2aStreamEvent> listener) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
+        A2aApprovalParser.ResolvedApproval resolvedApproval = taskContext.resolvedApproval();
+        A2aTaskStatus workingStatus = A2aTaskStatus.of(
+                A2aTaskState.WORKING,
+                resolvedApproval != null
+                        ? A2aMessage.agentText("Resuming approval " + resolvedApproval.approvalId(), contextId, taskId)
+                        : null
+        );
+        taskStore.updateStatus(taskId, workingStatus);
+        emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                taskId, contextId, workingStatus, false, Map.of()));
+    }
+
+    private static RunResult invokeSession(
+            ResolvedTaskContext taskContext,
+            AgentSession session,
+            RunOptions effectiveRunOptions,
+            AbortSignal taskSignal,
+            String streamArtifactId,
+            StringBuilder streamedText,
+            Consumer<A2aStreamEvent> listener
+    ) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
+        Consumer<AgentEvent> eventHandler = event -> {
+            A2aStreamEvent mapped = A2aMessageMapper.mapAgentEvent(
+                    taskId, contextId, streamArtifactId, streamedText, event);
+            if (mapped != null) {
+                emit(listener, mapped);
+            }
+        };
+
+        A2aApprovalParser.ResolvedApproval resolvedApproval = taskContext.resolvedApproval();
+        if (resolvedApproval != null) {
+            return session.resumeApproval(
+                    resolvedApproval.approvalId(),
+                    resolvedApproval.decision(),
+                    effectiveRunOptions,
+                    taskSignal,
+                    eventHandler
+            );
+        }
+        Message.UserMessage userMessage = A2aMessageMapper.toUserMessage(taskContext.normalizedIncoming());
+        Map<String, Object> inheritedAttributes = new LinkedHashMap<>();
+        inheritedAttributes.put("a2a.taskId", taskId);
+        inheritedAttributes.put("a2a.contextId", contextId);
+        return session.promptWithParentSignal(
+                userMessage,
+                effectiveRunOptions,
+                taskSignal,
+                inheritedAttributes,
+                eventHandler
+        );
     }
 
     private A2aTask finalizeFromRunResult(
@@ -411,12 +466,12 @@ public final class A2aTaskRunner {
         }
 
         if (reason == RunTerminationReason.ABORTED) {
-            return markCanceled(taskId, contextId, "Run aborted", listener);
+            return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, "Run aborted", listener);
         }
 
         if (reason == RunTerminationReason.ERROR) {
             String errText = !result.finalText().isBlank() ? result.finalText() : "Run terminated with error";
-            return markFailed(taskId, contextId, errText, listener);
+            return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, errText, listener);
         }
 
         // COMPLETED (or budget/max-steps completion with output)
@@ -447,34 +502,18 @@ public final class A2aTaskRunner {
         return updated;
     }
 
-    private A2aTask markCanceled(
+    private A2aTask markTerminalStatus(
             String taskId,
             String contextId,
-            String reason,
-            Consumer<A2aStreamEvent> listener
-    ) {
-        String effectiveReason = (reason != null && !reason.isBlank()) ? reason : "Task canceled";
-        A2aTaskStatus status = A2aTaskStatus.of(
-                A2aTaskState.CANCELED,
-                A2aMessage.agentText(effectiveReason, contextId, taskId)
-        );
-        A2aTask updated = taskStore.updateStatus(taskId, status)
-                .orElseGet(() -> new A2aTask(taskId, contextId, status, List.of(), List.of(), Map.of()));
-        emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                taskId, contextId, updated.status(), true, Map.of()));
-        return updated;
-    }
-
-    private A2aTask markFailed(
-            String taskId,
-            String contextId,
+            A2aTaskState state,
             String message,
             Consumer<A2aStreamEvent> listener
     ) {
-        String effectiveMsg = (message != null && !message.isBlank()) ? message : "Task failed";
+        String defaultMessage = state == A2aTaskState.CANCELED ? "Task canceled" : "Task failed";
+        String effectiveMessage = (message != null && !message.isBlank()) ? message : defaultMessage;
         A2aTaskStatus status = A2aTaskStatus.of(
-                A2aTaskState.FAILED,
-                A2aMessage.agentText(effectiveMsg, contextId, taskId)
+                state,
+                A2aMessage.agentText(effectiveMessage, contextId, taskId)
         );
         A2aTask updated = taskStore.updateStatus(taskId, status)
                 .orElseGet(() -> new A2aTask(taskId, contextId, status, List.of(), List.of(), Map.of()));

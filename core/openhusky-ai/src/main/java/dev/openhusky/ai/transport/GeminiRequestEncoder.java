@@ -117,97 +117,121 @@ final class GeminiRequestEncoder {
             if (msg instanceof Message.SystemMessage) {
                 // Folded into top-level systemInstruction.
             } else if (msg instanceof Message.UserMessage um) {
-                ArrayNode parts = mapper.createArrayNode();
-                for (ContentBlock block : um.content()) {
-                    if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                        parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                    } else if (block instanceof ContentBlock.ImageBlock ib) {
-                        parts.add(buildImagePart(ib));
-                    }
-                }
-                if (!parts.isEmpty()) {
-                    ObjectNode userNode = contents.addObject();
-                    userNode.put("role", "user");
-                    userNode.set("parts", parts);
-                }
+                appendUserMessage(contents, um, mapper);
             } else if (msg instanceof Message.AssistantMessage am) {
-                ArrayNode parts = mapper.createArrayNode();
-                for (ContentBlock block : am.content()) {
-                    if (block instanceof ContentBlock.ThinkingBlock th) {
-                        String sanitized = UnicodeSanitizer.sanitizeSurrogates(th.thinking());
-                        boolean hasSig = th.signature() != null && !th.signature().isBlank();
-                        if (sanitized.isBlank() && !hasSig) {
-                            continue;
-                        }
-                        ObjectNode part = parts.addObject();
-                        if (!sanitized.isBlank()) {
-                            part.put("thought", true);
-                        }
-                        part.put("text", sanitized);
-                        if (hasSig) {
-                            part.put("thoughtSignature", th.signature());
-                        }
-                    } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                        parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                    } else if (block instanceof ContentBlock.ToolCallBlock tc) {
-                        ObjectNode part = parts.addObject();
-                        ObjectNode fnCall = part.putObject("functionCall");
-                        fnCall.put("name", tc.name());
-                        fnCall.set("args", TransportSupport.parseJsonObjectOrEmpty(tc.argumentsJson()));
-                        if (includeToolCallId) {
-                            fnCall.put("id", tc.id());
-                        }
-                        if (tc.thoughtSignature() != null && !tc.thoughtSignature().isBlank()) {
-                            part.put("thoughtSignature", tc.thoughtSignature());
-                        }
-                    }
-                }
-                if (!parts.isEmpty()) {
-                    ObjectNode modelNode = contents.addObject();
-                    modelNode.put("role", "model");
-                    modelNode.set("parts", parts);
-                }
+                appendAssistantMessage(contents, am, includeToolCallId, mapper);
             } else if (msg instanceof Message.ToolMessage) {
-                ArrayNode parts = mapper.createArrayNode();
-                int j = i;
-                while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
-                    for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                        boolean hasImgs = model.capabilities().vision()
-                                && tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                        String rawText = tr.plainText();
-                        String wireText = !rawText.isBlank()
-                                ? UnicodeSanitizer.sanitizeSurrogates(rawText)
-                                : (hasImgs ? "(see attached image)" : "");
-
-                        ObjectNode part = parts.addObject();
-                        ObjectNode fnResp = part.putObject("functionResponse");
-                        fnResp.put("name", tr.toolName());
-                        if (includeToolCallId) {
-                            fnResp.put("id", tr.toolCallId());
-                        }
-                        ObjectNode respObj = fnResp.putObject("response");
-                        respObj.put(tr.isError() ? "error" : "output", wireText);
-
-                        if (hasImgs) {
-                            for (ContentBlock b : tr.content()) {
-                                if (b instanceof ContentBlock.ImageBlock ib) {
-                                    parts.add(buildImagePart(ib));
-                                }
-                            }
-                        }
-                    }
-                    j++;
-                }
-                i = j - 1;
-                if (!parts.isEmpty()) {
-                    ObjectNode userNode = contents.addObject();
-                    userNode.put("role", "user");
-                    userNode.set("parts", parts);
-                }
+                i = appendToolMessageRun(contents, messages, i, model, includeToolCallId, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
+    }
+
+    private static void appendUserMessage(ArrayNode contents, Message.UserMessage um, ObjectMapper mapper) {
+        ArrayNode parts = mapper.createArrayNode();
+        for (ContentBlock block : um.content()) {
+            if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+            } else if (block instanceof ContentBlock.ImageBlock ib) {
+                parts.add(buildImagePart(ib));
+            }
+        }
+        if (!parts.isEmpty()) {
+            ObjectNode userNode = contents.addObject();
+            userNode.put("role", "user");
+            userNode.set("parts", parts);
+        }
+    }
+
+    private static void appendAssistantMessage(
+            ArrayNode contents,
+            Message.AssistantMessage am,
+            boolean includeToolCallId,
+            ObjectMapper mapper
+    ) {
+        ArrayNode parts = mapper.createArrayNode();
+        for (ContentBlock block : am.content()) {
+            if (block instanceof ContentBlock.ThinkingBlock th) {
+                String sanitized = UnicodeSanitizer.sanitizeSurrogates(th.thinking());
+                boolean hasSig = th.signature() != null && !th.signature().isBlank();
+                if (sanitized.isBlank() && !hasSig) {
+                    continue;
+                }
+                ObjectNode part = parts.addObject();
+                if (!sanitized.isBlank()) {
+                    part.put("thought", true);
+                }
+                part.put("text", sanitized);
+                if (hasSig) {
+                    part.put("thoughtSignature", th.signature());
+                }
+            } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+            } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                ObjectNode part = parts.addObject();
+                ObjectNode fnCall = part.putObject("functionCall");
+                fnCall.put("name", tc.name());
+                fnCall.set("args", TransportSupport.parseJsonObjectOrEmpty(tc.argumentsJson()));
+                if (includeToolCallId) {
+                    fnCall.put("id", tc.id());
+                }
+                if (tc.thoughtSignature() != null && !tc.thoughtSignature().isBlank()) {
+                    part.put("thoughtSignature", tc.thoughtSignature());
+                }
+            }
+        }
+        if (!parts.isEmpty()) {
+            ObjectNode modelNode = contents.addObject();
+            modelNode.put("role", "model");
+            modelNode.set("parts", parts);
+        }
+    }
+
+    private static int appendToolMessageRun(
+            ArrayNode contents,
+            List<Message> messages,
+            int startIndex,
+            ModelSpec model,
+            boolean includeToolCallId,
+            ObjectMapper mapper
+    ) {
+        ArrayNode parts = mapper.createArrayNode();
+        int j = startIndex;
+        while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
+            for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
+                boolean hasImgs = model.capabilities().vision()
+                        && tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+                String rawText = tr.plainText();
+                String wireText = !rawText.isBlank()
+                        ? UnicodeSanitizer.sanitizeSurrogates(rawText)
+                        : (hasImgs ? "(see attached image)" : "");
+
+                ObjectNode part = parts.addObject();
+                ObjectNode fnResp = part.putObject("functionResponse");
+                fnResp.put("name", tr.toolName());
+                if (includeToolCallId) {
+                    fnResp.put("id", tr.toolCallId());
+                }
+                ObjectNode respObj = fnResp.putObject("response");
+                respObj.put(tr.isError() ? "error" : "output", wireText);
+
+                if (hasImgs) {
+                    for (ContentBlock b : tr.content()) {
+                        if (b instanceof ContentBlock.ImageBlock ib) {
+                            parts.add(buildImagePart(ib));
+                        }
+                    }
+                }
+            }
+            j++;
+        }
+        if (!parts.isEmpty()) {
+            ObjectNode userNode = contents.addObject();
+            userNode.put("role", "user");
+            userNode.set("parts", parts);
+        }
+        return j - 1;
     }
 
     private static ObjectNode buildImagePart(ContentBlock.ImageBlock ib) {
