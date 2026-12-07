@@ -3,16 +3,16 @@
 OpenHusky's core and protocol modules are intentionally **framework-free** so they never introduce conflicting Spring, Jakarta Servlet, Reactor, Netty, or Jackson transitive dependencies.
 
 You can integrate OpenHusky into **Spring Boot 3.4+ (JDK 17+; native Virtual Threads auto-enabled on JDK 21+)** in two ways:
-1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.5.0`) and add `openhusky-spring-boot-starter` (`0.5.0`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, stateless multi-pod JDBC cluster auto-configuration, `SmartLifecycle` graceful shutdown, and fail-closed AG-UI & A2A Spring MVC streaming.
+1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.5.1`) and add `openhusky-spring-boot-starter` (`0.5.1`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, stateless multi-pod JDBC cluster auto-configuration, `SmartLifecycle` graceful shutdown, and fail-closed AG-UI & A2A Spring MVC streaming.
 2. **Manual Bean Wiring**: Construct `AgentRuntime`, `AgUiRunner`, and `SseEmitter` endpoints explicitly without the starter when full manual control over bean wiring is preferred.
 
 ---
 
-## Option A: Official `openhusky-spring-boot-starter` (`0.5.0`)
+## Option A: Official `openhusky-spring-boot-starter` (`0.5.1`)
 
 ### 1. Dependencies
 
-Import `openhusky-bom` (`0.5.0`) and declare `openhusky-spring-boot-starter` along with optional adapters (`openhusky-agui`, `openhusky-a2a`, `openhusky-session-sqlite` or `openhusky-session-jdbc` + `openhusky-cluster-jdbc`, `openhusky-otel`, `spring-boot-starter-web`):
+Import `openhusky-bom` (`0.5.1`) and declare `openhusky-spring-boot-starter` along with optional adapters (`openhusky-agui`, `openhusky-a2a`, `openhusky-session-sqlite` or `openhusky-session-jdbc` + `openhusky-cluster-jdbc`, `openhusky-otel`, `spring-boot-starter-web`):
 
 ::: code-group
 
@@ -22,7 +22,7 @@ Import `openhusky-bom` (`0.5.0`) and declare `openhusky-spring-boot-starter` alo
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.5.0</version>
+            <version>0.5.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -52,7 +52,7 @@ Import `openhusky-bom` (`0.5.0`) and declare `openhusky-spring-boot-starter` alo
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.5.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.5.1"))
     implementation("dev.openhusky:openhusky-spring-boot-starter")
     implementation("dev.openhusky:openhusky-agui")
     implementation("dev.openhusky:openhusky-session-sqlite")

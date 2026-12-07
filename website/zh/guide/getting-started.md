@@ -49,7 +49,7 @@ tasks.withType<JavaCompile> {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.5.0</version>
+            <version>0.5.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -73,7 +73,7 @@ tasks.withType<JavaCompile> {
 
 ```kotlin [Gradle (build.gradle.kts)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.5.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.5.1"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-session-sqlite")
 }
@@ -222,7 +222,7 @@ public class QuickstartApp {
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.5.0</version>
+            <version>0.5.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>

@@ -6,7 +6,7 @@
 | --- | --- |
 | `0.5.x` | Yes |
 | `0.4.x` | Security fixes only |
-| `< 0.4.0` | No (please upgrade to `0.5.0`) |
+| `< 0.4.0` | No (please upgrade to `0.5.1`) |
 
 ## Reporting a Vulnerability
 

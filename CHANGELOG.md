@@ -3,6 +3,19 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.5.1] - 2026-12-07
+
+### Changed
+- **Architecture & Modularity Decomposition (Zero Breaking Changes)**:
+  - Decomposed oversized runtime, protocol, sandbox, transport, cluster, and starter classes into focused, package-private `final` collaborators with clear lock ownership and zero behavioral regressions:
+    - `core/openhusky-core`: extracted `ControlPlaneBridge`, `ModelStepExecutor`, `ApprovalCheckpointRecovery` from `AgentLoop`; `SessionLeaseRunner`, `ConcurrentRunAdmission` from `AgentSession`; and shared `AbortableTaskExecutor` + `ToolApprovalGate` across `ToolInvocationRunner`, `ToolBatchExecutor`, and `EagerToolDispatcher`.
+    - `sandbox/openhusky-sandbox-instabox`: decomposed `InstaBoxSandbox` and `InstaBoxSandboxProvider` into `InstaBoxWireClient`, `InstaBoxMachineLifecycle`, `InstaBoxFileClient`, `InstaBoxExecClient`, and `InstaBoxOutputBuffers`.
+    - `protocols/openhusky-agui`, `protocols/openhusky-a2a`, and `integrations/openhusky-spring-boot-starter`: extracted container-neutral `AgUiHttpProtocol` and `A2aRpcProtocol`, split JDK SSE sessions, stream tailer, and approval/message mappers, and consolidated duplicate Spring MVC SSE bridges into `SpringMvcSseBridge`.
+    - `core/openhusky-ai`: consolidated shared transport helpers in `TransportSupport` and extracted stateless per-protocol `*RequestEncoder` collaborators.
+    - `cluster/*`: extracted shared `JdbcSupport`, schema/query executors, `JdbcEventStreamPoller`, `JdbcAgUiEventCodec`, and `JdbcNudgeDispatcher`.
+    - `openhusky-harness`, `extensions/openhusky-eval`, and `protocols/openhusky-mcp`: split `HarnessMcpSettingsHandler` and provider/MCP codecs, promoted `ActiveTrajectory`, and unified `McpClient` pagination loops.
+  - Polished intra-class readability across 10 core orchestration classes with top-down step skeletons and internal context records, eliminating local branch/EOF/failure duplication.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
