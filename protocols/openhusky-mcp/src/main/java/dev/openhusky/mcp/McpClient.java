@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * High-level MCP 2025-11-25 client managing lifecycle initialization, pagination,
@@ -100,24 +101,7 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.ToolDefinition> listTools() {
-        ensureInitialized();
-        List<McpModels.ToolDefinition> all = new ArrayList<>();
-        String cursor = null;
-        for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
-            ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest("tools/list", params, defaultTimeout, AbortSignal.none(), null);
-            JsonNode toolsNode = result.path("tools");
-            if (toolsNode.isArray()) {
-                for (JsonNode item : toolsNode) {
-                    all.add(parseToolDefinition(item));
-                }
-            }
-            cursor = nonBlankText(result.get("nextCursor"));
-            if (cursor == null) {
-                return List.copyOf(all);
-            }
-        }
-        throw new McpException("MCP tools/list pagination exceeded max pages (" + MAX_PAGINATION_PAGES + ")");
+        return paginate("tools/list", "tools", McpClient::parseToolDefinition);
     }
 
     public McpModels.CallToolResult callTool(String toolName, Map<String, Object> arguments) {
@@ -167,55 +151,21 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.ResourceInfo> listResources() {
-        ensureInitialized();
-        List<McpModels.ResourceInfo> all = new ArrayList<>();
-        String cursor = null;
-        for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
-            ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest("resources/list", params, defaultTimeout, AbortSignal.none(), null);
-            JsonNode arr = result.path("resources");
-            if (arr.isArray()) {
-                for (JsonNode item : arr) {
-                    all.add(new McpModels.ResourceInfo(
-                            textOrNull(item.get("uri")),
-                            textOrNull(item.get("name")),
-                            textOrNull(item.get("description")),
-                            textOrNull(item.get("mimeType"))
-                    ));
-                }
-            }
-            cursor = nonBlankText(result.get("nextCursor"));
-            if (cursor == null) {
-                return List.copyOf(all);
-            }
-        }
-        throw new McpException("MCP resources/list pagination exceeded max pages (" + MAX_PAGINATION_PAGES + ")");
+        return paginate("resources/list", "resources", item -> new McpModels.ResourceInfo(
+                textOrNull(item.get("uri")),
+                textOrNull(item.get("name")),
+                textOrNull(item.get("description")),
+                textOrNull(item.get("mimeType"))
+        ));
     }
 
     public List<McpModels.ResourceTemplate> listResourceTemplates() {
-        ensureInitialized();
-        List<McpModels.ResourceTemplate> all = new ArrayList<>();
-        String cursor = null;
-        for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
-            ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest("resources/templates/list", params, defaultTimeout, AbortSignal.none(), null);
-            JsonNode arr = result.path("resourceTemplates");
-            if (arr.isArray()) {
-                for (JsonNode item : arr) {
-                    all.add(new McpModels.ResourceTemplate(
-                            textOrNull(item.get("uriTemplate")),
-                            textOrNull(item.get("name")),
-                            textOrNull(item.get("description")),
-                            textOrNull(item.get("mimeType"))
-                    ));
-                }
-            }
-            cursor = nonBlankText(result.get("nextCursor"));
-            if (cursor == null) {
-                return List.copyOf(all);
-            }
-        }
-        throw new McpException("MCP resources/templates/list pagination exceeded max pages (" + MAX_PAGINATION_PAGES + ")");
+        return paginate("resources/templates/list", "resourceTemplates", item -> new McpModels.ResourceTemplate(
+                textOrNull(item.get("uriTemplate")),
+                textOrNull(item.get("name")),
+                textOrNull(item.get("description")),
+                textOrNull(item.get("mimeType"))
+        ));
     }
 
     public List<McpModels.ResourceContent> readResource(String uri) {
@@ -239,39 +189,7 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.PromptInfo> listPrompts() {
-        ensureInitialized();
-        List<McpModels.PromptInfo> all = new ArrayList<>();
-        String cursor = null;
-        for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
-            ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest("prompts/list", params, defaultTimeout, AbortSignal.none(), null);
-            JsonNode arr = result.path("prompts");
-            if (arr.isArray()) {
-                for (JsonNode item : arr) {
-                    List<McpModels.PromptArgument> args = new ArrayList<>();
-                    JsonNode argsNode = item.path("arguments");
-                    if (argsNode.isArray()) {
-                        for (JsonNode arg : argsNode) {
-                            args.add(new McpModels.PromptArgument(
-                                    textOrNull(arg.get("name")),
-                                    textOrNull(arg.get("description")),
-                                    arg.path("required").asBoolean(false)
-                            ));
-                        }
-                    }
-                    all.add(new McpModels.PromptInfo(
-                            textOrNull(item.get("name")),
-                            textOrNull(item.get("description")),
-                            args
-                    ));
-                }
-            }
-            cursor = nonBlankText(result.get("nextCursor"));
-            if (cursor == null) {
-                return List.copyOf(all);
-            }
-        }
-        throw new McpException("MCP prompts/list pagination exceeded max pages (" + MAX_PAGINATION_PAGES + ")");
+        return paginate("prompts/list", "prompts", McpClient::parsePromptInfo);
     }
 
     public McpModels.PromptResult getPrompt(String name, Map<String, String> arguments) {
@@ -352,6 +270,27 @@ public final class McpClient implements AutoCloseable {
         transport.sendNotification("notifications/initialized", null);
     }
 
+    private <T> List<T> paginate(String method, String arrayField, Function<JsonNode, T> itemMapper) {
+        ensureInitialized();
+        List<T> all = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
+            ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
+            JsonNode result = executeRequest(method, params, defaultTimeout, AbortSignal.none(), null);
+            JsonNode arr = result.path(arrayField);
+            if (arr.isArray()) {
+                for (JsonNode item : arr) {
+                    all.add(itemMapper.apply(item));
+                }
+            }
+            cursor = nonBlankText(result.get("nextCursor"));
+            if (cursor == null) {
+                return List.copyOf(all);
+            }
+        }
+        throw new McpException("MCP " + method + " pagination exceeded max pages (" + MAX_PAGINATION_PAGES + ")");
+    }
+
     private JsonNode executeRequest(String method,
                                     JsonNode params,
                                     Duration timeout,
@@ -422,6 +361,25 @@ public final class McpClient implements AutoCloseable {
         JsonNode inputSchema = item.get("inputSchema");
         McpModels.ToolAnnotations annotations = parseAnnotations(item.get("annotations"));
         return new McpModels.ToolDefinition(name, description, inputSchema, annotations);
+    }
+
+    private static McpModels.PromptInfo parsePromptInfo(JsonNode item) {
+        List<McpModels.PromptArgument> args = new ArrayList<>();
+        JsonNode argsNode = item.path("arguments");
+        if (argsNode.isArray()) {
+            for (JsonNode arg : argsNode) {
+                args.add(new McpModels.PromptArgument(
+                        textOrNull(arg.get("name")),
+                        textOrNull(arg.get("description")),
+                        arg.path("required").asBoolean(false)
+                ));
+            }
+        }
+        return new McpModels.PromptInfo(
+                textOrNull(item.get("name")),
+                textOrNull(item.get("description")),
+                args
+        );
     }
 
     private static McpModels.ToolAnnotations parseAnnotations(JsonNode node) {

@@ -1,12 +1,8 @@
 package dev.openhusky.a2a.server;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.a2a.codec.A2aException;
-import dev.openhusky.a2a.codec.A2aJsonRpcCodec;
 import dev.openhusky.a2a.model.A2aArtifact;
 import dev.openhusky.a2a.model.A2aMessage;
-import dev.openhusky.a2a.model.A2aPart;
 import dev.openhusky.a2a.model.A2aSendParams;
 import dev.openhusky.a2a.model.A2aStreamEvent;
 import dev.openhusky.a2a.model.A2aTask;
@@ -14,16 +10,13 @@ import dev.openhusky.a2a.model.A2aTaskState;
 import dev.openhusky.a2a.model.A2aTaskStatus;
 import dev.openhusky.a2a.model.AgentCapabilities;
 import dev.openhusky.a2a.model.AgentCard;
-import dev.openhusky.a2a.model.AgentInterface;
 import dev.openhusky.a2a.model.AgentProvider;
 import dev.openhusky.a2a.model.AgentSkill;
-import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.event.AgentEvent;
-import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.PendingApprovalInfo;
@@ -32,7 +25,6 @@ import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.runtime.RuntimeShuttingDownException;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
-import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
 import dev.openhusky.session.SessionEntry;
@@ -44,16 +36,13 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -77,11 +66,6 @@ public final class A2aTaskRunner {
             AbortSignal.Controller abortController
     ) {}
 
-    private record ResolvedApproval(
-            String approvalId,
-            ApprovalDecision decision
-    ) {}
-
     private final AgentRuntime runtime;
     private final AgentCard agentCard;
     private final A2aTaskStore taskStore;
@@ -94,7 +78,19 @@ public final class A2aTaskRunner {
         this.principalResolver = builder.principalResolver != null
                 ? builder.principalResolver
                 : ignored -> Principal.anonymous();
-        this.agentCard = builder.agentCard != null ? builder.agentCard : buildDefaultAgentCard(builder, runtime);
+        this.agentCard = builder.agentCard != null
+                ? builder.agentCard
+                : A2aMessageMapper.buildDefaultAgentCard(
+                        builder.name,
+                        builder.description,
+                        builder.version,
+                        builder.url,
+                        builder.streaming,
+                        builder.capabilities,
+                        builder.provider,
+                        builder.skills,
+                        runtime
+                );
     }
 
     public static Builder builder(AgentRuntime runtime) {
@@ -138,9 +134,7 @@ public final class A2aTaskRunner {
             Consumer<A2aStreamEvent> listener
     ) {
         Objects.requireNonNull(listener, "listener");
-        if (agentCard.capabilities() != null && !agentCard.capabilities().streaming()) {
-            throw A2aException.unsupportedOperation("Streaming is disabled on agent '" + agentCard.name() + "'");
-        }
+        A2aRpcProtocol.requireStreamingEnabled(agentCard);
         return executeTask(params, principal, runOptions, signal, listener);
     }
 
@@ -267,7 +261,8 @@ public final class A2aTaskRunner {
 
         // 2. Detect HITL ApprovalMode.SUSPEND resume
         Optional<SessionEntry.PendingApprovalEntry> activePending = findActivePendingApproval(contextId);
-        ResolvedApproval resolvedApproval = extractApprovalDecision(rawMessage, activePending.orElse(null), existingTask);
+        A2aApprovalParser.ResolvedApproval resolvedApproval =
+                A2aApprovalParser.extractApprovalDecision(rawMessage, activePending.orElse(null), existingTask);
 
         final String taskId;
         final boolean resumingExistingTask;
@@ -309,7 +304,6 @@ public final class A2aTaskRunner {
         // Link caller signal into a per-task AbortSignal.Controller so cancelTask() and caller abort both work
         String streamArtifactId = "artifact-" + taskId;
         StringBuilder streamedText = new StringBuilder();
-        AtomicBoolean emittedWorking = new AtomicBoolean(false);
         Integer historyLength = params.configuration() != null ? params.configuration().historyLength() : null;
 
         try (AbortSignal.Controller taskAbort = AbortSignal.createLinked(effectiveCallerSignal)) {
@@ -325,12 +319,16 @@ public final class A2aTaskRunner {
                                 : null
                 );
                 taskStore.updateStatus(taskId, workingStatus);
-                emittedWorking.set(true);
                 emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
                         taskId, contextId, workingStatus, false, Map.of()));
 
-                Consumer<AgentEvent> eventHandler = event -> handleAgentEvent(
-                        taskId, contextId, streamArtifactId, streamedText, event, listener);
+                Consumer<AgentEvent> eventHandler = event -> {
+                    A2aStreamEvent mapped = A2aMessageMapper.mapAgentEvent(
+                            taskId, contextId, streamArtifactId, streamedText, event);
+                    if (mapped != null) {
+                        emit(listener, mapped);
+                    }
+                };
 
                 final RunResult runResult;
                 if (resolvedApproval != null) {
@@ -342,7 +340,7 @@ public final class A2aTaskRunner {
                             eventHandler
                     );
                 } else {
-                    Message.UserMessage userMessage = toUserMessage(normalizedIncoming);
+                    Message.UserMessage userMessage = A2aMessageMapper.toUserMessage(normalizedIncoming);
                     Map<String, Object> inheritedAttributes = new LinkedHashMap<>();
                     inheritedAttributes.put("a2a.taskId", taskId);
                     inheritedAttributes.put("a2a.contextId", contextId);
@@ -382,49 +380,6 @@ public final class A2aTaskRunner {
         }
     }
 
-    private void handleAgentEvent(
-            String taskId,
-            String contextId,
-            String streamArtifactId,
-            StringBuilder streamedText,
-            AgentEvent event,
-            Consumer<A2aStreamEvent> listener
-    ) {
-        if (event instanceof AgentEvent.TextDelta td) {
-            if (td.delta() != null && !td.delta().isEmpty()) {
-                streamedText.append(td.delta());
-                A2aArtifact chunk = A2aArtifact.text(streamArtifactId, "response", td.delta());
-                emit(listener, new A2aStreamEvent.TaskArtifactUpdateEvent(
-                        taskId, contextId, chunk, true, false, Map.of()));
-            }
-        } else if (event instanceof AgentEvent.ToolCallStarted tcs) {
-            A2aTaskStatus status = A2aTaskStatus.of(
-                    A2aTaskState.WORKING,
-                    A2aMessage.agentText("Calling tool: " + tcs.toolName(), contextId, taskId)
-            );
-            emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                    taskId, contextId, status, false, Map.of("toolName", tcs.toolName(), "toolCallId", tcs.toolCallId())));
-        } else if (event instanceof AgentEvent.ToolCallProgress tcp) {
-            if (tcp.message() != null && !tcp.message().isBlank()) {
-                A2aTaskStatus status = A2aTaskStatus.of(
-                        A2aTaskState.WORKING,
-                        A2aMessage.agentText(tcp.message(), contextId, taskId)
-                );
-                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                        taskId, contextId, status, false, Map.of("toolName", tcp.toolName())));
-            }
-        } else if (event instanceof AgentEvent.StepStarted ss) {
-            if (ss.stepIndex() > 1) {
-                A2aTaskStatus status = A2aTaskStatus.of(
-                        A2aTaskState.WORKING,
-                        A2aMessage.agentText("Step " + ss.stepIndex(), contextId, taskId)
-                );
-                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                        taskId, contextId, status, false, Map.of("stepIndex", ss.stepIndex())));
-            }
-        }
-    }
-
     private A2aTask finalizeFromRunResult(
             String taskId,
             String contextId,
@@ -446,28 +401,7 @@ public final class A2aTaskRunner {
             PendingApprovalInfo info = result.pendingApproval()
                     .orElseThrow(() -> new IllegalStateException(
                             "Run suspended waiting for approval without PendingApprovalInfo"));
-            Map<String, Object> approvalData = new LinkedHashMap<>();
-            approvalData.put("approvalId", info.approvalId());
-            if (info.runId() != null) {
-                approvalData.put("runId", info.runId());
-            }
-            approvalData.put("toolCallId", info.toolCallId());
-            approvalData.put("toolName", info.toolName());
-            approvalData.put("arguments", parseArgumentsObjectOrRaw(info.argumentsJson()));
-            if (info.argumentsJson() != null) {
-                approvalData.put("argumentsJson", info.argumentsJson());
-            }
-            if (info.reason() != null) {
-                approvalData.put("reason", info.reason());
-            }
-
-            String promptText = "Approval required for tool '" + info.toolName() + "'"
-                    + (info.reason() != null && !info.reason().isBlank() ? ": " + info.reason() : "");
-            A2aMessage statusMsg = A2aMessage.agent(
-                    List.of(A2aPart.text(promptText), A2aPart.data(approvalData)),
-                    contextId,
-                    taskId
-            );
+            A2aMessage statusMsg = A2aMessageMapper.buildPendingApprovalMessage(info, contextId, taskId);
             A2aTaskStatus inputRequired = A2aTaskStatus.of(A2aTaskState.INPUT_REQUIRED, statusMsg);
             taskStore.mergeMetadata(taskId, Map.of("pendingApprovalId", info.approvalId()));
             A2aTask updated = taskStore.updateStatus(taskId, inputRequired).orElseThrow();
@@ -569,181 +503,6 @@ public final class A2aTaskRunner {
         return projection.activePendingApproval();
     }
 
-    private ResolvedApproval extractApprovalDecision(
-            A2aMessage message,
-            SessionEntry.PendingApprovalEntry pending,
-            A2aTask existingTask
-    ) {
-        // 1. Structured DataPart approval decision
-        for (A2aPart.DataPart dataPart : message.dataParts()) {
-            Map<String, Object> data = dataPart.data();
-            Object kindRawObj = data.containsKey("kind") ? data.get("kind") : data.get("decision");
-            Object approvalIdObj = data.get("approvalId");
-            if (kindRawObj == null && approvalIdObj == null) {
-                continue;
-            }
-            if (kindRawObj == null) {
-                throw A2aException.invalidParams("Approval DataPart requires 'kind' (APPROVE_ONCE | APPROVE_SESSION | REJECT)");
-            }
-            String requestedApprovalId = approvalIdObj != null ? String.valueOf(approvalIdObj).trim() : null;
-            if (pending == null) {
-                throw A2aException.invalidParams(
-                        "No active pending approval found for context"
-                                + (requestedApprovalId != null ? " (approvalId=" + requestedApprovalId + ")" : ""));
-            }
-            if (requestedApprovalId != null && !requestedApprovalId.isBlank()
-                    && !requestedApprovalId.equals(pending.approvalId())) {
-                throw A2aException.invalidParams(
-                        "Approval id '" + requestedApprovalId + "' does not match active pending approval '"
-                                + pending.approvalId() + "'");
-            }
-            ApprovalDecision decision = parseApprovalDecisionFromMap(String.valueOf(kindRawObj), data);
-            return new ResolvedApproval(pending.approvalId(), decision);
-        }
-
-        // 2. Plain-text shorthand approval when the task is explicitly waiting in INPUT_REQUIRED
-        if (pending != null
-                && existingTask != null
-                && existingTask.status().state() == A2aTaskState.INPUT_REQUIRED) {
-            String text = message.plainText().trim();
-            if (!text.isEmpty()) {
-                ApprovalDecision parsed = tryParsePlainTextDecision(text);
-                if (parsed != null) {
-                    return new ResolvedApproval(pending.approvalId(), parsed);
-                }
-            }
-        }
-        return null;
-    }
-
-    private static ApprovalDecision parseApprovalDecisionFromMap(String kindRaw, Map<String, Object> data) {
-        String normalized = kindRaw.trim().toUpperCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
-        String reason = data.get("reason") != null ? String.valueOf(data.get("reason")) : null;
-        String modifiedJson = extractModifiedArgumentsJson(data);
-
-        if ("APPROVE".equals(normalized) || "APPROVE_ONCE".equals(normalized) || "APPROVED".equals(normalized)) {
-            return modifiedJson != null
-                    ? ApprovalDecision.approveOnceWithModifiedArgs(modifiedJson)
-                    : ApprovalDecision.approveOnce();
-        }
-        if ("APPROVE_SESSION".equals(normalized) || "APPROVE_FOR_SESSION".equals(normalized)) {
-            if (modifiedJson != null) {
-                throw A2aException.invalidParams("modifiedArguments is only supported with APPROVE_ONCE");
-            }
-            return ApprovalDecision.approveForSession();
-        }
-        if ("REJECT".equals(normalized) || "REJECTED".equals(normalized) || "DENY".equals(normalized)) {
-            if (modifiedJson != null) {
-                throw A2aException.invalidParams("modifiedArguments is only supported with APPROVE_ONCE");
-            }
-            return ApprovalDecision.reject(reason);
-        }
-        throw A2aException.invalidParams("Invalid approval decision kind: " + kindRaw);
-    }
-
-    private static String extractModifiedArgumentsJson(Map<String, Object> data) {
-        Object modObj = data.get("modifiedArguments");
-        Object modStr = data.get("modifiedArgumentsJson");
-        if (modObj != null && modStr != null) {
-            throw A2aException.invalidParams("Specify either 'modifiedArguments' or 'modifiedArgumentsJson', not both");
-        }
-        if (modObj != null) {
-            if (!(modObj instanceof Map<?, ?>)) {
-                throw A2aException.invalidParams("Field 'modifiedArguments' must be a JSON object");
-            }
-            return A2aJsonRpcCodec.toJson(modObj);
-        }
-        if (modStr != null) {
-            String raw = String.valueOf(modStr).trim();
-            if (raw.isEmpty()) {
-                throw A2aException.invalidParams("Field 'modifiedArgumentsJson' must not be blank");
-            }
-            try {
-                JsonNode parsed = A2aJsonRpcCodec.objectMapper().readTree(raw);
-                if (parsed == null || !parsed.isObject()) {
-                    throw A2aException.invalidParams("Field 'modifiedArgumentsJson' must encode a JSON object");
-                }
-                return A2aJsonRpcCodec.toJson(parsed);
-            } catch (JsonProcessingException e) {
-                throw A2aException.invalidParams("Invalid 'modifiedArgumentsJson': " + e.getOriginalMessage());
-            }
-        }
-        return null;
-    }
-
-    private static ApprovalDecision tryParsePlainTextDecision(String text) {
-        String lower = text.toLowerCase(Locale.ROOT);
-        if ("approve".equals(lower) || "approved".equals(lower) || "yes".equals(lower)
-                || "approve_once".equals(lower) || "approve once".equals(lower)) {
-            return ApprovalDecision.approveOnce();
-        }
-        if ("approve_session".equals(lower) || "approve session".equals(lower) || "always".equals(lower)) {
-            return ApprovalDecision.approveForSession();
-        }
-        if ("reject".equals(lower) || "rejected".equals(lower) || "deny".equals(lower)
-                || "denied".equals(lower) || "no".equals(lower)) {
-            return ApprovalDecision.reject("Rejected by caller");
-        }
-        if (lower.startsWith("reject:") || lower.startsWith("reject ")) {
-            String reason = text.substring(7).trim();
-            return ApprovalDecision.reject(reason.isEmpty() ? "Rejected by caller" : reason);
-        }
-        if (lower.startsWith("deny:") || lower.startsWith("deny ")) {
-            String reason = text.substring(5).trim();
-            return ApprovalDecision.reject(reason.isEmpty() ? "Denied by caller" : reason);
-        }
-        return null;
-    }
-
-    private static Message.UserMessage toUserMessage(A2aMessage incoming) {
-        List<ContentBlock> blocks = new ArrayList<>();
-        for (A2aPart part : incoming.parts()) {
-            if (part instanceof A2aPart.TextPart tp) {
-                if (tp.text() != null && !tp.text().isEmpty()) {
-                    blocks.add(new ContentBlock.TextBlock(tp.text()));
-                }
-            } else if (part instanceof A2aPart.DataPart dp) {
-                if (!dp.data().isEmpty()) {
-                    blocks.add(new ContentBlock.TextBlock(A2aJsonRpcCodec.toJson(dp.data())));
-                }
-            } else if (part instanceof A2aPart.FilePart fp) {
-                A2aPart.FileContent fc = fp.file();
-                if (fc.bytes() != null && fc.mimeType() != null
-                        && fc.mimeType().toLowerCase(Locale.ROOT).startsWith("image/")) {
-                    blocks.add(ContentBlock.ImageBlock.fromBase64(fc.mimeType(), fc.bytes()));
-                } else {
-                    String label = fc.name() != null ? fc.name() : (fc.uri() != null ? fc.uri() : "attachment");
-                    String mime = fc.mimeType() != null ? fc.mimeType() : "application/octet-stream";
-                    String ref = fc.uri() != null ? " (" + fc.uri() + ")" : "";
-                    blocks.add(new ContentBlock.TextBlock("[File: " + label + " (" + mime + ")" + ref + "]"));
-                }
-            } else {
-                throw new IllegalStateException("Unhandled A2aPart: " + part);
-            }
-        }
-        if (blocks.isEmpty()) {
-            throw A2aException.invalidParams("Message must contain at least one non-empty part");
-        }
-        return new Message.UserMessage(blocks, Map.of());
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Object parseArgumentsObjectOrRaw(String argumentsJson) {
-        if (argumentsJson == null || argumentsJson.isBlank()) {
-            return Map.of();
-        }
-        try {
-            JsonNode node = A2aJsonRpcCodec.objectMapper().readTree(argumentsJson);
-            if (node != null && node.isObject()) {
-                return Collections.unmodifiableMap(
-                        new LinkedHashMap<>(A2aJsonRpcCodec.objectMapper().convertValue(node, Map.class)));
-            }
-        } catch (JsonProcessingException ignored) {
-            // Fall back to raw string.
-        }
-        return argumentsJson;
-    }
-
     private static void emit(Consumer<A2aStreamEvent> listener, A2aStreamEvent event) {
         if (listener != null) {
             listener.accept(event);
@@ -757,38 +516,6 @@ public final class A2aTaskRunner {
             }
         }
         return null;
-    }
-
-    private static AgentCard buildDefaultAgentCard(Builder builder, AgentRuntime runtime) {
-        String name = (builder.name != null && !builder.name.isBlank()) ? builder.name : "openhusky-agent";
-        String description = builder.description != null ? builder.description : "OpenHusky A2A Agent";
-        String version = (builder.version != null && !builder.version.isBlank()) ? builder.version : "1.0.0";
-        AgentCapabilities capabilities = builder.capabilities != null
-                ? builder.capabilities
-                : AgentCapabilities.withStreaming(builder.streaming);
-
-        List<AgentSkill> skills = new ArrayList<>(builder.skills);
-        if (skills.isEmpty() && !runtime.tools().isEmpty()) {
-            for (AgentTool tool : runtime.tools().values()) {
-                skills.add(AgentSkill.of(
-                        tool.spec().name(),
-                        tool.spec().name(),
-                        tool.spec().description()
-                ));
-            }
-        }
-
-        AgentCard.Builder cardBuilder = AgentCard.builder(name)
-                .description(description)
-                .version(version)
-                .capabilities(capabilities)
-                .skills(skills)
-                .provider(builder.provider);
-        if (builder.url != null && !builder.url.isBlank()) {
-            cardBuilder.url(builder.url);
-            cardBuilder.addInterface(AgentInterface.jsonRpc(builder.url));
-        }
-        return cardBuilder.build();
     }
 
     public static final class Builder {

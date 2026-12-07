@@ -1,0 +1,375 @@
+package dev.openhusky.ai.transport;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.model.CacheRetention;
+import dev.openhusky.ai.model.ChatRequest;
+import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ToolSpec;
+import dev.openhusky.ai.transform.MessageTransformer;
+import dev.openhusky.ai.util.UnicodeSanitizer;
+
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Package-private stateless request payload encoder for the Anthropic Messages API.
+ */
+final class AnthropicRequestEncoder {
+
+    private static final int DEFAULT_MAX_TOKENS = 8192;
+
+    private AnthropicRequestEncoder() {}
+
+    static ObjectNode buildPayload(ChatRequest request, ProviderConfig config, boolean streaming) {
+        ObjectMapper mapper = TransportSupport.mapper();
+        ObjectNode root = mapper.createObjectNode();
+        ModelSpec model = request.model();
+
+        int maxTokens = request.maxOutputTokens() != null
+                ? request.maxOutputTokens()
+                : (model.maxOutputTokens() > 0 ? model.maxOutputTokens() : DEFAULT_MAX_TOKENS);
+        boolean thinkingEnabled = request.reasoningEffort() != ReasoningEffort.NONE && model.capabilities().thinking();
+        int thinkingBudget = 0;
+        if (thinkingEnabled) {
+            thinkingBudget = thinkingBudgetFor(request.reasoningEffort());
+            if (maxTokens <= thinkingBudget) {
+                if (request.maxOutputTokens() == null) {
+                    maxTokens = thinkingBudget + 2048;
+                } else {
+                    thinkingBudget = Math.max(1024, maxTokens - 1024);
+                }
+            }
+        }
+
+        root.put("model", model.id());
+        root.put("max_tokens", maxTokens);
+        root.put("stream", streaming);
+
+        if (thinkingEnabled) {
+            ObjectNode thinkingNode = root.putObject("thinking");
+            thinkingNode.put("type", "enabled");
+            thinkingNode.put("budget_tokens", thinkingBudget);
+            // Temperature is incompatible with extended thinking in Anthropic API.
+        } else if (request.temperature() != null) {
+            root.put("temperature", request.temperature());
+        }
+
+        ObjectNode cacheControl = buildCacheControl(request.cacheRetention(), model.capabilities().promptCaching());
+
+        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        String systemText = TransportSupport.collectSystemPrompt(request.systemPrompt(), transformed);
+
+        ObjectNode outputConfig = null;
+        ResponseFormat rf = request.responseFormat();
+        if (rf instanceof ResponseFormat.JsonObject) {
+            systemText = TransportSupport.appendSystemInstruction(systemText, TransportSupport.jsonObjectInstruction());
+        } else if (rf instanceof ResponseFormat.JsonSchema js) {
+            if (supportsNativeJsonSchema(model.id(), config)) {
+                outputConfig = mapper.createObjectNode();
+                ObjectNode fmt = outputConfig.putObject("format");
+                fmt.put("type", "json_schema");
+                fmt.set("schema", ensureAnthropicStrictSchema(js.schemaNode(), false));
+            } else {
+                systemText = TransportSupport.appendSystemInstruction(systemText, TransportSupport.jsonSchemaInstruction(js));
+            }
+        }
+
+        if (!systemText.isEmpty()) {
+            ArrayNode sysArr = root.putArray("system");
+            ObjectNode sysBlock = sysArr.addObject();
+            sysBlock.put("type", "text");
+            sysBlock.put("text", UnicodeSanitizer.sanitizeSurrogates(systemText));
+            if (cacheControl != null) {
+                sysBlock.set("cache_control", cacheControl.deepCopy());
+            }
+        }
+
+        ArrayNode messagesArray = root.putArray("messages");
+        appendConvertedMessages(messagesArray, transformed, model);
+        if (cacheControl != null && !messagesArray.isEmpty()) {
+            int targetIdx = messagesArray.size() >= 2 ? messagesArray.size() - 2 : 0;
+            applyCacheControlToMessage(messagesArray, targetIdx, cacheControl);
+        }
+
+        if (!request.tools().isEmpty()) {
+            ArrayNode toolsArray = root.putArray("tools");
+            for (int i = 0; i < request.tools().size(); i++) {
+                ToolSpec tool = request.tools().get(i);
+                ObjectNode toolObj = toolsArray.addObject();
+                toolObj.put("name", tool.name());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
+                if (cacheControl != null && i == request.tools().size() - 1) {
+                    toolObj.set("cache_control", cacheControl.deepCopy());
+                }
+            }
+        }
+
+        if (outputConfig != null) {
+            root.set("output_config", outputConfig);
+        }
+
+        TransportSupport.mergeExtraOptions(root, request.extraOptions());
+        return root;
+    }
+
+    static boolean supportsNativeJsonSchema(String modelId, ProviderConfig config) {
+        String provider = config.providerId().toLowerCase(Locale.ROOT);
+        String baseUrl = config.baseUrl().toLowerCase(Locale.ROOT);
+        if (provider.contains("deepseek") || baseUrl.contains("deepseek")) {
+            return false;
+        }
+        if (modelId == null) {
+            return true;
+        }
+        String lower = modelId.toLowerCase(Locale.ROOT);
+        if ((lower.startsWith("claude-3-") || lower.startsWith("claude-3."))
+                && !lower.startsWith("claude-3-7-")
+                && !lower.startsWith("claude-3.7-")) {
+            return false;
+        }
+        return true;
+    }
+
+    private static JsonNode ensureAnthropicStrictSchema(JsonNode schema, boolean insidePropertiesMap) {
+        ObjectMapper mapper = TransportSupport.mapper();
+        if (schema == null || schema.isNull()) {
+            return mapper.createObjectNode().put("type", "object").put("additionalProperties", false);
+        }
+        if (schema.isArray()) {
+            ArrayNode arr = mapper.createArrayNode();
+            for (JsonNode item : schema) {
+                arr.add(ensureAnthropicStrictSchema(item, false));
+            }
+            return arr;
+        }
+        if (!schema.isObject()) {
+            return schema;
+        }
+        ObjectNode out = mapper.createObjectNode();
+        boolean isObjectSchema = false;
+        Iterator<Map.Entry<String, JsonNode>> fields = schema.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            String key = entry.getKey();
+            JsonNode val = entry.getValue();
+            if (!insidePropertiesMap && "type".equals(key) && "object".equals(val.asText())) {
+                isObjectSchema = true;
+            }
+            boolean childIsPropertiesMap = !insidePropertiesMap && "properties".equals(key);
+            out.set(key, ensureAnthropicStrictSchema(val, childIsPropertiesMap));
+        }
+        if (!insidePropertiesMap && (isObjectSchema || out.has("properties"))) {
+            out.put("additionalProperties", false);
+        }
+        return out;
+    }
+
+    private static void appendConvertedMessages(ArrayNode out, List<Message> messages, ModelSpec model) {
+        ObjectMapper mapper = TransportSupport.mapper();
+        for (int i = 0; i < messages.size(); i++) {
+            Message msg = messages.get(i);
+            if (msg instanceof Message.SystemMessage) {
+                // Folded into top-level system blocks above.
+            } else if (msg instanceof Message.UserMessage um) {
+                ArrayNode content = mapper.createArrayNode();
+                for (ContentBlock block : um.content()) {
+                    if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
+                        content.addObject().put("type", "text")
+                                .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+                    } else if (block instanceof ContentBlock.ImageBlock ib) {
+                        content.add(buildImageBlock(ib));
+                    }
+                }
+                if (!content.isEmpty()) {
+                    ObjectNode userNode = out.addObject();
+                    userNode.put("role", "user");
+                    userNode.set("content", content);
+                }
+            } else if (msg instanceof Message.AssistantMessage am) {
+                ArrayNode content = mapper.createArrayNode();
+                for (ContentBlock block : am.content()) {
+                    if (block instanceof ContentBlock.ThinkingBlock th) {
+                        if (th.redacted() && th.signature() != null) {
+                            ObjectNode r = content.addObject();
+                            r.put("type", "redacted_thinking");
+                            r.put("data", th.signature());
+                        } else if (th.signature() != null && !th.signature().isBlank()) {
+                            ObjectNode t = content.addObject();
+                            t.put("type", "thinking");
+                            t.put("thinking", UnicodeSanitizer.sanitizeSurrogates(th.thinking()));
+                            t.put("signature", th.signature());
+                        }
+                    } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
+                        content.addObject().put("type", "text")
+                                .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+                    } else if (block instanceof ContentBlock.ToolCallBlock tc) {
+                        ObjectNode tu = content.addObject();
+                        tu.put("type", "tool_use");
+                        tu.put("id", tc.id());
+                        tu.put("name", tc.name());
+                        tu.set("input", TransportSupport.parseJsonObjectOrEmpty(
+                                UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson())));
+                    }
+                }
+                if (!content.isEmpty()) {
+                    ObjectNode asstNode = out.addObject();
+                    asstNode.put("role", "assistant");
+                    asstNode.set("content", content);
+                }
+            } else if (msg instanceof Message.ToolMessage) {
+                ArrayNode content = mapper.createArrayNode();
+                List<ObjectNode> errorImages = new ArrayList<>();
+                int j = i;
+                while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
+                    for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
+                        ObjectNode resultBlock = content.addObject();
+                        resultBlock.put("type", "tool_result");
+                        resultBlock.put("tool_use_id", tr.toolCallId());
+                        if (tr.isError()) {
+                            resultBlock.put("is_error", true);
+                        }
+
+                        boolean hasImages = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+                        if (hasImages && tr.isError() && model.capabilities().vision()) {
+                            // Anthropic rejects images inside is_error=true tool_result; place them after tool_results.
+                            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
+                            String withNote = text.isBlank()
+                                    ? "(image attached after the tool results)"
+                                    : text + "\n(image attached after the tool results)";
+                            resultBlock.put("content", withNote);
+                            errorImages.add(mapper.createObjectNode()
+                                    .put("type", "text")
+                                    .put("text", "Images from the error result of tool call "
+                                            + tr.toolCallId() + " (" + tr.toolName() + "):"));
+                            for (ContentBlock b : tr.content()) {
+                                if (b instanceof ContentBlock.ImageBlock ib) {
+                                    errorImages.add(buildImageBlock(ib));
+                                }
+                            }
+                        } else if (hasImages && model.capabilities().vision()) {
+                            ArrayNode trContent = resultBlock.putArray("content");
+                            boolean addedText = false;
+                            for (ContentBlock b : tr.content()) {
+                                if (b instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
+                                    trContent.addObject().put("type", "text")
+                                            .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
+                                    addedText = true;
+                                } else if (b instanceof ContentBlock.ImageBlock ib) {
+                                    trContent.add(buildImageBlock(ib));
+                                }
+                            }
+                            if (!addedText) {
+                                trContent.insertObject(0).put("type", "text").put("text", "(see attached image)");
+                            }
+                        } else {
+                            String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
+                            resultBlock.put("content", !text.isBlank() ? text : "(no tool output)");
+                        }
+                    }
+                    j++;
+                }
+                i = j - 1;
+                for (ObjectNode extra : errorImages) {
+                    content.add(extra);
+                }
+                if (!content.isEmpty()) {
+                    ObjectNode userNode = out.addObject();
+                    userNode.put("role", "user");
+                    userNode.set("content", content);
+                }
+            } else {
+                throw new IllegalStateException("Unhandled Message: " + msg);
+            }
+        }
+    }
+
+    private static void applyCacheControlToMessage(ArrayNode messages, int startIdx, ObjectNode cacheControl) {
+        for (int idx = startIdx; idx >= 0; idx--) {
+            JsonNode msg = messages.get(idx);
+            JsonNode content = msg.get("content");
+            if (content instanceof ArrayNode arr && !arr.isEmpty()) {
+                for (int b = arr.size() - 1; b >= 0; b--) {
+                    JsonNode block = arr.get(b);
+                    if (block instanceof ObjectNode obj) {
+                        String type = obj.path("type").asText("");
+                        if (!"thinking".equals(type) && !"redacted_thinking".equals(type)) {
+                            obj.set("cache_control", cacheControl.deepCopy());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static ObjectNode buildCacheControl(CacheRetention retention, boolean promptCachingSupported) {
+        if (!promptCachingSupported || retention == null || retention == CacheRetention.NONE) {
+            return null;
+        }
+        ObjectNode node = TransportSupport.mapper().createObjectNode();
+        node.put("type", "ephemeral");
+        if (retention == CacheRetention.LONG) {
+            node.put("ttl", "1h");
+        }
+        return node;
+    }
+
+    private static ObjectNode buildImageBlock(ContentBlock.ImageBlock ib) {
+        ObjectNode img = TransportSupport.mapper().createObjectNode();
+        img.put("type", "image");
+        ObjectNode source = img.putObject("source");
+        if (ib.url() != null && !ib.url().isBlank()) {
+            source.put("type", "url");
+            source.put("url", ib.url());
+        } else {
+            source.put("type", "base64");
+            source.put("media_type", ib.mediaType());
+            source.put("data", ib.base64Data());
+        }
+        return img;
+    }
+
+    private static ObjectNode ensureObjectSchema(JsonNode schema) {
+        ObjectMapper mapper = TransportSupport.mapper();
+        ObjectNode out = mapper.createObjectNode();
+        out.put("type", "object");
+        if (schema != null && schema.isObject()) {
+            if (schema.has("properties")) {
+                out.set("properties", schema.get("properties"));
+            } else {
+                out.putObject("properties");
+            }
+            if (schema.has("required")) {
+                out.set("required", schema.get("required"));
+            }
+            if (schema.has("additionalProperties")) {
+                out.set("additionalProperties", schema.get("additionalProperties"));
+            }
+        } else {
+            out.putObject("properties");
+        }
+        return out;
+    }
+
+    private static int thinkingBudgetFor(ReasoningEffort effort) {
+        return switch (effort) {
+            case NONE -> 0;
+            case MINIMAL -> 1024;
+            case LOW -> 2048;
+            case MEDIUM -> 8192;
+            case HIGH -> 16384;
+            case XHIGH -> 32768;
+        };
+    }
+}

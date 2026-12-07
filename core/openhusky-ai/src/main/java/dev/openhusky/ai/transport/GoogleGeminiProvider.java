@@ -1,42 +1,29 @@
 package dev.openhusky.ai.transport;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import dev.openhusky.ai.error.ContextOverflowDetector;
 import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
-import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
-import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
-import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
-import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmProvider;
-import dev.openhusky.ai.transform.MessageTransformer;
-import dev.openhusky.ai.util.UnicodeSanitizer;
 
-import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -48,13 +35,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
 
     public static final String DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
 
-    private static final Pattern GEMINI_MAJOR_PATTERN = Pattern.compile("gemini(?:-live)?-(\\d+)");
-    private static final Pattern GEMINI_3_THINKING_LEVEL_PATTERN = Pattern.compile("gemini-3(?:\\.\\d+)?-(?:pro|flash)");
-    private static final Pattern GEMMA_4_PATTERN = Pattern.compile("gemma-?4");
     private static final Pattern ALT_SSE_QUERY_PATTERN = Pattern.compile("(?:^|[?&])alt=sse(?:&|$)");
-    private static final Set<String> DISALLOWED_SCHEMA_FIELDS = Set.of(
-            "$schema", "$id", "$anchor", "$dynamicAnchor", "$vocabulary", "$comment", "additionalProperties"
-    );
 
     private final ProviderConfig config;
 
@@ -73,7 +54,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         Consumer<StreamEvent> sink = onEvent == null ? ignored -> {} : onEvent;
 
-        ObjectNode payload = buildPayload(request);
+        ObjectNode payload = GeminiRequestEncoder.buildPayload(request);
         String endpointUrl = resolveGeminiEndpoint(request.model(), true);
         Map<String, String> protocolHeaders = buildAuthHeaders();
 
@@ -100,15 +81,8 @@ public final class GoogleGeminiProvider implements LlmProvider {
             sink.accept(new StreamEvent.UsageDelta(usage));
         }
 
-        Message.AssistantMessage assistant = new Message.AssistantMessage(
-                blocks, stopReason, usage, TransportSupport.assistantMetadata(config.providerId(), request.model()));
-        ChatResponse response = new ChatResponse(assistant, stopReason, usage, state.modelId);
-        if (ContextOverflowDetector.isSilentOverflow(response, request.model().contextWindow())) {
-            throw new ContextOverflowException(
-                    "Context overflow detected via token usage (" + usage.inputTokens() + " + "
-                            + usage.cacheReadTokens() + " > " + request.model().contextWindow() + ")",
-                    config.providerId(), 400, "");
-        }
+        ChatResponse response = TransportSupport.finalizeChatResponse(
+                config.providerId(), request.model(), state.modelId, blocks, stopReason, usage, "");
         sink.accept(new StreamEvent.Done(response));
         return response;
     }
@@ -118,7 +92,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
         Objects.requireNonNull(request, "request");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
-        ObjectNode payload = buildPayload(request);
+        ObjectNode payload = GeminiRequestEncoder.buildPayload(request);
         String endpointUrl = resolveGeminiEndpoint(request.model(), false);
         Map<String, String> protocolHeaders = buildAuthHeaders();
 
@@ -146,14 +120,8 @@ public final class GoogleGeminiProvider implements LlmProvider {
         StopReason stopReason = mapFinishReason(state.finishReason, hasToolCalls);
         TokenUsage usage = state.usage != null ? state.usage : TokenUsage.ZERO;
 
-        Message.AssistantMessage assistant = new Message.AssistantMessage(
-                blocks, stopReason, usage, TransportSupport.assistantMetadata(config.providerId(), request.model()));
-        ChatResponse response = new ChatResponse(assistant, stopReason, usage, state.modelId);
-        if (ContextOverflowDetector.isSilentOverflow(response, request.model().contextWindow())) {
-            throw new ContextOverflowException(
-                    "Context overflow detected via token usage", config.providerId(), 400, root.toString());
-        }
-        return response;
+        return TransportSupport.finalizeChatResponse(
+                config.providerId(), request.model(), state.modelId, blocks, stopReason, usage, root.toString());
     }
 
     private String resolveGeminiEndpoint(ModelSpec model, boolean streaming) {
@@ -182,13 +150,7 @@ public final class GoogleGeminiProvider implements LlmProvider {
         if (data == null || data.isBlank() || "[DONE]".equals(data.trim())) {
             return;
         }
-        JsonNode chunk;
-        try {
-            chunk = TransportSupport.mapper().readTree(data);
-        } catch (IOException e) {
-            throw new TransientLlmException("Invalid Gemini SSE JSON chunk: " + e.getMessage(),
-                    config.providerId(), 0, data, e);
-        }
+        JsonNode chunk = TransportSupport.parseSseJson(config.providerId(), data, "Gemini");
         if (chunk.has("error") && !chunk.get("error").isNull()) {
             JsonNode err = chunk.get("error");
             throw TransportSupport.classifyStreamError(
@@ -271,427 +233,20 @@ public final class GoogleGeminiProvider implements LlmProvider {
         }
     }
 
-    private ObjectNode buildPayload(ChatRequest request) {
-        ObjectMapper mapper = TransportSupport.mapper();
-        ObjectNode root = mapper.createObjectNode();
-        ModelSpec model = request.model();
-
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
-        String systemPrompt = collectSystemPrompt(request.systemPrompt(), transformed);
-
-        boolean hasTools = !request.tools().isEmpty();
-        ObjectNode genConfig = mapper.createObjectNode();
-        if (request.temperature() != null) {
-            genConfig.put("temperature", request.temperature());
-        }
-        if (request.maxOutputTokens() != null) {
-            genConfig.put("maxOutputTokens", request.maxOutputTokens());
-        }
-        if (request.reasoningEffort() != ReasoningEffort.NONE && model.capabilities().thinking()) {
-            ObjectNode thinkingConfig = genConfig.putObject("thinkingConfig");
-            thinkingConfig.put("includeThoughts", true);
-            if (usesGoogleThinkingLevel(model.id())) {
-                thinkingConfig.put("thinkingLevel", thinkingLevelFor(model.id(), request.reasoningEffort()));
-            } else {
-                thinkingConfig.put("thinkingBudget", thinkingBudgetFor(model.id(), request.reasoningEffort()));
-            }
-        }
-
-        ResponseFormat rf = request.responseFormat();
-        if (rf instanceof ResponseFormat.JsonObject) {
-            if (hasTools) {
-                // Gemini returns HTTP 400 when tools and responseMimeType="application/json" are sent together.
-                systemPrompt = TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonObjectInstruction());
-            } else {
-                genConfig.put("responseMimeType", "application/json");
-            }
-        } else if (rf instanceof ResponseFormat.JsonSchema js) {
-            if (hasTools) {
-                systemPrompt = TransportSupport.appendSystemInstruction(systemPrompt, TransportSupport.jsonSchemaInstruction(js));
-            } else {
-                genConfig.put("responseMimeType", "application/json");
-                genConfig.set("responseSchema", sanitizeSchema(js.schemaNode(), false));
-            }
-        }
-
-        if (!systemPrompt.isEmpty()) {
-            ObjectNode sysInst = root.putObject("systemInstruction");
-            sysInst.putArray("parts").addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(systemPrompt));
-        }
-
-        ArrayNode contents = root.putArray("contents");
-        appendConvertedContents(contents, transformed, model);
-
-        if (hasTools) {
-            ArrayNode toolsArr = root.putArray("tools");
-            ObjectNode toolEntry = toolsArr.addObject();
-            ArrayNode decls = toolEntry.putArray("functionDeclarations");
-            for (ToolSpec tool : request.tools()) {
-                ObjectNode fn = decls.addObject();
-                fn.put("name", tool.name());
-                fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
-                fn.set("parameters", sanitizeSchema(tool.inputSchema(), false));
-            }
-        }
-
-        if (!genConfig.isEmpty()) {
-            root.set("generationConfig", genConfig);
-        }
-
-        TransportSupport.mergeExtraOptions(root, request.extraOptions());
-        return root;
-    }
-
-    private void appendConvertedContents(ArrayNode contents, List<Message> messages, ModelSpec model) {
-        ObjectMapper mapper = TransportSupport.mapper();
-        boolean includeToolCallId = requiresToolCallId(model.id());
-
-        for (int i = 0; i < messages.size(); i++) {
-            Message msg = messages.get(i);
-            if (msg instanceof Message.SystemMessage) {
-                // Folded into top-level systemInstruction.
-            } else if (msg instanceof Message.UserMessage um) {
-                    ArrayNode parts = mapper.createArrayNode();
-                    for (ContentBlock block : um.content()) {
-                        if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                            parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                        } else if (block instanceof ContentBlock.ImageBlock ib) {
-                            parts.add(buildImagePart(ib));
-                        }
-                    }
-                    if (!parts.isEmpty()) {
-                        ObjectNode userNode = contents.addObject();
-                        userNode.put("role", "user");
-                        userNode.set("parts", parts);
-                    }
-            } else if (msg instanceof Message.AssistantMessage am) {
-                    ArrayNode parts = mapper.createArrayNode();
-                    for (ContentBlock block : am.content()) {
-                        if (block instanceof ContentBlock.ThinkingBlock th) {
-                            String sanitized = UnicodeSanitizer.sanitizeSurrogates(th.thinking());
-                            boolean hasSig = th.signature() != null && !th.signature().isBlank();
-                            if (sanitized.isBlank() && !hasSig) {
-                                continue;
-                            }
-                            ObjectNode part = parts.addObject();
-                            if (!sanitized.isBlank()) {
-                                part.put("thought", true);
-                            }
-                            part.put("text", sanitized);
-                            if (hasSig) {
-                                part.put("thoughtSignature", th.signature());
-                            }
-                        } else if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
-                            parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
-                        } else if (block instanceof ContentBlock.ToolCallBlock tc) {
-                            ObjectNode part = parts.addObject();
-                            ObjectNode fnCall = part.putObject("functionCall");
-                            fnCall.put("name", tc.name());
-                            fnCall.set("args", parseArgsObject(tc.argumentsJson()));
-                            if (includeToolCallId) {
-                                fnCall.put("id", tc.id());
-                            }
-                            if (tc.thoughtSignature() != null && !tc.thoughtSignature().isBlank()) {
-                                part.put("thoughtSignature", tc.thoughtSignature());
-                            }
-                        }
-                    }
-                    if (!parts.isEmpty()) {
-                        ObjectNode modelNode = contents.addObject();
-                        modelNode.put("role", "model");
-                        modelNode.set("parts", parts);
-                    }
-            } else if (msg instanceof Message.ToolMessage) {
-                    ArrayNode parts = mapper.createArrayNode();
-                    int j = i;
-                    while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
-                        for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                            boolean hasImgs = model.capabilities().vision()
-                                    && tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                            String rawText = tr.plainText();
-                            String wireText = !rawText.isBlank()
-                                    ? UnicodeSanitizer.sanitizeSurrogates(rawText)
-                                    : (hasImgs ? "(see attached image)" : "");
-
-                            ObjectNode part = parts.addObject();
-                            ObjectNode fnResp = part.putObject("functionResponse");
-                            fnResp.put("name", tr.toolName());
-                            if (includeToolCallId) {
-                                fnResp.put("id", tr.toolCallId());
-                            }
-                            ObjectNode respObj = fnResp.putObject("response");
-                            respObj.put(tr.isError() ? "error" : "output", wireText);
-
-                            if (hasImgs) {
-                                for (ContentBlock b : tr.content()) {
-                                    if (b instanceof ContentBlock.ImageBlock ib) {
-                                        parts.add(buildImagePart(ib));
-                                    }
-                                }
-                            }
-                        }
-                        j++;
-                    }
-                    i = j - 1;
-                    if (!parts.isEmpty()) {
-                        ObjectNode userNode = contents.addObject();
-                        userNode.put("role", "user");
-                        userNode.set("parts", parts);
-                    }
-            } else {
-                throw new IllegalStateException("Unhandled Message: " + msg);
-            }
-        }
-    }
-
-    private static ObjectNode buildImagePart(ContentBlock.ImageBlock ib) {
-        ObjectNode part = TransportSupport.mapper().createObjectNode();
-        if (ib.base64Data() != null && !ib.base64Data().isBlank()) {
-            ObjectNode inline = part.putObject("inlineData");
-            inline.put("mimeType", ib.mediaType());
-            inline.put("data", ib.base64Data());
-            return part;
-        }
-        String url = ib.url();
-        if (url != null && url.startsWith("data:")) {
-            int comma = url.indexOf(',');
-            int semi = url.indexOf(';');
-            if (comma > 5 && semi > 5 && semi < comma) {
-                String mime = url.substring(5, semi);
-                String data = url.substring(comma + 1);
-                ObjectNode inline = part.putObject("inlineData");
-                inline.put("mimeType", mime);
-                inline.put("data", data);
-                return part;
-            }
-        }
-        part.putObject("fileData").put("fileUri", url != null ? url : "");
-        return part;
-    }
-
-    private static JsonNode sanitizeSchema(JsonNode schema, boolean insidePropertiesMap) {
-        ObjectMapper mapper = TransportSupport.mapper();
-        if (schema == null || schema.isNull()) {
-            return mapper.createObjectNode().put("type", "object");
-        }
-        if (schema.isArray()) {
-            ArrayNode arr = mapper.createArrayNode();
-            for (JsonNode item : schema) {
-                arr.add(sanitizeSchema(item, false));
-            }
-            return arr;
-        }
-        if (!schema.isObject()) {
-            return schema;
-        }
-        if (!insidePropertiesMap && schema.has("anyOf") && schema.get("anyOf").isArray()) {
-            JsonNode flattened = tryFlattenNullableAnyOf(schema, mapper);
-            if (flattened != null) {
-                return flattened;
-            }
-        }
-        ObjectNode out = mapper.createObjectNode();
-        Iterator<Map.Entry<String, JsonNode>> fields = schema.fields();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> entry = fields.next();
-            String key = entry.getKey();
-            if (!insidePropertiesMap && DISALLOWED_SCHEMA_FIELDS.contains(key)) {
-                continue;
-            }
-            if (!insidePropertiesMap && "type".equals(key) && entry.getValue().isArray()) {
-                applySanitizedTypeArray(out, entry.getValue(), mapper);
-                continue;
-            }
-            boolean childIsPropertiesMap = !insidePropertiesMap && "properties".equals(key);
-            out.set(key, sanitizeSchema(entry.getValue(), childIsPropertiesMap));
-        }
-        return out;
-    }
-
-    private static JsonNode tryFlattenNullableAnyOf(JsonNode schema, ObjectMapper mapper) {
-        JsonNode anyOf = schema.get("anyOf");
-        if (anyOf.size() != 2) {
-            return null;
-        }
-        JsonNode first = anyOf.get(0);
-        JsonNode second = anyOf.get(1);
-        JsonNode nonNull = null;
-        if (isNullTypeSchema(first) && !isNullTypeSchema(second)) {
-            nonNull = second;
-        } else if (isNullTypeSchema(second) && !isNullTypeSchema(first)) {
-            nonNull = first;
-        }
-        if (nonNull == null) {
-            return null;
-        }
-        JsonNode sanitizedInner = sanitizeSchema(nonNull, false);
-        ObjectNode out = mapper.createObjectNode();
-        if (sanitizedInner.isObject()) {
-            Iterator<Map.Entry<String, JsonNode>> innerFields = sanitizedInner.fields();
-            while (innerFields.hasNext()) {
-                Map.Entry<String, JsonNode> e = innerFields.next();
-                out.set(e.getKey(), e.getValue());
-            }
-        }
-        Iterator<Map.Entry<String, JsonNode>> outerFields = schema.fields();
-        while (outerFields.hasNext()) {
-            Map.Entry<String, JsonNode> e = outerFields.next();
-            String key = e.getKey();
-            if ("anyOf".equals(key) || DISALLOWED_SCHEMA_FIELDS.contains(key)) {
-                continue;
-            }
-            out.set(key, sanitizeSchema(e.getValue(), "properties".equals(key)));
-        }
-        out.put("nullable", true);
-        return out;
-    }
-
-    private static boolean isNullTypeSchema(JsonNode node) {
-        return node != null && node.isObject() && "null".equals(node.path("type").asText())
-                && !node.has("properties") && !node.has("items");
-    }
-
-    private static void applySanitizedTypeArray(ObjectNode out, JsonNode typeArray, ObjectMapper mapper) {
-        List<String> nonNullTypes = new ArrayList<>();
-        boolean hasNull = false;
-        for (JsonNode item : typeArray) {
-            if (item.isTextual()) {
-                String t = item.asText();
-                if ("null".equals(t)) {
-                    hasNull = true;
-                } else {
-                    nonNullTypes.add(t);
-                }
-            }
-        }
-        if (nonNullTypes.size() == 1) {
-            out.put("type", nonNullTypes.get(0));
-            if (hasNull) {
-                out.put("nullable", true);
-            }
-            return;
-        }
-        if (!nonNullTypes.isEmpty()) {
-            ArrayNode arr = mapper.createArrayNode();
-            nonNullTypes.forEach(arr::add);
-            out.set("type", arr);
-            if (hasNull) {
-                out.put("nullable", true);
-            }
-        }
-    }
-
-    private static JsonNode parseArgsObject(String json) {
-        if (json == null || json.isBlank()) {
-            return TransportSupport.mapper().createObjectNode();
-        }
-        try {
-            JsonNode parsed = TransportSupport.mapper().readTree(json);
-            return parsed.isObject() ? parsed : TransportSupport.mapper().createObjectNode();
-        } catch (IOException ignored) {
-            return TransportSupport.mapper().createObjectNode();
-        }
-    }
-
-    private static String collectSystemPrompt(String topSystemPrompt, List<Message> messages) {
-        StringBuilder sb = new StringBuilder();
-        if (topSystemPrompt != null && !topSystemPrompt.isBlank()) {
-            sb.append(topSystemPrompt);
-        }
-        for (Message msg : messages) {
-            if (msg instanceof Message.SystemMessage sm) {
-                String text = sm.plainText();
-                if (!text.isBlank()) {
-                    if (!sb.isEmpty()) {
-                        sb.append("\n\n");
-                    }
-                    sb.append(text);
-                }
-            }
-        }
-        return sb.toString();
-    }
-
     static boolean usesGoogleThinkingLevel(String modelId) {
-        if (modelId == null) {
-            return false;
-        }
-        String id = modelId.toLowerCase(Locale.ROOT);
-        Integer major = getGeminiMajorVersion(id);
-        return GEMINI_3_THINKING_LEVEL_PATTERN.matcher(id).find()
-                || (major != null && major >= 4)
-                || "gemini-flash-latest".equals(id)
-                || "gemini-flash-lite-latest".equals(id)
-                || GEMMA_4_PATTERN.matcher(id).find();
+        return GeminiRequestEncoder.usesGoogleThinkingLevel(modelId);
     }
 
     static boolean requiresToolCallId(String modelId) {
-        if (modelId == null) {
-            return false;
-        }
-        Integer major = getGeminiMajorVersion(modelId.toLowerCase(Locale.ROOT));
-        return modelId.startsWith("claude-")
-                || modelId.startsWith("gpt-oss-")
-                || (major != null && major >= 3);
-    }
-
-    private static Integer getGeminiMajorVersion(String lowerModelId) {
-        Matcher m = GEMINI_MAJOR_PATTERN.matcher(lowerModelId);
-        if (!m.find()) {
-            return null;
-        }
-        try {
-            return Integer.parseInt(m.group(1));
-        } catch (NumberFormatException ignored) {
-            return null;
-        }
+        return GeminiRequestEncoder.requiresToolCallId(modelId);
     }
 
     static String thinkingLevelFor(String modelId, ReasoningEffort effort) {
-        String lower = modelId == null ? "" : modelId.toLowerCase(Locale.ROOT);
-        Integer major = getGeminiMajorVersion(lower);
-        boolean supportsMinimal = (major == null || major < 4)
-                && !lower.contains("pro")
-                && !lower.contains("3.8");
-        return switch (effort) {
-            case NONE, LOW -> "LOW";
-            case MINIMAL -> supportsMinimal ? "MINIMAL" : "LOW";
-            case MEDIUM -> "MEDIUM";
-            case HIGH, XHIGH -> "HIGH";
-        };
+        return GeminiRequestEncoder.thinkingLevelFor(modelId, effort);
     }
 
     static int thinkingBudgetFor(String modelId, ReasoningEffort effort) {
-        String lower = modelId == null ? "" : modelId.toLowerCase(Locale.ROOT);
-        ReasoningEffort effective = effort == ReasoningEffort.XHIGH ? ReasoningEffort.HIGH : effort;
-        if (lower.contains("2.5-pro")) {
-            return switch (effective) {
-                case NONE -> 0;
-                case MINIMAL -> 128;
-                case LOW -> 2048;
-                case MEDIUM -> 8192;
-                case HIGH, XHIGH -> 32768;
-            };
-        }
-        if (lower.contains("2.5-flash-lite")) {
-            return switch (effective) {
-                case NONE -> 0;
-                case MINIMAL -> 512;
-                case LOW -> 2048;
-                case MEDIUM -> 8192;
-                case HIGH, XHIGH -> 24576;
-            };
-        }
-        if (lower.contains("2.5-flash")) {
-            return switch (effective) {
-                case NONE -> 0;
-                case MINIMAL -> 128;
-                case LOW -> 2048;
-                case MEDIUM -> 8192;
-                case HIGH, XHIGH -> 24576;
-            };
-        }
-        return -1;
+        return GeminiRequestEncoder.thinkingBudgetFor(modelId, effort);
     }
 
     private static TokenUsage parseUsage(JsonNode usageMeta) {

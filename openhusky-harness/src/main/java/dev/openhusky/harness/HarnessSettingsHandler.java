@@ -2,11 +2,9 @@ package dev.openhusky.harness;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
-import dev.openhusky.mcp.McpServerConfig;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -16,17 +14,18 @@ import java.util.function.Consumer;
 
 /**
  * Handles {@code /api/settings} and {@code /api/settings/*} endpoints for agent limits,
- * environment/custom LLM providers, web search configuration, and MCP server management.
+ * environment/custom LLM providers, web search configuration, and delegates MCP server
+ * management to {@link HarnessMcpSettingsHandler}.
  */
 final class HarnessSettingsHandler {
 
     private final HarnessConfig config;
     private final HarnessModelRegistry modelRegistry;
     private final HarnessSettingsStore settingsStore;
-    private final HarnessMcpOAuthManager oauthManager;
     private final DeepSeekWebTools envDefaultWebTools;
     private final HarnessProfiles profiles;
     private final Consumer<HarnessSettingsStore.HarnessSettings> reloadAllFromSettings;
+    private final HarnessMcpSettingsHandler mcpHandler;
 
     HarnessSettingsHandler(
             HarnessConfig config,
@@ -40,10 +39,11 @@ final class HarnessSettingsHandler {
         this.config = config;
         this.modelRegistry = modelRegistry;
         this.settingsStore = settingsStore;
-        this.oauthManager = oauthManager;
         this.envDefaultWebTools = envDefaultWebTools;
         this.profiles = profiles;
         this.reloadAllFromSettings = reloadAllFromSettings;
+        this.mcpHandler = new HarnessMcpSettingsHandler(
+                settingsStore, oauthManager, profiles, reloadAllFromSettings);
     }
 
     void handleGetSettings(HttpExchange exchange) throws IOException {
@@ -164,66 +164,8 @@ final class HarnessSettingsHandler {
             return;
         }
 
-        if ("mcp".equals(tail)) {
-            if (!"POST".equals(method)) {
-                HarnessHttp.sendMethodNotAllowed(exchange, "POST, OPTIONS");
-                return;
-            }
-            JsonNode body = HarnessHttp.readRequiredJsonBody(exchange);
-            if (body == null) {
-                return;
-            }
-            handleCreateMcpServer(exchange, body);
-            return;
-        }
-
-        if ("mcp/import".equals(tail)) {
-            if (!"POST".equals(method)) {
-                HarnessHttp.sendMethodNotAllowed(exchange, "POST, OPTIONS");
-                return;
-            }
-            JsonNode body = HarnessHttp.readRequiredJsonBody(exchange);
-            if (body == null) {
-                return;
-            }
-            handleImportMcpServers(exchange, body);
-            return;
-        }
-
-        if ("mcp/export".equals(tail)) {
-            if (!"GET".equals(method)) {
-                HarnessHttp.sendMethodNotAllowed(exchange, "GET, OPTIONS");
-                return;
-            }
-            handleExportMcpServers(exchange);
-            return;
-        }
-
-        if (tail.startsWith("mcp/")) {
-            String sub = tail.substring("mcp/".length());
-            if (sub.endsWith("/reconnect")) {
-                if (!"POST".equals(method)) {
-                    HarnessHttp.sendMethodNotAllowed(exchange, "POST, OPTIONS");
-                    return;
-                }
-                String name = HarnessHttp.urlDecode(sub.substring(0, sub.length() - "/reconnect".length()));
-                handleReconnectMcpServer(exchange, name);
-                return;
-            }
-            String name = HarnessHttp.urlDecode(sub);
-            if ("PUT".equals(method)) {
-                JsonNode body = HarnessHttp.readRequiredJsonBody(exchange);
-                if (body == null) {
-                    return;
-                }
-                handleUpdateMcpServer(exchange, name, body);
-                return;
-            }
-            if ("DELETE".equals(method)) {
-                handleDeleteMcpServer(exchange, name);
-                return;
-            }
-            HarnessHttp.sendMethodNotAllowed(exchange, "PUT, DELETE, OPTIONS");
+        if ("mcp".equals(tail) || tail.startsWith("mcp/")) {
+            mcpHandler.handleSubroute(exchange, method, tail);
             return;
         }
 
@@ -466,158 +408,6 @@ final class HarnessSettingsHandler {
                 updated.webSearch(), profiles.deepSeekWebTools(), envDefaultWebTools));
         resp.put("webToolsEnabled", profiles.deepSeekWebTools().isConfigured());
         HarnessHttp.sendJson(exchange, 200, resp);
-    }
-
-    private void handleCreateMcpServer(HttpExchange exchange, JsonNode body) throws IOException {
-        HarnessSettingsStore.McpServerEntry entry = HarnessSettingsCodec.parseMcpServerEntry(body, null, null);
-        HarnessSettingsCodec.validateMcpServerEntry(entry);
-        HarnessSettingsStore.HarnessSettings updated = settingsStore.update(cur -> {
-            for (HarnessSettingsStore.McpServerEntry existing : cur.mcpServers()) {
-                if (entry.name().equals(existing.name())) {
-                    throw new IllegalStateException("MCP server already exists: " + entry.name());
-                }
-            }
-            List<HarnessSettingsStore.McpServerEntry> next = new ArrayList<>(cur.mcpServers());
-            next.add(entry);
-            return new HarnessSettingsStore.HarnessSettings(
-                    cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
-        });
-        reloadAllFromSettings.accept(updated);
-        HarnessHttp.sendJson(exchange, 201, Map.of(
-                "server", HarnessSettingsCodec.encodeMcpServerDto(entry, profiles.mcpServerStatus(entry.name()).orElse(null))));
-    }
-
-    private void handleUpdateMcpServer(HttpExchange exchange, String name, JsonNode body) throws IOException {
-        HarnessSettingsStore.HarnessSettings current = settingsStore.load();
-        HarnessSettingsStore.McpServerEntry existing = current.mcpServers().stream()
-                .filter(s -> name.equals(s.name()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("MCP server not found: " + name));
-        HarnessSettingsStore.McpServerEntry entry = HarnessSettingsCodec.parseMcpServerEntry(body, name, existing);
-        HarnessSettingsCodec.validateMcpServerEntry(entry);
-        HarnessSettingsStore.HarnessSettings updated = settingsStore.update(cur -> {
-            List<HarnessSettingsStore.McpServerEntry> next = new ArrayList<>();
-            boolean replaced = false;
-            for (HarnessSettingsStore.McpServerEntry s : cur.mcpServers()) {
-                if (name.equals(s.name())) {
-                    next.add(entry);
-                    replaced = true;
-                } else {
-                    next.add(s);
-                }
-            }
-            if (!replaced) {
-                throw new IllegalArgumentException("MCP server not found: " + name);
-            }
-            return new HarnessSettingsStore.HarnessSettings(
-                    cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
-        });
-        reloadAllFromSettings.accept(updated);
-        HarnessHttp.sendJson(exchange, 200, Map.of(
-                "server", HarnessSettingsCodec.encodeMcpServerDto(entry, profiles.mcpServerStatus(name).orElse(null))));
-    }
-
-    private void handleDeleteMcpServer(HttpExchange exchange, String name) throws IOException {
-        HarnessSettingsStore.HarnessSettings updated = settingsStore.update(cur -> {
-            List<HarnessSettingsStore.McpServerEntry> next = cur.mcpServers().stream()
-                    .filter(s -> !name.equals(s.name()))
-                    .toList();
-            if (next.size() == cur.mcpServers().size()) {
-                throw new IllegalArgumentException("MCP server not found: " + name);
-            }
-            return new HarnessSettingsStore.HarnessSettings(
-                    cur.providers(), cur.webSearch(), next, cur.maxStepsPerTurn(), cur.disabledEnvProviders());
-        });
-        oauthManager.disconnect(name);
-        reloadAllFromSettings.accept(updated);
-        HarnessHttp.sendJson(exchange, 200, Map.of("deleted", true, "name", name));
-    }
-
-    private void handleReconnectMcpServer(HttpExchange exchange, String name) throws IOException {
-        HarnessSettingsStore.HarnessSettings current = settingsStore.load();
-        reloadAllFromSettings.accept(current);
-        HarnessProfiles.McpServerRuntimeStatus status = profiles.mcpServerStatus(name)
-                .orElseThrow(() -> new IllegalArgumentException("MCP server not found: " + name));
-        HarnessHttp.sendJson(exchange, 200, Map.of("server", status));
-    }
-
-    private void handleImportMcpServers(HttpExchange exchange, JsonNode body) throws IOException {
-        final JsonNode rootNode;
-        if (body.has("json") && body.get("json").isTextual()) {
-            try {
-                rootNode = HarnessHttp.MAPPER.readTree(body.get("json").asText());
-            } catch (IOException e) {
-                throw new IllegalArgumentException("Invalid MCP JSON payload: " + e.getMessage());
-            }
-        } else {
-            rootNode = body;
-        }
-        if (rootNode == null || !rootNode.isObject() || !rootNode.has("mcpServers") || !rootNode.get("mcpServers").isObject()) {
-            throw new IllegalArgumentException("Expected JSON object containing 'mcpServers'");
-        }
-        // Validate via McpServerConfig.parseMcpJson
-        String normalizedJson = HarnessHttp.MAPPER.writeValueAsString(rootNode);
-        McpServerConfig.parseMcpJson(normalizedJson);
-
-        List<HarnessSettingsStore.McpServerEntry> importedEntries = new ArrayList<>();
-        Iterator<Map.Entry<String, JsonNode>> fields = rootNode.get("mcpServers").fields();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> field = fields.next();
-            String name = HarnessHttp.nonBlank(field.getKey());
-            JsonNode cfg = field.getValue();
-            if (name == null || cfg == null || !cfg.isObject()) {
-                continue;
-            }
-            boolean enabled = !cfg.path("disabled").asBoolean(false);
-            boolean hasCommand = cfg.hasNonNull("command");
-            String transport = hasCommand ? "stdio" : "streamable-http";
-            Integer timeoutSec = cfg.hasNonNull("timeoutSeconds") ? cfg.get("timeoutSeconds").asInt(30)
-                    : (cfg.hasNonNull("timeoutMs") ? Math.max(1, (int) (cfg.get("timeoutMs").asLong() / 1000L)) : 30);
-            boolean trustRo = cfg.path("trustReadOnlyHint").asBoolean(false);
-            String url = HarnessHttp.nonBlank(HarnessHttp.textOrNull(cfg, "url"));
-            Map<String, String> headers = HarnessHttp.readStringMap(cfg.get("headers"));
-            JsonNode oauthNode = cfg.get("oauth");
-            boolean oauthEnabled = cfg.path("oauthEnabled").asBoolean(oauthNode != null && oauthNode.isObject());
-            HarnessSettingsStore.McpOAuthEntry oauthEntry = HarnessSettingsCodec.parseOAuthEntry(oauthNode, null, false);
-            String command = HarnessHttp.nonBlank(HarnessHttp.textOrNull(cfg, "command"));
-            List<String> args = HarnessHttp.readStringList(cfg.get("args"));
-            Map<String, String> env = HarnessHttp.readStringMap(cfg.get("env"));
-            String cwd = HarnessHttp.nonBlank(HarnessHttp.textOrNull(cfg, "cwd"));
-            if (cwd == null) {
-                cwd = HarnessHttp.nonBlank(HarnessHttp.textOrNull(cfg, "workingDirectory"));
-            }
-            HarnessSettingsStore.McpServerEntry entry = new HarnessSettingsStore.McpServerEntry(
-                    name, transport, enabled, timeoutSec, trustRo, url, headers,
-                    oauthEnabled, oauthEntry, command, args, env, cwd);
-            HarnessSettingsCodec.validateMcpServerEntry(entry);
-            importedEntries.add(entry);
-        }
-
-        HarnessSettingsStore.HarnessSettings updated = settingsStore.update(cur -> {
-            Map<String, HarnessSettingsStore.McpServerEntry> byName = new LinkedHashMap<>();
-            for (HarnessSettingsStore.McpServerEntry existing : cur.mcpServers()) {
-                byName.put(existing.name(), existing);
-            }
-            for (HarnessSettingsStore.McpServerEntry imp : importedEntries) {
-                byName.put(imp.name(), imp);
-            }
-            return new HarnessSettingsStore.HarnessSettings(
-                    cur.providers(),
-                    cur.webSearch(),
-                    List.copyOf(byName.values()),
-                    cur.maxStepsPerTurn(),
-                    cur.disabledEnvProviders());
-        });
-        reloadAllFromSettings.accept(updated);
-        HarnessHttp.sendJson(exchange, 200, Map.of(
-                "imported", importedEntries.size(),
-                "mcpServers", HarnessSettingsCodec.buildMergedMcpDtos(updated, profiles)
-        ));
-    }
-
-    private void handleExportMcpServers(HttpExchange exchange) throws IOException {
-        HarnessSettingsStore.HarnessSettings settings = settingsStore.load();
-        HarnessHttp.sendJson(exchange, 200, HarnessSettingsCodec.buildMcpExportJson(settings));
     }
 
     private Map<String, Object> buildSettingsPayload(HarnessSettingsStore.HarnessSettings settings) {

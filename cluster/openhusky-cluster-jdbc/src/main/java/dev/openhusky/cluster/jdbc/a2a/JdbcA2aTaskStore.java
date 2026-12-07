@@ -11,6 +11,7 @@ import dev.openhusky.a2a.server.A2aTaskStore;
 import dev.openhusky.cluster.jdbc.JdbcClusterSchema;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.JdbcSupport;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -20,14 +21,11 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.TimeZone;
 import java.util.function.UnaryOperator;
 
 /**
@@ -41,7 +39,6 @@ import java.util.function.UnaryOperator;
  */
 public final class JdbcA2aTaskStore implements A2aTaskStore {
 
-    private static final TimeZone UTC = TimeZone.getTimeZone(ZoneOffset.UTC);
     private static final int MAX_UPSERT_RETRIES = 5;
     private static final ObjectMapper MAPPER = A2aJsonRpcCodec.objectMapper();
 
@@ -88,9 +85,9 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
 
-        for (int attempt = 0; attempt < MAX_UPSERT_RETRIES; attempt++) {
-            try {
-                inTransaction(conn -> {
+        JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
                     LockedOwner existing = lockExistingOwner(conn, task.id());
                     if (!existing.exists()) {
                         String insertSql = "INSERT INTO " + tasksTable
@@ -102,14 +99,9 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                             ps.setString(3, state);
                             ps.setString(4, ownerJson);
                             ps.setString(5, taskJson);
-                            setTimestampUtc(ps, 6, nowTs);
-                            setTimestampUtc(ps, 7, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 6, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 7, nowTs);
                             ps.executeUpdate();
-                        } catch (SQLException e) {
-                            if (JdbcDialect.isDuplicateKey(e)) {
-                                throw new ConcurrentUpsertRetry();
-                            }
-                            throw e;
                         }
                     } else if (existing.ownerJson() == null || existing.ownerJson().isBlank()) {
                         String updateSql = "UPDATE " + tasksTable
@@ -120,7 +112,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                             ps.setString(2, state);
                             ps.setString(3, ownerJson);
                             ps.setString(4, taskJson);
-                            setTimestampUtc(ps, 5, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
                             ps.setString(6, task.id());
                             ps.executeUpdate();
                         }
@@ -133,20 +125,17 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                             ps.setString(1, task.contextId());
                             ps.setString(2, state);
                             ps.setString(3, taskJson);
-                            setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
                             ps.setString(5, task.id());
                             ps.executeUpdate();
                         }
                     }
                     return null;
-                }, "Failed to save A2A task " + task.id());
-                return;
-            } catch (ConcurrentUpsertRetry retry) {
-                if (attempt == MAX_UPSERT_RETRIES - 1) {
-                    throw new IllegalStateException("Exceeded retries saving A2A task " + task.id());
-                }
-            }
-        }
+                },
+                MAX_UPSERT_RETRIES,
+                JdbcA2aTaskStore::isDuplicateKeyException,
+                "Failed to save A2A task " + task.id(),
+                () -> new IllegalStateException("Exceeded retries saving A2A task " + task.id()));
     }
 
     @Override
@@ -304,7 +293,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
             UnaryOperator<A2aTask> mutator,
             String errorMessage
     ) {
-        return inTransaction(conn -> {
+        return JdbcSupport.inTransaction(dataSource, conn -> {
             String selectSql = "SELECT task_json FROM " + tasksTable + " WHERE task_id = ? FOR UPDATE";
             String existingJson;
             try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
@@ -331,7 +320,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                 ps.setString(1, updated.contextId());
                 ps.setString(2, updated.status().state().wireValue());
                 ps.setString(3, updatedJson);
-                setTimestampUtc(ps, 4, nowTs);
+                JdbcSupport.setTimestampUtc(ps, 4, nowTs);
                 ps.setString(5, taskId);
                 ps.executeUpdate();
             }
@@ -352,35 +341,8 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }
     }
 
-    private <T> T inTransaction(SqlWork<T> work, String errorMessage) {
-        try (Connection conn = dataSource.getConnection()) {
-            boolean originalAutoCommit = conn.getAutoCommit();
-            if (originalAutoCommit) {
-                conn.setAutoCommit(false);
-            }
-            try {
-                T result = work.run(conn);
-                conn.commit();
-                return result;
-            } catch (ConcurrentUpsertRetry retry) {
-                rollbackQuietly(conn);
-                throw retry;
-            } catch (Exception e) {
-                rollbackQuietly(conn);
-                if (e instanceof RuntimeException re) {
-                    throw re;
-                }
-                throw new IllegalStateException(errorMessage, e);
-            } finally {
-                if (originalAutoCommit) {
-                    restoreAutoCommitQuietly(conn);
-                }
-            }
-        } catch (ConcurrentUpsertRetry retry) {
-            throw retry;
-        } catch (SQLException e) {
-            throw new IllegalStateException(errorMessage, e);
-        }
+    private static boolean isDuplicateKeyException(Exception e) {
+        return e instanceof SQLException se && JdbcDialect.isDuplicateKey(se);
     }
 
     private static List<A2aMessage> appendMessageIfNew(List<A2aMessage> existing, A2aMessage message) {
@@ -431,39 +393,8 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }
     }
 
-    private static void setTimestampUtc(PreparedStatement ps, int index, Timestamp ts) throws SQLException {
-        ps.setTimestamp(index, ts, Calendar.getInstance(UTC));
-    }
-
-    private static void rollbackQuietly(Connection conn) {
-        try {
-            conn.rollback();
-        } catch (SQLException ignored) {
-            // Preserve original exception
-        }
-    }
-
-    private static void restoreAutoCommitQuietly(Connection conn) {
-        try {
-            conn.setAutoCommit(true);
-        } catch (SQLException ignored) {
-            // Pool hygiene
-        }
-    }
-
-    @FunctionalInterface
-    private interface SqlWork<T> {
-        T run(Connection conn) throws Exception;
-    }
-
     private record LockedOwner(boolean exists, String ownerJson) {
         static final LockedOwner ABSENT = new LockedOwner(false, null);
-    }
-
-    private static final class ConcurrentUpsertRetry extends RuntimeException {
-        ConcurrentUpsertRetry() {
-            super(null, null, false, false);
-        }
     }
 
     public static final class Builder {

@@ -4,13 +4,9 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
-import dev.openhusky.ai.model.StopReason;
-import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
-import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
-import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.event.AgentEvent;
@@ -24,11 +20,8 @@ import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Type;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -38,12 +31,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -54,8 +43,6 @@ import java.util.function.Supplier;
  * {@link AgentEvent} stream.
  */
 public final class AgentSession {
-
-    private static final Logger LOG = LoggerFactory.getLogger(AgentSession.class);
 
     /**
      * Atomic snapshot coupling {@code (model, client, reasoningEffort)} so step execution
@@ -96,6 +83,8 @@ public final class AgentSession {
     private final AtomicReference<BindingState> bindingState;
     private final AtomicLong policyGenerationSeq = new AtomicLong(0L);
     private final AtomicReference<PolicyState> policyState;
+    private final SessionLeaseRunner leaseRunner;
+    private final ConcurrentRunAdmission runAdmission;
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -126,7 +115,11 @@ public final class AgentSession {
                 new EventContext(this.sessionId, this.principal, initialBinding.model())
         ));
         this.policyState = new AtomicReference<>(new PolicyState(0L, runtime.permissionPolicy(), false));
-        this.loop = new AgentLoop(runtime, sessionId, this.principal);
+        this.loop = new AgentLoop(runtime, this.sessionId, this.principal);
+        this.leaseRunner = new SessionLeaseRunner(
+                runtime, this.sessionId, this.principal, this.subscribers, this.activeAbort);
+        this.runAdmission = new ConcurrentRunAdmission(
+                runtime, this.sessionId, this.principal, this.loop, this.leaseRunner, this::abort);
     }
 
     public String sessionId() {
@@ -330,17 +323,17 @@ public final class AgentSession {
             throw new IllegalArgumentException("approvalId must not be blank");
         }
         Objects.requireNonNull(decision, "decision");
-        ensureRuntimeAcceptingWork();
+        leaseRunner.ensureRuntimeAcceptingWork();
 
         SessionHeader header = runtime.sessionStore().getHeader(sessionId)
                 .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
         verifyAccess(header);
 
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
-        SessionLease lease = acquireLeaseOrThrow("resumeApproval");
+        SessionLease lease = leaseRunner.acquireLeaseOrThrow("resumeApproval");
         AbortSignal parentSignal = externalSignal != null ? externalSignal : AbortSignal.none();
 
-        return runUnderAcquiredLease(lease, parentSignal, runConfig, perRunListener, true,
+        return runAdmission.runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
                 (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
                     List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
                     SessionProjection projection = SessionProjector.project(branch);
@@ -470,7 +463,7 @@ public final class AgentSession {
                                                                  StructuredOutputOptions options,
                                                                  Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
-        ensureRuntimeAcceptingWork();
+        leaseRunner.ensureRuntimeAcceptingWork();
         ensureSessionAuthorizedAndCreated();
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         StructuredOutputOptions effectiveOptions = options != null ? options : StructuredOutputOptions.defaults();
@@ -478,8 +471,8 @@ public final class AgentSession {
         AgentLoop.StructuredOutputTask<T> task = new AgentLoop.StructuredOutputTask<>(
                 codec, effectiveOptions.maxValidationRetries());
 
-        SessionLease lease = acquireLeaseOrThrow("prompt");
-        AgentLoop.StructuredLoopOutcome<T> outcome = executeUnderAcquiredLeaseGeneric(
+        SessionLease lease = leaseRunner.acquireLeaseOrThrow("prompt");
+        AgentLoop.StructuredLoopOutcome<T> outcome = leaseRunner.executeUnderLease(
                 lease,
                 AbortSignal.none(),
                 runConfig,
@@ -536,360 +529,13 @@ public final class AgentSession {
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
-        ensureRuntimeAcceptingWork();
+        leaseRunner.ensureRuntimeAcceptingWork();
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         ensureSessionAuthorizedAndCreated();
 
         AbortSignal effectiveParent = parentSignal != null ? parentSignal : AbortSignal.none();
-        Optional<SessionLease> acquired = runtime.leaseManager().tryAcquire(
-                sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-        if (acquired.isPresent()) {
-            return executePromptUnderLease(acquired.get(), userMessage, runConfig, effectiveParent,
-                    inheritedAttributes, perRunListener);
-        }
-
-        ConcurrentRunPolicy policy = runConfig.concurrentRunPolicy();
-        if (policy == ConcurrentRunPolicy.REJECT) {
-            throw new SessionBusyException(
-                    sessionId, "prompt",
-                    "Session '" + sessionId + "' already has an active operation; cannot start 'prompt' concurrently");
-        }
-        if (policy == ConcurrentRunPolicy.STEER) {
-            String cmdId = UUID.randomUUID().toString();
-            String text = userMessage.plainText();
-            runtime.controlPlane().publish(new RunControlPlane.Command.Steer(
-                    cmdId, sessionId, text, principal.id(), Instant.now()));
-            if (!runtime.leaseManager().isLeased(sessionId)) {
-                Optional<SessionLease> handedOff = runtime.leaseManager().tryAcquire(
-                        sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-                if (handedOff.isPresent()) {
-                    List<RunControlPlane.Command.Steer> drained = runtime.controlPlane().drainSteer(sessionId);
-                    String merged = mergeSteerTexts(drained);
-                    if (merged != null) {
-                        return executePromptUnderLease(handedOff.get(), Message.UserMessage.of(merged),
-                                runConfig, effectiveParent, inheritedAttributes, perRunListener);
-                    }
-                    handedOff.get().close();
-                }
-            }
-            return queuedResult();
-        }
-        if (policy == ConcurrentRunPolicy.FOLLOW_UP) {
-            String cmdId = UUID.randomUUID().toString();
-            String text = userMessage.plainText();
-            runtime.controlPlane().publish(new RunControlPlane.Command.FollowUp(
-                    cmdId, sessionId, text, principal.id(), Instant.now()));
-            if (!runtime.leaseManager().isLeased(sessionId)) {
-                Optional<SessionLease> handedOff = runtime.leaseManager().tryAcquire(
-                        sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-                if (handedOff.isPresent()) {
-                    Optional<RunControlPlane.Command.FollowUp> polled = runtime.controlPlane().pollFollowUp(sessionId);
-                    if (polled.isPresent()) {
-                        return executePromptUnderLease(handedOff.get(), Message.UserMessage.of(polled.get().text()),
-                                runConfig, effectiveParent, inheritedAttributes, perRunListener);
-                    }
-                    handedOff.get().close();
-                }
-            }
-            return queuedResult();
-        }
-        if (policy == ConcurrentRunPolicy.INTERRUPT) {
-            abort("Interrupted by new run");
-            long deadlineNanos = System.nanoTime() + runtime.interruptGracePeriod().toNanos();
-            long sleepMs = 15L;
-            while (System.nanoTime() < deadlineNanos) {
-                effectiveParent.throwIfAborted();
-                ensureRuntimeAcceptingWork();
-                Optional<SessionLease> retried = runtime.leaseManager().tryAcquire(
-                        sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-                if (retried.isPresent()) {
-                    return executePromptUnderLease(retried.get(), userMessage, runConfig, effectiveParent,
-                            inheritedAttributes, perRunListener);
-                }
-                try {
-                    Thread.sleep(sleepMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new SessionBusyException(sessionId, "prompt",
-                            "Interrupted while waiting for active run on session '" + sessionId + "' to stop");
-                }
-                sleepMs = Math.min(50L, sleepMs + 5L);
-            }
-            Optional<SessionLease> lastTry = runtime.leaseManager().tryAcquire(
-                    sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-            if (lastTry.isPresent()) {
-                return executePromptUnderLease(lastTry.get(), userMessage, runConfig, effectiveParent,
-                        inheritedAttributes, perRunListener);
-            }
-            throw new SessionBusyException(
-                    sessionId, "prompt",
-                    "Timed out waiting for active run on session '" + sessionId + "' to abort under INTERRUPT policy");
-        }
-        throw new IllegalStateException("Unhandled ConcurrentRunPolicy: " + policy);
-    }
-
-    private RunResult executePromptUnderLease(SessionLease lease,
-                                              Message.UserMessage userMessage,
-                                              EffectiveRunConfig runConfig,
-                                              AbortSignal parentSignal,
-                                              Map<String, Object> inheritedAttributes,
-                                              Consumer<AgentEvent> perRunListener) {
-        return runUnderAcquiredLease(lease, parentSignal, runConfig, perRunListener, true,
-                (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> loop.run(
-                        userMessage,
-                        runConfig,
-                        controller,
-                        activeRunId,
-                        nudged,
-                        drainRequested,
-                        fencingToken,
-                        inheritedAttributes,
-                        broadcast
-                ));
-    }
-
-    private RunResult queuedResult() {
-        return new RunResult(
-                sessionId,
-                UUID.randomUUID().toString(),
-                null,
-                StopReason.END_TURN,
-                RunTerminationReason.QUEUED,
-                TokenUsage.ZERO,
-                0,
-                0,
-                0L,
-                null
-        );
-    }
-
-    private static String mergeSteerTexts(List<RunControlPlane.Command.Steer> steers) {
-        if (steers == null || steers.isEmpty()) {
-            return null;
-        }
-        StringBuilder sb = new StringBuilder();
-        for (RunControlPlane.Command.Steer s : steers) {
-            if (s.text() != null && !s.text().isBlank()) {
-                if (!sb.isEmpty()) {
-                    sb.append('\n');
-                }
-                sb.append(s.text());
-            }
-        }
-        return sb.isEmpty() ? null : sb.toString();
-    }
-
-    private EffectiveRunConfig resolveEffectiveRunConfig(RunOptions runOptions) {
-        RunOptions opts = runOptions != null ? runOptions : RunOptions.empty();
-        ModelBinding sessionBinding = bindingState.get().binding();
-        ModelSpec initialModel = opts.model() != null ? opts.model() : sessionBinding.model();
-        LlmClient initialClient = opts.llmClient() != null ? opts.llmClient() : sessionBinding.client();
-        if (initialModel == null || initialClient == null) {
-            throw new IllegalStateException(
-                    "Both LlmClient and ModelSpec must be configured on AgentRuntime, bound via AgentSession.setModel(), or supplied via RunOptions");
-        }
-        Supplier<ModelBinding> bindingSupplier = () -> {
-            ModelBinding current = bindingState.get().binding();
-            ModelSpec m = opts.model() != null ? opts.model() : current.model();
-            LlmClient c = opts.llmClient() != null ? opts.llmClient() : current.client();
-            ReasoningEffort e = opts.reasoningEffort() != null ? opts.reasoningEffort() : current.reasoningEffort();
-            if (m == null || c == null) {
-                throw new IllegalStateException(
-                        "Both LlmClient and ModelSpec must remain non-null during run execution");
-            }
-            return new ModelBinding(m, c, e);
-        };
-        Supplier<PolicyState> policySupplier;
-        if (opts.permissionPolicy() != null) {
-            PolicyState runPolicy = new PolicyState(policyGenerationSeq.incrementAndGet(), opts.permissionPolicy(), true);
-            policySupplier = () -> runPolicy;
-        } else {
-            policySupplier = this::currentPolicyState;
-        }
-        return EffectiveRunConfig.resolve(runtime, opts, bindingSupplier, policySupplier);
-    }
-
-    @FunctionalInterface
-    private interface LeasedLoopInvocation<R> {
-        R run(AbortSignal.Controller controller,
-              AtomicReference<String> activeRunId,
-              AtomicBoolean nudgedSinceLastFollowUpPoll,
-              BooleanSupplier drainRequested,
-              long fencingToken,
-              Consumer<AgentEvent> broadcast);
-    }
-
-    private RunResult runUnderAcquiredLease(SessionLease initialLease,
-                                            AbortSignal parentSignal,
-                                            EffectiveRunConfig runConfig,
-                                            Consumer<AgentEvent> perRunListener,
-                                            boolean checkTailFollowUpHandoff,
-                                            LeasedLoopInvocation<RunResult> invocation) {
-        AtomicBoolean tailNudged = new AtomicBoolean(false);
-        RunResult result = executeUnderAcquiredLeaseWithNudgeFlag(
-                initialLease, parentSignal, runConfig, perRunListener, tailNudged, invocation);
-
-        // Close the follow-up evaporation race window between final pollFollowUp and lease.close():
-        // If a nudge arrived right before lease release during a normal completed exit, attempt
-        // one immediate re-acquire and process any remaining follow-up turn.
-        if (checkTailFollowUpHandoff
-                && tailNudged.get()
-                && result != null
-                && result.terminationReason() == RunTerminationReason.COMPLETED
-                && !parentSignal.isAborted()
-                && !runtime.isShuttingDown()) {
-            Optional<SessionLease> reacquired = runtime.leaseManager().tryAcquire(
-                    sessionId, runtime.instanceId(), "prompt", runtime.leaseTtl());
-            if (reacquired.isPresent()) {
-                Optional<RunControlPlane.Command.FollowUp> lateFollowUp = runtime.controlPlane().pollFollowUp(sessionId);
-                if (lateFollowUp.isPresent()) {
-                    return executePromptUnderLease(
-                            reacquired.get(),
-                            Message.UserMessage.of(lateFollowUp.get().text()),
-                            runConfig,
-                            parentSignal,
-                            Map.of(),
-                            perRunListener);
-                }
-                reacquired.get().close();
-            }
-        }
-        return result;
-    }
-
-    private <R> R executeUnderAcquiredLeaseGeneric(SessionLease lease,
-                                                   AbortSignal parentSignal,
-                                                   EffectiveRunConfig runConfig,
-                                                   Consumer<AgentEvent> perRunListener,
-                                                   LeasedLoopInvocation<R> invocation) {
-        return executeUnderAcquiredLeaseWithNudgeFlag(
-                lease, parentSignal, runConfig, perRunListener, new AtomicBoolean(false), invocation);
-    }
-
-    private <R> R executeUnderAcquiredLeaseWithNudgeFlag(SessionLease lease,
-                                                         AbortSignal parentSignal,
-                                                         EffectiveRunConfig runConfig,
-                                                         Consumer<AgentEvent> perRunListener,
-                                                         AtomicBoolean nudgedSinceLastFollowUpPoll,
-                                                         LeasedLoopInvocation<R> invocation) {
-        AbortSignal.Controller controller = null;
-        AgentRuntime.ActiveRunHandle runHandle = null;
-        ScheduledFuture<?> heartbeat = null;
-        AutoCloseable nudgeSubscription = null;
-        try {
-            controller = AbortSignal.createLinked(parentSignal);
-            runHandle = runtime.registerActiveRun(sessionId, controller);
-            activeAbort.set(controller);
-
-            final AbortSignal.Controller activeCtrl = controller;
-            AtomicReference<String> activeRunId = new AtomicReference<>();
-            heartbeat = startLeaseHeartbeat(lease, activeCtrl);
-
-            nudgeSubscription = runtime.controlPlane().subscribeNudge(sessionId, () -> {
-                nudgedSinceLastFollowUpPoll.set(true);
-                String runId = activeRunId.get();
-                runtime.controlPlane().pollAbort(sessionId, runId).ifPresent(cmd ->
-                        activeCtrl.abort(cmd.reason() != null ? cmd.reason() : "Aborted"));
-            });
-
-            Consumer<AgentEvent> broadcast = event -> {
-                if (perRunListener != null) {
-                    notifyListener(perRunListener, event);
-                }
-                for (Consumer<AgentEvent> subscriber : subscribers) {
-                    notifyListener(subscriber, event);
-                }
-                List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
-                if (!runtimeListeners.isEmpty()) {
-                    EventContext runEventContext = new EventContext(
-                            sessionId, principal, runConfig.modelBindingSupplier().get().model());
-                    for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
-                        notifyRuntimeListener(runtimeListeners.get(i), runEventContext, event);
-                    }
-                }
-            };
-
-            final AgentRuntime.ActiveRunHandle handleRef = runHandle;
-            BooleanSupplier drainRequested = () -> handleRef.stopAtNextStepBoundary.get() || runtime.isShuttingDown();
-            return invocation.run(activeCtrl, activeRunId, nudgedSinceLastFollowUpPoll, drainRequested,
-                    lease.fencingToken(), broadcast);
-        } finally {
-            if (heartbeat != null) {
-                heartbeat.cancel(false);
-            }
-            if (controller != null) {
-                activeAbort.compareAndSet(controller, null);
-            }
-            try {
-                lease.close();
-            } finally {
-                if (nudgeSubscription != null) {
-                    try {
-                        nudgeSubscription.close();
-                    } catch (Exception ignored) {
-                        // Best-effort unsubscribe
-                    }
-                }
-                if (controller != null) {
-                    controller.close();
-                }
-                runtime.unregisterActiveRun(runHandle);
-            }
-        }
-    }
-
-    private ScheduledFuture<?> startLeaseHeartbeat(SessionLease lease, AbortSignal.Controller controller) {
-        Duration ttl = runtime.leaseTtl();
-        long periodMs = Math.max(20L, ttl.toMillis() / 3L);
-        AtomicBoolean renewInFlight = new AtomicBoolean(false);
-        AtomicReference<ScheduledFuture<?>> selfRef = new AtomicReference<>();
-        ScheduledFuture<?> future = AgentRuntime.scheduleHeartbeat(() -> {
-            if (!renewInFlight.compareAndSet(false, true)) {
-                return;
-            }
-            HuskyExecutors.startThread("openhusky-lease-renew", () -> {
-                try {
-                    boolean renewed = lease.renew(ttl);
-                    if (!renewed) {
-                        LOG.warn("Session lease lost for session '{}' (owner='{}', token={}); aborting active run",
-                                sessionId, lease.ownerId(), lease.fencingToken());
-                        controller.abort("Session lease lost");
-                        ScheduledFuture<?> f = selfRef.get();
-                        if (f != null) {
-                            f.cancel(false);
-                        }
-                    }
-                } catch (RuntimeException ex) {
-                    LOG.warn("Session lease renewal failed for session '{}': {}", sessionId, ex.getMessage(), ex);
-                    controller.abort("Session lease lost");
-                    ScheduledFuture<?> f = selfRef.get();
-                    if (f != null) {
-                        f.cancel(false);
-                    }
-                } finally {
-                    renewInFlight.set(false);
-                }
-            });
-        }, periodMs);
-        selfRef.set(future);
-        return future;
-    }
-
-    private SessionLease acquireLeaseOrThrow(String operation) {
-        return runtime.leaseManager()
-                .tryAcquire(sessionId, runtime.instanceId(), operation, runtime.leaseTtl())
-                .orElseThrow(() -> new SessionBusyException(
-                        sessionId,
-                        operation,
-                        "Session '" + sessionId + "' already has an active operation; cannot start '"
-                                + operation + "' concurrently"));
-    }
-
-    private void ensureRuntimeAcceptingWork() {
-        if (runtime.isShuttingDown()) {
-            throw new RuntimeShuttingDownException(
-                    "AgentRuntime '" + runtime.instanceId() + "' is shutting down and not accepting new operations");
-        }
+        return runAdmission.executeOrAdmitPrompt(
+                userMessage, runConfig, effectiveParent, inheritedAttributes, perRunListener);
     }
 
     /**
@@ -906,7 +552,7 @@ public final class AgentSession {
      * Manually triggers context compaction on the active branch with cooperative cancellation.
      */
     public boolean compactNow(AbortSignal signal) {
-        ensureRuntimeAcceptingWork();
+        leaseRunner.ensureRuntimeAcceptingWork();
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         ModelBinding preflight = bindingState.get().binding();
         if (preflight.model() == null || preflight.client() == null) {
@@ -914,10 +560,10 @@ public final class AgentSession {
                     "Both LlmClient and ModelSpec must be bound before calling compactNow()");
         }
         verifyAccessIfExists();
-        SessionLease lease = acquireLeaseOrThrow("compact");
+        SessionLease lease = leaseRunner.acquireLeaseOrThrow("compact");
         ScheduledFuture<?> heartbeat = null;
         try (AbortSignal.Controller compactCtrl = AbortSignal.createLinked(effectiveSignal)) {
-            heartbeat = startLeaseHeartbeat(lease, compactCtrl);
+            heartbeat = leaseRunner.startLeaseHeartbeat(lease, compactCtrl);
             verifyAccessIfExists();
             ModelBinding binding = bindingState.get().binding();
             if (binding.model() == null || binding.client() == null) {
@@ -1001,9 +647,9 @@ public final class AgentSession {
     }
 
     public void rewindTo(String entryId) {
-        ensureRuntimeAcceptingWork();
+        leaseRunner.ensureRuntimeAcceptingWork();
         verifyAccessIfExists();
-        try (SessionLease ignoredLease = acquireLeaseOrThrow("rewind")) {
+        try (SessionLease ignoredLease = leaseRunner.acquireLeaseOrThrow("rewind")) {
             verifyAccessIfExists();
             runtime.sessionStore().setLeaf(sessionId, entryId);
         }
@@ -1022,6 +668,36 @@ public final class AgentSession {
         verifyAccessIfExists();
         String forkedId = runtime.sessionStore().fork(sessionId, fromEntryId, newSessionId);
         return runtime.openSession(forkedId, principal);
+    }
+
+    private EffectiveRunConfig resolveEffectiveRunConfig(RunOptions runOptions) {
+        RunOptions opts = runOptions != null ? runOptions : RunOptions.empty();
+        ModelBinding sessionBinding = bindingState.get().binding();
+        ModelSpec initialModel = opts.model() != null ? opts.model() : sessionBinding.model();
+        LlmClient initialClient = opts.llmClient() != null ? opts.llmClient() : sessionBinding.client();
+        if (initialModel == null || initialClient == null) {
+            throw new IllegalStateException(
+                    "Both LlmClient and ModelSpec must be configured on AgentRuntime, bound via AgentSession.setModel(), or supplied via RunOptions");
+        }
+        Supplier<ModelBinding> bindingSupplier = () -> {
+            ModelBinding current = bindingState.get().binding();
+            ModelSpec m = opts.model() != null ? opts.model() : current.model();
+            LlmClient c = opts.llmClient() != null ? opts.llmClient() : current.client();
+            ReasoningEffort e = opts.reasoningEffort() != null ? opts.reasoningEffort() : current.reasoningEffort();
+            if (m == null || c == null) {
+                throw new IllegalStateException(
+                        "Both LlmClient and ModelSpec must remain non-null during run execution");
+            }
+            return new ModelBinding(m, c, e);
+        };
+        Supplier<PolicyState> policySupplier;
+        if (opts.permissionPolicy() != null) {
+            PolicyState runPolicy = new PolicyState(policyGenerationSeq.incrementAndGet(), opts.permissionPolicy(), true);
+            policySupplier = () -> runPolicy;
+        } else {
+            policySupplier = this::currentPolicyState;
+        }
+        return EffectiveRunConfig.resolve(runtime, opts, bindingSupplier, policySupplier);
     }
 
     private static ReasoningEffort parseReasoningEffort(String raw) {
@@ -1084,38 +760,6 @@ public final class AgentSession {
     }
 
     private void broadcastToSubscribers(AgentEvent event) {
-        broadcastToSubscribers(bindingState.get().eventContext(), event);
-    }
-
-    private void broadcastToSubscribers(EventContext context, AgentEvent event) {
-        for (Consumer<AgentEvent> subscriber : subscribers) {
-            notifyListener(subscriber, event);
-        }
-        List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
-        if (!runtimeListeners.isEmpty()) {
-            for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
-                notifyRuntimeListener(runtimeListeners.get(i), context, event);
-            }
-        }
-    }
-
-    private void notifyListener(Consumer<AgentEvent> listener, AgentEvent event) {
-        try {
-            listener.accept(event);
-        } catch (RuntimeException ex) {
-            LOG.warn("Event listener threw exception while handling {} for session '{}': {}",
-                    event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
-        }
-    }
-
-    private void notifyRuntimeListener(BiConsumer<EventContext, AgentEvent> listener,
-                                       EventContext context,
-                                       AgentEvent event) {
-        try {
-            listener.accept(context, event);
-        } catch (RuntimeException ex) {
-            LOG.warn("Runtime event listener threw exception while handling {} for session '{}': {}",
-                    event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
-        }
+        leaseRunner.broadcastToSubscribers(bindingState.get().eventContext(), event);
     }
 }

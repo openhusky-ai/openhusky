@@ -10,9 +10,13 @@ import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.error.LlmException;
 import dev.openhusky.ai.error.RateLimitException;
 import dev.openhusky.ai.error.TransientLlmException;
+import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.StopReason;
+import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 
@@ -25,6 +29,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -126,6 +131,77 @@ final class TransportSupport {
                 "model", model.id(),
                 "protocol", model.protocol().name()
         );
+    }
+
+    static String collectSystemPrompt(String topSystemPrompt, List<Message> messages) {
+        StringBuilder sb = new StringBuilder();
+        if (topSystemPrompt != null && !topSystemPrompt.isBlank()) {
+            sb.append(topSystemPrompt);
+        }
+        for (Message msg : messages) {
+            if (msg instanceof Message.SystemMessage sm) {
+                String text = sm.plainText();
+                if (!text.isBlank()) {
+                    if (!sb.isEmpty()) {
+                        sb.append("\n\n");
+                    }
+                    sb.append(text);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    static JsonNode parseJsonObjectOrEmpty(String json) {
+        ObjectMapper mapper = mapper();
+        if (json == null || json.isBlank()) {
+            return mapper.createObjectNode();
+        }
+        try {
+            JsonNode parsed = mapper.readTree(json);
+            return parsed != null && parsed.isObject() ? parsed : mapper.createObjectNode();
+        } catch (IOException ignored) {
+            return mapper.createObjectNode();
+        }
+    }
+
+    static Map<String, String> bearerAuthHeaders(ProviderConfig config) {
+        if (config.apiKey().isBlank()) {
+            return Map.of();
+        }
+        return Map.of("Authorization", "Bearer " + config.apiKey());
+    }
+
+    static JsonNode parseSseJson(String providerId, String data, String protocolLabel) {
+        try {
+            return mapper().readTree(data);
+        } catch (IOException e) {
+            String prefix = (protocolLabel == null || protocolLabel.isBlank())
+                    ? "Invalid SSE JSON"
+                    : "Invalid " + protocolLabel + " SSE JSON";
+            throw new TransientLlmException(prefix + ": " + e.getMessage(), providerId, 0, data, e);
+        }
+    }
+
+    static ChatResponse finalizeChatResponse(
+            String providerId,
+            ModelSpec model,
+            String responseModelId,
+            List<ContentBlock> blocks,
+            StopReason stopReason,
+            TokenUsage usage,
+            String rawBody
+    ) {
+        Message.AssistantMessage assistant = new Message.AssistantMessage(
+                blocks, stopReason, usage, assistantMetadata(providerId, model));
+        ChatResponse response = new ChatResponse(assistant, stopReason, usage, responseModelId);
+        if (ContextOverflowDetector.isSilentOverflow(response, model.contextWindow())) {
+            throw new ContextOverflowException(
+                    "Context overflow detected via token usage (" + usage.inputTokens() + " + "
+                            + usage.cacheReadTokens() + " > " + model.contextWindow() + ")",
+                    providerId, 400, rawBody == null ? "" : rawBody);
+        }
+        return response;
     }
 
     static String sanitizeSchemaName(String name) {

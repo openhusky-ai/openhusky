@@ -1,0 +1,253 @@
+package dev.openhusky.cluster.jdbc.agui;
+
+import dev.openhusky.agui.EventStreamLog.SequencedEvent;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+
+/**
+ * Cross-pod background poller and ordered local subscriber dispatcher for {@link JdbcEventStreamLog}.
+ *
+ * <p>Exclusively owns {@code pollerLock}, the daemon polling scheduler, and all active event/terminal
+ * subscription tables, ensuring strictly monotonic deduplicated delivery per subscriber.</p>
+ */
+final class JdbcEventStreamPoller implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcEventStreamLog.class);
+    private static final int POLL_BATCH_SIZE = 500;
+
+    @FunctionalInterface
+    interface EventBatchReader {
+        List<SequencedEvent> readAfter(String runId, long afterSequenceId, int limit);
+    }
+
+    private final Duration pollInterval;
+    private final EventBatchReader batchReader;
+    private final Predicate<String> terminalChecker;
+
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<EventSubscription>> eventSubscriptions =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<TerminalSubscription>> terminalSubscriptions =
+            new ConcurrentHashMap<>();
+    private final ReentrantLock pollerLock = new ReentrantLock();
+    private volatile ScheduledExecutorService poller;
+    private volatile boolean closed;
+
+    JdbcEventStreamPoller(
+            Duration pollInterval,
+            EventBatchReader batchReader,
+            Predicate<String> terminalChecker
+    ) {
+        this.pollInterval = pollInterval;
+        this.batchReader = batchReader;
+        this.terminalChecker = terminalChecker;
+    }
+
+    AutoCloseable subscribe(String runId, long initialSeq, Consumer<SequencedEvent> listener) {
+        EventSubscription sub = new EventSubscription(listener, initialSeq);
+        CopyOnWriteArrayList<EventSubscription> list = eventSubscriptions.computeIfAbsent(
+                runId, ignored -> new CopyOnWriteArrayList<>());
+        list.add(sub);
+        ensurePollerRunning();
+        return () -> {
+            list.remove(sub);
+            if (list.isEmpty()) {
+                eventSubscriptions.remove(runId, list);
+            }
+        };
+    }
+
+    AutoCloseable onTerminal(String runId, Runnable listener) {
+        TerminalSubscription sub = new TerminalSubscription(listener);
+        CopyOnWriteArrayList<TerminalSubscription> list = terminalSubscriptions.computeIfAbsent(
+                runId, ignored -> new CopyOnWriteArrayList<>());
+        list.add(sub);
+        ensurePollerRunning();
+        return () -> {
+            list.remove(sub);
+            if (list.isEmpty()) {
+                terminalSubscriptions.remove(runId, list);
+            }
+        };
+    }
+
+    void deliverToLocalSubscribers(String runId, SequencedEvent se) {
+        CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
+        if (subs == null || subs.isEmpty()) {
+            return;
+        }
+        for (EventSubscription sub : subs) {
+            sub.deliverIfNewer(runId, se);
+        }
+    }
+
+    void notifyLocalTerminalSubscribers(String runId) {
+        CopyOnWriteArrayList<TerminalSubscription> subs = terminalSubscriptions.get(runId);
+        if (subs == null || subs.isEmpty()) {
+            return;
+        }
+        for (TerminalSubscription sub : subs) {
+            sub.fireOnce(runId);
+        }
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        pollerLock.lock();
+        try {
+            ScheduledExecutorService exec = this.poller;
+            this.poller = null;
+            if (exec != null) {
+                exec.shutdownNow();
+            }
+        } finally {
+            pollerLock.unlock();
+        }
+        eventSubscriptions.clear();
+        terminalSubscriptions.clear();
+    }
+
+    private void ensurePollerRunning() {
+        if (closed) {
+            return;
+        }
+        if (poller == null) {
+            pollerLock.lock();
+            try {
+                if (closed || poller != null) {
+                    return;
+                }
+                ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "openhusky-jdbc-event-poller");
+                    t.setDaemon(true);
+                    return t;
+                });
+                long intervalMs = Math.max(1L, pollInterval.toMillis());
+                exec.scheduleWithFixedDelay(this::pollSubscribedRunsSafe, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+                this.poller = exec;
+            } finally {
+                pollerLock.unlock();
+            }
+        }
+    }
+
+    private void pollSubscribedRunsSafe() {
+        if (closed) {
+            return;
+        }
+        if (eventSubscriptions.isEmpty() && terminalSubscriptions.isEmpty()) {
+            return;
+        }
+        Set<String> runIds = new HashSet<>(eventSubscriptions.keySet());
+        runIds.addAll(terminalSubscriptions.keySet());
+        for (String runId : runIds) {
+            if (closed) {
+                return;
+            }
+            try {
+                pollSingleRun(runId);
+            } catch (RuntimeException ex) {
+                if (!closed) {
+                    LOG.debug("JDBC event stream poll failed for runId={}: {}", runId, ex.getMessage(), ex);
+                }
+            }
+        }
+    }
+
+    private void pollSingleRun(String runId) {
+        CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
+        if (subs != null && !subs.isEmpty()) {
+            long minSeq = Long.MAX_VALUE;
+            for (EventSubscription sub : subs) {
+                long s = sub.lastDeliveredSeq;
+                if (s < minSeq) {
+                    minSeq = s;
+                }
+            }
+            if (minSeq != Long.MAX_VALUE) {
+                long cursor = minSeq;
+                while (!closed) {
+                    List<SequencedEvent> batch = batchReader.readAfter(runId, cursor, POLL_BATCH_SIZE);
+                    if (batch.isEmpty()) {
+                        break;
+                    }
+                    for (SequencedEvent se : batch) {
+                        deliverToLocalSubscribers(runId, se);
+                        cursor = se.sequenceId();
+                    }
+                    if (batch.size() < POLL_BATCH_SIZE) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
+        if (termSubs != null && !termSubs.isEmpty() && terminalChecker.test(runId)) {
+            notifyLocalTerminalSubscribers(runId);
+        }
+    }
+
+    private static final class EventSubscription {
+        private final ReentrantLock deliveryLock = new ReentrantLock();
+        private final Consumer<SequencedEvent> listener;
+        private volatile long lastDeliveredSeq;
+
+        EventSubscription(Consumer<SequencedEvent> listener, long initialSeq) {
+            this.listener = listener;
+            this.lastDeliveredSeq = initialSeq;
+        }
+
+        void deliverIfNewer(String runId, SequencedEvent se) {
+            deliveryLock.lock();
+            try {
+                if (se.sequenceId() <= lastDeliveredSeq) {
+                    return;
+                }
+                lastDeliveredSeq = se.sequenceId();
+                try {
+                    listener.accept(se);
+                } catch (RuntimeException ex) {
+                    LOG.warn("JdbcEventStreamLog listener threw exception for runId={}: {}",
+                            runId, ex.getMessage(), ex);
+                }
+            } finally {
+                deliveryLock.unlock();
+            }
+        }
+    }
+
+    private static final class TerminalSubscription {
+        private final Runnable listener;
+        private final AtomicBoolean fired = new AtomicBoolean(false);
+
+        TerminalSubscription(Runnable listener) {
+            this.listener = listener;
+        }
+
+        void fireOnce(String runId) {
+            if (fired.compareAndSet(false, true)) {
+                try {
+                    listener.run();
+                } catch (RuntimeException ex) {
+                    LOG.warn("JdbcEventStreamLog terminal listener threw exception for runId={}: {}",
+                            runId, ex.getMessage(), ex);
+                }
+            }
+        }
+    }
+}

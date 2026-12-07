@@ -10,7 +10,6 @@ import dev.openhusky.a2a.codec.A2aJsonRpcCodec;
 import dev.openhusky.a2a.codec.A2aJsonRpcError;
 import dev.openhusky.a2a.codec.A2aJsonRpcRequest;
 import dev.openhusky.a2a.model.A2aSendParams;
-import dev.openhusky.a2a.model.A2aStreamEvent;
 import dev.openhusky.a2a.model.A2aTask;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.runtime.RunOptions;
@@ -26,13 +25,6 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Pure JDK {@link HttpHandler} serving the A2A JSON-RPC 2.0 + SSE protocol:
@@ -50,18 +42,11 @@ public final class A2aJdkHttpHandler implements HttpHandler {
 
     /** Default maximum HTTP request body size (4 MiB). */
     public static final int DEFAULT_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
-    public static final String WELL_KNOWN_AGENT_CARD_PATH = "/.well-known/agent-card.json";
-    public static final String WELL_KNOWN_LEGACY_AGENT_CARD_PATH = "/.well-known/agent.json";
-    public static final String DEFAULT_RPC_PATH = "/a2a";
+    public static final String WELL_KNOWN_AGENT_CARD_PATH = A2aRpcProtocol.WELL_KNOWN_AGENT_CARD_PATH;
+    public static final String WELL_KNOWN_LEGACY_AGENT_CARD_PATH = A2aRpcProtocol.WELL_KNOWN_LEGACY_AGENT_CARD_PATH;
+    public static final String DEFAULT_RPC_PATH = A2aRpcProtocol.DEFAULT_RPC_PATH;
 
     private static final Logger log = LoggerFactory.getLogger(A2aJdkHttpHandler.class);
-    private static final byte[] HEARTBEAT_FRAME = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
-    private static final ScheduledExecutorService HEARTBEAT_SCHEDULER =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread thread = new Thread(r, "openhusky-a2a-sse-heartbeat");
-                thread.setDaemon(true);
-                return thread;
-            });
 
     private final A2aTaskRunner runner;
     private final String rpcPath;
@@ -75,7 +60,7 @@ public final class A2aJdkHttpHandler implements HttpHandler {
 
     private A2aJdkHttpHandler(Builder builder) {
         this.runner = Objects.requireNonNull(builder.runner, "runner");
-        this.rpcPath = normalizePath(builder.rpcPath);
+        this.rpcPath = A2aRpcProtocol.normalizePath(builder.rpcPath);
         this.publicAgentCard = builder.publicAgentCard;
         this.httpPrincipalResolver = builder.httpPrincipalResolver;
         this.runOptionsResolver = builder.runOptionsResolver;
@@ -149,9 +134,9 @@ public final class A2aJdkHttpHandler implements HttpHandler {
 
         final A2aJsonRpcRequest request;
         try {
-            request = A2aJsonRpcCodec.parseRequest(body);
+            request = A2aRpcProtocol.parseRequest(body);
         } catch (A2aException ex) {
-            sendRawJson(exchange, 200, A2aJsonRpcCodec.writeErrorResponse(NullNode.getInstance(), ex.toJsonRpcError()));
+            sendRpcError(exchange, 200, NullNode.getInstance(), ex.toJsonRpcError());
             return;
         }
 
@@ -165,94 +150,49 @@ public final class A2aJdkHttpHandler implements HttpHandler {
         } else if (A2aJsonRpcCodec.METHOD_TASKS_CANCEL.equals(rpcMethod)) {
             handleTasksCancel(exchange, request, auth.principal());
         } else {
-            sendRawJson(exchange, 200, A2aJsonRpcCodec.writeErrorResponse(
-                    request.id(), A2aJsonRpcError.methodNotFound(rpcMethod)));
+            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.methodNotFound(rpcMethod));
         }
     }
 
     private void handleMessageSend(HttpExchange exchange, A2aJsonRpcRequest request, Principal principal) throws IOException {
-        final A2aSendParams params;
-        final RunOptions runOptions;
         try {
-            params = parseSendParams(request.params());
-            runOptions = resolveRunOptions(exchange, params, principal);
-        } catch (SessionAccessDeniedException ex) {
-            sendRpcError(exchange, 403, request.id(), A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-            return;
-        } catch (A2aAuthException ex) {
-            sendRpcError(exchange, ex.statusCode(), request.id(),
-                    A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Unauthorized")));
-            return;
-        } catch (A2aException ex) {
-            sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
-            return;
-        }
-
-        try {
+            A2aSendParams params = A2aRpcProtocol.parseSendParams(request.params());
+            RunOptions runOptions = resolveRunOptions(exchange, params, principal);
             A2aTask task = runner.sendMessage(params, principal, runOptions, AbortSignal.none());
             sendRawJson(exchange, 200, A2aJsonRpcCodec.writeSuccessResponse(request.id(), task));
-        } catch (SessionAccessDeniedException ex) {
-            sendRpcError(exchange, 403, request.id(), A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-        } catch (A2aException ex) {
-            sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
         } catch (Exception ex) {
-            log.debug("A2A message/send failed: {}", ex.getMessage(), ex);
-            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.internalError(messageOrDefault(ex, "Internal error")));
+            logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_MESSAGE_SEND, ex);
+            sendMappedRpcError(exchange, request.id(), ex);
         }
     }
 
     private void handleMessageStream(HttpExchange exchange, A2aJsonRpcRequest request, Principal principal) throws IOException {
-        if (runner.agentCard().capabilities() != null && !runner.agentCard().capabilities().streaming()) {
-            sendRpcError(exchange, 200, request.id(),
-                    A2aJsonRpcError.unsupportedOperation("Streaming is disabled on agent '" + runner.agentCard().name() + "'"));
-            return;
-        }
         final A2aSendParams params;
         final RunOptions runOptions;
         try {
-            params = parseSendParams(request.params());
+            A2aRpcProtocol.requireStreamingEnabled(runner.agentCard());
+            params = A2aRpcProtocol.parseSendParams(request.params());
             runOptions = resolveRunOptions(exchange, params, principal);
-        } catch (SessionAccessDeniedException ex) {
-            sendRpcError(exchange, 403, request.id(), A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-            return;
-        } catch (A2aAuthException ex) {
-            sendRpcError(exchange, ex.statusCode(), request.id(),
-                    A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Unauthorized")));
-            return;
-        } catch (A2aException ex) {
-            sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
+        } catch (Exception ex) {
+            logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_MESSAGE_STREAM, ex);
+            sendMappedRpcError(exchange, request.id(), ex);
             return;
         }
 
-        SseSession sse = new SseSession(exchange, request.id());
+        A2aJdkSseSession sse = new A2aJdkSseSession(exchange, request.id(), heartbeatInterval, this::applyCorsHeaders);
         try (AbortSignal.Controller controller = AbortSignal.create()) {
             sse.startHeartbeat(controller);
             try {
                 runner.streamMessage(params, principal, runOptions, controller.signal(), event -> sse.sendEvent(controller, event));
-            } catch (SessionAccessDeniedException ex) {
-                if (!sse.headersSent()) {
-                    sse.markCompleted();
-                    sendRpcError(exchange, 403, request.id(),
-                            A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-                    return;
-                }
-                sse.sendError(controller, A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-            } catch (A2aException ex) {
-                if (!sse.headersSent()) {
-                    sse.markCompleted();
-                    sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
-                    return;
-                }
-                sse.sendError(controller, ex.toJsonRpcError());
             } catch (Exception ex) {
-                log.debug("A2A message/stream failed: {}", ex.getMessage(), ex);
-                A2aJsonRpcError rpcErr = A2aJsonRpcError.internalError(messageOrDefault(ex, "Internal error"));
+                logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_MESSAGE_STREAM, ex);
+                A2aRpcProtocol.RpcErrorResponse mapped = A2aRpcProtocol.mapException(ex);
                 if (!sse.headersSent()) {
                     sse.markCompleted();
-                    sendRpcError(exchange, 200, request.id(), rpcErr);
+                    sendRpcError(exchange, mapped.httpStatus(), request.id(), mapped.error());
                     return;
                 }
-                sse.sendError(controller, rpcErr);
+                sse.sendError(controller, mapped.error());
             } finally {
                 sse.markCompleted();
             }
@@ -262,70 +202,25 @@ public final class A2aJdkHttpHandler implements HttpHandler {
     }
 
     private void handleTasksGet(HttpExchange exchange, A2aJsonRpcRequest request, Principal principal) throws IOException {
-        JsonNode paramsNode = request.params();
-        if (paramsNode == null || !paramsNode.isObject()) {
-            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.invalidParams("Field 'params' is required"));
-            return;
-        }
-        String taskId = textOrNull(paramsNode, "id");
-        if (taskId == null || taskId.isBlank()) {
-            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.invalidParams("Field 'id' is required"));
-            return;
-        }
-        Integer historyLength = null;
-        if (paramsNode.has("historyLength") && !paramsNode.get("historyLength").isNull()) {
-            if (!paramsNode.get("historyLength").isIntegralNumber()) {
-                sendRpcError(exchange, 200, request.id(),
-                        A2aJsonRpcError.invalidParams("Field 'historyLength' must be an integer"));
-                return;
-            }
-            historyLength = paramsNode.get("historyLength").asInt();
-        }
-
         try {
-            A2aTask task = runner.getTask(taskId, historyLength, principal);
+            A2aRpcProtocol.TasksGetParams params = A2aRpcProtocol.parseTasksGetParams(request.params());
+            A2aTask task = runner.getTask(params.taskId(), params.historyLength(), principal);
             sendRawJson(exchange, 200, A2aJsonRpcCodec.writeSuccessResponse(request.id(), task));
-        } catch (SessionAccessDeniedException ex) {
-            sendRpcError(exchange, 403, request.id(), A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-        } catch (A2aException ex) {
-            sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
+        } catch (Exception ex) {
+            logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_TASKS_GET, ex);
+            sendMappedRpcError(exchange, request.id(), ex);
         }
     }
 
     private void handleTasksCancel(HttpExchange exchange, A2aJsonRpcRequest request, Principal principal) throws IOException {
-        JsonNode paramsNode = request.params();
-        if (paramsNode == null || !paramsNode.isObject()) {
-            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.invalidParams("Field 'params' is required"));
-            return;
-        }
-        String taskId = textOrNull(paramsNode, "id");
-        if (taskId == null || taskId.isBlank()) {
-            sendRpcError(exchange, 200, request.id(), A2aJsonRpcError.invalidParams("Field 'id' is required"));
-            return;
-        }
-        String reason = textOrNull(paramsNode, "reason");
-        if ((reason == null || reason.isBlank()) && paramsNode.has("metadata") && paramsNode.get("metadata").isObject()) {
-            reason = textOrNull(paramsNode.get("metadata"), "reason");
-        }
-
         try {
-            A2aTask task = runner.cancelTask(taskId, principal, reason);
+            A2aRpcProtocol.TasksCancelParams params = A2aRpcProtocol.parseTasksCancelParams(request.params());
+            A2aTask task = runner.cancelTask(params.taskId(), principal, params.reason());
             sendRawJson(exchange, 200, A2aJsonRpcCodec.writeSuccessResponse(request.id(), task));
-        } catch (SessionAccessDeniedException ex) {
-            sendRpcError(exchange, 403, request.id(), A2aJsonRpcError.of(-32000, messageOrDefault(ex, "Forbidden")));
-        } catch (A2aException ex) {
-            sendRpcError(exchange, 200, request.id(), ex.toJsonRpcError());
+        } catch (Exception ex) {
+            logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_TASKS_CANCEL, ex);
+            sendMappedRpcError(exchange, request.id(), ex);
         }
-    }
-
-    private A2aSendParams parseSendParams(JsonNode paramsNode) {
-        if (paramsNode == null || !paramsNode.isObject()) {
-            throw A2aException.invalidParams("Field 'params' must be a JSON object");
-        }
-        if (!paramsNode.has("message") || !paramsNode.get("message").isObject()) {
-            throw A2aException.invalidParams("Field 'params.message' is required");
-        }
-        return A2aJsonRpcCodec.treeToValue(paramsNode, A2aSendParams.class);
     }
 
     private RunOptions resolveRunOptions(HttpExchange exchange, A2aSendParams params, Principal principal) {
@@ -352,148 +247,9 @@ public final class A2aJdkHttpHandler implements HttpHandler {
             return new AuthOutcome(true, resolved);
         } catch (A2aAuthException ex) {
             exchange.getResponseHeaders().set("Connection", "close");
-            sendJson(exchange, ex.statusCode(), Map.of("error", messageOrDefault(ex, "Unauthorized")));
+            sendJson(exchange, ex.statusCode(), Map.of("error", A2aRpcProtocol.messageOrDefault(ex, "Unauthorized")));
             return new AuthOutcome(false, null);
         }
-    }
-
-    private final class SseSession {
-        private final HttpExchange exchange;
-        private final JsonNode requestId;
-        private final ReentrantLock writeLock = new ReentrantLock();
-        private final AtomicBoolean headersSent = new AtomicBoolean(false);
-        private final AtomicBoolean streamBroken = new AtomicBoolean(false);
-        private final AtomicBoolean completed = new AtomicBoolean(false);
-        private final AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
-        private final AtomicReference<OutputStream> outRef = new AtomicReference<>();
-
-        SseSession(HttpExchange exchange, JsonNode requestId) {
-            this.exchange = exchange;
-            this.requestId = requestId;
-        }
-
-        boolean headersSent() {
-            return headersSent.get();
-        }
-
-        void sendEvent(AbortSignal.Controller controller, A2aStreamEvent event) {
-            if (streamBroken.get()) {
-                return;
-            }
-            byte[] bytes = A2aJsonRpcCodec.encodeSseFrame(requestId, event).getBytes(StandardCharsets.UTF_8);
-            writeFrame(controller, bytes);
-        }
-
-        void sendError(AbortSignal.Controller controller, A2aJsonRpcError error) {
-            if (streamBroken.get()) {
-                return;
-            }
-            byte[] bytes = A2aJsonRpcCodec.encodeSseErrorFrame(requestId, error).getBytes(StandardCharsets.UTF_8);
-            writeFrame(controller, bytes);
-        }
-
-        private void writeFrame(AbortSignal.Controller controller, byte[] bytes) {
-            writeLock.lock();
-            try {
-                if (streamBroken.get()) {
-                    return;
-                }
-                if (headersSent.compareAndSet(false, true)) {
-                    commitSseHeaders(exchange, outRef);
-                }
-                OutputStream out = outRef.get();
-                out.write(bytes);
-                out.flush();
-            } catch (IOException ioe) {
-                handleWriteFailure(controller, ioe);
-            } finally {
-                writeLock.unlock();
-            }
-        }
-
-        void startHeartbeat(AbortSignal.Controller controller) {
-            if (heartbeatInterval == null || heartbeatInterval.isZero() || heartbeatInterval.isNegative()) {
-                return;
-            }
-            long intervalNanos = heartbeatInterval.toNanos();
-            ScheduledFuture<?> future = HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
-                if (streamBroken.get() || completed.get()) {
-                    cancelHeartbeat();
-                    return;
-                }
-                if (!writeLock.tryLock()) {
-                    return;
-                }
-                try {
-                    if (streamBroken.get() || completed.get()) {
-                        cancelHeartbeat();
-                        return;
-                    }
-                    if (!headersSent.get()) {
-                        return;
-                    }
-                    OutputStream out = outRef.get();
-                    if (out != null) {
-                        out.write(HEARTBEAT_FRAME);
-                        out.flush();
-                    }
-                } catch (IOException ioe) {
-                    handleWriteFailure(controller, ioe);
-                } finally {
-                    writeLock.unlock();
-                }
-            }, intervalNanos, intervalNanos, TimeUnit.NANOSECONDS);
-            heartbeatFutureRef.set(future);
-            if (streamBroken.get() || completed.get()) {
-                cancelHeartbeat();
-            }
-        }
-
-        void cancelHeartbeat() {
-            ScheduledFuture<?> future = heartbeatFutureRef.getAndSet(null);
-            if (future != null) {
-                future.cancel(false);
-            }
-        }
-
-        void handleWriteFailure(AbortSignal.Controller controller, IOException ioe) {
-            streamBroken.set(true);
-            cancelHeartbeat();
-            controller.abort("A2A SSE client disconnected: " + ioe.getMessage());
-        }
-
-        void markCompleted() {
-            writeLock.lock();
-            try {
-                completed.set(true);
-                cancelHeartbeat();
-            } finally {
-                writeLock.unlock();
-            }
-        }
-
-        void close() {
-            OutputStream out = outRef.get();
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ignored) {
-                    // Client may have already closed the socket.
-                }
-            }
-            exchange.close();
-        }
-    }
-
-    private void commitSseHeaders(HttpExchange exchange, AtomicReference<OutputStream> outRef) throws IOException {
-        Headers headers = exchange.getResponseHeaders();
-        applyCorsHeaders(headers);
-        headers.set("Content-Type", "text/event-stream; charset=utf-8");
-        headers.set("Cache-Control", "no-cache");
-        headers.set("Connection", "keep-alive");
-        headers.set("X-Accel-Buffering", "no");
-        exchange.sendResponseHeaders(200, 0);
-        outRef.set(exchange.getResponseBody());
     }
 
     private String readRequestBodyUtf8(HttpExchange exchange) throws IOException {
@@ -526,6 +282,11 @@ public final class A2aJdkHttpHandler implements HttpHandler {
         exchange.getResponseHeaders().set("Allow", allow);
         exchange.getResponseHeaders().set("Connection", "close");
         sendJson(exchange, 405, Map.of("error", "Method Not Allowed: " + method));
+    }
+
+    private void sendMappedRpcError(HttpExchange exchange, JsonNode id, Throwable ex) throws IOException {
+        A2aRpcProtocol.RpcErrorResponse mapped = A2aRpcProtocol.mapException(ex);
+        sendRpcError(exchange, mapped.httpStatus(), id, mapped.error());
     }
 
     private void sendRpcError(HttpExchange exchange, int httpStatus, JsonNode id, A2aJsonRpcError error) throws IOException {
@@ -566,18 +327,13 @@ public final class A2aJdkHttpHandler implements HttpHandler {
         return rpcPath.equals(relPath) || (rpcPath + "/").equals(relPath);
     }
 
-    private static String normalizePath(String path) {
-        if (path == null || path.isBlank()) {
-            return DEFAULT_RPC_PATH;
+    private static void logUnexpectedRpcFailure(String rpcMethod, Throwable ex) {
+        if (!(ex instanceof SessionAccessDeniedException)
+                && !(ex instanceof A2aAuthException)
+                && !(ex instanceof A2aException)
+                && !(ex instanceof IllegalArgumentException)) {
+            log.debug("A2A {} failed: {}", rpcMethod, ex.getMessage(), ex);
         }
-        String trimmed = path.trim();
-        if (!trimmed.startsWith("/")) {
-            trimmed = "/" + trimmed;
-        }
-        while (trimmed.length() > 1 && trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        return trimmed;
     }
 
     private static String relativePath(HttpExchange exchange) {
@@ -596,16 +352,6 @@ public final class A2aJdkHttpHandler implements HttpHandler {
             return fullPath.substring(normalizedContext.length());
         }
         return fullPath;
-    }
-
-    private static String textOrNull(JsonNode node, String field) {
-        JsonNode child = node.get(field);
-        return (child != null && child.isTextual()) ? child.asText() : null;
-    }
-
-    private static String messageOrDefault(Throwable ex, String fallback) {
-        String msg = ex.getMessage();
-        return (msg != null && !msg.isBlank()) ? msg : fallback;
     }
 
     public static final class Builder {

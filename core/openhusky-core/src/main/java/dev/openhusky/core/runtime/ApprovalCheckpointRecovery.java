@@ -1,0 +1,328 @@
+package dev.openhusky.core.runtime;
+
+import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionProjection;
+import dev.openhusky.session.SessionProjector;
+import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.StaleSessionWriteException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+/**
+ * Package-private collaborator handling pre-run dangling-approval &amp; worker-crash self-healing
+ * as well as Archetype B suspended HITL single-tool resumption and checkpoint state transitions.
+ */
+final class ApprovalCheckpointRecovery {
+
+    private static final Logger LOG = LoggerFactory.getLogger(ApprovalCheckpointRecovery.class);
+
+    private final AgentRuntime runtime;
+    private final String sessionId;
+    private final ToolInvocationRunner toolRunner;
+    private final ToolBatchExecutor toolBatchExecutor;
+    private final ControlPlaneBridge controlPlane;
+
+    ApprovalCheckpointRecovery(AgentRuntime runtime,
+                               String sessionId,
+                               ToolInvocationRunner toolRunner,
+                               ToolBatchExecutor toolBatchExecutor,
+                               ControlPlaneBridge controlPlane) {
+        this.runtime = runtime;
+        this.sessionId = sessionId;
+        this.toolRunner = toolRunner;
+        this.toolBatchExecutor = toolBatchExecutor;
+        this.controlPlane = controlPlane;
+    }
+
+    record ResumedPendingContext(
+            List<ContentBlock.ToolCallBlock> allOriginalCalls,
+            BatchResultLedger ledger,
+            AgentSession.ModelBinding binding
+    ) {}
+
+    void handleDanglingApprovalAndCrashRecovery(EffectiveRunConfig runConfig, long fencingToken) {
+        SessionStore store = runtime.sessionStore();
+        List<SessionEntry> branch = store.getActiveBranch(sessionId);
+        if (branch.isEmpty()) {
+            return;
+        }
+        SessionProjection projection = SessionProjector.project(branch);
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
+        if (pendingOpt.isPresent()) {
+            SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
+            if (runConfig.pendingApprovalPolicy() == PendingApprovalPolicy.REJECT_UNTIL_RESOLVED) {
+                throw new PendingApprovalConflictException(
+                        sessionId,
+                        pending.approvalId(),
+                        "Session '" + sessionId + "' has unresolved pending approval '" + pending.approvalId() + "'");
+            }
+            appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_SUPERSEDED, fencingToken);
+            List<ContentBlock.ToolCallBlock> allCalls = resolveOriginalToolCalls(branch, pending);
+            Map<String, ContentBlock.ToolResultBlock> completedById = new LinkedHashMap<>();
+            for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+                completedById.put(rb.toolCallId(), rb);
+            }
+            List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(allCalls.size());
+            for (ContentBlock.ToolCallBlock call : allCalls) {
+                ContentBlock.ToolResultBlock existing = completedById.get(call.id());
+                if (existing != null) {
+                    ordered.add(existing);
+                } else {
+                    ordered.add(ContentBlock.ToolResultBlock.text(
+                            call.id(), call.name(), "Superseded by new user message", true));
+                }
+            }
+            Map<String, Object> metadata = buildToolMessageMetadata(
+                    pending.completedToolDetails(), pending.completedApprovalModifications());
+            appendMessage(new Message.ToolMessage(List.copyOf(ordered), metadata), fencingToken);
+            return;
+        }
+
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.MessageEntry me) {
+                if (me.message() instanceof Message.AssistantMessage am && !am.toolCalls().isEmpty()) {
+                    LOG.warn("Self-healing unclosed AssistantMessage with {} tool call(s) on session '{}'",
+                            am.toolCalls().size(), sessionId);
+                    List<ContentBlock.ToolResultBlock> recovery = new ArrayList<>(am.toolCalls().size());
+                    for (ContentBlock.ToolCallBlock call : am.toolCalls()) {
+                        recovery.add(ContentBlock.ToolResultBlock.text(
+                                call.id(), call.name(), "Interrupted by worker failure before completion", true));
+                    }
+                    appendMessage(new Message.ToolMessage(List.copyOf(recovery), Map.of("recoveredFromCrash", true)), fencingToken);
+                }
+                break;
+            }
+        }
+    }
+
+    ResumedPendingContext executeResumedPendingTool(String runId,
+                                                    SessionEntry.PendingApprovalEntry pending,
+                                                    ApprovalDecision decision,
+                                                    EffectiveRunConfig runConfig,
+                                                    AbortSignal.Controller controller,
+                                                    long fencingToken,
+                                                    Map<String, Object> inheritedAttributes,
+                                                    Consumer<AgentEvent> emitter) {
+        AbortSignal signal = controller.signal();
+        List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
+        List<ContentBlock.ToolCallBlock> allOriginalCalls = resolveOriginalToolCalls(branch, pending);
+        ContentBlock.ToolCallBlock pendingCall = findToolCall(allOriginalCalls, pending);
+
+        BatchResultLedger ledger = toolBatchExecutor.newLedger(fencingToken);
+        ledger.seedFromCheckpoint(
+                pending.completedResults(),
+                pending.completedToolDetails(),
+                pending.completedApprovalModifications());
+
+        AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
+        AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier());
+        AgentTool tool = runtime.tools().get(pending.pendingToolName());
+        PermissionPolicy.Decision permDecision = tool != null
+                ? currentPolicy.policy().evaluate(tool)
+                : PermissionPolicy.Decision.DENY;
+
+        long approvalWaitMs = pending.timestamp() != null
+                ? Math.max(0L, Duration.between(pending.timestamp(), Instant.now()).toMillis())
+                : 0L;
+        long toolStartNanos = System.nanoTime();
+        try {
+            if (tool == null) {
+                String msg = "Unknown tool: " + pending.pendingToolName();
+                appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                        sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                        false, msg, false, null, Instant.now()));
+                ledger.commitAndEmit(runId, pendingCall, ToolResult.error(msg),
+                        Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(toolStartNanos)),
+                        approvalWaitMs, 0L, false, emitter);
+            } else if (permDecision == PermissionPolicy.Decision.DENY) {
+                String denyMsg = "Permission denied for tool '" + pending.pendingToolName() + "' under current policy.";
+                appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                        sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                        false, denyMsg, false, null, Instant.now()));
+                ledger.commitAndEmit(runId, pendingCall, ToolResult.error(denyMsg),
+                        Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(toolStartNanos)),
+                        approvalWaitMs, 0L, false, emitter);
+            } else if (!decision.isApproved()) {
+                String rejectMsg = decision.reason() != null ? decision.reason() : "Rejected by user";
+                appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                        sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                        false, rejectMsg, false, null, Instant.now()));
+                ledger.commitAndEmit(runId, pendingCall, ToolResult.error("Approval rejected: " + rejectMsg),
+                        Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(toolStartNanos)),
+                        approvalWaitMs, 0L, false, emitter);
+            } else {
+                Map<String, Object> effectiveArgs = null;
+                String modifiedCanonicalJson = null;
+                String parseError = null;
+                if (decision.hasModifiedArguments()) {
+                    try {
+                        effectiveArgs = ToolInvocationRunner.parseArgsStrict(decision.modifiedArgumentsJson());
+                        modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(effectiveArgs);
+                    } catch (Exception ex) {
+                        parseError = "Invalid modified JSON arguments for tool '"
+                                + pending.pendingToolName() + "': " + ex.getMessage();
+                    }
+                } else {
+                    try {
+                        effectiveArgs = ToolInvocationRunner.parseArgsStrict(pending.pendingToolArgumentsJson());
+                    } catch (Exception ex) {
+                        parseError = "Invalid JSON arguments for tool '"
+                                + pending.pendingToolName() + "': " + ex.getMessage();
+                    }
+                }
+
+                if (parseError != null) {
+                    appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                    AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                            false, parseError, false, null, Instant.now()));
+                    ledger.commitAndEmit(runId, pendingCall, ToolResult.error(parseError),
+                            Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(toolStartNanos)),
+                            approvalWaitMs, 0L, false, emitter);
+                } else {
+                    appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                    if (decision.kind() == ApprovalDecision.Kind.APPROVE_SESSION) {
+                        toolRunner.recordLocalSessionApproval(pending.pendingToolName(), currentPolicy.generation());
+                        if (!currentPolicy.perRunOverride()) {
+                            String fp = currentPolicy.policy().fingerprint();
+                            runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                                    new SessionEntry.ApprovalGrantEntry(
+                                            UUID.randomUUID().toString(), parentId, Instant.now(),
+                                            pending.pendingToolName(), fp, false));
+                        }
+                    }
+                    boolean modified = modifiedCanonicalJson != null;
+                    AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                            sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                            true, decision.reason(), modified, modifiedCanonicalJson, Instant.now()));
+                    if (modified) {
+                        ledger.recordApprovalModification(pendingCall.id(), modifiedCanonicalJson);
+                    }
+                    controlPlane.pollAbort(runId, controller);
+                    signal.throwIfAborted();
+                    toolRunner.executeValidatedTool(
+                            runId, pendingCall, tool, effectiveArgs, modifiedCanonicalJson,
+                            currentPolicy, true, runConfig, signal, inheritedAttributes,
+                            emitter, ledger, toolStartNanos, approvalWaitMs);
+                }
+            }
+            return new ResumedPendingContext(allOriginalCalls, ledger, binding);
+        } catch (AbortSignal.AbortedException aborted) {
+            ledger.closeAndPersistAborted(allOriginalCalls);
+            throw aborted;
+        } catch (Throwable ex) {
+            if (!(ex instanceof StaleSessionWriteException)) {
+                ledger.closeAndPersistAborted(allOriginalCalls);
+            } else {
+                ledger.closeWithoutPersisting();
+            }
+            throw ex;
+        }
+    }
+
+    static List<ContentBlock.ToolCallBlock> resolveOriginalToolCalls(List<SessionEntry> branch,
+                                                                     SessionEntry.PendingApprovalEntry pending) {
+        if (pending.assistantMessageEntryId() != null) {
+            for (int i = branch.size() - 1; i >= 0; i--) {
+                SessionEntry entry = branch.get(i);
+                if (pending.assistantMessageEntryId().equals(entry.id())
+                        && entry instanceof SessionEntry.MessageEntry me
+                        && me.message() instanceof Message.AssistantMessage am
+                        && !am.toolCalls().isEmpty()) {
+                    return am.toolCalls();
+                }
+            }
+        }
+        List<ContentBlock.ToolCallBlock> fallback = new ArrayList<>();
+        for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+            fallback.add(new ContentBlock.ToolCallBlock(rb.toolCallId(), rb.toolName(), "{}"));
+        }
+        fallback.add(new ContentBlock.ToolCallBlock(
+                pending.pendingToolCallId(), pending.pendingToolName(), pending.pendingToolArgumentsJson()));
+        fallback.addAll(pending.remainingToolCalls());
+        return List.copyOf(fallback);
+    }
+
+    static Map<String, Object> buildToolMessageMetadata(Map<String, Map<String, Object>> details,
+                                                        Map<String, String> modifications) {
+        if ((details == null || details.isEmpty()) && (modifications == null || modifications.isEmpty())) {
+            return Map.of();
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (details != null && !details.isEmpty()) {
+            meta.put("toolDetails", Collections.unmodifiableMap(new LinkedHashMap<>(details)));
+        }
+        if (modifications != null && !modifications.isEmpty()) {
+            meta.put("approvalModifications", Collections.unmodifiableMap(new LinkedHashMap<>(modifications)));
+        }
+        return Collections.unmodifiableMap(meta);
+    }
+
+    private static ContentBlock.ToolCallBlock findToolCall(List<ContentBlock.ToolCallBlock> allCalls,
+                                                           SessionEntry.PendingApprovalEntry pending) {
+        for (ContentBlock.ToolCallBlock call : allCalls) {
+            if (pending.pendingToolCallId().equals(call.id())) {
+                return call;
+            }
+        }
+        return new ContentBlock.ToolCallBlock(
+                pending.pendingToolCallId(), pending.pendingToolName(), pending.pendingToolArgumentsJson());
+    }
+
+    private void appendPendingApprovalTransition(SessionEntry.PendingApprovalEntry source,
+                                                 String newStatus,
+                                                 long fencingToken) {
+        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.PendingApprovalEntry(
+                        UUID.randomUUID().toString(),
+                        parentId,
+                        Instant.now(),
+                        source.approvalId(),
+                        source.runId(),
+                        source.turnIndex(),
+                        source.stepIndex(),
+                        newStatus,
+                        source.assistantMessageEntryId(),
+                        source.pendingToolCallId(),
+                        source.pendingToolName(),
+                        source.pendingToolArgumentsJson(),
+                        source.reason(),
+                        source.remainingToolCalls(),
+                        source.completedResults(),
+                        source.completedToolDetails(),
+                        source.completedApprovalModifications(),
+                        source.modelId(),
+                        source.providerId(),
+                        source.policyFingerprint(),
+                        source.metadata()
+                ));
+    }
+
+    private void appendMessage(Message message, long fencingToken) {
+        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(), message));
+    }
+}

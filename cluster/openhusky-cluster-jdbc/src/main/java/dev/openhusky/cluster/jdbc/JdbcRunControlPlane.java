@@ -4,38 +4,25 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.ai.transport.ProviderConfig;
-import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.session.jdbc.JdbcDialect;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import dev.openhusky.session.jdbc.JdbcSupport;
 
 import javax.sql.DataSource;
-import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.TimeZone;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -56,8 +43,6 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofMillis(200);
 
-    private static final Logger LOG = LoggerFactory.getLogger(JdbcRunControlPlane.class);
-    private static final TimeZone UTC = TimeZone.getTimeZone(ZoneOffset.UTC);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final Pattern SAFE_CHANNEL = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]{0,62}$");
 
@@ -71,15 +56,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private final String commandsTable;
     private final String claimsTable;
     private final Clock clock;
-    private final Duration pollInterval;
-    private final String pgNotifyChannel;
-    private final Supplier<Connection> pgListenConnectionSupplier;
-
-    private final ConcurrentHashMap<String, CopyOnWriteArrayList<Runnable>> nudgeListeners = new ConcurrentHashMap<>();
-    private final ReentrantLock lifecycleLock = new ReentrantLock();
-    private volatile ScheduledExecutorService poller;
-    private volatile Thread pgListenerThread;
-    private volatile boolean closed;
+    private final JdbcNudgeDispatcher nudgeDispatcher;
 
     private JdbcRunControlPlane(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -88,15 +65,21 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         this.commandsTable = this.tablePrefix + "control_commands";
         this.claimsTable = this.tablePrefix + "approval_claims";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
-        this.pollInterval = builder.pollInterval != null ? builder.pollInterval : DEFAULT_POLL_INTERVAL;
-        if (this.pollInterval.isZero() || this.pollInterval.isNegative()) {
-            throw new IllegalArgumentException("pollInterval must be positive: " + this.pollInterval);
+        Duration pollInterval = builder.pollInterval != null ? builder.pollInterval : DEFAULT_POLL_INTERVAL;
+        if (pollInterval.isZero() || pollInterval.isNegative()) {
+            throw new IllegalArgumentException("pollInterval must be positive: " + pollInterval);
         }
         if (builder.pgNotifyChannel != null && !SAFE_CHANNEL.matcher(builder.pgNotifyChannel).matches()) {
             throw new IllegalArgumentException("Invalid PostgreSQL NOTIFY channel: " + builder.pgNotifyChannel);
         }
-        this.pgNotifyChannel = builder.pgNotifyChannel;
-        this.pgListenConnectionSupplier = builder.pgListenConnectionSupplier;
+        this.nudgeDispatcher = new JdbcNudgeDispatcher(
+                this.dataSource,
+                this.dialect,
+                this.commandsTable,
+                pollInterval,
+                builder.pgNotifyChannel,
+                builder.pgListenConnectionSupplier
+        );
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initControlPlaneTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -148,17 +131,15 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(4, commandType);
                 ps.setString(5, command.actorId());
                 ps.setString(6, payloadJson);
-                setTimestampUtc(ps, 7, Timestamp.from(command.createdAt()));
+                JdbcSupport.setTimestampUtc(ps, 7, Timestamp.from(command.createdAt()));
                 ps.executeUpdate();
             }
-            if (pgNotifyChannel != null && dialect == JdbcDialect.POSTGRESQL) {
-                emitPgNotifyBestEffort(conn, pgNotifyChannel, command.sessionId());
-            }
+            nudgeDispatcher.emitPgNotifyBestEffort(conn, command.sessionId());
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error publishing control command " + command.commandId(), e);
         }
 
-        fireNudges(command.sessionId());
+        nudgeDispatcher.fireNudges(command.sessionId());
     }
 
     @Override
@@ -166,7 +147,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         if (sessionId == null || sessionId.isBlank()) {
             return List.of();
         }
-        return inTransaction(conn -> {
+        return JdbcSupport.inTransaction(dataSource, conn -> {
             String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
                     + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
                     + " ORDER BY seq_no ASC FOR UPDATE";
@@ -181,7 +162,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                         String cmdId = rs.getString(2);
                         String actorId = rs.getString(3);
                         String text = readJsonField(rs.getString(4), "text");
-                        Instant createdAt = getInstantUtc(rs, 5);
+                        Instant createdAt = JdbcSupport.getInstantUtc(rs, 5);
                         drained.add(new Command.Steer(cmdId, sessionId, text == null ? "" : text, actorId, createdAt));
                     }
                 }
@@ -198,7 +179,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
         }
-        return inTransaction(conn -> {
+        return JdbcSupport.inTransaction(dataSource, conn -> {
             String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
                     + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
                     + " ORDER BY seq_no ASC LIMIT 1 FOR UPDATE";
@@ -213,7 +194,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     String cmdId = rs.getString(2);
                     String actorId = rs.getString(3);
                     String text = readJsonField(rs.getString(4), "text");
-                    Instant createdAt = getInstantUtc(rs, 5);
+                    Instant createdAt = JdbcSupport.getInstantUtc(rs, 5);
                     markClaimed(conn, List.of(seqNo), clock.instant());
                     return Optional.of(new Command.FollowUp(
                             cmdId, sessionId, text == null ? "" : text, actorId, createdAt));
@@ -227,7 +208,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
         }
-        return inTransaction(conn -> {
+        return JdbcSupport.inTransaction(dataSource, conn -> {
             String selectSql = runId != null
                     ? "SELECT seq_no, command_id, run_id, actor_id, payload_json, created_at FROM " + commandsTable
                             + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
@@ -252,7 +233,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     String cmdRunId = rs.getString(3);
                     String actorId = rs.getString(4);
                     String reason = readJsonField(rs.getString(5), "reason");
-                    Instant createdAt = getInstantUtc(rs, 6);
+                    Instant createdAt = JdbcSupport.getInstantUtc(rs, 6);
                     markClaimed(conn, List.of(seqNo), clock.instant());
                     return Optional.of(new Command.Abort(cmdId, sessionId, cmdRunId, reason, actorId, createdAt));
                 }
@@ -273,7 +254,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             ps.setString(1, approvalId);
             ps.setString(2, sessionId);
             ps.setString(3, ownerId);
-            setTimestampUtc(ps, 4, Timestamp.from(clock.instant()));
+            JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(clock.instant()));
             ps.executeUpdate();
             return true;
         } catch (SQLException e) {
@@ -288,178 +269,12 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     public AutoCloseable subscribeNudge(String sessionId, Runnable onNudge) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(onNudge, "onNudge");
-        CopyOnWriteArrayList<Runnable> listeners = nudgeListeners.computeIfAbsent(
-                sessionId, ignored -> new CopyOnWriteArrayList<>());
-        listeners.add(onNudge);
-        ensureBackgroundNudgeRunning();
-        return () -> {
-            listeners.remove(onNudge);
-            if (listeners.isEmpty()) {
-                nudgeListeners.remove(sessionId, listeners);
-            }
-        };
+        return nudgeDispatcher.subscribe(sessionId, onNudge);
     }
 
     @Override
     public void close() {
-        closed = true;
-        lifecycleLock.lock();
-        try {
-            ScheduledExecutorService exec = this.poller;
-            this.poller = null;
-            if (exec != null) {
-                exec.shutdownNow();
-            }
-            Thread listener = this.pgListenerThread;
-            this.pgListenerThread = null;
-            if (listener != null) {
-                listener.interrupt();
-            }
-        } finally {
-            lifecycleLock.unlock();
-        }
-        nudgeListeners.clear();
-    }
-
-    private void ensureBackgroundNudgeRunning() {
-        if (closed) {
-            return;
-        }
-        if (poller == null) {
-            lifecycleLock.lock();
-            try {
-                if (closed) {
-                    return;
-                }
-                if (poller == null) {
-                    ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
-                        Thread t = new Thread(r, "openhusky-jdbc-control-poller");
-                        t.setDaemon(true);
-                        return t;
-                    });
-                    long intervalMs = Math.max(1L, pollInterval.toMillis());
-                    exec.scheduleWithFixedDelay(this::pollSubscribedSessionsSafe, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-                    this.poller = exec;
-                }
-                if (pgListenerThread == null && pgNotifyChannel != null && pgListenConnectionSupplier != null) {
-                    this.pgListenerThread = HuskyExecutors.startThread(
-                            "openhusky-jdbc-pg-listen-" + pgNotifyChannel,
-                            this::runPgListenLoop);
-                }
-            } finally {
-                lifecycleLock.unlock();
-            }
-        }
-    }
-
-    private void pollSubscribedSessionsSafe() {
-        if (closed || nudgeListeners.isEmpty()) {
-            return;
-        }
-        List<String> subscribedIds = new ArrayList<>(nudgeListeners.keySet());
-        if (subscribedIds.isEmpty()) {
-            return;
-        }
-        try {
-            List<String> sessionsWithPending = findSessionsWithUnclaimedCommands(subscribedIds);
-            for (String sid : sessionsWithPending) {
-                fireNudges(sid);
-            }
-        } catch (RuntimeException ex) {
-            if (!closed) {
-                LOG.debug("JDBC control-plane nudge poll error: {}", ex.getMessage(), ex);
-            }
-        }
-    }
-
-    private List<String> findSessionsWithUnclaimedCommands(List<String> sessionIds) {
-        if (sessionIds.isEmpty()) {
-            return List.of();
-        }
-        List<String> found = new ArrayList<>();
-        // Query in bounded chunks to keep IN-clause parameter counts portable across DBs
-        int chunkSize = 100;
-        for (int start = 0; start < sessionIds.size(); start += chunkSize) {
-            int end = Math.min(sessionIds.size(), start + chunkSize);
-            List<String> chunk = sessionIds.subList(start, end);
-            StringBuilder sql = new StringBuilder(
-                    "SELECT DISTINCT session_id FROM " + commandsTable + " WHERE claimed_at IS NULL AND session_id IN (");
-            for (int i = 0; i < chunk.size(); i++) {
-                if (i > 0) {
-                    sql.append(',');
-                }
-                sql.append('?');
-            }
-            sql.append(')');
-
-            try (Connection conn = dataSource.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql.toString())) {
-                for (int i = 0; i < chunk.size(); i++) {
-                    ps.setString(i + 1, chunk.get(i));
-                }
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        found.add(rs.getString(1));
-                    }
-                }
-            } catch (SQLException e) {
-                throw new IllegalStateException("JDBC error polling unclaimed control commands", e);
-            }
-        }
-        return found;
-    }
-
-    private void runPgListenLoop() {
-        while (!closed && !Thread.currentThread().isInterrupted()) {
-            try (Connection conn = pgListenConnectionSupplier.get()) {
-                if (conn == null) {
-                    return;
-                }
-                try (Statement st = conn.createStatement()) {
-                    st.execute("LISTEN " + pgNotifyChannel);
-                }
-                Class<?> pgConnClass = Class.forName("org.postgresql.PGConnection");
-                Object pgConn = conn.unwrap(pgConnClass);
-                Method getNotifications = pgConnClass.getMethod("getNotifications", int.class);
-                Method getParameter = null;
-
-                while (!closed && !Thread.currentThread().isInterrupted()) {
-                    Object[] notifications = (Object[]) getNotifications.invoke(pgConn, 500);
-                    if (notifications != null) {
-                        for (Object notif : notifications) {
-                            if (getParameter == null) {
-                                getParameter = notif.getClass().getMethod("getParameter");
-                            }
-                            Object param = getParameter.invoke(notif);
-                            if (param instanceof String sid && !sid.isBlank()) {
-                                fireNudges(sid);
-                            }
-                        }
-                    }
-                }
-            } catch (Exception ex) {
-                if (!closed) {
-                    LOG.debug("PostgreSQL LISTEN loop interrupted or failed (polling fallback active): {}",
-                            ex.getMessage());
-                    try {
-                        Thread.sleep(Math.max(100L, pollInterval.toMillis()));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    private static void emitPgNotifyBestEffort(Connection conn, String channel, String payload) {
-        try (PreparedStatement ps = conn.prepareStatement("SELECT pg_notify(?, ?)")) {
-            ps.setString(1, channel);
-            ps.setString(2, payload);
-            ps.execute();
-        } catch (SQLException ex) {
-            LOG.debug("Best-effort pg_notify('{}') skipped: {}", channel, ex.getMessage());
-        }
+        nudgeDispatcher.close();
     }
 
     private void markClaimed(Connection conn, List<Long> seqNos, Instant claimedAt) throws SQLException {
@@ -473,52 +288,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         }
         sql.append(')');
         try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
-            setTimestampUtc(ps, 1, Timestamp.from(claimedAt));
+            JdbcSupport.setTimestampUtc(ps, 1, Timestamp.from(claimedAt));
             for (int i = 0; i < seqNos.size(); i++) {
                 ps.setLong(i + 2, seqNos.get(i));
             }
             ps.executeUpdate();
-        }
-    }
-
-    private void fireNudges(String sessionId) {
-        CopyOnWriteArrayList<Runnable> listeners = nudgeListeners.get(sessionId);
-        if (listeners == null || listeners.isEmpty()) {
-            return;
-        }
-        for (Runnable listener : listeners) {
-            try {
-                listener.run();
-            } catch (RuntimeException ex) {
-                LOG.warn("Control-plane nudge listener threw exception for session '{}': {}",
-                        sessionId, ex.getMessage(), ex);
-            }
-        }
-    }
-
-    private <T> T inTransaction(SqlWork<T> work, String errorMessage) {
-        try (Connection conn = dataSource.getConnection()) {
-            boolean originalAutoCommit = conn.getAutoCommit();
-            if (originalAutoCommit) {
-                conn.setAutoCommit(false);
-            }
-            try {
-                T result = work.run(conn);
-                conn.commit();
-                return result;
-            } catch (Exception e) {
-                rollbackQuietly(conn);
-                if (e instanceof RuntimeException re) {
-                    throw re;
-                }
-                throw new IllegalStateException(errorMessage, e);
-            } finally {
-                if (originalAutoCommit) {
-                    restoreAutoCommitQuietly(conn);
-                }
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException(errorMessage, e);
         }
     }
 
@@ -541,36 +315,6 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Corrupted control command payload JSON", e);
         }
-    }
-
-    private static void setTimestampUtc(PreparedStatement ps, int index, Timestamp ts) throws SQLException {
-        ps.setTimestamp(index, ts, Calendar.getInstance(UTC));
-    }
-
-    private static Instant getInstantUtc(ResultSet rs, int index) throws SQLException {
-        Timestamp ts = rs.getTimestamp(index, Calendar.getInstance(UTC));
-        return ts == null ? null : ts.toInstant();
-    }
-
-    private static void rollbackQuietly(Connection conn) {
-        try {
-            conn.rollback();
-        } catch (SQLException ignored) {
-            // Preserve original exception
-        }
-    }
-
-    private static void restoreAutoCommitQuietly(Connection conn) {
-        try {
-            conn.setAutoCommit(true);
-        } catch (SQLException ignored) {
-            // Pool hygiene
-        }
-    }
-
-    @FunctionalInterface
-    private interface SqlWork<T> {
-        T run(Connection conn) throws Exception;
     }
 
     public static final class Builder {

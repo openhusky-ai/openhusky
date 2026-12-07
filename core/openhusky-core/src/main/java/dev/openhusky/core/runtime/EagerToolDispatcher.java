@@ -19,14 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -38,9 +31,10 @@ import java.util.function.Supplier;
  *
  * <p>When {@code eagerToolExecution} is enabled, listens to {@code StreamEvent.ToolCallEnd} mid-stream
  * and immediately dispatches eligible {@link ToolExecutionMode#PARALLEL_SAFE} +
- * {@link PermissionPolicy.Decision#ALLOW} tools onto {@code runtime.toolExecutor()} with a buffered
- * progress sink and isolated child {@link AbortSignal}. Never emits {@link AgentEvent}s or writes to
- * {@code SessionStore} before post-{@code StepFinished} reconciliation in {@link ToolBatchExecutor}.</p>
+ * {@link PermissionPolicy.Decision#ALLOW} tools onto {@code runtime.toolExecutor()} via
+ * {@link AbortableTaskExecutor} with a buffered progress sink and isolated child {@link AbortSignal}.
+ * Never emits {@link AgentEvent}s or writes to {@code SessionStore} before post-{@code StepFinished}
+ * reconciliation in {@link ToolBatchExecutor}.</p>
  */
 final class EagerToolDispatcher {
 
@@ -231,17 +225,14 @@ final class EagerToolDispatcher {
         private final AgentSession.PolicyState initialPolicy;
         private final Map<String, Object> parsedArgs;
         private final Duration effectiveTimeout;
-        private final boolean hasPositiveTimeout;
-        private final AbortSignal.Controller toolAbort;
-        private final CompletableFuture<EagerOutcome> completion = new CompletableFuture<>();
-        private final AtomicBoolean done = new AtomicBoolean(false);
-        private final AtomicReference<Future<?>> workerFutureRef = new AtomicReference<>();
 
         private final ReentrantLock progressLock = new ReentrantLock();
         private final List<BufferedProgress> bufferedProgress = new ArrayList<>();
+        private final AtomicReference<String> cancelReason = new AtomicReference<>();
+        private final AtomicReference<AbortableTaskExecutor.TimedTaskHandle<EagerOutcome>> handleRef =
+                new AtomicReference<>();
         private Consumer<AgentEvent> attachedEmitter;
         private volatile boolean cancelled;
-        private volatile long deadlineNanos;
 
         EagerTask(ContentBlock.ToolCallBlock call,
                   AgentTool tool,
@@ -252,10 +243,6 @@ final class EagerToolDispatcher {
             this.initialPolicy = initialPolicy;
             this.parsedArgs = parsedArgs;
             this.effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
-            this.hasPositiveTimeout = effectiveTimeout != null
-                    && !effectiveTimeout.isZero()
-                    && !effectiveTimeout.isNegative();
-            this.toolAbort = AbortSignal.createLinked(runSignal);
         }
 
         ContentBlock.ToolCallBlock call() {
@@ -273,17 +260,9 @@ final class EagerToolDispatcher {
             }
 
             String toolName = tool.spec().name();
-            Map<String, Object> attrs = new LinkedHashMap<>();
-            if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
-                attrs.putAll(inheritedAttributes);
-            }
-            if (runConfig.toolAttributes() != null && !runConfig.toolAttributes().isEmpty()) {
-                attrs.putAll(runConfig.toolAttributes());
-            }
-            attrs.put("projectedState", projectedState);
-            attrs.put(ToolContext.ATTR_APPROVAL_WAIT_MS, 0L);
-            attrs.put(ToolContext.ATTR_EAGER, Boolean.TRUE);
-
+            Map<String, Object> attrs = ToolInvocationRunner.buildToolAttributes(
+                    inheritedAttributes, runConfig.toolAttributes(), projectedState, 0L, true);
+            AbortSignal.Controller toolAbort = AbortSignal.createLinked(runSignal);
             ToolContext toolContext = new ToolContext(
                     sessionId,
                     runId,
@@ -294,110 +273,54 @@ final class EagerToolDispatcher {
                     attrs
             );
 
-            long dispatchNanos = System.nanoTime();
-            if (hasPositiveTimeout) {
-                long timeoutNanos = effectiveTimeout.toNanos();
-                deadlineNanos = dispatchNanos + timeoutNanos;
-                Executor delayed = CompletableFuture.delayedExecutor(timeoutNanos, TimeUnit.NANOSECONDS);
-                delayed.execute(() -> {
-                    if (!done.get() && done.compareAndSet(false, true)) {
-                        if (cancelled || runSignal.isAborted()) {
-                            toolAbort.abort(runSignal.isAborted() ? runSignal.reason() : "Cancelled");
-                            cancelWorkerFuture();
-                            completion.completeExceptionally(new AbortSignal.AbortedException(
-                                    runSignal.isAborted() ? runSignal.reason() : "Cancelled"));
-                            return;
+            AbortableTaskExecutor.TimedTaskHandle<EagerOutcome> handle = AbortableTaskExecutor.submitTimedTask(
+                    runtime.toolExecutor(),
+                    toolName,
+                    effectiveTimeout,
+                    runSignal,
+                    toolAbort,
+                    () -> cancelled,
+                    "Interrupted while awaiting eager tool execution",
+                    () -> toolRunner.invokeToolChain(
+                            new ToolInterceptor.Invocation(tool, toolContext, parsedArgs),
+                            initialPolicy,
+                            false,
+                            runConfig.policyStateSupplier()),
+                    new AbortableTaskExecutor.OutcomeMapper<ToolResult, EagerOutcome>() {
+                        @Override
+                        public EagerOutcome onSuccess(ToolResult result, long executionMs) {
+                            return new EagerOutcome(result != null ? result : ToolResult.ok(""), executionMs);
                         }
-                        String timeoutMsg = "Tool '" + toolName + "' timed out after " + effectiveTimeout;
-                        toolAbort.abort(timeoutMsg);
-                        cancelWorkerFuture();
-                        long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - dispatchNanos));
-                        completion.complete(new EagerOutcome(ToolResult.error(timeoutMsg), elapsedMs));
-                    }
-                });
-            }
 
-            final Future<?> submitted;
-            try {
-                submitted = runtime.toolExecutor().submit(() -> {
-                    long execStartNanos = System.nanoTime();
-                    try {
-                        if (done.get() || cancelled) {
-                            return;
+                        @Override
+                        public EagerOutcome onWorkerFailure(Throwable failure, long executionMs) {
+                            String errorMsg = failure instanceof AbortSignal.AbortedException aborted
+                                    ? "Tool '" + toolName + "' aborted: " + aborted.getMessage()
+                                    : "Tool execution failed: " + failure.getMessage();
+                            return new EagerOutcome(ToolResult.error(errorMsg), executionMs);
                         }
-                        if (runSignal.isAborted()) {
-                            if (done.compareAndSet(false, true)) {
-                                completion.completeExceptionally(new AbortSignal.AbortedException(runSignal.reason()));
-                            }
-                            return;
+
+                        @Override
+                        public EagerOutcome onTimeout(String timeoutMessage, long elapsedMs) {
+                            return new EagerOutcome(ToolResult.error(timeoutMessage), elapsedMs);
                         }
-                        ToolResult result = toolRunner.invokeToolChain(
-                                new ToolInterceptor.Invocation(tool, toolContext, parsedArgs),
-                                initialPolicy,
-                                false,
-                                runConfig.policyStateSupplier());
-                        long execMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - execStartNanos));
-                        if (runSignal.isAborted() || toolAbort.signal().isAborted()) {
-                            Thread.interrupted();
+
+                        @Override
+                        public EagerOutcome onRejected(RejectedExecutionException rejected) {
+                            return new EagerOutcome(
+                                    ToolResult.error("Tool '" + toolName + "' rejected by executor: "
+                                            + rejected.getMessage()),
+                                    0L);
                         }
-                        if (done.compareAndSet(false, true)) {
-                            completion.complete(new EagerOutcome(result != null ? result : ToolResult.ok(""), execMs));
-                        }
-                    } catch (AbortSignal.AbortedException aborted) {
-                        long execMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - execStartNanos));
-                        if (runSignal.isAborted() || toolAbort.signal().isAborted()) {
-                            Thread.interrupted();
-                        }
-                        if (done.compareAndSet(false, true)) {
-                            if (runSignal.isAborted() || cancelled) {
-                                completion.completeExceptionally(aborted);
-                            } else {
-                                completion.complete(new EagerOutcome(
-                                        ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
-                                        execMs));
-                            }
-                        }
-                    } catch (Throwable ex) {
-                        long execMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - execStartNanos));
-                        if (runSignal.isAborted() || toolAbort.signal().isAborted()) {
-                            Thread.interrupted();
-                        }
-                        if (done.compareAndSet(false, true)) {
-                            if (runSignal.isAborted() || cancelled) {
-                                completion.completeExceptionally(new AbortSignal.AbortedException(
-                                        runSignal.isAborted() ? runSignal.reason() : "Cancelled"));
-                            } else if (ex instanceof Error err) {
-                                completion.completeExceptionally(err);
-                            } else {
-                                completion.complete(new EagerOutcome(
-                                        ToolResult.error("Tool execution failed: " + ex.getMessage()),
-                                        execMs));
-                            }
-                        }
-                    } finally {
-                        if (runSignal.isAborted() || toolAbort.signal().isAborted()) {
-                            Thread.interrupted();
-                        }
-                        toolAbort.close();
-                    }
-                });
-            } catch (RejectedExecutionException rejected) {
-                if (done.compareAndSet(false, true)) {
-                    if (runSignal.isAborted() || cancelled) {
-                        completion.completeExceptionally(new AbortSignal.AbortedException(
-                                runSignal.isAborted() ? runSignal.reason() : "Cancelled"));
-                    } else {
-                        completion.complete(new EagerOutcome(
-                                ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage()),
-                                0L));
-                    }
+                    });
+
+            handleRef.set(handle);
+            if (cancelled || runSignal.isAborted()) {
+                String reason = cancelReason.get();
+                if (reason == null) {
+                    reason = runSignal.isAborted() ? runSignal.reason() : "Cancelled";
                 }
-                toolAbort.close();
-                return;
-            }
-            workerFutureRef.set(submitted);
-            if (cancelled || runSignal.isAborted() || toolAbort.signal().isAborted()) {
-                submitted.cancel(true);
+                handle.cancel(reason);
             }
         }
 
@@ -446,87 +369,16 @@ final class EagerToolDispatcher {
 
         EagerOutcome await(AbortSignal signal) {
             signal.throwIfAborted();
-            String toolName = tool.spec().name();
-            long graceNanos = TimeUnit.SECONDS.toNanos(2);
-            try (AutoCloseable abortReg = signal.onAbort(() -> {
-                String reason = signal.reason();
-                toolAbort.abort(reason);
-                cancelWorkerFuture();
-                completion.completeExceptionally(new AbortSignal.AbortedException(
-                        reason != null ? reason : "Aborted"));
-            })) {
-                if (signal.isAborted()) {
-                    throw new AbortSignal.AbortedException(signal.reason());
-                }
-                if (!hasPositiveTimeout) {
-                    return completion.get();
-                }
-                long remainingNanos = Math.max(1L, (deadlineNanos + graceNanos) - System.nanoTime());
-                try {
-                    return completion.get(remainingNanos, TimeUnit.NANOSECONDS);
-                } catch (TimeoutException te) {
-                    if (done.compareAndSet(false, true)) {
-                        if (signal.isAborted()) {
-                            toolAbort.abort(signal.reason());
-                            cancelWorkerFuture();
-                            throw new AbortSignal.AbortedException(signal.reason());
-                        }
-                        String timeoutMsg = "Tool '" + toolName + "' timed out after " + effectiveTimeout;
-                        toolAbort.abort(timeoutMsg);
-                        cancelWorkerFuture();
-                        EagerOutcome timeoutOutcome = new EagerOutcome(
-                                ToolResult.error(timeoutMsg), Math.max(0L, effectiveTimeout.toMillis()));
-                        completion.complete(timeoutOutcome);
-                        return timeoutOutcome;
-                    }
-                    return completion.get(graceNanos, TimeUnit.NANOSECONDS);
-                }
-            } catch (TimeoutException te) {
-                if (signal.isAborted()) {
-                    throw new AbortSignal.AbortedException(signal.reason());
-                }
-                String timeoutMsg = "Tool '" + toolName + "' timed out after " + effectiveTimeout;
-                toolAbort.abort(timeoutMsg);
-                cancelWorkerFuture();
-                return new EagerOutcome(ToolResult.error(timeoutMsg), Math.max(0L, effectiveTimeout.toMillis()));
-            } catch (CancellationException ce) {
-                if (signal.isAborted()) {
-                    throw new AbortSignal.AbortedException(signal.reason());
-                }
-                throw ce;
-            } catch (InterruptedException ie) {
-                if (signal.isAborted()) {
-                    throw new AbortSignal.AbortedException(signal.reason());
-                }
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Interrupted while awaiting eager tool execution", ie);
-            } catch (ExecutionException ee) {
-                Throwable cause = ee.getCause();
-                if (cause instanceof AbortSignal.AbortedException ae) {
-                    throw ae;
-                }
-                if (signal.isAborted()) {
-                    throw new AbortSignal.AbortedException(signal.reason());
-                }
-                if (cause instanceof RuntimeException re) {
-                    throw re;
-                }
-                if (cause instanceof Error err) {
-                    throw err;
-                }
-                throw new RuntimeException(cause);
-            } catch (AbortSignal.AbortedException ae) {
-                throw ae;
-            } catch (RuntimeException re) {
-                throw re;
-            } catch (Exception ex) {
-                throw new RuntimeException(ex);
-            } finally {
-                toolAbort.close();
+            AbortableTaskExecutor.TimedTaskHandle<EagerOutcome> handle = handleRef.get();
+            if (handle == null) {
+                throw new CancellationException(cancelReason.get() != null ? cancelReason.get() : "Cancelled");
             }
+            return handle.await(signal);
         }
 
         void cancel(String reason) {
+            String effectiveReason = reason != null ? reason : "Cancelled";
+            cancelReason.compareAndSet(null, effectiveReason);
             cancelled = true;
             progressLock.lock();
             try {
@@ -535,18 +387,9 @@ final class EagerToolDispatcher {
             } finally {
                 progressLock.unlock();
             }
-            toolAbort.abort(reason != null ? reason : "Cancelled");
-            cancelWorkerFuture();
-            if (done.compareAndSet(false, true)) {
-                completion.completeExceptionally(new CancellationException(reason != null ? reason : "Cancelled"));
-            }
-            toolAbort.close();
-        }
-
-        private void cancelWorkerFuture() {
-            Future<?> wf = workerFutureRef.get();
-            if (wf != null) {
-                wf.cancel(true);
+            AbortableTaskExecutor.TimedTaskHandle<EagerOutcome> handle = handleRef.get();
+            if (handle != null) {
+                handle.cancel(effectiveReason);
             }
         }
     }

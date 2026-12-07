@@ -1,17 +1,12 @@
 package dev.openhusky.cluster.jdbc.agui;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.agui.AgUiEvent;
-import dev.openhusky.agui.AgUiEventType;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.agui.InMemoryEventStreamLog;
-import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.cluster.jdbc.JdbcClusterSchema;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.JdbcSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,23 +19,11 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Calendar;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
-import java.util.TimeZone;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -55,15 +38,8 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofMillis(50);
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcEventStreamLog.class);
-    private static final TimeZone UTC = TimeZone.getTimeZone(ZoneOffset.UTC);
     private static final int MAX_UPSERT_RETRIES = 5;
     private static final int PRUNE_EVERY_N_APPENDS = 128;
-    private static final int POLL_BATCH_SIZE = 500;
-
-    private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper()
-            .copy()
-            .setSerializationInclusion(JsonInclude.Include.NON_NULL)
-            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
 
     private final DataSource dataSource;
     private final JdbcDialect dialect;
@@ -72,17 +48,9 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     private final String eventsTable;
     private final int maxEventsPerRun;
     private final Duration retentionTtl;
-    private final Duration pollInterval;
     private final Clock clock;
-
-    private final ConcurrentHashMap<String, CopyOnWriteArrayList<EventSubscription>> eventSubscriptions =
-            new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CopyOnWriteArrayList<TerminalSubscription>> terminalSubscriptions =
-            new ConcurrentHashMap<>();
     private final AtomicInteger appendCounter = new AtomicInteger();
-    private final ReentrantLock pollerLock = new ReentrantLock();
-    private volatile ScheduledExecutorService poller;
-    private volatile boolean closed;
+    private final JdbcEventStreamPoller poller;
 
     private JdbcEventStreamLog(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -103,8 +71,8 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         }
         this.maxEventsPerRun = builder.maxEventsPerRun;
         this.retentionTtl = builder.retentionTtl;
-        this.pollInterval = builder.pollInterval;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
+        this.poller = new JdbcEventStreamPoller(builder.pollInterval, this::readAfter, this::isTerminal);
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initEventStreamTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -145,15 +113,14 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
 
-        long seq = -1L;
-        for (int attempt = 0; attempt < MAX_UPSERT_RETRIES; attempt++) {
-            try {
-                seq = inTransaction(conn -> {
+        long seq = JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
                     StreamMeta meta = lockStreamRow(conn, validRunId);
                     long nextSeq;
                     long trimmedThrough;
 
-                    if (!meta.exists) {
+                    if (!meta.exists()) {
                         nextSeq = 1L;
                         trimmedThrough = 0L;
                         String insertStream = "INSERT INTO " + streamsTable
@@ -161,14 +128,9 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                                 + " VALUES (?, NULL, 1, 0, FALSE, NULL, ?, ?)";
                         try (PreparedStatement ps = conn.prepareStatement(insertStream)) {
                             ps.setString(1, validRunId);
-                            setTimestampUtc(ps, 2, nowTs);
-                            setTimestampUtc(ps, 3, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
                             ps.executeUpdate();
-                        } catch (SQLException e) {
-                            if (JdbcDialect.isDuplicateKey(e)) {
-                                throw new ConcurrentUpsertRetry();
-                            }
-                            throw e;
                         }
                     } else if (isExpired(meta, now)) {
                         try (PreparedStatement del = conn.prepareStatement(
@@ -182,18 +144,18 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                                 + " SET last_seq = 1, trimmed_through_seq = 0, is_terminal = FALSE, terminal_at = NULL, updated_at = ?"
                                 + " WHERE run_id = ?";
                         try (PreparedStatement ps = conn.prepareStatement(resetStream)) {
-                            setTimestampUtc(ps, 1, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 1, nowTs);
                             ps.setString(2, validRunId);
                             ps.executeUpdate();
                         }
                     } else {
-                        nextSeq = meta.lastSeq + 1L;
-                        trimmedThrough = meta.trimmedThroughSeq;
+                        nextSeq = meta.lastSeq() + 1L;
+                        trimmedThrough = meta.trimmedThroughSeq();
                         String updateStream = "UPDATE " + streamsTable
                                 + " SET last_seq = ?, updated_at = ? WHERE run_id = ?";
                         try (PreparedStatement ps = conn.prepareStatement(updateStream)) {
                             ps.setLong(1, nextSeq);
-                            setTimestampUtc(ps, 2, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
                             ps.setString(3, validRunId);
                             ps.executeUpdate();
                         }
@@ -207,7 +169,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                         ps.setLong(2, nextSeq);
                         ps.setString(3, eventType);
                         ps.setString(4, payloadJson);
-                        setTimestampUtc(ps, 5, nowTs);
+                        JdbcSupport.setTimestampUtc(ps, 5, nowTs);
                         ps.executeUpdate();
                     }
 
@@ -227,17 +189,13 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                         }
                     }
                     return nextSeq;
-                }, "Failed to append AG-UI event for runId=" + validRunId);
-                break;
-            } catch (ConcurrentUpsertRetry retry) {
-                if (attempt == MAX_UPSERT_RETRIES - 1) {
-                    throw new IllegalStateException("Exceeded retries appending event for runId=" + validRunId);
-                }
-            }
-        }
+                },
+                MAX_UPSERT_RETRIES,
+                JdbcEventStreamLog::isDuplicateKeyException,
+                "Failed to append AG-UI event for runId=" + validRunId,
+                () -> new IllegalStateException("Exceeded retries appending event for runId=" + validRunId));
 
-        SequencedEvent sequenced = new SequencedEvent(seq, event);
-        deliverToLocalSubscribers(validRunId, sequenced);
+        poller.deliverToLocalSubscribers(validRunId, new SequencedEvent(seq, event));
         return seq;
     }
 
@@ -249,7 +207,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         try (Connection conn = dataSource.getConnection()) {
             StreamMeta meta = readStreamMeta(conn, runId);
-            if (!meta.exists || isExpired(meta, now)) {
+            if (!meta.exists() || isExpired(meta, now)) {
                 return List.of();
             }
             String sql = "SELECT seq_id, event_type, payload_json FROM " + eventsTable
@@ -264,7 +222,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                         long seq = rs.getLong(1);
                         String type = rs.getString(2);
                         String json = rs.getString(3);
-                        result.add(new SequencedEvent(seq, decodeEvent(type, json)));
+                        result.add(new SequencedEvent(seq, JdbcAgUiEventCodec.decode(type, json)));
                     }
                 }
             }
@@ -282,55 +240,47 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
 
-        for (int attempt = 0; attempt < MAX_UPSERT_RETRIES; attempt++) {
-            try {
-                inTransaction(conn -> {
+        JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
                     StreamMeta meta = lockStreamRow(conn, runId);
-                    if (!meta.exists) {
+                    if (!meta.exists()) {
                         String insert = "INSERT INTO " + streamsTable
                                 + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at, created_at, updated_at)"
                                 + " VALUES (?, NULL, 0, 0, TRUE, ?, ?, ?)";
                         try (PreparedStatement ps = conn.prepareStatement(insert)) {
                             ps.setString(1, runId);
-                            setTimestampUtc(ps, 2, nowTs);
-                            setTimestampUtc(ps, 3, nowTs);
-                            setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
                             ps.executeUpdate();
-                        } catch (SQLException e) {
-                            if (JdbcDialect.isDuplicateKey(e)) {
-                                throw new ConcurrentUpsertRetry();
-                            }
-                            throw e;
                         }
                     } else {
                         String update = "UPDATE " + streamsTable
                                 + " SET is_terminal = TRUE, terminal_at = ?, updated_at = ? WHERE run_id = ?";
                         try (PreparedStatement ps = conn.prepareStatement(update)) {
-                            setTimestampUtc(ps, 1, nowTs);
-                            setTimestampUtc(ps, 2, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 1, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
                             ps.setString(3, runId);
                             ps.executeUpdate();
                         }
-                        if (meta.lastSeq > 0L) {
+                        if (meta.lastSeq() > 0L) {
                             try (PreparedStatement ps = conn.prepareStatement(
                                     "UPDATE " + eventsTable + " SET is_terminal = TRUE WHERE run_id = ? AND seq_id = ?")) {
                                 ps.setString(1, runId);
-                                ps.setLong(2, meta.lastSeq);
+                                ps.setLong(2, meta.lastSeq());
                                 ps.executeUpdate();
                             }
                         }
                     }
                     return null;
-                }, "Failed to mark run terminal: " + runId);
-                break;
-            } catch (ConcurrentUpsertRetry retry) {
-                if (attempt == MAX_UPSERT_RETRIES - 1) {
-                    throw new IllegalStateException("Exceeded retries marking run terminal: " + runId);
-                }
-            }
-        }
+                },
+                MAX_UPSERT_RETRIES,
+                JdbcEventStreamLog::isDuplicateKeyException,
+                "Failed to mark run terminal: " + runId,
+                () -> new IllegalStateException("Exceeded retries marking run terminal: " + runId));
 
-        notifyLocalTerminalSubscribers(runId);
+        poller.notifyLocalTerminalSubscribers(runId);
     }
 
     @Override
@@ -341,13 +291,13 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         try (Connection conn = dataSource.getConnection()) {
             StreamMeta meta = readStreamMeta(conn, runId);
-            if (!meta.exists || isExpired(meta, now)) {
+            if (!meta.exists() || isExpired(meta, now)) {
                 return false;
             }
-            if (meta.lastSeq == 0L && !meta.terminal) {
+            if (meta.lastSeq() == 0L && !meta.terminal()) {
                 return false;
             }
-            return afterSequenceId >= meta.trimmedThroughSeq && afterSequenceId <= meta.lastSeq;
+            return afterSequenceId >= meta.trimmedThroughSeq() && afterSequenceId <= meta.lastSeq();
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error checking cursor for runId=" + runId, e);
         }
@@ -361,10 +311,10 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         try (Connection conn = dataSource.getConnection()) {
             StreamMeta meta = readStreamMeta(conn, runId);
-            if (!meta.exists || isExpired(meta, now)) {
+            if (!meta.exists() || isExpired(meta, now)) {
                 return false;
             }
-            return meta.terminal;
+            return meta.terminal();
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error checking terminal status for runId=" + runId, e);
         }
@@ -375,34 +325,14 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         String validRunId = requireNonBlank(runId, "runId");
         Objects.requireNonNull(listener, "listener");
         long initialSeq = queryCurrentLastSeq(validRunId);
-        EventSubscription sub = new EventSubscription(listener, initialSeq);
-        CopyOnWriteArrayList<EventSubscription> list = eventSubscriptions.computeIfAbsent(
-                validRunId, ignored -> new CopyOnWriteArrayList<>());
-        list.add(sub);
-        ensurePollerRunning();
-        return () -> {
-            list.remove(sub);
-            if (list.isEmpty()) {
-                eventSubscriptions.remove(validRunId, list);
-            }
-        };
+        return poller.subscribe(validRunId, initialSeq, listener);
     }
 
     @Override
     public AutoCloseable onTerminal(String runId, Runnable listener) {
         String validRunId = requireNonBlank(runId, "runId");
         Objects.requireNonNull(listener, "listener");
-        TerminalSubscription sub = new TerminalSubscription(listener);
-        CopyOnWriteArrayList<TerminalSubscription> list = terminalSubscriptions.computeIfAbsent(
-                validRunId, ignored -> new CopyOnWriteArrayList<>());
-        list.add(sub);
-        ensurePollerRunning();
-        return () -> {
-            list.remove(sub);
-            if (list.isEmpty()) {
-                terminalSubscriptions.remove(validRunId, list);
-            }
-        };
+        return poller.onTerminal(validRunId, listener);
     }
 
     @Override
@@ -412,43 +342,37 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         }
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
-        for (int attempt = 0; attempt < MAX_UPSERT_RETRIES; attempt++) {
-            try {
-                inTransaction(conn -> {
+        JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
                     StreamMeta meta = lockStreamRow(conn, runId);
-                    if (!meta.exists) {
+                    if (!meta.exists()) {
                         String insert = "INSERT INTO " + streamsTable
                                 + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at, created_at, updated_at)"
                                 + " VALUES (?, ?, 0, 0, FALSE, NULL, ?, ?)";
                         try (PreparedStatement ps = conn.prepareStatement(insert)) {
                             ps.setString(1, runId);
                             ps.setString(2, threadId);
-                            setTimestampUtc(ps, 3, nowTs);
-                            setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
                             ps.executeUpdate();
-                        } catch (SQLException e) {
-                            if (JdbcDialect.isDuplicateKey(e)) {
-                                throw new ConcurrentUpsertRetry();
-                            }
-                            throw e;
                         }
                     } else {
                         String update = "UPDATE " + streamsTable
                                 + " SET thread_id = ?, updated_at = ? WHERE run_id = ?";
                         try (PreparedStatement ps = conn.prepareStatement(update)) {
                             ps.setString(1, threadId);
-                            setTimestampUtc(ps, 2, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
                             ps.setString(3, runId);
                             ps.executeUpdate();
                         }
                     }
                     return null;
-                }, "Failed to register run thread for runId=" + runId);
-                return;
-            } catch (ConcurrentUpsertRetry retry) {
-                // Retry on concurrent insert
-            }
-        }
+                },
+                MAX_UPSERT_RETRIES,
+                JdbcEventStreamLog::isDuplicateKeyException,
+                "Failed to register run thread for runId=" + runId,
+                null);
     }
 
     @Override
@@ -499,17 +423,17 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     public int pruneExpired() {
         Instant cutoff = clock.instant().minus(retentionTtl);
         Timestamp cutoffTs = Timestamp.from(cutoff);
-        return inTransaction(conn -> {
+        return JdbcSupport.inTransaction(dataSource, conn -> {
             String deleteEvents = "DELETE FROM " + eventsTable + " WHERE run_id IN ("
                     + "SELECT run_id FROM " + streamsTable + " WHERE is_terminal = TRUE AND terminal_at <= ?)";
             try (PreparedStatement ps = conn.prepareStatement(deleteEvents)) {
-                setTimestampUtc(ps, 1, cutoffTs);
+                JdbcSupport.setTimestampUtc(ps, 1, cutoffTs);
                 ps.executeUpdate();
             }
             String deleteStreams = "DELETE FROM " + streamsTable
                     + " WHERE is_terminal = TRUE AND terminal_at <= ?";
             try (PreparedStatement ps = conn.prepareStatement(deleteStreams)) {
-                setTimestampUtc(ps, 1, cutoffTs);
+                JdbcSupport.setTimestampUtc(ps, 1, cutoffTs);
                 return ps.executeUpdate();
             }
         }, "Failed to prune expired JDBC run events");
@@ -517,130 +441,21 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
-        pollerLock.lock();
-        try {
-            ScheduledExecutorService exec = this.poller;
-            this.poller = null;
-            if (exec != null) {
-                exec.shutdownNow();
-            }
-        } finally {
-            pollerLock.unlock();
-        }
-        eventSubscriptions.clear();
-        terminalSubscriptions.clear();
+        poller.close();
     }
 
-    private void ensurePollerRunning() {
-        if (closed) {
-            return;
-        }
-        if (poller == null) {
-            pollerLock.lock();
-            try {
-                if (closed || poller != null) {
-                    return;
-                }
-                ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
-                    Thread t = new Thread(r, "openhusky-jdbc-event-poller");
-                    t.setDaemon(true);
-                    return t;
-                });
-                long intervalMs = Math.max(1L, pollInterval.toMillis());
-                exec.scheduleWithFixedDelay(this::pollSubscribedRunsSafe, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-                this.poller = exec;
-            } finally {
-                pollerLock.unlock();
-            }
-        }
-    }
-
-    private void pollSubscribedRunsSafe() {
-        if (closed) {
-            return;
-        }
-        if (eventSubscriptions.isEmpty() && terminalSubscriptions.isEmpty()) {
-            return;
-        }
-        Set<String> runIds = new HashSet<>(eventSubscriptions.keySet());
-        runIds.addAll(terminalSubscriptions.keySet());
-        for (String runId : runIds) {
-            if (closed) {
-                return;
-            }
-            try {
-                pollSingleRun(runId);
-            } catch (RuntimeException ex) {
-                if (!closed) {
-                    LOG.debug("JDBC event stream poll failed for runId={}: {}", runId, ex.getMessage(), ex);
-                }
-            }
-        }
-    }
-
-    private void pollSingleRun(String runId) {
-        CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
-        if (subs != null && !subs.isEmpty()) {
-            long minSeq = Long.MAX_VALUE;
-            for (EventSubscription sub : subs) {
-                long s = sub.lastDeliveredSeq;
-                if (s < minSeq) {
-                    minSeq = s;
-                }
-            }
-            if (minSeq != Long.MAX_VALUE) {
-                long cursor = minSeq;
-                while (!closed) {
-                    List<SequencedEvent> batch = readAfter(runId, cursor, POLL_BATCH_SIZE);
-                    if (batch.isEmpty()) {
-                        break;
-                    }
-                    for (SequencedEvent se : batch) {
-                        deliverToLocalSubscribers(runId, se);
-                        cursor = se.sequenceId();
-                    }
-                    if (batch.size() < POLL_BATCH_SIZE) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
-        if (termSubs != null && !termSubs.isEmpty() && isTerminal(runId)) {
-            notifyLocalTerminalSubscribers(runId);
-        }
-    }
-
-    private void deliverToLocalSubscribers(String runId, SequencedEvent se) {
-        CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
-        if (subs == null || subs.isEmpty()) {
-            return;
-        }
-        for (EventSubscription sub : subs) {
-            sub.deliverIfNewer(runId, se);
-        }
-    }
-
-    private void notifyLocalTerminalSubscribers(String runId) {
-        CopyOnWriteArrayList<TerminalSubscription> subs = terminalSubscriptions.get(runId);
-        if (subs == null || subs.isEmpty()) {
-            return;
-        }
-        for (TerminalSubscription sub : subs) {
-            sub.fireOnce(runId);
-        }
+    static AgUiEvent decodeEvent(String eventTypeName, String payloadJson) {
+        return JdbcAgUiEventCodec.decode(eventTypeName, payloadJson);
     }
 
     private long queryCurrentLastSeq(String runId) {
         Instant now = clock.instant();
         try (Connection conn = dataSource.getConnection()) {
             StreamMeta meta = readStreamMeta(conn, runId);
-            if (!meta.exists || isExpired(meta, now)) {
+            if (!meta.exists() || isExpired(meta, now)) {
                 return 0L;
             }
-            return meta.lastSeq;
+            return meta.lastSeq();
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error reading last_seq for runId=" + runId, e);
         }
@@ -665,78 +480,20 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                 if (!rs.next()) {
                     return StreamMeta.ABSENT;
                 }
-                return new StreamMeta(true, rs.getLong(1), rs.getLong(2), rs.getBoolean(3), getInstantUtc(rs, 4));
+                return new StreamMeta(true, rs.getLong(1), rs.getLong(2), rs.getBoolean(3),
+                        JdbcSupport.getInstantUtc(rs, 4));
             }
         }
     }
 
     private boolean isExpired(StreamMeta meta, Instant now) {
-        return meta.terminal
-                && meta.terminalAt != null
-                && !now.isBefore(meta.terminalAt.plus(retentionTtl));
+        return meta.terminal()
+                && meta.terminalAt() != null
+                && !now.isBefore(meta.terminalAt().plus(retentionTtl));
     }
 
-    private <T> T inTransaction(SqlWork<T> work, String errorMessage) {
-        try (Connection conn = dataSource.getConnection()) {
-            boolean originalAutoCommit = conn.getAutoCommit();
-            if (originalAutoCommit) {
-                conn.setAutoCommit(false);
-            }
-            try {
-                T result = work.run(conn);
-                conn.commit();
-                return result;
-            } catch (ConcurrentUpsertRetry retry) {
-                rollbackQuietly(conn);
-                throw retry;
-            } catch (Exception e) {
-                rollbackQuietly(conn);
-                if (e instanceof RuntimeException re) {
-                    throw re;
-                }
-                throw new IllegalStateException(errorMessage, e);
-            } finally {
-                if (originalAutoCommit) {
-                    restoreAutoCommitQuietly(conn);
-                }
-            }
-        } catch (ConcurrentUpsertRetry retry) {
-            throw retry;
-        } catch (SQLException e) {
-            throw new IllegalStateException(errorMessage, e);
-        }
-    }
-
-    static AgUiEvent decodeEvent(String eventTypeName, String payloadJson) {
-        AgUiEventType type = AgUiEventType.valueOf(eventTypeName);
-        Class<? extends AgUiEvent> targetClass = switch (type) {
-            case RUN_STARTED -> AgUiEvent.RunStarted.class;
-            case RUN_FINISHED -> AgUiEvent.RunFinished.class;
-            case RUN_ERROR -> AgUiEvent.RunError.class;
-            case STEP_STARTED -> AgUiEvent.StepStarted.class;
-            case STEP_FINISHED -> AgUiEvent.StepFinished.class;
-            case TEXT_MESSAGE_START -> AgUiEvent.TextMessageStart.class;
-            case TEXT_MESSAGE_CONTENT -> AgUiEvent.TextMessageContent.class;
-            case TEXT_MESSAGE_END -> AgUiEvent.TextMessageEnd.class;
-            case REASONING_START -> AgUiEvent.ReasoningStart.class;
-            case REASONING_MESSAGE_START -> AgUiEvent.ReasoningMessageStart.class;
-            case REASONING_MESSAGE_CONTENT -> AgUiEvent.ReasoningMessageContent.class;
-            case REASONING_MESSAGE_END -> AgUiEvent.ReasoningMessageEnd.class;
-            case REASONING_END -> AgUiEvent.ReasoningEnd.class;
-            case TOOL_CALL_START -> AgUiEvent.ToolCallStart.class;
-            case TOOL_CALL_ARGS -> AgUiEvent.ToolCallArgs.class;
-            case TOOL_CALL_END -> AgUiEvent.ToolCallEnd.class;
-            case TOOL_CALL_RESULT -> AgUiEvent.ToolCallResult.class;
-            case STATE_SNAPSHOT -> AgUiEvent.StateSnapshot.class;
-            case STATE_DELTA -> AgUiEvent.StateDelta.class;
-            case MESSAGES_SNAPSHOT -> AgUiEvent.MessagesSnapshot.class;
-            case CUSTOM -> AgUiEvent.Custom.class;
-        };
-        try {
-            return MAPPER.readValue(payloadJson, targetClass);
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to deserialize AG-UI event of type " + eventTypeName, e);
-        }
+    private static boolean isDuplicateKeyException(Exception e) {
+        return e instanceof SQLException se && JdbcDialect.isDuplicateKey(se);
     }
 
     private static String requireNonBlank(String value, String name) {
@@ -746,107 +503,14 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         return value;
     }
 
-    private static void setTimestampUtc(PreparedStatement ps, int index, Timestamp ts) throws SQLException {
-        ps.setTimestamp(index, ts, Calendar.getInstance(UTC));
-    }
-
-    private static Instant getInstantUtc(ResultSet rs, int index) throws SQLException {
-        Timestamp ts = rs.getTimestamp(index, Calendar.getInstance(UTC));
-        return ts == null ? null : ts.toInstant();
-    }
-
-    private static void rollbackQuietly(Connection conn) {
-        try {
-            conn.rollback();
-        } catch (SQLException ignored) {
-            // Preserve original exception
-        }
-    }
-
-    private static void restoreAutoCommitQuietly(Connection conn) {
-        try {
-            conn.setAutoCommit(true);
-        } catch (SQLException ignored) {
-            // Pool hygiene
-        }
-    }
-
-    @FunctionalInterface
-    private interface SqlWork<T> {
-        T run(Connection conn) throws Exception;
-    }
-
-    private static final class ConcurrentUpsertRetry extends RuntimeException {
-        ConcurrentUpsertRetry() {
-            super(null, null, false, false);
-        }
-    }
-
-    private static final class StreamMeta {
+    private record StreamMeta(
+            boolean exists,
+            long lastSeq,
+            long trimmedThroughSeq,
+            boolean terminal,
+            Instant terminalAt
+    ) {
         static final StreamMeta ABSENT = new StreamMeta(false, 0L, 0L, false, null);
-
-        final boolean exists;
-        final long lastSeq;
-        final long trimmedThroughSeq;
-        final boolean terminal;
-        final Instant terminalAt;
-
-        StreamMeta(boolean exists, long lastSeq, long trimmedThroughSeq, boolean terminal, Instant terminalAt) {
-            this.exists = exists;
-            this.lastSeq = lastSeq;
-            this.trimmedThroughSeq = trimmedThroughSeq;
-            this.terminal = terminal;
-            this.terminalAt = terminalAt;
-        }
-    }
-
-    private static final class EventSubscription {
-        private final ReentrantLock deliveryLock = new ReentrantLock();
-        private final Consumer<SequencedEvent> listener;
-        private volatile long lastDeliveredSeq;
-
-        EventSubscription(Consumer<SequencedEvent> listener, long initialSeq) {
-            this.listener = listener;
-            this.lastDeliveredSeq = initialSeq;
-        }
-
-        void deliverIfNewer(String runId, SequencedEvent se) {
-            deliveryLock.lock();
-            try {
-                if (se.sequenceId() <= lastDeliveredSeq) {
-                    return;
-                }
-                lastDeliveredSeq = se.sequenceId();
-                try {
-                    listener.accept(se);
-                } catch (RuntimeException ex) {
-                    LOG.warn("JdbcEventStreamLog listener threw exception for runId={}: {}",
-                            runId, ex.getMessage(), ex);
-                }
-            } finally {
-                deliveryLock.unlock();
-            }
-        }
-    }
-
-    private static final class TerminalSubscription {
-        private final Runnable listener;
-        private final AtomicBoolean fired = new AtomicBoolean(false);
-
-        TerminalSubscription(Runnable listener) {
-            this.listener = listener;
-        }
-
-        void fireOnce(String runId) {
-            if (fired.compareAndSet(false, true)) {
-                try {
-                    listener.run();
-                } catch (RuntimeException ex) {
-                    LOG.warn("JdbcEventStreamLog terminal listener threw exception for runId={}: {}",
-                            runId, ex.getMessage(), ex);
-                }
-            }
-        }
     }
 
     public static final class Builder {

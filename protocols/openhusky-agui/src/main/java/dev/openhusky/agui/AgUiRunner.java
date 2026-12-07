@@ -31,10 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -50,11 +47,13 @@ import java.util.function.Function;
 public final class AgUiRunner {
 
     private static final Logger log = LoggerFactory.getLogger(AgUiRunner.class);
-    private static final int REPLAY_BATCH_SIZE = 500;
-    private static final Object STREAM_TERMINAL_SENTINEL = new Object();
-    private static final Object STREAM_ABORT_SENTINEL = new Object();
 
     private record ActiveRunEntry(String runId, AgentSession session) {}
+
+    @FunctionalInterface
+    private interface TrackedRunExecutor {
+        RunResult execute(Consumer<AgentEvent> eventConsumer);
+    }
 
     private final AgentRuntime runtime;
     private final boolean emitInitialStateSnapshot;
@@ -64,6 +63,7 @@ public final class AgUiRunner {
     private final AgUiApprovalBroker approvalBroker;
     private final EventStreamLog eventStreamLog;
     private final ConcurrentHashMap<String, ActiveRunEntry> activeRuns = new ConcurrentHashMap<>();
+    private final AgUiRunStreamTailer streamTailer;
 
     private AgUiRunner(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
@@ -79,6 +79,7 @@ public final class AgUiRunner {
         this.eventStreamLog = builder.eventStreamLog != null
                 ? builder.eventStreamLog
                 : new InMemoryEventStreamLog();
+        this.streamTailer = new AgUiRunStreamTailer(this);
     }
 
     public static Builder builder(AgentRuntime runtime) {
@@ -184,35 +185,15 @@ public final class AgUiRunner {
         inheritedAttributes.put(AgUiContextKeys.STATE, input.state());
         inheritedAttributes.put(AgUiContextKeys.CONTEXT, input.context());
 
-        AgUiEventMapper mapper = new AgUiEventMapper(threadId, runId);
-        ActiveRunEntry runEntry = new ActiveRunEntry(runId, session);
-        AtomicBoolean runStarted = new AtomicBoolean(false);
-
-        try (AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
-            session.abort(effectiveSignal.reason());
-            if (approvalBroker != null) {
-                approvalBroker.cancelForSession(threadId, effectiveSignal.reason());
-            }
-        })) {
-            return session.promptWithParentSignal(
-                    userMessage,
-                    effectiveRunOptions,
-                    effectiveSignal,
-                    inheritedAttributes,
-                    agentEvent -> dispatchMappedEvents(
-                            threadId, runId, session, runEntry, runStarted, mapper, agentEvent, sink));
-        } catch (SessionBusyException ex) {
-            throw new ConcurrentRunException(ex.getMessage(), ex);
-        } catch (RuntimeException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            throw new IllegalStateException("Failed during AG-UI run execution", ex);
-        } finally {
-            activeRuns.remove(threadId, runEntry);
-            if (runStarted.get()) {
-                eventStreamLog.markTerminal(runId);
-            }
-        }
+        return executeTrackedRun(
+                threadId,
+                runId,
+                session,
+                effectiveSignal,
+                sink,
+                "Failed during AG-UI run execution",
+                eventConsumer -> session.promptWithParentSignal(
+                        userMessage, effectiveRunOptions, effectiveSignal, inheritedAttributes, eventConsumer));
     }
 
     /**
@@ -273,54 +254,21 @@ public final class AgUiRunner {
             throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
         }
 
-        AgUiEventMapper mapper = new AgUiEventMapper(threadId, resumeRunId);
-        ActiveRunEntry runEntry = new ActiveRunEntry(resumeRunId, session);
-        AtomicBoolean runStarted = new AtomicBoolean(false);
-
-        try (AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
-            session.abort(effectiveSignal.reason());
-            if (approvalBroker != null) {
-                approvalBroker.cancelForSession(threadId, effectiveSignal.reason());
-            }
-        })) {
-            return session.resumeApproval(
-                    approvalId,
-                    decision,
-                    effectiveRunOptions,
+        try {
+            return executeTrackedRun(
+                    threadId,
+                    resumeRunId,
+                    session,
                     effectiveSignal,
-                    agentEvent -> dispatchMappedEvents(
-                            threadId, resumeRunId, session, runEntry, runStarted, mapper, agentEvent, sink));
-        } catch (SessionBusyException ex) {
-            throw new ConcurrentRunException(ex.getMessage(), ex);
+                    sink,
+                    "Failed during AG-UI approval resume",
+                    eventConsumer -> session.resumeApproval(
+                            approvalId, decision, effectiveRunOptions, effectiveSignal, eventConsumer));
         } catch (RuntimeShuttingDownException | SessionAccessDeniedException | ConcurrentRunException
                  | ApprovalConflictException | ApprovalNotFoundException ex) {
             throw ex;
         } catch (IllegalStateException ex) {
-            String msg = ex.getMessage() != null ? ex.getMessage() : "";
-            if (msg.contains("already been claimed")) {
-                throw new ApprovalConflictException(msg, ex);
-            }
-            if (msg.contains("No active pending approval found")) {
-                if (hasSuspendedApprovalRecord(threadId, approvalId)) {
-                    throw new ApprovalConflictException(
-                            "Approval '" + approvalId + "' has already been resolved or superseded", ex);
-                }
-                throw new ApprovalNotFoundException(
-                        "No pending approval '" + approvalId + "' found for thread '" + threadId + "'", ex);
-            }
-            if (msg.contains("Session not found")) {
-                throw new ApprovalNotFoundException(msg, ex);
-            }
-            throw ex;
-        } catch (RuntimeException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            throw new IllegalStateException("Failed during AG-UI approval resume", ex);
-        } finally {
-            activeRuns.remove(threadId, runEntry);
-            if (runStarted.get()) {
-                eventStreamLog.markTerminal(resumeRunId);
-            }
+            throw translateResumeIllegalState(threadId, approvalId, ex);
         }
     }
 
@@ -635,111 +583,12 @@ public final class AgUiRunner {
             AbortSignal signal,
             Consumer<EventStreamLog.SequencedEvent> sink
     ) {
-        if (runId == null || runId.isBlank()) {
-            throw new IllegalArgumentException("runId must not be blank");
-        }
-        Objects.requireNonNull(sink, "sink");
-        long effectiveAfterSeq = Math.max(0L, afterSequenceId);
-        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-
-        String effectiveThreadId = verifyStreamAccess(runId, threadId, principal);
-
-        BlockingQueue<Object> liveQueue = new LinkedBlockingQueue<>();
-
-        try (AutoCloseable eventSub = eventStreamLog.subscribe(runId, liveQueue::offer);
-             AutoCloseable termSub = eventStreamLog.onTerminal(runId, () -> liveQueue.offer(STREAM_TERMINAL_SENTINEL));
-             AutoCloseable abortReg = effectiveSignal.onAbort(() -> liveQueue.offer(STREAM_ABORT_SENTINEL))) {
-
-            boolean cursorValid = eventStreamLog.hasCursor(runId, effectiveAfterSeq);
-            long highWaterSeq = effectiveAfterSeq;
-
-            if (!cursorValid) {
-                emitReconstructedSnapshots(effectiveThreadId, sink);
-                boolean hasLiveRun = !eventStreamLog.isTerminal(runId)
-                        && (!eventStreamLog.readAfter(runId, 0L, 1).isEmpty()
-                        || (effectiveThreadId != null && isRunning(effectiveThreadId)));
-                if (!hasLiveRun) {
-                    return;
-                }
-                highWaterSeq = 0L;
-            } else {
-                boolean sawTerminalEvent = false;
-                while (true) {
-                    effectiveSignal.throwIfAborted();
-                    List<EventStreamLog.SequencedEvent> batch =
-                            eventStreamLog.readAfter(runId, highWaterSeq, REPLAY_BATCH_SIZE);
-                    if (batch.isEmpty()) {
-                        break;
-                    }
-                    for (EventStreamLog.SequencedEvent se : batch) {
-                        effectiveSignal.throwIfAborted();
-                        if (se.sequenceId() > highWaterSeq) {
-                            sink.accept(se);
-                            highWaterSeq = se.sequenceId();
-                            if (se.event() instanceof AgUiEvent.RunFinished) {
-                                sawTerminalEvent = true;
-                            }
-                        }
-                    }
-                    if (batch.size() < REPLAY_BATCH_SIZE) {
-                        break;
-                    }
-                }
-                if (sawTerminalEvent) {
-                    return;
-                }
-                if (eventStreamLog.isTerminal(runId)) {
-                    drainLiveQueue(liveQueue, highWaterSeq, sink);
-                    return;
-                }
-            }
-
-            // Drain buffered live events deduplicating <= highWaterSeq, then tail live until terminal or abort.
-            while (!effectiveSignal.isAborted()) {
-                Object item;
-                try {
-                    item = liveQueue.poll(100L, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-                if (item == null) {
-                    if (eventStreamLog.isTerminal(runId)) {
-                        drainLiveQueue(liveQueue, highWaterSeq, sink);
-                        return;
-                    }
-                    continue;
-                }
-                if (item == STREAM_ABORT_SENTINEL) {
-                    return;
-                }
-                if (item == STREAM_TERMINAL_SENTINEL) {
-                    drainLiveQueue(liveQueue, highWaterSeq, sink);
-                    return;
-                }
-                if (item instanceof EventStreamLog.SequencedEvent se) {
-                    if (se.sequenceId() <= highWaterSeq) {
-                        continue;
-                    }
-                    sink.accept(se);
-                    highWaterSeq = se.sequenceId();
-                    if (se.event() instanceof AgUiEvent.RunFinished) {
-                        return;
-                    }
-                }
-            }
-        } catch (AbortSignal.AbortedException ignored) {
-            // Normal tailer cancellation / client disconnect.
-        } catch (RuntimeException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            throw new IllegalStateException("Failed while streaming AG-UI run '" + runId + "'", ex);
-        }
+        streamTailer.streamRun(runId, threadId, principal, afterSequenceId, signal, sink);
     }
 
     /**
      * Resolves {@code threadId} for {@code runId} and enforces {@link AgentRuntime#sessionAccessPolicy()}
-     * when {@code principal} is non-null. Package-private helper for HTTP handlers.
+     * when {@code principal} is non-null. Package-private helper for HTTP handlers and stream tailer.
      */
     String verifyStreamAccess(String runId, String threadId, Principal principal) {
         String effectiveThreadId = (threadId != null && !threadId.isBlank())
@@ -789,6 +638,64 @@ public final class AgUiRunner {
         return Optional.empty();
     }
 
+    private RunResult executeTrackedRun(
+            String threadId,
+            String runId,
+            AgentSession session,
+            AbortSignal effectiveSignal,
+            Consumer<EventStreamLog.SequencedEvent> sink,
+            String failureMessage,
+            TrackedRunExecutor executor
+    ) {
+        AgUiEventMapper mapper = new AgUiEventMapper(threadId, runId);
+        ActiveRunEntry runEntry = new ActiveRunEntry(runId, session);
+        AtomicBoolean runStarted = new AtomicBoolean(false);
+
+        try (AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
+            session.abort(effectiveSignal.reason());
+            if (approvalBroker != null) {
+                approvalBroker.cancelForSession(threadId, effectiveSignal.reason());
+            }
+        })) {
+            return executor.execute(agentEvent -> dispatchMappedEvents(
+                    threadId, runId, session, runEntry, runStarted, mapper, agentEvent, sink));
+        } catch (SessionBusyException ex) {
+            throw new ConcurrentRunException(ex.getMessage(), ex);
+        } catch (RuntimeException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException(failureMessage, ex);
+        } finally {
+            activeRuns.remove(threadId, runEntry);
+            if (runStarted.get()) {
+                eventStreamLog.markTerminal(runId);
+            }
+        }
+    }
+
+    private IllegalStateException translateResumeIllegalState(
+            String threadId,
+            String approvalId,
+            IllegalStateException ex
+    ) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : "";
+        if (msg.contains("already been claimed")) {
+            return new ApprovalConflictException(msg, ex);
+        }
+        if (msg.contains("No active pending approval found")) {
+            if (hasSuspendedApprovalRecord(threadId, approvalId)) {
+                return new ApprovalConflictException(
+                        "Approval '" + approvalId + "' has already been resolved or superseded", ex);
+            }
+            return new ApprovalNotFoundException(
+                    "No pending approval '" + approvalId + "' found for thread '" + threadId + "'", ex);
+        }
+        if (msg.contains("Session not found")) {
+            return new ApprovalNotFoundException(msg, ex);
+        }
+        return ex;
+    }
+
     private void dispatchMappedEvents(
             String threadId,
             String runId,
@@ -818,41 +725,6 @@ public final class AgUiRunner {
                 }
             }
         }
-    }
-
-    private void emitReconstructedSnapshots(
-            String threadId,
-            Consumer<EventStreamLog.SequencedEvent> sink
-    ) {
-        if (threadId == null || threadId.isBlank()) {
-            return;
-        }
-        if (runtime.sessionStore().getHeader(threadId).isEmpty()) {
-            return;
-        }
-        List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(threadId);
-        SessionProjection projection = SessionProjector.project(branch);
-        Map<String, Object> stateMap = new LinkedHashMap<>(projection.state());
-        sink.accept(new EventStreamLog.SequencedEvent(
-                0L, new AgUiEvent.StateSnapshot(stateMap, System.currentTimeMillis(), Map.of())));
-        sink.accept(new EventStreamLog.SequencedEvent(
-                0L, AgUiSessionProjector.toMessagesSnapshot(branch)));
-    }
-
-    private static long drainLiveQueue(
-            BlockingQueue<Object> liveQueue,
-            long highWaterSeq,
-            Consumer<EventStreamLog.SequencedEvent> sink
-    ) {
-        long current = highWaterSeq;
-        Object tail;
-        while ((tail = liveQueue.poll()) != null) {
-            if (tail instanceof EventStreamLog.SequencedEvent se && se.sequenceId() > current) {
-                sink.accept(se);
-                current = se.sequenceId();
-            }
-        }
-        return current;
     }
 
     private AgentSession openSessionForResume(String threadId, String runId, Principal principal) {
