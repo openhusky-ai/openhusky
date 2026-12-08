@@ -83,12 +83,13 @@ final class ToolApprovalGate {
 
     boolean isApprovedForSession(String toolName,
                                  AgentSession.PolicyState policyState,
-                                 StepProjectionSnapshot stepSnapshot) {
-        if (Objects.equals(policyState.generation(), sessionApprovedToolGenerations.get(toolName))) {
-            return true;
-        }
+                                 StepProjectionSnapshot stepSnapshot,
+                                 BatchResultLedger ledger) {
         if (policyState.perRunOverride()) {
-            return false;
+            return Objects.equals(policyState.generation(), sessionApprovedToolGenerations.get(toolName));
+        }
+        if (ledger != null && ledger.isStepApprovedForSession(toolName, policyState.generation())) {
+            return true;
         }
         if (stepSnapshot != null && stepSnapshot.matchesPolicyGeneration(policyState.generation())) {
             return stepSnapshot.isToolApprovedForPolicy(policyState.policy().fingerprint(), toolName);
@@ -111,7 +112,7 @@ final class ToolApprovalGate {
                                      long fencingToken,
                                      long startNanos) {
         String toolName = call.name();
-        if (isApprovedForSession(toolName, beforePolicy, stepSnapshot)) {
+        if (isApprovedForSession(toolName, beforePolicy, stepSnapshot, ledger)) {
             return ApprovalOutcome.approved(parsedArgs, null, 0L);
         }
 
@@ -150,7 +151,7 @@ final class ToolApprovalGate {
                     parsedModified.errorMessage(), waited.approvalWaitMs(), startNanos, emitter, ledger);
         }
 
-        if (!persistSessionApprovalGrant(toolName, approval, beforePolicy, policyStateSupplier, fencingToken)) {
+        if (!persistSessionApprovalGrant(toolName, approval, beforePolicy, policyStateSupplier, ledger, fencingToken)) {
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
                     waited.approvalWaitMs(), startNanos, emitter, ledger);
@@ -237,21 +238,32 @@ final class ToolApprovalGate {
                                                 ApprovalDecision approval,
                                                 AgentSession.PolicyState beforePolicy,
                                                 Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                                BatchResultLedger ledger,
                                                 long fencingToken) {
         if (approval == null || approval.kind() != ApprovalDecision.Kind.APPROVE_SESSION) {
             return true;
         }
-        sessionApprovedToolGenerations.put(toolName, beforePolicy.generation());
-        // Guard against concurrent policy mutation right between the check above and cache insertion.
+        if (beforePolicy.perRunOverride()) {
+            sessionApprovedToolGenerations.put(toolName, beforePolicy.generation());
+            // Guard against concurrent policy mutation right between the check above and cache insertion.
+            if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
+                sessionApprovedToolGenerations.remove(toolName, beforePolicy.generation());
+                return false;
+            }
+            return true;
+        }
         if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
-            sessionApprovedToolGenerations.remove(toolName, beforePolicy.generation());
             return false;
         }
-        if (!beforePolicy.perRunOverride()) {
-            String fp = beforePolicy.policy().fingerprint();
-            runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
-                    new SessionEntry.ApprovalGrantEntry(
-                            UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
+        String fp = beforePolicy.policy().fingerprint();
+        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.ApprovalGrantEntry(
+                        UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
+        if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
+            return false;
+        }
+        if (ledger != null) {
+            ledger.recordStepSessionApproval(toolName, beforePolicy.generation());
         }
         return true;
     }

@@ -544,6 +544,310 @@ class StepProjectionSnapshotTest {
         }
     }
 
+    @Test
+    void overlappingConcurrentSetPermissionPoliciesStillInvalidateStaleSnapshotAndPreserveLatestPolicy() throws Exception {
+        CountDownLatch t1PausedBeforeAppend = new CountDownLatch(1);
+        CountDownLatch allowT1Append = new CountDownLatch(1);
+        CountDownLatch t1AppendCommitted = new CountDownLatch(1);
+        CountDownLatch allowT1PostCommit = new CountDownLatch(1);
+        CountDownLatch t1Finished = new CountDownLatch(1);
+
+        CountDownLatch t2PausedBeforeRead = new CountDownLatch(1);
+        CountDownLatch allowT2Read = new CountDownLatch(1);
+        CountDownLatch t2Finished = new CountDownLatch(1);
+
+        AtomicBoolean interceptT1Append = new AtomicBoolean(false);
+        AtomicBoolean interceptT2Read = new AtomicBoolean(false);
+        AtomicReference<Thread> t2ThreadRef = new AtomicReference<>();
+
+        CountingSessionStore store = new CountingSessionStore(new InMemorySessionStore()) {
+            @Override
+            public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+                if (interceptT1Append.compareAndSet(true, false)) {
+                    t1PausedBeforeAppend.countDown();
+                    try {
+                        assertTrue(allowT1Append.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    SessionEntry appended = super.appendToLeaf(sessionId, entryFactory);
+                    t1AppendCommitted.countDown();
+                    try {
+                        assertTrue(allowT1PostCommit.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    return appended;
+                }
+                return super.appendToLeaf(sessionId, entryFactory);
+            }
+
+            @Override
+            public List<SessionEntry> getBranch(String sessionId, String leafEntryId) {
+                if (leafEntryId == null
+                        && Thread.currentThread() == t2ThreadRef.get()
+                        && interceptT2Read.compareAndSet(true, false)) {
+                    t2PausedBeforeRead.countDown();
+                    try {
+                        assertTrue(allowT2Read.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                }
+                return super.getBranch(sessionId, leafEntryId);
+            }
+        };
+
+        PermissionPolicy initialPolicy = PermissionPolicy.failClosed()
+                .requireApproval("write_doc")
+                .allow("extra_tool")
+                .build();
+        PermissionPolicy policyT1 = PermissionPolicy.failClosed()
+                .requireApproval("write_doc")
+                .allow("extra_tool")
+                .build();
+        // Distinct latest policy for T2: still requires approval for write_doc, denies extra_tool
+        PermissionPolicy policyT2 = PermissionPolicy.failClosed()
+                .requireApproval("write_doc")
+                .deny("extra_tool")
+                .build();
+
+        String sessionId = "s-dual-policy-race";
+        store.create(SessionHeader.defaults(sessionId));
+        store.appendToLeaf(sessionId, parent -> new SessionEntry.ApprovalGrantEntry(
+                UUID.randomUUID().toString(), parent, Instant.now(),
+                "write_doc", policyT2.fingerprint(), false));
+
+        AtomicInteger stepCalls = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            if (stepCalls.incrementAndGet() == 1) {
+                // ModelStepExecutor already captured policyGen=T2 and stale DB grant before T1 committed cleared=true.
+                // 1) Let T1 commit cleared=true, then pause T1 before its post-commit generation bump.
+                allowT1Append.countDown();
+                try {
+                    assertTrue(t1AppendCommitted.await(5, TimeUnit.SECONDS));
+                    // 2) Let T2 read DB (sees cleared=true -> empty grants -> skips append and returns!).
+                    allowT2Read.countDown();
+                    assertTrue(t2Finished.await(5, TimeUnit.SECONDS));
+                    // 3) Now let T1 run its post-commit updateAndGet generation bump and finish.
+                    allowT1PostCommit.countDown();
+                    assertTrue(t1Finished.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(new ContentBlock.ToolCallBlock("c1", "write_doc", "{}")),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("done"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AtomicInteger prompts = new AtomicInteger();
+        ExecutorService bg = Executors.newFixedThreadPool(2);
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .permissionPolicy(initialPolicy)
+                .approvalHandler((req, sig) -> {
+                    prompts.incrementAndGet();
+                    return ApprovalDecision.approveOnce();
+                })
+                .tool(tool("write_doc", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> ToolResult.ok("ok")))
+                .build()) {
+
+            AgentSession session = runtime.openSession(sessionId, Principal.anonymous());
+            interceptT1Append.set(true);
+            interceptT2Read.set(true);
+
+            Future<?> f1 = bg.submit(() -> {
+                session.setPermissionPolicy(policyT1, "t1");
+                t1Finished.countDown();
+            });
+            assertTrue(t1PausedBeforeAppend.await(5, TimeUnit.SECONDS),
+                    "T1 should pause right before persisting cleared=true");
+
+            Future<?> f2 = bg.submit(() -> {
+                t2ThreadRef.set(Thread.currentThread());
+                session.setPermissionPolicy(policyT2, "t2");
+                t2Finished.countDown();
+            });
+            assertTrue(t2PausedBeforeRead.await(5, TimeUnit.SECONDS),
+                    "T2 should have updated policyState to policyT2 and paused before reading branch");
+
+            RunResult result = session.prompt("try write under overlapping policy switches");
+            f1.get(5, TimeUnit.SECONDS);
+            f2.get(5, TimeUnit.SECONDS);
+
+            assertEquals("done", result.finalText());
+            assertEquals(1, prompts.get(),
+                    "Overlapping setPermissionPolicy calls MUST still invalidate stale StepProjectionSnapshot");
+            assertEquals(policyT2.fingerprint(), session.activePermissionPolicy().fingerprint(),
+                    "T1's post-commit generation bump must preserve T2's newer PermissionPolicy");
+        } finally {
+            bg.shutdownNow();
+        }
+    }
+
+    @Test
+    void originatingPodReusedHandleHonorsCrossPodRevocationAndSameStepSessionGrantUsesZeroExtraReads() {
+        CountingSessionStore store = new CountingSessionStore(new InMemorySessionStore());
+        InMemorySessionLeaseManager leases = new InMemorySessionLeaseManager();
+        InMemoryRunControlPlane controlPlane = new InMemoryRunControlPlane();
+
+        AtomicInteger calls = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                // Step 1 on Pod A: TWO sequential write_doc calls in the same step
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(
+                                        new ContentBlock.ToolCallBlock("c1", "write_doc", "{}"),
+                                        new ContentBlock.ToolCallBlock("c2", "write_doc", "{}")
+                                ),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            if (n % 2 == 1) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(new ContentBlock.ToolCallBlock("tc-" + n, "write_doc", "{}")),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("ok-" + n),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AtomicInteger promptsA = new AtomicInteger();
+        AgentTool writeDoc = tool("write_doc", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> ToolResult.ok("written"));
+
+        try (AgentRuntime podA = AgentRuntime.builder()
+                .instanceId("pod-a")
+                .provider(provider)
+                .model(MODEL)
+                .tool(writeDoc)
+                .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                .approvalHandler((req, sig) -> {
+                    promptsA.incrementAndGet();
+                    return ApprovalDecision.approveForSession();
+                })
+                .sessionStore(store)
+                .leaseManager(leases)
+                .controlPlane(controlPlane)
+                .build();
+             AgentRuntime podB = AgentRuntime.builder()
+                .instanceId("pod-b")
+                .provider(provider)
+                .model(MODEL)
+                .tool(writeDoc)
+                .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                .approvalHandler((req, sig) -> ApprovalDecision.approveOnce())
+                .sessionStore(store)
+                .leaseManager(leases)
+                .controlPlane(controlPlane)
+                .build()) {
+
+            Principal user = Principal.of("u1", "acme");
+            AgentSession sessionA = podA.openSession("s-origin-pod-revoke", user);
+            AgentSession sessionB = podB.openSession("s-origin-pod-revoke", user);
+
+            // Turn 1 on Pod A: c1 prompts & grants APPROVE_SESSION; c2 in same step skips prompt with 0 extra DB reads
+            store.resetBranchReads();
+            assertEquals("ok-2", sessionA.prompt("t1").finalText());
+            assertEquals(1, promptsA.get(), "Second write_doc in same step must reuse step-scoped APPROVE_SESSION");
+            assertEquals(3, store.activeBranchReads(),
+                    "Turn 1 should read activeBranch only 3 times (recovery + step1 + step2)");
+
+            // Turn 2 on SAME sessionA handle: uses fresh DB StepProjectionSnapshot with 0 prompts & 0 extra reads
+            store.resetBranchReads();
+            assertEquals("ok-4", sessionA.prompt("t2").finalText());
+            assertEquals(1, promptsA.get(), "Persisted APPROVE_SESSION should apply on Turn 2");
+            assertEquals(3, store.activeBranchReads());
+
+            // Pod B revokes session approvals via setPermissionPolicy -> appends cleared=true
+            sessionB.setPermissionPolicy(PermissionPolicy.requireApprovalForWrites());
+
+            // Turn 3 back on SAME originating sessionA handle: MUST NOT bypass Pod B's revocation!
+            assertEquals("ok-6", sessionA.prompt("t3").finalText());
+            assertEquals(2, promptsA.get(),
+                    "Originating Pod A reused handle must observe Pod B's cross-pod revocation on next turn");
+
+            // Also verify suspended resumeApproval(APPROVE_SESSION) on Pod A honors subsequent Pod B revocation
+            sessionB.setPermissionPolicy(PermissionPolicy.requireApprovalForWrites());
+            RunResult suspended = sessionA.prompt("t4-suspend",
+                    RunOptions.builder().approvalMode(ApprovalMode.SUSPEND).build(), null);
+            assertEquals(RunTerminationReason.SUSPENDED_WAITING_APPROVAL, suspended.terminationReason());
+            String approvalId = suspended.pendingApproval().orElseThrow().approvalId();
+            assertEquals("ok-8", sessionA.resumeApproval(
+                    approvalId,
+                    ApprovalDecision.approveForSession(),
+                    RunOptions.builder().approvalMode(ApprovalMode.SUSPEND).build(),
+                    null).finalText());
+
+            sessionB.setPermissionPolicy(PermissionPolicy.requireApprovalForWrites());
+            assertEquals("ok-10", sessionA.prompt("t5-after-resume-revoke").finalText());
+            assertEquals(3, promptsA.get(),
+                    "Originating Pod A handle must honor Pod B's revocation after resumeApproval(APPROVE_SESSION)");
+        }
+    }
+
+    @Test
+    void perRunOverrideApproveSessionAppliesAcrossStepsWithinSameRunWithoutLeaking() {
+        AtomicInteger calls = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1 || n == 2 || n == 4) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(new ContentBlock.ToolCallBlock("c-" + n, "write_doc", "{}")),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("done-" + n),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AtomicInteger prompts = new AtomicInteger();
+        AgentTool writeDoc = tool("write_doc", ToolExecutionMode.SEQUENTIAL, false, (ctx, args) -> ToolResult.ok("written"));
+        PermissionPolicy perRunPolicy = PermissionPolicy.failClosed().requireApproval("write_doc").build();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .tool(writeDoc)
+                .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+                .approvalHandler((req, sig) -> {
+                    prompts.incrementAndGet();
+                    return ApprovalDecision.approveForSession();
+                })
+                .build()) {
+
+            AgentSession session = runtime.openSession("s-per-run-multistep", Principal.anonymous());
+            // Run 1 with per-run policy override: Step 1 prompts -> APPROVE_SESSION; Step 2 in SAME run skips prompt
+            assertEquals("done-3", session.prompt(
+                    "run1", RunOptions.builder().permissionPolicy(perRunPolicy).build(), null).finalText());
+            assertEquals(1, prompts.get(),
+                    "perRunOverride APPROVE_SESSION must still apply across steps within the same run");
+
+            // Run 2 with default session policy: MUST prompt again (perRunOverride must not persist or leak)
+            assertEquals("done-5", session.prompt("run2").finalText());
+            assertEquals(2, prompts.get(),
+                    "perRunOverride APPROVE_SESSION must not leak to subsequent runs");
+        }
+    }
+
     private static AgentTool tool(String name,
                                   ToolExecutionMode mode,
                                   boolean readOnly,

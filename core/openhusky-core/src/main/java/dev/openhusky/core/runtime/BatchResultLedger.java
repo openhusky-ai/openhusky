@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -28,6 +29,7 @@ final class BatchResultLedger {
     private final ReentrantLock stateLock = new ReentrantLock();
     private final ReentrantReadWriteLock emitGate = new ReentrantReadWriteLock();
     private final Map<String, ContentBlock.ToolResultBlock> byCallId = new ConcurrentHashMap<>();
+    private final Map<String, Long> stepApprovedToolGenerations = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> toolDetailsByCallId = new LinkedHashMap<>();
     private final Map<String, String> approvalModificationsByCallId = new LinkedHashMap<>();
     private Map<String, Map<String, Object>> projectedState;
@@ -50,6 +52,16 @@ final class BatchResultLedger {
         } finally {
             stateLock.unlock();
         }
+    }
+
+    void recordStepSessionApproval(String toolName, long policyGeneration) {
+        if (toolName != null && !toolName.isBlank()) {
+            stepApprovedToolGenerations.put(toolName, policyGeneration);
+        }
+    }
+
+    boolean isStepApprovedForSession(String toolName, long policyGeneration) {
+        return toolName != null && Objects.equals(policyGeneration, stepApprovedToolGenerations.get(toolName));
     }
 
     void seedFromCheckpoint(List<ContentBlock.ToolResultBlock> completedResults,

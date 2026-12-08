@@ -239,17 +239,22 @@ final class ApprovalCheckpointRecovery {
     private void grantSessionApprovalIfRequested(SessionEntry.PendingApprovalEntry pending,
                                                  ApprovalDecision decision,
                                                  AgentSession.PolicyState currentPolicy,
+                                                 BatchResultLedger ledger,
                                                  long fencingToken) {
         if (decision.kind() != ApprovalDecision.Kind.APPROVE_SESSION) {
             return;
         }
-        toolRunner.recordLocalSessionApproval(pending.pendingToolName(), currentPolicy.generation());
-        if (!currentPolicy.perRunOverride()) {
-            String fp = currentPolicy.policy().fingerprint();
-            runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
-                    new SessionEntry.ApprovalGrantEntry(
-                            UUID.randomUUID().toString(), parentId, Instant.now(),
-                            pending.pendingToolName(), fp, false));
+        if (currentPolicy.perRunOverride()) {
+            toolRunner.recordLocalSessionApproval(pending.pendingToolName(), currentPolicy.generation());
+            return;
+        }
+        String fp = currentPolicy.policy().fingerprint();
+        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.ApprovalGrantEntry(
+                        UUID.randomUUID().toString(), parentId, Instant.now(),
+                        pending.pendingToolName(), fp, false));
+        if (ledger != null) {
+            ledger.recordStepSessionApproval(pending.pendingToolName(), currentPolicy.generation());
         }
     }
 
@@ -264,7 +269,8 @@ final class ApprovalCheckpointRecovery {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
         appendPendingApprovalTransition(
                 pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
-        grantSessionApprovalIfRequested(pending, decision, currentPolicy, invocation.fencingToken());
+        grantSessionApprovalIfRequested(
+                pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
 
         String modifiedCanonicalJson = parsed.modifiedCanonicalJson();
         boolean modified = modifiedCanonicalJson != null;
