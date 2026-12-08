@@ -34,6 +34,12 @@ public @interface Tool {
     boolean readOnly() default false;
 
     /**
+     * Whether a clean, successful execution of this tool allows closing the current turn without
+     * another LLM round-trip when every tool in the batch succeeds and declares this flag.
+     */
+    boolean endsTurnOnSuccess() default false;
+
+    /**
      * Optional per-tool timeout in seconds. Values {@code <= 0} inherit {@code AgentRuntime.toolTimeout()}.
      */
     long timeoutSeconds() default -1;

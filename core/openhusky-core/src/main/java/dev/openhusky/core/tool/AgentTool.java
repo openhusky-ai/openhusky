@@ -25,6 +25,19 @@ public interface AgentTool {
     }
 
     /**
+     * Whether a clean, successful execution of this tool allows closing the current turn without
+     * another LLM round-trip (e.g. UI presentation tools such as {@code present_products} or
+     * {@code present_suggestions}).
+     *
+     * <p>The turn only closes early when <em>every</em> tool call in the step's batch succeeds
+     * ({@code !isError}) and declares {@code endsTurnOnSuccess() == true}, with no pending approval,
+     * mid-turn steering, or structured-output finalization.</p>
+     */
+    default boolean endsTurnOnSuccess() {
+        return false;
+    }
+
+    /**
      * Optional per-tool execution timeout; {@code null} inherits {@code AgentRuntime.toolTimeout()}.
      */
     default Duration timeout() {

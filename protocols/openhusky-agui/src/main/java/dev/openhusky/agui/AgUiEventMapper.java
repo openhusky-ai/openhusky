@@ -129,6 +129,9 @@ public final class AgUiEventMapper {
                     out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
                 }
                 Map<String, Object> meta = new LinkedHashMap<>();
+                if (tcf.toolName() != null && !tcf.toolName().isBlank()) {
+                    meta.put("toolName", tcf.toolName());
+                }
                 meta.put("isError", tcf.isError());
                 meta.put("durationMs", tcf.durationMs());
                 if (tcf.details() != null && !tcf.details().isEmpty()) {

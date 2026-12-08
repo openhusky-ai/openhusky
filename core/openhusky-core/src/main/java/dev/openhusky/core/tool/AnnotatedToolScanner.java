@@ -130,6 +130,7 @@ public final class AnnotatedToolScanner {
         ToolSpec spec = new ToolSpec(toolName, annotation.description(), schema);
         ToolExecutionMode mode = annotation.mode();
         boolean readOnly = annotation.readOnly();
+        boolean endsTurnOnSuccess = annotation.endsTurnOnSuccess();
 
         return new AgentTool() {
             @Override
@@ -145,6 +146,11 @@ public final class AnnotatedToolScanner {
             @Override
             public boolean readOnly() {
                 return readOnly;
+            }
+
+            @Override
+            public boolean endsTurnOnSuccess() {
+                return endsTurnOnSuccess;
             }
 
             @Override

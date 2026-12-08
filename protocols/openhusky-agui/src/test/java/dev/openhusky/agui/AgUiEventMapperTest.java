@@ -86,6 +86,7 @@ class AgUiEventMapperTest {
         assertEquals("call-1", result.toolCallId());
         assertEquals("72F sunny", result.content());
         assertEquals("tool", result.role());
+        assertEquals("weather", result.metadata().get("toolName"));
         assertEquals(false, result.metadata().get("isError"));
         assertEquals(15L, result.metadata().get("durationMs"));
         assertEquals(Map.of("unit", "F"), result.metadata().get("details"));

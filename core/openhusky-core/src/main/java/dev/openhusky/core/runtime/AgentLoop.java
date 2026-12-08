@@ -10,6 +10,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
 import org.slf4j.Logger;
@@ -160,7 +161,19 @@ final class AgentLoop {
                     ctx.runConfig(), resumed.binding(), controlPlane::drainSteeringMerged,
                     signal, ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
 
-            if (!commitToolBatchOutcome(state, remainingOutcome, ctx)) {
+            BatchCommitDecision commitDecision = commitToolBatchOutcome(
+                    state, resumed.allOriginalCalls(), remainingOutcome, ctx);
+            if (commitDecision == BatchCommitDecision.STOP_OUTER_LOOP) {
+                return;
+            }
+
+            if (commitDecision == BatchCommitDecision.END_TURN) {
+                emit(ctx.emitter(), new AgentEvent.TurnFinished(
+                        sessionId, state.runId, turnIndex, state.lastAssistant, TokenUsage.ZERO, Instant.now()));
+                Message.UserMessage nextTurnMessage = ctx.drainRequested().getAsBoolean()
+                        ? null
+                        : controlPlane.pollNextFollowUp(ctx.nudgedSinceLastFollowUpPoll());
+                drainFollowUpTurns(state, nextTurnMessage, ctx);
                 return;
             }
 
@@ -329,8 +342,12 @@ final class AgentLoop {
                         ctx.runConfig(), binding, controlPlane::drainSteeringMerged, ctx.signal(),
                         ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
                 eagerDispatcher = null;
-                if (!commitToolBatchOutcome(state, batchOutcome, ctx)) {
+                BatchCommitDecision commitDecision = commitToolBatchOutcome(state, toolCalls, batchOutcome, ctx);
+                if (commitDecision == BatchCommitDecision.STOP_OUTER_LOOP) {
                     stopOuterLoop = true;
+                    break;
+                }
+                if (commitDecision == BatchCommitDecision.END_TURN) {
                     break;
                 }
             } finally {
@@ -439,14 +456,15 @@ final class AgentLoop {
         }
     }
 
-    private boolean commitToolBatchOutcome(RunLoopState<?> state,
-                                           ToolBatchExecutor.ToolBatchOutcome batchOutcome,
-                                           RunExecutionContext ctx) {
+    private BatchCommitDecision commitToolBatchOutcome(RunLoopState<?> state,
+                                                       List<ContentBlock.ToolCallBlock> allCalls,
+                                                       ToolBatchExecutor.ToolBatchOutcome batchOutcome,
+                                                       RunExecutionContext ctx) {
         if (batchOutcome.suspendedApproval() != null) {
             state.finalStopReason = StopReason.TOOL_USE;
             state.terminationReason = RunTerminationReason.SUSPENDED_WAITING_APPROVAL;
             state.pendingApprovalInfo = batchOutcome.suspendedApproval();
-            return false;
+            return BatchCommitDecision.STOP_OUTER_LOOP;
         }
         appendMessage(
                 new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()),
@@ -461,6 +479,37 @@ final class AgentLoop {
             appendMessage(
                     Message.UserMessage.of(batchOutcome.steeringText(), Map.of("steering", true)),
                     ctx.fencingToken());
+            return BatchCommitDecision.CONTINUE;
+        }
+        if (shouldEndTurnAfterBatch(state, allCalls, batchOutcome)) {
+            state.finalStopReason = StopReason.END_TURN;
+            state.terminationReason = RunTerminationReason.COMPLETED;
+            return BatchCommitDecision.END_TURN;
+        }
+        return BatchCommitDecision.CONTINUE;
+    }
+
+    private boolean shouldEndTurnAfterBatch(RunLoopState<?> state,
+                                            List<ContentBlock.ToolCallBlock> allCalls,
+                                            ToolBatchExecutor.ToolBatchOutcome batchOutcome) {
+        if (state.structuredTask != null || batchOutcome.skippedCount() > 0) {
+            return false;
+        }
+        if (allCalls == null || allCalls.isEmpty()
+                || batchOutcome.results() == null
+                || batchOutcome.results().size() != allCalls.size()) {
+            return false;
+        }
+        for (ContentBlock.ToolResultBlock result : batchOutcome.results()) {
+            if (result == null || result.isError()) {
+                return false;
+            }
+        }
+        for (ContentBlock.ToolCallBlock call : allCalls) {
+            AgentTool tool = runtime.tools().get(call.name());
+            if (tool == null || !tool.endsTurnOnSuccess()) {
+                return false;
+            }
         }
         return true;
     }
@@ -567,6 +616,12 @@ final class AgentLoop {
     private enum PreStepDecision {
         CONTINUE,
         STOP_TURN,
+        STOP_OUTER_LOOP
+    }
+
+    private enum BatchCommitDecision {
+        CONTINUE,
+        END_TURN,
         STOP_OUTER_LOOP
     }
 
