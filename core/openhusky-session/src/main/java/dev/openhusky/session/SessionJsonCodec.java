@@ -69,6 +69,17 @@ public final class SessionJsonCodec {
         return readValue(json, Message.class, "Message");
     }
 
+    public static String encodeBranchSnapshot(BranchSnapshot snapshot) {
+        return writeValueAsString(snapshot == null ? BranchSnapshot.EMPTY : snapshot);
+    }
+
+    public static BranchSnapshot decodeBranchSnapshot(String json) {
+        if (json == null || json.isBlank()) {
+            return BranchSnapshot.EMPTY;
+        }
+        return readValue(json, BranchSnapshot.class, "BranchSnapshot");
+    }
+
     public static String encodeMetadata(Map<String, Object> metadata) {
         return writeValueAsString(metadata == null ? Map.of() : metadata);
     }

@@ -9,13 +9,13 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
-import dev.openhusky.session.SessionProjection;
-import dev.openhusky.session.SessionProjector;
+import dev.openhusky.session.SessionHead;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -94,12 +94,16 @@ final class ToolApprovalGate {
         if (stepSnapshot != null && stepSnapshot.matchesPolicyGeneration(policyState.generation())) {
             return stepSnapshot.isToolApprovedForPolicy(policyState.policy().fingerprint(), toolName);
         }
-        SessionProjection projection = SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId));
-        Set<String> granted = projection.approvedToolsByPolicy().get(policyState.policy().fingerprint());
+        Optional<SessionHead> head = runtime.sessionStore().loadHead(sessionId);
+        if (head.isEmpty()) {
+            return false;
+        }
+        Set<String> granted = head.get().snapshot().approvedToolsByPolicy().get(policyState.policy().fingerprint());
         return granted != null && (granted.contains(toolName) || granted.contains("*"));
     }
 
     ApprovalOutcome evaluateApproval(String runId,
+                                     RunWindowState windowState,
                                      ContentBlock.ToolCallBlock call,
                                      AgentTool tool,
                                      Map<String, Object> parsedArgs,
@@ -151,7 +155,8 @@ final class ToolApprovalGate {
                     parsedModified.errorMessage(), waited.approvalWaitMs(), startNanos, emitter, ledger);
         }
 
-        if (!persistSessionApprovalGrant(toolName, approval, beforePolicy, policyStateSupplier, ledger, fencingToken)) {
+        if (!persistSessionApprovalGrant(
+                windowState, toolName, approval, beforePolicy, policyStateSupplier, ledger, fencingToken)) {
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
                     waited.approvalWaitMs(), startNanos, emitter, ledger);
@@ -234,7 +239,8 @@ final class ToolApprovalGate {
         }
     }
 
-    private boolean persistSessionApprovalGrant(String toolName,
+    private boolean persistSessionApprovalGrant(RunWindowState windowState,
+                                                String toolName,
                                                 ApprovalDecision approval,
                                                 AgentSession.PolicyState beforePolicy,
                                                 Supplier<AgentSession.PolicyState> policyStateSupplier,
@@ -256,9 +262,15 @@ final class ToolApprovalGate {
             return false;
         }
         String fp = beforePolicy.policy().fingerprint();
-        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
-                new SessionEntry.ApprovalGrantEntry(
-                        UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
+        if (windowState != null) {
+            windowState.appendFenced(fencingToken, parentId ->
+                    new SessionEntry.ApprovalGrantEntry(
+                            UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
+        } else {
+            runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+                    new SessionEntry.ApprovalGrantEntry(
+                            UUID.randomUUID().toString(), parentId, Instant.now(), toolName, fp, false));
+        }
         if (AgentLoop.effectivePolicyState(runtime, policyStateSupplier).generation() != beforePolicy.generation()) {
             return false;
         }

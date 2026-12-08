@@ -72,7 +72,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         this.maxEventsPerRun = builder.maxEventsPerRun;
         this.retentionTtl = builder.retentionTtl;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
-        this.poller = new JdbcEventStreamPoller(builder.pollInterval, this::readAfter, this::isTerminal);
+        this.poller = new JdbcEventStreamPoller(builder.pollInterval, this::readAfterWithTerminal);
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initEventStreamTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -199,16 +199,26 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         return seq;
     }
 
-    @Override
-    public List<SequencedEvent> readAfter(String runId, long afterSequenceId, int limit) {
+    record PollResult(List<SequencedEvent> events, boolean terminal) {
+        static final PollResult EMPTY_NON_TERMINAL = new PollResult(List.of(), false);
+
+        PollResult {
+            events = events == null || events.isEmpty() ? List.of() : List.copyOf(events);
+        }
+    }
+
+    PollResult readAfterWithTerminal(String runId, long afterSequenceId, int limit) {
         if (runId == null || runId.isBlank() || limit <= 0) {
-            return List.of();
+            return PollResult.EMPTY_NON_TERMINAL;
         }
         Instant now = clock.instant();
         try (Connection conn = dataSource.getConnection()) {
             StreamMeta meta = readStreamMeta(conn, runId);
             if (!meta.exists() || isExpired(meta, now)) {
-                return List.of();
+                return PollResult.EMPTY_NON_TERMINAL;
+            }
+            if (meta.lastSeq() <= afterSequenceId) {
+                return new PollResult(List.of(), meta.terminal());
             }
             String sql = "SELECT seq_id, event_type, payload_json FROM " + eventsTable
                     + " WHERE run_id = ? AND seq_id > ? ORDER BY seq_id ASC LIMIT ?";
@@ -226,10 +236,15 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                     }
                 }
             }
-            return result.isEmpty() ? List.of() : List.copyOf(result);
+            return new PollResult(result, meta.terminal());
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error reading events for runId=" + runId, e);
         }
+    }
+
+    @Override
+    public List<SequencedEvent> readAfter(String runId, long afterSequenceId, int limit) {
+        return readAfterWithTerminal(runId, afterSequenceId, limit).events();
     }
 
     @Override

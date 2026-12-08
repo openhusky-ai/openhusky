@@ -1,10 +1,14 @@
 package dev.openhusky.session.sqlite;
 
+import dev.openhusky.session.ActiveSessionWindow;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionCorruptionException;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionJsonCodec;
+import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
@@ -92,7 +96,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             if (SqliteSessionQueryExecutor.sessionExists(conn, header.id())) {
                 throw new SessionException("Session already exists: " + header.id());
             }
-            insertSessionHeader(conn, header, header.createdAt(), null, null, 0);
+            insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, null, 0);
             return header;
         }, "Failed to create session " + header.id());
     }
@@ -115,11 +119,30 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         Objects.requireNonNull(entry, "entry");
 
         return inWriteTransaction(conn -> {
-            if (!SqliteSessionQueryExecutor.sessionExists(conn, sessionId)) {
-                insertSessionHeader(conn, SessionHeader.defaults(sessionId), entry.timestamp(), null, null, 0);
+            boolean exists = false;
+            String prevLeaf = null;
+            long prevEpoch = 0L;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT leaf_entry_id, fencing_epoch FROM sessions WHERE id = ?")) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        exists = true;
+                        prevLeaf = rs.getString(1);
+                        prevEpoch = rs.getLong(2);
+                    }
+                }
             }
-            insertEntryAndFts(conn, sessionId, entry);
-            updateSessionAfterAppend(conn, sessionId, entry, 0L);
+            if (!exists) {
+                insertSessionHeader(conn, SessionHeader.defaults(sessionId),
+                        entry.timestamp(), null, null, 0L, null, 0L, null, 0);
+            }
+            long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
+            if (exists && !Objects.equals(entry.parentId(), prevLeaf)) {
+                recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, prevEpoch);
+            } else {
+                updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, prevEpoch);
+            }
             return entry;
         }, "Failed to append entry " + entry.id() + " to session " + sessionId);
     }
@@ -163,10 +186,12 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                         + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
             }
             if (!exists) {
-                insertSessionHeader(conn, SessionHeader.defaults(sessionId), entry.timestamp(), null, null, 0);
+                insertSessionHeader(conn, SessionHeader.defaults(sessionId),
+                        entry.timestamp(), null, null, 0L, null, 0L, null, 0);
             }
-            insertEntryAndFts(conn, sessionId, entry);
-            updateSessionAfterAppend(conn, sessionId, entry, Math.max(currentEpoch, Math.max(0L, expectedEpoch)));
+            long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
+            updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists,
+                    Math.max(currentEpoch, Math.max(0L, expectedEpoch)));
             return entry;
         }, "Failed to append entry atomically to session " + sessionId);
     }
@@ -196,21 +221,36 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 throw new SessionException("Entry not found in session " + sessionId + ": " + leafEntryId);
             }
             List<SessionEntry> branch = SqliteSessionQueryExecutor.extractBranch(conn, sessionId, leafEntryId);
-            String title = SessionProjector.project(branch).title();
+            SessionProjection projection = SessionProjector.project(branch);
+            BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+            String title = projection.title();
+            String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+            long leafSeq = SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, leafEntryId);
+            long windowStartSeq = windowStartId != null
+                    ? SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, windowStartId)
+                    : 0L;
             Instant now = Instant.now();
             try (PreparedStatement ps = conn.prepareStatement("""
                     UPDATE sessions
                     SET leaf_entry_id = ?,
+                        active_leaf_seq = ?,
+                        window_start_entry_id = ?,
+                        window_start_seq = ?,
                         title = ?,
+                        head_snapshot_json = ?,
                         updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
                     WHERE id = ?
                     """)) {
                 String nowStr = formatTimestamp(now);
                 ps.setString(1, leafEntryId);
-                ps.setString(2, title);
-                ps.setString(3, nowStr);
-                ps.setString(4, nowStr);
-                ps.setString(5, sessionId);
+                ps.setLong(2, leafSeq);
+                ps.setString(3, windowStartId);
+                ps.setLong(4, windowStartSeq);
+                ps.setString(5, title);
+                ps.setString(6, SessionJsonCodec.encodeBranchSnapshot(snapshot));
+                ps.setString(7, nowStr);
+                ps.setString(8, nowStr);
+                ps.setString(9, sessionId);
                 ps.executeUpdate();
             }
             return null;
@@ -225,6 +265,45 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             return SqliteSessionQueryExecutor.extractBranch(conn, sessionId, leafEntryId);
         } catch (SQLException e) {
             throw new SessionException("SQLite error reading branch for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+        ensureOpen();
+        SessionHeader.requireSafeSessionId(sessionId);
+        try (Connection conn = openConnection()) {
+            return SqliteSessionQueryExecutor.loadActiveWindow(conn, sessionId);
+        } catch (SessionException se) {
+            throw se;
+        } catch (SQLException e) {
+            throw new SessionException("SQLite error loading active window for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public Optional<SessionHead> loadHead(String sessionId) {
+        ensureOpen();
+        SessionHeader.requireSafeSessionId(sessionId);
+        try (Connection conn = openConnection()) {
+            return SqliteSessionQueryExecutor.loadHead(conn, sessionId);
+        } catch (SessionException se) {
+            throw se;
+        } catch (SQLException e) {
+            throw new SessionException("SQLite error loading head for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public Optional<String> findSessionIdByApprovalId(String approvalId) {
+        ensureOpen();
+        if (approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        try (Connection conn = openConnection()) {
+            return SqliteSessionQueryExecutor.findSessionIdByApprovalId(conn, approvalId);
+        } catch (SQLException e) {
+            throw new SessionException("SQLite error looking up session for approvalId " + approvalId, e);
         }
     }
 
@@ -398,11 +477,31 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             }
 
             String leafId = branch.isEmpty() ? null : branch.get(branch.size() - 1).id();
-            String title = SessionProjector.project(branch).title();
-            insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title, leafId, branch.size());
+            SessionProjection projection = SessionProjector.project(branch);
+            BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+            String title = projection.title();
+            String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+            String snapshotJson = branch.isEmpty() ? null : SessionJsonCodec.encodeBranchSnapshot(snapshot);
+            insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
+                    leafId, 0L, windowStartId, 0L, snapshotJson, branch.size());
 
+            long lastSeq = 0L;
+            long windowStartSeq = 0L;
             for (SessionEntry entry : branch) {
-                insertEntryAndFts(conn, targetHeader.id(), entry);
+                long seq = insertEntryAndFts(conn, targetHeader.id(), entry);
+                lastSeq = seq;
+                if (windowStartId != null && windowStartId.equals(entry.id())) {
+                    windowStartSeq = seq;
+                }
+            }
+            if (!branch.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE sessions SET active_leaf_seq = ?, window_start_seq = ? WHERE id = ?")) {
+                    ps.setLong(1, lastSeq);
+                    ps.setLong(2, windowStartSeq);
+                    ps.setString(3, targetHeader.id());
+                    ps.executeUpdate();
+                }
             }
             return targetHeader.id();
         }, "Failed to fork session " + sourceSessionId);
@@ -411,22 +510,57 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     private static void updateSessionAfterAppend(Connection conn,
                                                  String sessionId,
                                                  SessionEntry entry,
+                                                 long insertedSeq,
+                                                 boolean sessionExistedBeforeAppend,
                                                  long newEpoch) throws SQLException {
         String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
+        boolean updateWindow = false;
+        String newWindowStartId = null;
+        long newWindowStartSeq = 0L;
+        if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+            updateWindow = true;
+            long firstKeptSeq = SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, ce.firstKeptEntryId());
+            if (firstKeptSeq > 0L && firstKeptSeq <= insertedSeq) {
+                newWindowStartId = ce.firstKeptEntryId();
+                newWindowStartSeq = firstKeptSeq;
+            } else {
+                newWindowStartId = ce.id();
+                newWindowStartSeq = insertedSeq;
+            }
+        }
+
+        boolean updateSnapshot = BranchSnapshot.isSnapshotMutating(entry);
+        String newSnapshotJson = null;
+        if (updateSnapshot) {
+            BranchSnapshot current = sessionExistedBeforeAppend
+                    ? SessionJsonCodec.decodeBranchSnapshot(
+                            SqliteSessionQueryExecutor.readHeadSnapshotJson(conn, sessionId))
+                    : BranchSnapshot.EMPTY;
+            newSnapshotJson = SessionJsonCodec.encodeBranchSnapshot(current.apply(entry));
+        }
+
         StringBuilder sql = new StringBuilder("""
                 UPDATE sessions
                 SET leaf_entry_id = ?,
+                    active_leaf_seq = ?,
                     entry_count = entry_count + 1,
                     updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
                     fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END""");
         if (newTitle != null) {
             sql.append(",\n    title = ?");
         }
+        if (updateWindow) {
+            sql.append(",\n    window_start_entry_id = ?,\n    window_start_seq = ?");
+        }
+        if (updateSnapshot) {
+            sql.append(",\n    head_snapshot_json = ?");
+        }
         sql.append("\nWHERE id = ?");
         try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             String ts = formatTimestamp(entry.timestamp());
             int idx = 1;
             ps.setString(idx++, entry.id());
+            ps.setLong(idx++, insertedSeq);
             ps.setString(idx++, ts);
             ps.setString(idx++, ts);
             ps.setLong(idx++, newEpoch);
@@ -434,7 +568,55 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             if (newTitle != null) {
                 ps.setString(idx++, newTitle);
             }
+            if (updateWindow) {
+                ps.setString(idx++, newWindowStartId);
+                ps.setLong(idx++, newWindowStartSeq);
+            }
+            if (updateSnapshot) {
+                ps.setString(idx++, newSnapshotJson);
+            }
             ps.setString(idx, sessionId);
+            ps.executeUpdate();
+        }
+    }
+
+    private static void recomputeAndUpdateSessionAfterBranchAppend(Connection conn,
+                                                                   String sessionId,
+                                                                   SessionEntry entry,
+                                                                   long insertedSeq,
+                                                                   long newEpoch) throws SQLException {
+        List<SessionEntry> branch = SqliteSessionQueryExecutor.extractBranch(conn, sessionId, entry.id());
+        SessionProjection projection = SessionProjector.project(branch);
+        BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+        String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+        long windowStartSeq = windowStartId != null
+                ? SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, windowStartId)
+                : 0L;
+        String ts = formatTimestamp(entry.timestamp());
+        try (PreparedStatement ps = conn.prepareStatement("""
+                UPDATE sessions
+                SET leaf_entry_id = ?,
+                    active_leaf_seq = ?,
+                    window_start_entry_id = ?,
+                    window_start_seq = ?,
+                    title = ?,
+                    head_snapshot_json = ?,
+                    entry_count = entry_count + 1,
+                    updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END,
+                    fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END
+                WHERE id = ?
+                """)) {
+            ps.setString(1, entry.id());
+            ps.setLong(2, insertedSeq);
+            ps.setString(3, windowStartId);
+            ps.setLong(4, windowStartSeq);
+            ps.setString(5, projection.title());
+            ps.setString(6, SessionJsonCodec.encodeBranchSnapshot(snapshot));
+            ps.setString(7, ts);
+            ps.setString(8, ts);
+            ps.setLong(9, newEpoch);
+            ps.setLong(10, newEpoch);
+            ps.setString(11, sessionId);
             ps.executeUpdate();
         }
     }
@@ -444,13 +626,18 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                                             Instant updatedAt,
                                             String title,
                                             String leafEntryId,
+                                            long activeLeafSeq,
+                                            String windowStartEntryId,
+                                            long windowStartSeq,
+                                            String headSnapshotJson,
                                             int entryCount) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("""
                 INSERT INTO sessions (
                     id, version, created_at, updated_at, tenant_id, principal_id,
                     agent_id, session_key, parent_session_id, parent_entry_id,
-                    metadata_json, title, leaf_entry_id, entry_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata_json, title, leaf_entry_id, active_leaf_seq,
+                    window_start_entry_id, window_start_seq, head_snapshot_json, entry_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)) {
             ps.setString(1, header.id());
             ps.setInt(2, header.version());
@@ -465,24 +652,39 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setString(11, SessionJsonCodec.encodeMetadata(header.metadata()));
             ps.setString(12, title);
             ps.setString(13, leafEntryId);
-            ps.setInt(14, entryCount);
+            ps.setLong(14, activeLeafSeq);
+            ps.setString(15, windowStartEntryId);
+            ps.setLong(16, windowStartSeq);
+            ps.setString(17, headSnapshotJson);
+            ps.setInt(18, entryCount);
             ps.executeUpdate();
         }
     }
 
-    private static void insertEntryAndFts(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
+    private static long insertEntryAndFts(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
         String payloadJson = SessionJsonCodec.encodeEntry(entry);
+        String approvalId = entry instanceof SessionEntry.PendingApprovalEntry pa ? pa.approvalId() : null;
+        long insertedSeq = 0L;
         try (PreparedStatement ps = conn.prepareStatement("""
-                INSERT INTO session_entries (session_id, entry_id, parent_id, entry_type, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """)) {
+                INSERT INTO session_entries (session_id, entry_id, parent_id, entry_type, approval_id, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, Statement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, sessionId);
             ps.setString(2, entry.id());
             ps.setString(3, entry.parentId());
             ps.setString(4, entryTypeName(entry));
-            ps.setString(5, formatTimestamp(entry.timestamp()));
-            ps.setString(6, payloadJson);
+            ps.setString(5, approvalId);
+            ps.setString(6, formatTimestamp(entry.timestamp()));
+            ps.setString(7, payloadJson);
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    insertedSeq = keys.getLong(1);
+                }
+            }
+        }
+        if (insertedSeq <= 0L) {
+            insertedSeq = SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, entry.id());
         }
 
         String searchable = SessionProjector.searchableText(entry);
@@ -497,6 +699,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 fts.executeUpdate();
             }
         }
+        return insertedSeq;
     }
 
     private static String entryTypeName(SessionEntry entry) {

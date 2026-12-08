@@ -77,6 +77,26 @@ public interface SessionStore {
     }
 
     /**
+     * Loads the self-contained active window (starting from the latest self-contained compaction anchor
+     * through {@code activeLeafId}) in O(window) time, or {@link Optional#empty()} if the session does not exist.
+     */
+    Optional<ActiveSessionWindow> loadActiveWindow(String sessionId);
+
+    /**
+     * Loads the O(1) session head ({@link SessionHeader}, {@code activeLeafId}, {@code fencingEpoch},
+     * and folded {@link BranchSnapshot}) without scanning session entries.
+     */
+    default Optional<SessionHead> loadHead(String sessionId) {
+        return loadActiveWindow(sessionId).map(SessionHead::fromWindow);
+    }
+
+    /**
+     * Looks up the owning {@code sessionId} for a persisted {@link SessionEntry.PendingApprovalEntry}
+     * by {@code approvalId} in O(1) (via index).
+     */
+    Optional<String> findSessionIdByApprovalId(String approvalId);
+
+    /**
      * Returns all entries in the session tree in append order for UI branch rendering, export, and audit.
      */
     List<SessionEntry> getAllEntries(String sessionId);

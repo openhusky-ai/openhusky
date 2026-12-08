@@ -140,6 +140,48 @@ class SessionJsonCodecTest {
     }
 
     @Test
+    void roundTripsBranchSnapshotAndSelfContainedCompactionEntryAndLegacyJson() {
+        Instant t0 = Instant.parse("2026-12-08T09:00:00Z");
+        SessionEntry.ModelChangeEntry model = new SessionEntry.ModelChangeEntry(
+                "m1", "e1", t0, "anthropic", "claude-sonnet-4-5", "high");
+        SessionEntry.PendingApprovalEntry pending = new SessionEntry.PendingApprovalEntry(
+                "p1", "m1", t0.plusSeconds(1), "appr-snap-1", "run-1", 1, 2,
+                SessionEntry.PendingApprovalEntry.STATUS_PENDING, "a1",
+                "tc-1", "refund", "{\"id\":7}", "Confirm",
+                List.of(), List.of(), Map.of(), Map.of(),
+                "claude-sonnet-4-5", "anthropic", "fp-1", Map.of());
+        BranchSnapshot snapshot = new BranchSnapshot(
+                Map.of("cart", Map.of("qty", 3), "emptyNs", Map.of()),
+                "Checkout Flow",
+                model,
+                Map.of("fp-1", java.util.Set.of("refund", "write_file")),
+                pending
+        );
+
+        String snapJson = SessionJsonCodec.encodeBranchSnapshot(snapshot);
+        BranchSnapshot decodedSnap = SessionJsonCodec.decodeBranchSnapshot(snapJson);
+        assertEquals(snapshot, decodedSnap);
+        assertEquals(BranchSnapshot.EMPTY, SessionJsonCodec.decodeBranchSnapshot(null));
+        assertEquals(BranchSnapshot.EMPTY, SessionJsonCodec.decodeBranchSnapshot("   "));
+
+        SessionEntry.CompactionEntry selfContained = new SessionEntry.CompactionEntry(
+                "comp-1", "p1", t0.plusSeconds(2), "Compacted", "e-kept", 8000,
+                Map.of("messagesBefore", 20), snapshot);
+        SessionEntry decodedComp = SessionJsonCodec.decodeEntry(SessionJsonCodec.encodeEntry(selfContained));
+        assertEquals(selfContained, decodedComp);
+        assertEquals(snapshot, ((SessionEntry.CompactionEntry) decodedComp).baseSnapshot());
+
+        // Legacy CompactionEntry JSON without baseSnapshot field decodes cleanly with baseSnapshot == null
+        String legacyJson = "{\"entryType\":\"compaction\",\"id\":\"comp-legacy\",\"parentId\":\"e1\","
+                + "\"timestamp\":\"2026-12-08T09:00:00Z\",\"summary\":\"old\",\"firstKeptEntryId\":\"e2\","
+                + "\"tokensBefore\":100,\"metadata\":{}}";
+        SessionEntry.CompactionEntry decodedLegacy =
+                (SessionEntry.CompactionEntry) SessionJsonCodec.decodeEntry(legacyJson);
+        assertNull(decodedLegacy.baseSnapshot());
+        assertEquals("old", decodedLegacy.summary());
+    }
+
+    @Test
     void rejectsCorruptedJsonWithSessionCorruptionException() {
         assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeEntry("{not-valid-json"));
         assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeHeader("{\"id\":\"s1\"}"));

@@ -17,8 +17,10 @@ import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
@@ -85,25 +87,29 @@ public final class AgentSession {
     private final AtomicReference<AbortSignal.Controller> activeAbort = new AtomicReference<>();
     private final AtomicReference<BindingState> bindingState;
     private final AtomicLong policyGenerationSeq = new AtomicLong(0L);
+    private final AtomicLong externalMutationVersion = new AtomicLong(0L);
     private final AtomicReference<PolicyState> policyState;
     private final SessionLeaseRunner leaseRunner;
     private final ConcurrentRunAdmission runAdmission;
+    private volatile boolean sessionVerifiedExists;
 
     AgentSession(AgentRuntime runtime, String sessionId, Principal principal) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.sessionId = SessionHeader.requireSafeSessionId(sessionId);
         this.principal = principal == null ? Principal.anonymous() : principal;
-        Optional<SessionHeader> existingHeader = runtime.sessionStore().getHeader(this.sessionId);
-        existingHeader.ifPresent(this::verifyAccess);
+        Optional<SessionHead> existingHead = runtime.sessionStore().loadHead(this.sessionId);
+        if (existingHead.isPresent()) {
+            verifyAccess(existingHead.get().header());
+            this.sessionVerifiedExists = true;
+        }
 
         ModelBinding initialBinding = new ModelBinding(
                 runtime.modelSpec(),
                 runtime.llmClient(),
                 runtime.reasoningEffort()
         );
-        if (existingHeader.isPresent() && runtime.modelBindingResolver() != null) {
-            List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(this.sessionId);
-            SessionEntry.ModelChangeEntry activeModel = SessionProjector.project(branch).activeModel();
+        if (existingHead.isPresent() && runtime.modelBindingResolver() != null) {
+            SessionEntry.ModelChangeEntry activeModel = existingHead.get().snapshot().activeModel();
             if (activeModel != null) {
                 ReasoningEffort effort = parseReasoningEffort(activeModel.reasoningEffort());
                 Optional<ModelBinding> rehydrated = runtime.modelBindingResolver().resolve(
@@ -118,7 +124,7 @@ public final class AgentSession {
                 new EventContext(this.sessionId, this.principal, initialBinding.model())
         ));
         this.policyState = new AtomicReference<>(new PolicyState(0L, runtime.permissionPolicy(), false));
-        this.loop = new AgentLoop(runtime, this.sessionId, this.principal);
+        this.loop = new AgentLoop(runtime, this.sessionId, this.principal, this.externalMutationVersion::get);
         this.leaseRunner = new SessionLeaseRunner(
                 runtime, this.sessionId, this.principal, this.subscribers, this.activeAbort);
         this.runAdmission = new ConcurrentRunAdmission(
@@ -233,6 +239,8 @@ public final class AgentSession {
         ));
         if (updated.binding().model() != null) {
             persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+        } else {
+            externalMutationVersion.incrementAndGet();
         }
     }
 
@@ -255,8 +263,8 @@ public final class AgentSession {
                 prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
         this.loop.clearSessionApprovedTools();
         SessionStore store = runtime.sessionStore();
-        if (store.getHeader(sessionId).isPresent()
-                && !SessionProjector.project(store.getActiveBranch(sessionId)).approvedToolsByPolicy().isEmpty()) {
+        Optional<SessionHead> headOpt = store.loadHead(sessionId);
+        if (headOpt.isPresent() && !headOpt.get().snapshot().approvedToolsByPolicy().isEmpty()) {
             store.appendToLeaf(sessionId, parentId -> new SessionEntry.ApprovalGrantEntry(
                     UUID.randomUUID().toString(), parentId, Instant.now(), null, "", true));
             // 落盘后再无条件推高一次代际（保留最新 policy），避免并发 setPermissionPolicy 时 CAS 失败导致旧快照漏失效
@@ -264,6 +272,7 @@ public final class AgentSession {
                     policyGenerationSeq.incrementAndGet(), prev.policy(), prev.perRunOverride()));
             this.loop.clearSessionApprovedTools();
         }
+        externalMutationVersion.incrementAndGet();
         AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
                 sessionId, null, effectiveModeName, Instant.now());
         broadcastToSubscribers(event);
@@ -333,9 +342,12 @@ public final class AgentSession {
         Objects.requireNonNull(decision, "decision");
         leaseRunner.ensureRuntimeAcceptingWork();
 
-        SessionHeader header = runtime.sessionStore().getHeader(sessionId)
-                .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
-        verifyAccess(header);
+        if (!sessionVerifiedExists) {
+            SessionHead head = runtime.sessionStore().loadHead(sessionId)
+                    .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
+            verifyAccess(head.header());
+            sessionVerifiedExists = true;
+        }
 
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("resumeApproval");
@@ -344,8 +356,15 @@ public final class AgentSession {
         return runAdmission.runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
                 (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
                     long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
-                    List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
-                    SessionProjection projection = SessionProjector.project(branch);
+                    long versionBeforeLoad = externalMutationVersion.get();
+                    ActiveSessionWindow window = runtime.sessionStore().loadActiveWindow(sessionId)
+                            .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
+                    verifyAccess(window.header());
+                    RunWindowState windowState = RunWindowState.fromLoaded(
+                            runtime.sessionStore(), sessionId, externalMutationVersion::get, window, versionBeforeLoad);
+                    RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
+                    List<SessionEntry> branch = snap.branch();
+                    SessionProjection projection = snap.projection();
                     StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
                     SessionEntry.PendingApprovalEntry pending = projection.activePendingApproval()
                             .filter(pa -> approvalId.equals(pa.approvalId()))
@@ -357,6 +376,7 @@ public final class AgentSession {
                                 "Approval '" + approvalId + "' has already been claimed or resolved");
                     }
                     return loop.resumeApproval(
+                            windowState,
                             branch,
                             stepSnapshot,
                             pending,
@@ -583,8 +603,13 @@ public final class AgentSession {
                         "Both LlmClient and ModelSpec must be bound before calling compactNow()");
             }
             SessionStore store = runtime.sessionStore();
-            List<SessionEntry> branch = store.getActiveBranch(sessionId);
-            SessionProjection projection = SessionProjector.project(branch);
+            Optional<ActiveSessionWindow> windowOpt = store.loadActiveWindow(sessionId);
+            if (windowOpt.isPresent()) {
+                verifyAccess(windowOpt.get().header());
+            }
+            List<SessionEntry> branch = windowOpt.map(ActiveSessionWindow::entries).orElse(List.of());
+            SessionProjection projection = windowOpt.map(ActiveSessionWindow::project)
+                    .orElseGet(() -> SessionProjector.project(List.of()));
             PermissionPolicy policy = policyState.get().policy();
             List<ToolSpec> visibleTools = runtime.tools().values().stream()
                     .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
@@ -618,6 +643,7 @@ public final class AgentSession {
                 return false;
             }
             ModelStepExecutor.persistCompactionEntry(store, sessionId, lease.fencingToken(), branch, prepared);
+            externalMutationVersion.incrementAndGet();
             AgentEvent.CompactionApplied event = new AgentEvent.CompactionApplied(
                     sessionId, null, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now());
             broadcastToSubscribers(event);
@@ -682,16 +708,17 @@ public final class AgentSession {
         try (SessionLease ignoredLease = leaseRunner.acquireLeaseOrThrow("rewind")) {
             verifyAccessIfExists();
             runtime.sessionStore().setLeaf(sessionId, entryId);
+            externalMutationVersion.incrementAndGet();
         }
     }
 
     public Map<String, Map<String, Object>> projectedState() {
-        Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
-        if (header.isEmpty()) {
+        Optional<SessionHead> head = runtime.sessionStore().loadHead(sessionId);
+        if (head.isEmpty()) {
             return Map.of();
         }
-        verifyAccess(header.get());
-        return SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
+        verifyAccess(head.get().header());
+        return head.get().snapshot().state();
     }
 
     public AgentSession fork(String fromEntryId, String newSessionId) {
@@ -752,22 +779,22 @@ public final class AgentSession {
     }
 
     private void ensureSessionAuthorizedAndCreated() {
-        SessionStore store = runtime.sessionStore();
-        Optional<SessionHeader> existing = store.getHeader(sessionId);
-        if (existing.isPresent()) {
-            verifyAccess(existing.get());
+        if (sessionVerifiedExists) {
             return;
         }
+        SessionStore store = runtime.sessionStore();
         SessionHeader header = SessionHeader.builder(sessionId)
                 .tenantId(principal.tenantId())
                 .principalId(principal.id())
                 .build();
         try {
             store.create(header);
+            sessionVerifiedExists = true;
         } catch (SessionException ex) {
             Optional<SessionHeader> raced = store.getHeader(sessionId);
             if (raced.isPresent()) {
                 verifyAccess(raced.get());
+                sessionVerifiedExists = true;
                 return;
             }
             throw ex;
@@ -784,6 +811,7 @@ public final class AgentSession {
                 model.id(),
                 effort.name()
         ));
+        externalMutationVersion.incrementAndGet();
         AgentEvent.ModelChanged event = new AgentEvent.ModelChanged(
                 sessionId, null, model.provider(), model.id(), effort.name(), Instant.now());
         broadcastToSubscribers(event);

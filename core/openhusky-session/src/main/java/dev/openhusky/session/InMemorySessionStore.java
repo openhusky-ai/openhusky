@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -22,6 +23,7 @@ public final class InMemorySessionStore implements SessionStore {
 
     private final Map<String, SessionTree> sessions = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+    private final Map<String, CopyOnWriteArrayList<String>> approvalToSessions = new ConcurrentHashMap<>();
 
     private ReentrantLock lockFor(String sessionId) {
         return locks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
@@ -68,11 +70,8 @@ public final class InMemorySessionStore implements SessionStore {
             if (tree.entries.containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }
-            tree.entries.put(entry.id(), entry);
-            tree.leafId = entry.id();
-            if (entry.timestamp().isAfter(tree.updatedAt)) {
-                tree.updatedAt = entry.timestamp();
-            }
+            String prevLeaf = tree.leafId;
+            recordAppendedEntry(tree, prevLeaf, entry);
             return entry;
         } finally {
             lock.unlock();
@@ -112,13 +111,9 @@ public final class InMemorySessionStore implements SessionStore {
             if (tree.entries.containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }
-            tree.entries.put(entry.id(), entry);
-            tree.leafId = entry.id();
+            recordAppendedEntry(tree, currentLeaf, entry);
             if (expectedEpoch > tree.fencingEpoch) {
                 tree.fencingEpoch = expectedEpoch;
-            }
-            if (entry.timestamp().isAfter(tree.updatedAt)) {
-                tree.updatedAt = entry.timestamp();
             }
             return entry;
         } finally {
@@ -154,6 +149,7 @@ public final class InMemorySessionStore implements SessionStore {
                 throw new SessionException("Entry not found in session " + sessionId + ": " + leafEntryId);
             }
             tree.leafId = leafEntryId;
+            recomputeHeadAndWindow(tree);
             Instant now = Instant.now();
             if (now.isAfter(tree.updatedAt)) {
                 tree.updatedAt = now;
@@ -174,6 +170,56 @@ public final class InMemorySessionStore implements SessionStore {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            SessionTree tree = sessions.get(sessionId);
+            if (tree == null) {
+                return Optional.empty();
+            }
+            List<SessionEntry> windowEntries = extractActiveWindowEntries(tree);
+            return Optional.of(new ActiveSessionWindow(tree.header, tree.leafId, tree.fencingEpoch, windowEntries));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<SessionHead> loadHead(String sessionId) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            SessionTree tree = sessions.get(sessionId);
+            if (tree == null) {
+                return Optional.empty();
+            }
+            return Optional.of(new SessionHead(tree.header, tree.leafId, tree.fencingEpoch, tree.headSnapshot));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<String> findSessionIdByApprovalId(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        CopyOnWriteArrayList<String> owners = approvalToSessions.get(approvalId);
+        if (owners == null || owners.isEmpty()) {
+            return Optional.empty();
+        }
+        for (String owner : owners) {
+            if (sessions.containsKey(owner)) {
+                return Optional.of(owner);
+            }
+        }
+        return Optional.empty();
     }
 
     @Override
@@ -251,7 +297,12 @@ public final class InMemorySessionStore implements SessionStore {
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
-            return sessions.remove(sessionId) != null;
+            SessionTree removed = sessions.remove(sessionId);
+            if (removed != null) {
+                removeApprovalIndexEntries(sessionId, removed.approvalIds);
+                return true;
+            }
+            return false;
         } finally {
             lock.unlock();
         }
@@ -288,7 +339,12 @@ public final class InMemorySessionStore implements SessionStore {
             for (SessionEntry entry : branch) {
                 targetTree.entries.put(entry.id(), entry);
                 targetTree.leafId = entry.id();
+                if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+                    indexApproval(pa.approvalId(), targetId, targetTree);
+                }
             }
+            targetTree.windowStartEntryId = SessionProjector.resolveWindowStartEntryId(branch);
+            targetTree.headSnapshot = BranchSnapshot.fromProjection(SessionProjector.project(branch));
             sessions.put(targetId, targetTree);
             return targetId;
         } finally {
@@ -315,12 +371,105 @@ public final class InMemorySessionStore implements SessionStore {
         return List.copyOf(reversed);
     }
 
+    private void recordAppendedEntry(SessionTree tree, String prevLeafId, SessionEntry entry) {
+        tree.entries.put(entry.id(), entry);
+        tree.leafId = entry.id();
+        if (entry.timestamp().isAfter(tree.updatedAt)) {
+            tree.updatedAt = entry.timestamp();
+        }
+        if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+            indexApproval(pa.approvalId(), tree.header.id(), tree);
+        }
+        if (Objects.equals(entry.parentId(), prevLeafId)) {
+            tree.headSnapshot = tree.headSnapshot.apply(entry);
+            if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+                if (isAncestorOnBranch(tree, prevLeafId, ce.firstKeptEntryId())) {
+                    tree.windowStartEntryId = ce.firstKeptEntryId();
+                } else {
+                    tree.windowStartEntryId = ce.id();
+                }
+            }
+        } else {
+            recomputeHeadAndWindow(tree);
+        }
+    }
+
+    private static void recomputeHeadAndWindow(SessionTree tree) {
+        List<SessionEntry> activeBranch = extractBranch(tree, tree.leafId);
+        tree.windowStartEntryId = SessionProjector.resolveWindowStartEntryId(activeBranch);
+        tree.headSnapshot = BranchSnapshot.fromProjection(SessionProjector.project(activeBranch));
+    }
+
+    private static boolean isAncestorOnBranch(SessionTree tree, String startLeafId, String targetEntryId) {
+        if (targetEntryId == null || targetEntryId.isBlank() || startLeafId == null) {
+            return false;
+        }
+        String cursor = startLeafId;
+        Set<String> visited = new HashSet<>();
+        while (cursor != null && visited.add(cursor)) {
+            if (targetEntryId.equals(cursor)) {
+                return true;
+            }
+            SessionEntry current = tree.entries.get(cursor);
+            if (current == null) {
+                return false;
+            }
+            cursor = current.parentId();
+        }
+        return false;
+    }
+
+    private static List<SessionEntry> extractActiveWindowEntries(SessionTree tree) {
+        String cursor = tree.leafId;
+        if (cursor == null) {
+            return List.of();
+        }
+        String stopId = tree.windowStartEntryId;
+        List<SessionEntry> reversed = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        while (cursor != null && visited.add(cursor)) {
+            SessionEntry current = tree.entries.get(cursor);
+            if (current == null) {
+                break;
+            }
+            reversed.add(current);
+            if (stopId != null && stopId.equals(current.id())) {
+                break;
+            }
+            cursor = current.parentId();
+        }
+        Collections.reverse(reversed);
+        return List.copyOf(reversed);
+    }
+
+    private void indexApproval(String approvalId, String sessionId, SessionTree tree) {
+        tree.approvalIds.add(approvalId);
+        CopyOnWriteArrayList<String> owners = approvalToSessions.computeIfAbsent(
+                approvalId, ignored -> new CopyOnWriteArrayList<>());
+        owners.addIfAbsent(sessionId);
+    }
+
+    private void removeApprovalIndexEntries(String sessionId, Set<String> approvalIds) {
+        for (String approvalId : approvalIds) {
+            CopyOnWriteArrayList<String> owners = approvalToSessions.get(approvalId);
+            if (owners != null) {
+                owners.remove(sessionId);
+                if (owners.isEmpty()) {
+                    approvalToSessions.remove(approvalId, owners);
+                }
+            }
+        }
+    }
+
     private record ForkSnapshot(SessionHeader header, List<SessionEntry> branch, String effectiveFromEntryId) {}
 
     private static final class SessionTree {
         final SessionHeader header;
         final Map<String, SessionEntry> entries = new LinkedHashMap<>();
+        final Set<String> approvalIds = new HashSet<>();
         String leafId;
+        String windowStartEntryId;
+        BranchSnapshot headSnapshot = BranchSnapshot.EMPTY;
         Instant updatedAt;
         long fencingEpoch;
 

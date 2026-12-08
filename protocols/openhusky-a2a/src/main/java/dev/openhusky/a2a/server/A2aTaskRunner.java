@@ -28,9 +28,8 @@ import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
-import dev.openhusky.session.SessionProjection;
-import dev.openhusky.session.SessionProjector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -249,10 +248,10 @@ public final class A2aTaskRunner {
 
         String contextId = resolveAndValidateContextId(rawMessage, existingTask);
 
-        // Enforce SessionAccessPolicy against any pre-existing session in SessionStore
-        Optional<SessionHeader> existingHeader = runtime.sessionStore().getHeader(contextId);
-        if (existingHeader.isPresent()
-                && !runtime.sessionAccessPolicy().permits(existingHeader.get(), effectivePrincipal)) {
+        // Enforce SessionAccessPolicy against any pre-existing session in SessionStore and inspect pending approval in O(1)
+        Optional<SessionHead> existingHead = runtime.sessionStore().loadHead(contextId);
+        if (existingHead.isPresent()
+                && !runtime.sessionAccessPolicy().permits(existingHead.get().header(), effectivePrincipal)) {
             throw new SessionAccessDeniedException(contextId, runtime.sessionAccessPolicy());
         }
 
@@ -266,7 +265,8 @@ public final class A2aTaskRunner {
         }
 
         // 2. Detect HITL ApprovalMode.SUSPEND resume
-        Optional<SessionEntry.PendingApprovalEntry> activePending = findActivePendingApproval(contextId);
+        Optional<SessionEntry.PendingApprovalEntry> activePending = existingHead
+                .flatMap(head -> head.snapshot().activePendingApproval());
         A2aApprovalParser.ResolvedApproval resolvedApproval =
                 A2aApprovalParser.extractApprovalDecision(rawMessage, activePending.orElse(null), existingTask);
 
@@ -531,15 +531,6 @@ public final class A2aTaskRunner {
         if (headerOpt.isPresent() && !runtime.sessionAccessPolicy().permits(headerOpt.get(), caller)) {
             throw new SessionAccessDeniedException(task.contextId(), runtime.sessionAccessPolicy());
         }
-    }
-
-    private Optional<SessionEntry.PendingApprovalEntry> findActivePendingApproval(String contextId) {
-        if (runtime.sessionStore().getHeader(contextId).isEmpty()) {
-            return Optional.empty();
-        }
-        List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(contextId);
-        SessionProjection projection = SessionProjector.project(branch);
-        return projection.activePendingApproval();
     }
 
     private static void emit(Consumer<A2aStreamEvent> listener, A2aStreamEvent event) {

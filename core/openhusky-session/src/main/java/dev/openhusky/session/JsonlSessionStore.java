@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -44,6 +45,8 @@ public final class JsonlSessionStore implements SessionStore {
     private final boolean lenientTrailingLine;
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
     private final Map<String, Long> fencingEpochs = new ConcurrentHashMap<>();
+    private final Map<String, CopyOnWriteArrayList<String>> approvalToSessions = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> sessionApprovals = new ConcurrentHashMap<>();
 
     private JsonlSessionStore(Path baseDir, boolean lenientTrailingLine) {
         this.baseDir = Objects.requireNonNull(baseDir, "baseDir").toAbsolutePath().normalize();
@@ -104,6 +107,7 @@ public final class JsonlSessionStore implements SessionStore {
         try {
             if (!Files.exists(file)) {
                 writeFileAtomically(file, SessionHeader.defaults(sessionId), List.of(entry), null);
+                indexApprovalIfPending(sessionId, entry);
                 return entry;
             }
             LoadedSession loaded = readFull(file);
@@ -112,6 +116,7 @@ public final class JsonlSessionStore implements SessionStore {
             }
             String line = SessionJsonCodec.encodeJsonlLine(new JsonlLine.EntryLine(entry));
             appendLine(file, line);
+            indexApprovalIfPending(sessionId, entry);
             return entry;
         } finally {
             lock.unlock();
@@ -145,6 +150,7 @@ public final class JsonlSessionStore implements SessionStore {
                             + " but factory produced '" + entry.parentId() + "'");
                 }
                 writeFileAtomically(file, SessionHeader.defaults(sessionId), List.of(entry), null);
+                indexApprovalIfPending(sessionId, entry);
                 if (expectedEpoch > currentEpoch) {
                     fencingEpochs.put(sessionId, expectedEpoch);
                 }
@@ -162,6 +168,7 @@ public final class JsonlSessionStore implements SessionStore {
             }
             String line = SessionJsonCodec.encodeJsonlLine(new JsonlLine.EntryLine(entry));
             appendLine(file, line);
+            indexApprovalIfPending(sessionId, entry);
             if (expectedEpoch > currentEpoch) {
                 fencingEpochs.put(sessionId, expectedEpoch);
             }
@@ -221,6 +228,81 @@ public final class JsonlSessionStore implements SessionStore {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+        Path file = sessionPath(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            if (!Files.exists(file)) {
+                return Optional.empty();
+            }
+            LoadedSession loaded = readFull(file);
+            List<SessionEntry> activeBranch = extractBranch(loaded, null);
+            List<SessionEntry> windowEntries = SessionProjector.sliceActiveWindow(activeBranch);
+            long epoch = fencingEpochs.getOrDefault(sessionId, 0L);
+            return Optional.of(new ActiveSessionWindow(loaded.header(), loaded.leafId(), epoch, windowEntries));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<String> findSessionIdByApprovalId(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        CopyOnWriteArrayList<String> cached = approvalToSessions.get(approvalId);
+        if (cached != null) {
+            for (String candidate : cached) {
+                if (Files.exists(sessionPath(candidate))) {
+                    return Optional.of(candidate);
+                }
+            }
+        }
+        // Cold-start scan fallback for pre-existing JSONL files on disk
+        List<Path> files;
+        try (Stream<Path> stream = Files.list(baseDir)) {
+            files = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString();
+                        return name.endsWith(EXTENSION) && !name.startsWith(".");
+                    })
+                    .sorted()
+                    .toList();
+        } catch (IOException e) {
+            throw new SessionException("Failed to scan session files in " + baseDir, e);
+        }
+        String matchedSessionId = null;
+        for (Path file : files) {
+            String fileName = file.getFileName().toString();
+            String sid = fileName.substring(0, fileName.length() - EXTENSION.length());
+            ReentrantLock lock = lockFor(sid);
+            lock.lock();
+            try {
+                if (!Files.exists(file)) {
+                    continue;
+                }
+                LoadedSession loaded = readFull(file);
+                for (SessionEntry entry : loaded.entries().values()) {
+                    if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+                        indexApproval(pa.approvalId(), sid);
+                        if (matchedSessionId == null && approvalId.equals(pa.approvalId())) {
+                            matchedSessionId = sid;
+                        }
+                    }
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (matchedSessionId != null) {
+                return Optional.of(matchedSessionId);
+            }
+        }
+        return Optional.empty();
     }
 
     @Override
@@ -318,6 +400,7 @@ public final class JsonlSessionStore implements SessionStore {
         lock.lock();
         try {
             fencingEpochs.remove(sessionId);
+            removeApprovalIndexEntries(sessionId);
             return Files.deleteIfExists(file);
         } catch (IOException e) {
             throw new SessionException("Failed to delete session file: " + file, e);
@@ -369,6 +452,9 @@ public final class JsonlSessionStore implements SessionStore {
                 throw new SessionException("Target session already exists: " + targetId);
             }
             writeFileAtomically(targetFile, targetHeader, branch, null);
+            for (SessionEntry entry : branch) {
+                indexApprovalIfPending(targetId, entry);
+            }
             return targetId;
         } finally {
             targetLock.unlock();
@@ -553,6 +639,32 @@ public final class JsonlSessionStore implements SessionStore {
         }
         Collections.reverse(reversed);
         return List.copyOf(reversed);
+    }
+
+    private void indexApprovalIfPending(String sessionId, SessionEntry entry) {
+        if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
+            indexApproval(pa.approvalId(), sessionId);
+        }
+    }
+
+    private void indexApproval(String approvalId, String sessionId) {
+        sessionApprovals.computeIfAbsent(sessionId, ignored -> ConcurrentHashMap.newKeySet()).add(approvalId);
+        approvalToSessions.computeIfAbsent(approvalId, ignored -> new CopyOnWriteArrayList<>()).addIfAbsent(sessionId);
+    }
+
+    private void removeApprovalIndexEntries(String sessionId) {
+        Set<String> approvals = sessionApprovals.remove(sessionId);
+        if (approvals != null) {
+            for (String approvalId : approvals) {
+                CopyOnWriteArrayList<String> owners = approvalToSessions.get(approvalId);
+                if (owners != null) {
+                    owners.remove(sessionId);
+                    if (owners.isEmpty()) {
+                        approvalToSessions.remove(approvalId, owners);
+                    }
+                }
+            }
+        }
     }
 
     private record LoadedSession(

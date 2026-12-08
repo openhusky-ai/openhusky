@@ -40,15 +40,22 @@ final class AgentLoop {
 
     private final AgentRuntime runtime;
     private final String sessionId;
+    private final Supplier<Long> externalMutationVersionSupplier;
     private final ToolInvocationRunner toolRunner;
     private final ToolBatchExecutor toolBatchExecutor;
     private final ControlPlaneBridge controlPlane;
     private final ModelStepExecutor modelStepExecutor;
     private final ApprovalCheckpointRecovery approvalRecovery;
 
-    AgentLoop(AgentRuntime runtime, String sessionId, Principal principal) {
+    AgentLoop(AgentRuntime runtime,
+              String sessionId,
+              Principal principal,
+              Supplier<Long> externalMutationVersionSupplier) {
         this.runtime = runtime;
         this.sessionId = sessionId;
+        this.externalMutationVersionSupplier = externalMutationVersionSupplier != null
+                ? externalMutationVersionSupplier
+                : () -> 0L;
         this.toolRunner = new ToolInvocationRunner(runtime, sessionId, principal);
         this.toolBatchExecutor = new ToolBatchExecutor(runtime, sessionId, principal, toolRunner);
         this.controlPlane = new ControlPlaneBridge(runtime, sessionId);
@@ -120,18 +127,21 @@ final class AgentLoop {
                                                      Map<String, Object> inheritedAttributes,
                                                      Consumer<AgentEvent> emitter,
                                                      StructuredOutputTask<T> structuredTask) {
+        RunWindowState windowState = RunWindowState.load(
+                runtime.sessionStore(), sessionId, externalMutationVersionSupplier);
         // Resolve dangling approvals (may throw PendingApprovalConflictException before starting)
         // and self-heal any unclosed AssistantMessage(tool_calls) left by a crashed worker.
-        approvalRecovery.handleDanglingApprovalAndCrashRecovery(runConfig, fencingToken);
+        approvalRecovery.handleDanglingApprovalAndCrashRecovery(windowState, runConfig, fencingToken);
 
         RunExecutionContext ctx = new RunExecutionContext(
-                runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
+                windowState, runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
                 drainRequested, fencingToken, inheritedAttributes, emitter);
         return executeRunEnvelope(ctx, structuredTask, (state, signal) ->
                 drainFollowUpTurns(state, initialUserMessage, ctx));
     }
 
-    RunResult resumeApproval(List<SessionEntry> branch,
+    RunResult resumeApproval(RunWindowState windowState,
+                             List<SessionEntry> branch,
                              StepProjectionSnapshot stepSnapshot,
                              SessionEntry.PendingApprovalEntry pending,
                              ApprovalDecision decision,
@@ -144,7 +154,7 @@ final class AgentLoop {
                              Map<String, Object> inheritedAttributes,
                              Consumer<AgentEvent> emitter) {
         RunExecutionContext ctx = new RunExecutionContext(
-                runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
+                windowState, runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
                 drainRequested, fencingToken, inheritedAttributes, emitter);
         return executeRunEnvelope(ctx, (StructuredOutputTask<Void>) null, (state, signal) -> {
             state.turnsExecuted = 1;
@@ -154,11 +164,11 @@ final class AgentLoop {
 
             ApprovalCheckpointRecovery.ResumedPendingContext resumed =
                     approvalRecovery.executeResumedPendingTool(
-                            state.runId, branch, stepSnapshot, pending, decision, ctx.runConfig(), ctx.controller(),
-                            ctx.fencingToken(), ctx.inheritedAttributes(), ctx.emitter());
+                            state.runId, ctx.windowState(), branch, stepSnapshot, pending, decision,
+                            ctx.runConfig(), ctx.controller(), ctx.fencingToken(), ctx.inheritedAttributes(), ctx.emitter());
 
             ToolBatchExecutor.ToolBatchOutcome remainingOutcome = toolBatchExecutor.continueRemainingBatch(
-                    state.runId, turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
+                    state.runId, ctx.windowState(), turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
                     resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(), stepSnapshot,
                     ctx.runConfig(), resumed.binding(), controlPlane::drainSteeringMerged,
                     signal, ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
@@ -212,7 +222,8 @@ final class AgentLoop {
         controlPlane.resetSteeringBuffer();
 
         try {
-            emit(emitter, new AgentEvent.RunStarted(sessionId, runId, runStartedAt));
+            Map<String, Map<String, Object>> initialState = ctx.windowState().projection().state();
+            emit(emitter, new AgentEvent.RunStarted(sessionId, runId, runStartedAt, initialState));
             body.execute(state, signal);
 
             controlPlane.drainTrailingAborts(runId);
@@ -275,7 +286,7 @@ final class AgentLoop {
             int turnIndex = state.turnsExecuted;
             emit(ctx.emitter(), new AgentEvent.TurnStarted(
                     sessionId, state.runId, turnIndex, nextTurnMessage.plainText(), Instant.now()));
-            appendMessage(nextTurnMessage, ctx.fencingToken());
+            appendMessage(nextTurnMessage, ctx);
 
             TurnOutcome turnOutcome = executeStepsForTurn(state, turnIndex, ctx);
 
@@ -314,9 +325,9 @@ final class AgentLoop {
             AgentSession.ModelBinding binding = ctx.runConfig().modelBindingSupplier().get();
             ResponseFormat responseFormat = state.structuredTask != null ? state.structuredTask.responseFormat() : null;
             ModelStepExecutor.ModelStepResult stepResult = modelStepExecutor.executeModelStep(
-                    state.runId, state.totalSteps, binding, ctx.runConfig(), forceFinalizationNoTools, responseFormat,
-                    ctx.signal(), controlPlane::hasPendingSteering, ctx.inheritedAttributes(),
-                    ctx.emitter(), ctx.fencingToken());
+                    state.runId, state.totalSteps, ctx.windowState(), binding, ctx.runConfig(),
+                    forceFinalizationNoTools, responseFormat, ctx.signal(), controlPlane::hasPendingSteering,
+                    ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
             EagerToolDispatcher eagerDispatcher = stepResult.eagerDispatcher();
             try {
                 controlPlane.pollAbort(state.runId, ctx.controller());
@@ -340,7 +351,7 @@ final class AgentLoop {
                 }
 
                 ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
-                        state.runId, turnIndex, state.totalSteps, assistantEntry.id(), toolCalls,
+                        state.runId, ctx.windowState(), turnIndex, state.totalSteps, assistantEntry.id(), toolCalls,
                         stepResult.projectionSnapshot(), ctx.runConfig(), binding, controlPlane::drainSteeringMerged,
                         ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
                 eagerDispatcher = null;
@@ -405,7 +416,7 @@ final class AgentLoop {
         if (state.finalStopReason == StopReason.ERROR && eagerDispatcher != null) {
             eagerDispatcher.cancelAndDiscard();
         }
-        SessionEntry assistantEntry = appendMessage(state.lastAssistant, ctx.fencingToken());
+        SessionEntry assistantEntry = appendMessage(state.lastAssistant, ctx);
         emit(ctx.emitter(), new AgentEvent.StepFinished(
                 sessionId, state.runId, state.totalSteps, response.usage(),
                 stepResult.ttftMs(), stepResult.generationMs(), stepResult.totalMs(), Instant.now()));
@@ -424,7 +435,7 @@ final class AgentLoop {
         if (lateSteering != null) {
             emit(ctx.emitter(), new AgentEvent.SteeringApplied(
                     sessionId, state.runId, lateSteering, 0, Instant.now()));
-            appendMessage(Message.UserMessage.of(lateSteering, Map.of("steering", true)), ctx.fencingToken());
+            appendMessage(Message.UserMessage.of(lateSteering, Map.of("steering", true)), ctx);
             return NoToolCallsDecision.CONTINUE;
         }
         if (state.structuredTask != null) {
@@ -451,7 +462,7 @@ final class AgentLoop {
                 state.validationRetriesUsed++;
                 appendMessage(Message.UserMessage.of(
                         buildStructuredRetryPrompt(validationEx),
-                        Map.of("structuredOutputRetry", true)), ctx.fencingToken());
+                        Map.of("structuredOutputRetry", true)), ctx);
                 return NoToolCallsDecision.RETRY_FINALIZATION;
             }
             return NoToolCallsDecision.BREAK;
@@ -470,7 +481,7 @@ final class AgentLoop {
         }
         appendMessage(
                 new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()),
-                ctx.fencingToken());
+                ctx);
         controlPlane.pollAbort(state.runId, ctx.controller());
         ctx.signal().throwIfAborted();
 
@@ -480,7 +491,7 @@ final class AgentLoop {
                     batchOutcome.skippedCount(), Instant.now()));
             appendMessage(
                     Message.UserMessage.of(batchOutcome.steeringText(), Map.of("steering", true)),
-                    ctx.fencingToken());
+                    ctx);
             return BatchCommitDecision.CONTINUE;
         }
         if (shouldEndTurnAfterBatch(state, allCalls, batchOutcome)) {
@@ -516,8 +527,8 @@ final class AgentLoop {
         return true;
     }
 
-    private SessionEntry appendMessage(Message message, long fencingToken) {
-        return runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+    private SessionEntry appendMessage(Message message, RunExecutionContext ctx) {
+        return ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(), message));
     }
 
@@ -601,6 +612,7 @@ final class AgentLoop {
     }
 
     private record RunExecutionContext(
+            RunWindowState windowState,
             EffectiveRunConfig runConfig,
             AbortSignal.Controller controller,
             AtomicReference<String> activeRunIdRef,

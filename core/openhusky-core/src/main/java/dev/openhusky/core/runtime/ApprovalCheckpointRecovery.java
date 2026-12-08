@@ -10,8 +10,6 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjection;
-import dev.openhusky.session.SessionProjector;
-import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.StaleSessionWriteException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,22 +58,25 @@ final class ApprovalCheckpointRecovery {
             AgentSession.ModelBinding binding
     ) {}
 
-    void handleDanglingApprovalAndCrashRecovery(EffectiveRunConfig runConfig, long fencingToken) {
-        SessionStore store = runtime.sessionStore();
-        List<SessionEntry> branch = store.getActiveBranch(sessionId);
+    void handleDanglingApprovalAndCrashRecovery(RunWindowState windowState,
+                                                EffectiveRunConfig runConfig,
+                                                long fencingToken) {
+        RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
+        List<SessionEntry> branch = snap.branch();
         if (branch.isEmpty()) {
             return;
         }
-        SessionProjection projection = SessionProjector.project(branch);
+        SessionProjection projection = snap.projection();
         Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
         if (pendingOpt.isPresent()) {
-            supersedeDanglingApproval(branch, pendingOpt.get(), runConfig, fencingToken);
+            supersedeDanglingApproval(windowState, branch, pendingOpt.get(), runConfig, fencingToken);
             return;
         }
-        healUnclosedToolCallMessage(branch, fencingToken);
+        healUnclosedToolCallMessage(windowState, branch, fencingToken);
     }
 
     ResumedPendingContext executeResumedPendingTool(String runId,
+                                                    RunWindowState windowState,
                                                     List<SessionEntry> branch,
                                                     StepProjectionSnapshot stepSnapshot,
                                                     SessionEntry.PendingApprovalEntry pending,
@@ -85,12 +86,13 @@ final class ApprovalCheckpointRecovery {
                                                     long fencingToken,
                                                     Map<String, Object> inheritedAttributes,
                                                     Consumer<AgentEvent> emitter) {
+        Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(branch, "branch");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         List<ContentBlock.ToolCallBlock> allOriginalCalls = resolveOriginalToolCalls(branch, pending);
         ContentBlock.ToolCallBlock pendingCall = findToolCall(allOriginalCalls, pending);
 
-        BatchResultLedger ledger = toolBatchExecutor.newLedger(fencingToken, stepSnapshot.state());
+        BatchResultLedger ledger = toolBatchExecutor.newLedger(windowState, fencingToken, stepSnapshot.state());
         ledger.seedFromCheckpoint(
                 pending.completedResults(),
                 pending.completedToolDetails(),
@@ -107,7 +109,7 @@ final class ApprovalCheckpointRecovery {
                 ? Math.max(0L, Duration.between(pending.timestamp(), Instant.now()).toMillis())
                 : 0L;
         ResumedApprovalInvocation invocation = new ResumedApprovalInvocation(
-                runId, pending, pendingCall, ledger, fencingToken, approvalWaitMs, System.nanoTime(), emitter);
+                runId, windowState, pending, pendingCall, ledger, fencingToken, approvalWaitMs, System.nanoTime(), emitter);
         try {
             ResumedPendingContext resumedContext = new ResumedPendingContext(allOriginalCalls, ledger, binding);
             if (tool == null) {
@@ -148,7 +150,8 @@ final class ApprovalCheckpointRecovery {
         }
     }
 
-    private void supersedeDanglingApproval(List<SessionEntry> branch,
+    private void supersedeDanglingApproval(RunWindowState windowState,
+                                           List<SessionEntry> branch,
                                            SessionEntry.PendingApprovalEntry pending,
                                            EffectiveRunConfig runConfig,
                                            long fencingToken) {
@@ -158,7 +161,8 @@ final class ApprovalCheckpointRecovery {
                     pending.approvalId(),
                     "Session '" + sessionId + "' has unresolved pending approval '" + pending.approvalId() + "'");
         }
-        appendPendingApprovalTransition(pending, SessionEntry.PendingApprovalEntry.STATUS_SUPERSEDED, fencingToken);
+        appendPendingApprovalTransition(
+                windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_SUPERSEDED, fencingToken);
         List<ContentBlock.ToolCallBlock> allCalls = resolveOriginalToolCalls(branch, pending);
         Map<String, ContentBlock.ToolResultBlock> completedById = new LinkedHashMap<>();
         for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
@@ -176,10 +180,10 @@ final class ApprovalCheckpointRecovery {
         }
         Map<String, Object> metadata = buildToolMessageMetadata(
                 pending.completedToolDetails(), pending.completedApprovalModifications());
-        appendMessage(new Message.ToolMessage(List.copyOf(ordered), metadata), fencingToken);
+        appendMessage(windowState, new Message.ToolMessage(List.copyOf(ordered), metadata), fencingToken);
     }
 
-    private void healUnclosedToolCallMessage(List<SessionEntry> branch, long fencingToken) {
+    private void healUnclosedToolCallMessage(RunWindowState windowState, List<SessionEntry> branch, long fencingToken) {
         for (int i = branch.size() - 1; i >= 0; i--) {
             SessionEntry entry = branch.get(i);
             if (entry instanceof SessionEntry.MessageEntry me) {
@@ -191,7 +195,9 @@ final class ApprovalCheckpointRecovery {
                         recovery.add(ContentBlock.ToolResultBlock.text(
                                 call.id(), call.name(), "Interrupted by worker failure before completion", true));
                     }
-                    appendMessage(new Message.ToolMessage(List.copyOf(recovery), Map.of("recoveredFromCrash", true)), fencingToken);
+                    appendMessage(windowState,
+                            new Message.ToolMessage(List.copyOf(recovery), Map.of("recoveredFromCrash", true)),
+                            fencingToken);
                 }
                 break;
             }
@@ -203,7 +209,7 @@ final class ApprovalCheckpointRecovery {
                                                  String toolErrorMessage) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
         appendPendingApprovalTransition(
-                pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
+                invocation.windowState(), pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
         AgentLoop.emit(invocation.emitter(), new AgentEvent.ApprovalResolved(
                 sessionId, invocation.runId(), pending.approvalId(), pending.pendingToolName(),
                 false, eventReason, false, null, Instant.now()));
@@ -236,7 +242,8 @@ final class ApprovalCheckpointRecovery {
         }
     }
 
-    private void grantSessionApprovalIfRequested(SessionEntry.PendingApprovalEntry pending,
+    private void grantSessionApprovalIfRequested(RunWindowState windowState,
+                                                 SessionEntry.PendingApprovalEntry pending,
                                                  ApprovalDecision decision,
                                                  AgentSession.PolicyState currentPolicy,
                                                  BatchResultLedger ledger,
@@ -249,7 +256,7 @@ final class ApprovalCheckpointRecovery {
             return;
         }
         String fp = currentPolicy.policy().fingerprint();
-        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+        windowState.appendFenced(fencingToken, parentId ->
                 new SessionEntry.ApprovalGrantEntry(
                         UUID.randomUUID().toString(), parentId, Instant.now(),
                         pending.pendingToolName(), fp, false));
@@ -268,9 +275,9 @@ final class ApprovalCheckpointRecovery {
                                             Map<String, Object> inheritedAttributes) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
         appendPendingApprovalTransition(
-                pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
+                invocation.windowState(), pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
         grantSessionApprovalIfRequested(
-                pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
+                invocation.windowState(), pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
 
         String modifiedCanonicalJson = parsed.modifiedCanonicalJson();
         boolean modified = modifiedCanonicalJson != null;
@@ -338,10 +345,11 @@ final class ApprovalCheckpointRecovery {
                 pending.pendingToolCallId(), pending.pendingToolName(), pending.pendingToolArgumentsJson());
     }
 
-    private void appendPendingApprovalTransition(SessionEntry.PendingApprovalEntry source,
+    private void appendPendingApprovalTransition(RunWindowState windowState,
+                                                 SessionEntry.PendingApprovalEntry source,
                                                  String newStatus,
                                                  long fencingToken) {
-        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+        windowState.appendFenced(fencingToken, parentId ->
                 new SessionEntry.PendingApprovalEntry(
                         UUID.randomUUID().toString(),
                         parentId,
@@ -367,13 +375,14 @@ final class ApprovalCheckpointRecovery {
                 ));
     }
 
-    private void appendMessage(Message message, long fencingToken) {
-        runtime.sessionStore().appendToLeafFenced(sessionId, fencingToken, parentId ->
+    private void appendMessage(RunWindowState windowState, Message message, long fencingToken) {
+        windowState.appendFenced(fencingToken, parentId ->
                 new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(), message));
     }
 
     private record ResumedApprovalInvocation(
             String runId,
+            RunWindowState windowState,
             SessionEntry.PendingApprovalEntry pending,
             ContentBlock.ToolCallBlock pendingCall,
             BatchResultLedger ledger,

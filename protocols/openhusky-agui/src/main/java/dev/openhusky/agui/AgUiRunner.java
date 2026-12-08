@@ -15,12 +15,10 @@ import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.RuntimeShuttingDownException;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
-import dev.openhusky.session.SessionProjection;
-import dev.openhusky.session.SessionProjector;
-import dev.openhusky.session.SessionQuery;
-import dev.openhusky.session.SessionSummary;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -525,30 +523,35 @@ public final class AgUiRunner {
 
     /**
      * Returns the current execution status of {@code threadId} ({@code IDLE}, {@code RUNNING}, or
-     * {@code SUSPENDED_WAITING_APPROVAL}) using {@link AgentRuntime#leaseManager()} and
-     * {@link SessionProjector#project(List)}.
+     * {@code SUSPENDED_WAITING_APPROVAL}) using {@link AgentRuntime#leaseManager()} and O(1)
+     * {@link dev.openhusky.session.SessionStore#loadHead(String)}.
      */
     public ThreadStatus getThreadStatus(String threadId, Principal principal) {
         if (threadId == null || threadId.isBlank()) {
             throw new IllegalArgumentException("threadId must not be blank");
         }
-        if (principal != null) {
-            verifyThreadAccess(threadId, principal);
-        }
 
         ActiveRunEntry local = activeRuns.get(threadId);
-        if (local != null || runtime.leaseManager().isLeased(threadId)) {
-            String activeRunId = local != null
-                    ? local.runId()
-                    : eventStreamLog.activeRunIdForThread(threadId).orElse(null);
+        if (local != null) {
+            if (principal != null) {
+                verifyControlAccess(threadId, local.session().principal(), principal);
+            }
+            return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, local.runId(), null);
+        }
+
+        Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(threadId);
+        if (principal != null && headOpt.isPresent()
+                && !runtime.sessionAccessPolicy().permits(headOpt.get().header(), principal)) {
+            throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
+        }
+
+        if (runtime.leaseManager().isLeased(threadId)) {
+            String activeRunId = eventStreamLog.activeRunIdForThread(threadId).orElse(null);
             return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, activeRunId, null);
         }
 
-        Optional<SessionHeader> header = runtime.sessionStore().getHeader(threadId);
-        if (header.isPresent()) {
-            List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(threadId);
-            SessionProjection projection = SessionProjector.project(branch);
-            Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
+        if (headOpt.isPresent()) {
+            Optional<SessionEntry.PendingApprovalEntry> pendingOpt = headOpt.get().snapshot().activePendingApproval();
             if (pendingOpt.isPresent()) {
                 SessionEntry.PendingApprovalEntry pa = pendingOpt.get();
                 ThreadStatus.PendingApprovalSummary summary = new ThreadStatus.PendingApprovalSummary(
@@ -601,19 +604,37 @@ public final class AgUiRunner {
     }
 
     /**
-     * Returns {@code true} if {@code threadId}'s active branch contains any {@link SessionEntry.PendingApprovalEntry}
+     * Returns {@code true} if {@code threadId} contains any {@link SessionEntry.PendingApprovalEntry}
      * matching {@code approvalId} (regardless of status).
      */
     boolean hasSuspendedApprovalRecord(String threadId, String approvalId) {
         if (threadId == null || threadId.isBlank() || approvalId == null || approvalId.isBlank()) {
             return false;
         }
-        if (runtime.sessionStore().getHeader(threadId).isEmpty()) {
+        Optional<String> indexedOwner = runtime.sessionStore().findSessionIdByApprovalId(approvalId);
+        if (indexedOwner.isEmpty()) {
             return false;
         }
-        List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(threadId);
-        for (int i = branch.size() - 1; i >= 0; i--) {
-            SessionEntry entry = branch.get(i);
+        if (threadId.equals(indexedOwner.get())) {
+            return true;
+        }
+        // Rare forked-session fallback: approvalId exists on another session; inspect threadId's head/window.
+        Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(threadId);
+        if (headOpt.isEmpty()) {
+            return false;
+        }
+        if (headOpt.get().snapshot().activePendingApproval()
+                .filter(pa -> approvalId.equals(pa.approvalId()))
+                .isPresent()) {
+            return true;
+        }
+        Optional<ActiveSessionWindow> windowOpt = runtime.sessionStore().loadActiveWindow(threadId);
+        if (windowOpt.isEmpty()) {
+            return false;
+        }
+        List<SessionEntry> entries = windowOpt.get().entries();
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            SessionEntry entry = entries.get(i);
             if (entry instanceof SessionEntry.PendingApprovalEntry pa && approvalId.equals(pa.approvalId())) {
                 return true;
             }
@@ -622,20 +643,14 @@ public final class AgUiRunner {
     }
 
     /**
-     * Best-effort lookup of {@code threadId} owning a suspended {@code approvalId} when the caller
+     * O(1) lookup of {@code threadId} owning a suspended {@code approvalId} when the caller
      * omitted {@code threadId} from {@code POST /approve}.
      */
     Optional<String> findThreadIdForApproval(String approvalId) {
         if (approvalId == null || approvalId.isBlank()) {
             return Optional.empty();
         }
-        List<SessionSummary> sessions = runtime.sessionStore().list(SessionQuery.builder().limit(500).build());
-        for (SessionSummary summary : sessions) {
-            if (hasSuspendedApprovalRecord(summary.id(), approvalId)) {
-                return Optional.of(summary.id());
-            }
-        }
-        return Optional.empty();
+        return runtime.sessionStore().findSessionIdByApprovalId(approvalId);
     }
 
     private RunResult executeTrackedRun(
@@ -715,7 +730,9 @@ public final class AgUiRunner {
             long seq = eventStreamLog.append(runId, agUiEvent);
             sink.accept(new EventStreamLog.SequencedEvent(seq, agUiEvent));
             if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
-                Map<String, Map<String, Object>> projected = session.projectedState();
+                Map<String, Map<String, Object>> projected = agentEvent instanceof AgentEvent.RunStarted rs
+                        ? rs.initialState()
+                        : session.projectedState();
                 if (projected != null && !projected.isEmpty()) {
                     Map<String, Object> snapshot = new LinkedHashMap<>(projected);
                     AgUiEvent.StateSnapshot snapEvent = new AgUiEvent.StateSnapshot(

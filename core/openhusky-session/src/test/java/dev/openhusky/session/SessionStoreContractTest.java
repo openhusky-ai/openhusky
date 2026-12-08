@@ -7,8 +7,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -316,6 +318,166 @@ public abstract class SessionStoreContractTest {
             assertTrue(projection.approvedToolsByPolicy().get("fp-1").contains("write_file"));
             assertTrue(projection.activePendingApproval().isPresent());
             assertEquals("appr-1", projection.activePendingApproval().get().approvalId());
+        } finally {
+            closeQuietly(store);
+        }
+    }
+
+    @Test
+    void activeWindowCompactionParityRewindForkAndApprovalIndex(@TempDir Path tempDir) throws Exception {
+        SessionStore store = createStore(tempDir);
+        try {
+            String sid = "compaction-window-session";
+            Instant t0 = Instant.parse("2026-12-08T10:00:00Z");
+            store.create(SessionHeader.builder(sid).createdAt(t0).tenantId("acme").principalId("u1").build());
+
+            // Empty session head & window
+            SessionHead emptyHead = store.loadHead(sid).orElseThrow();
+            assertNull(emptyHead.activeLeafId());
+            assertEquals(BranchSnapshot.EMPTY, emptyHead.snapshot());
+            ActiveSessionWindow emptyWin = store.loadActiveWindow(sid).orElseThrow();
+            assertTrue(emptyWin.entries().isEmpty());
+            assertTrue(store.loadHead("non-existent-session").isEmpty());
+            assertTrue(store.loadActiveWindow("non-existent-session").isEmpty());
+
+            // Pre-compaction entries: title, model1, state patches (with empty namespace & deletion), grants, messages
+            store.appendToLeaf(sid, p -> new SessionEntry.SessionInfoEntry("i1", p, t0.plusSeconds(1), "Original Title", Map.of()));
+            store.appendToLeaf(sid, p -> new SessionEntry.ModelChangeEntry("mc1", p, t0.plusSeconds(2), "openai", "gpt-4o", "medium"));
+            Map<String, Object> cartInit = new LinkedHashMap<>();
+            cartInit.put("item", "shoe");
+            cartInit.put("coupon", "SAVE10");
+            cartInit.put("qty", 1);
+            store.appendToLeaf(sid, p -> new SessionEntry.StatePatchEntry("sp1", p, t0.plusSeconds(3), "cart", cartInit));
+            store.appendToLeaf(sid, p -> new SessionEntry.StatePatchEntry("sp2", p, t0.plusSeconds(4), "flags", Map.of("beta", true)));
+            store.appendToLeaf(sid, p -> new SessionEntry.ApprovalGrantEntry("ag1", p, t0.plusSeconds(5), "write_file", "fp-A", false));
+            store.appendToLeaf(sid, p -> new SessionEntry.ApprovalGrantEntry("ag2", p, t0.plusSeconds(6), "refund", "fp-B", false));
+            store.appendToLeaf(sid, p -> new SessionEntry.MessageEntry("m1", p, t0.plusSeconds(7), Message.UserMessage.of("turn 1")));
+            store.appendToLeaf(sid, p -> new SessionEntry.MessageEntry("m2", p, t0.plusSeconds(8), Message.AssistantMessage.text("reply 1")));
+            store.appendToLeaf(sid, p -> new SessionEntry.MessageEntry("m3", p, t0.plusSeconds(9), Message.UserMessage.of("turn 2")));
+            store.appendToLeaf(sid, p -> new SessionEntry.MessageEntry("m4", p, t0.plusSeconds(10), Message.UserMessage.of("kept before comp1")));
+
+            // Compaction #1 with self-contained baseSnapshot strictly before m4
+            List<SessionEntry> branchBeforeComp1 = store.getActiveBranch(sid);
+            BranchSnapshot base1 = SessionProjector.computeBaseSnapshot(branchBeforeComp1, "m4");
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.CompactionEntry(
+                    "comp1", p, t0.plusSeconds(11), "Summary 1", "m4", 1200, Map.of("round", 1), base1));
+
+            // Verify O(window) after compaction #1: only [m4, comp1]
+            ActiveSessionWindow win1 = store.loadActiveWindow(sid).orElseThrow();
+            assertEquals(List.of("m4", "comp1"), win1.entries().stream().map(SessionEntry::id).toList());
+            assertEquals(SessionProjector.project(store.getActiveBranch(sid)), win1.project());
+            assertEquals(SessionHead.fromWindow(win1), store.loadHead(sid).orElseThrow());
+
+            // Post-comp1 mutations: state deletion, empty namespace, model switch, title update, grant revocation, pending approval
+            Map<String, Object> cartPatch = new LinkedHashMap<>();
+            cartPatch.put("coupon", null);
+            cartPatch.put("qty", 2);
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.StatePatchEntry("sp3", p, t0.plusSeconds(12), "cart", cartPatch));
+            Map<String, Object> clearFlags = new LinkedHashMap<>();
+            clearFlags.put("beta", null);
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.StatePatchEntry("sp4", p, t0.plusSeconds(13), "flags", clearFlags));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.ModelChangeEntry("mc2", p, t0.plusSeconds(14), "anthropic", "claude-sonnet-4-5", "high"));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.SessionInfoEntry("i2", p, t0.plusSeconds(15), "Updated Title", Map.of()));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.ApprovalGrantEntry("ag3", p, t0.plusSeconds(16), null, "fp-B", true));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.ApprovalGrantEntry("ag4", p, t0.plusSeconds(17), "deploy", "fp-C", false));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.PendingApprovalEntry(
+                    "pa1", p, t0.plusSeconds(18), "appr-old", "run-1", 1, 1,
+                    SessionEntry.PendingApprovalEntry.STATUS_PENDING, "m2",
+                    "tc-1", "deploy", "{}", "Confirm deploy",
+                    List.of(), List.of(), Map.of(), Map.of(),
+                    "claude-sonnet-4-5", "anthropic", "fp-C", Map.of()));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.MessageEntry("m5", p, t0.plusSeconds(19), Message.UserMessage.of("turn 3")));
+            store.appendToLeafFenced(sid, 3L, p -> new SessionEntry.MessageEntry("m6", p, t0.plusSeconds(20), Message.UserMessage.of("kept before comp2")));
+
+            // Compaction #2 computed inductively from win1 + post-comp1 window (not full history!)
+            ActiveSessionWindow winBeforeComp2 = store.loadActiveWindow(sid).orElseThrow();
+            BranchSnapshot base2 = SessionProjector.computeBaseSnapshot(winBeforeComp2.entries(), "m6");
+            store.appendToLeafFenced(sid, 4L, p -> new SessionEntry.CompactionEntry(
+                    "comp2", p, t0.plusSeconds(21), "Summary 2", "m6", 2400, Map.of("round", 2), base2));
+
+            // Resolve appr-old and create appr-active after comp2
+            store.appendToLeafFenced(sid, 4L, p -> new SessionEntry.PendingApprovalEntry(
+                    "pa2", p, t0.plusSeconds(22), "appr-old", "run-1", 1, 1,
+                    SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, "m2",
+                    "tc-1", "deploy", "{}", "Resolved",
+                    List.of(), List.of(), Map.of(), Map.of(),
+                    "claude-sonnet-4-5", "anthropic", "fp-C", Map.of()));
+            store.appendToLeafFenced(sid, 4L, p -> new SessionEntry.PendingApprovalEntry(
+                    "pa3", p, t0.plusSeconds(23), "appr-active", "run-2", 2, 1,
+                    SessionEntry.PendingApprovalEntry.STATUS_PENDING, "m6",
+                    "tc-2", "delete_all", "{}", "Confirm delete",
+                    List.of(), List.of(), Map.of(), Map.of(),
+                    "claude-sonnet-4-5", "anthropic", "fp-C", Map.of()));
+            store.appendToLeafFenced(sid, 4L, p -> new SessionEntry.MessageEntry("m7", p, t0.plusSeconds(24), Message.UserMessage.of("latest")));
+
+            // 1. O(window) check: only [m6, comp2, pa2, pa3, m7] = 5 entries out of 24 total!
+            List<SessionEntry> fullBranch = store.getActiveBranch(sid);
+            ActiveSessionWindow win2 = store.loadActiveWindow(sid).orElseThrow();
+            assertEquals(5, win2.entries().size());
+            assertTrue(win2.entries().size() < fullBranch.size());
+            assertEquals(List.of("m6", "comp2", "pa2", "pa3", "m7"),
+                    win2.entries().stream().map(SessionEntry::id).toList());
+
+            // 2. Mathematical parity: project(window) == project(fullBranch) and loadHead matches
+            SessionProjection fullProj = SessionProjector.project(fullBranch);
+            SessionProjection winProj = win2.project();
+            assertEquals(fullProj, winProj);
+            assertEquals(Map.of("item", "shoe", "qty", 2), winProj.state().get("cart"));
+            assertTrue(winProj.state().containsKey("flags"));
+            assertTrue(winProj.state().get("flags").isEmpty());
+            assertEquals("Updated Title", winProj.title());
+            assertEquals("claude-sonnet-4-5", winProj.activeModel().modelId());
+            assertEquals(java.util.Set.of("write_file"), winProj.approvedToolsByPolicy().get("fp-A"));
+            assertFalse(winProj.approvedToolsByPolicy().containsKey("fp-B"));
+            assertEquals(java.util.Set.of("deploy"), winProj.approvedToolsByPolicy().get("fp-C"));
+            assertEquals("appr-active", winProj.activePendingApproval().orElseThrow().approvalId());
+
+            SessionHead head2 = store.loadHead(sid).orElseThrow();
+            assertEquals(SessionHead.fromWindow(win2), head2);
+            assertEquals("m7", head2.activeLeafId());
+
+            // 3. O(1) approval lookup
+            assertEquals(Optional.of(sid), store.findSessionIdByApprovalId("appr-old"));
+            assertEquals(Optional.of(sid), store.findSessionIdByApprovalId("appr-active"));
+            assertTrue(store.findSessionIdByApprovalId("non-existent-appr").isEmpty());
+
+            // 4. Fork preserves full ancestry + target head/window
+            String forkedId = store.fork(sid, null, "forked-compaction-session");
+            assertEquals(fullBranch.size(), store.getActiveBranch(forkedId).size());
+            ActiveSessionWindow forkedWin = store.loadActiveWindow(forkedId).orElseThrow();
+            assertEquals(5, forkedWin.entries().size());
+            assertEquals(fullProj, forkedWin.project());
+            assertEquals(BranchSnapshot.fromProjection(fullProj), store.loadHead(forkedId).orElseThrow().snapshot());
+
+            // 5. Rewind BEFORE comp1 restores exact pre-compaction history & resets window/head
+            store.setLeaf(sid, "m3");
+            List<SessionEntry> rewoundFull = store.getActiveBranch(sid);
+            ActiveSessionWindow rewoundWin = store.loadActiveWindow(sid).orElseThrow();
+            assertEquals(rewoundFull.size(), rewoundWin.entries().size(),
+                    "Rewinding before compaction must reset window start to root");
+            SessionProjection rewoundProj = SessionProjector.project(rewoundFull);
+            assertEquals(rewoundProj, rewoundWin.project());
+            SessionHead rewoundHead = store.loadHead(sid).orElseThrow();
+            assertEquals("m3", rewoundHead.activeLeafId());
+            assertEquals("Original Title", rewoundHead.snapshot().title());
+            assertEquals("gpt-4o", rewoundHead.snapshot().activeModel().modelId());
+            assertEquals("SAVE10", rewoundHead.snapshot().state().get("cart").get("coupon"));
+            assertEquals(java.util.Set.of("refund"), rewoundHead.snapshot().approvedToolsByPolicy().get("fp-B"));
+            assertTrue(rewoundHead.snapshot().activePendingApproval().isEmpty());
+
+            // 6. Compaction with null firstKeptEntryId anchors window at compaction entry itself
+            BranchSnapshot nullKeptSnap = SessionProjector.computeBaseSnapshot(rewoundWin.entries(), null);
+            store.appendToLeaf(sid, p -> new SessionEntry.CompactionEntry(
+                    "comp-null-kept", p, t0.plusSeconds(30), "All compacted", null, 500, Map.of(), nullKeptSnap));
+            ActiveSessionWindow nullKeptWin = store.loadActiveWindow(sid).orElseThrow();
+            assertEquals(List.of("comp-null-kept"), nullKeptWin.entries().stream().map(SessionEntry::id).toList());
+            assertEquals(SessionProjector.project(store.getActiveBranch(sid)), nullKeptWin.project());
+
+            // 7. Delete cleans up approval index
+            assertTrue(store.delete(sid));
+            assertEquals(Optional.of(forkedId), store.findSessionIdByApprovalId("appr-active"));
+            assertTrue(store.delete(forkedId));
+            assertTrue(store.findSessionIdByApprovalId("appr-active").isEmpty());
         } finally {
             closeQuietly(store);
         }

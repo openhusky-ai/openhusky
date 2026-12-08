@@ -9,19 +9,27 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import javax.sql.DataSource;
+import java.io.PrintWriter;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -196,5 +204,113 @@ class JdbcEventStreamLogTest {
             assertEquals(1, podA.pruneExpired());
             assertEquals(0, podA.pruneExpired());
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void readAfterWithTerminalShortCircuitsWhenLastSeqUnchangedAndDetectsTerminalInSingleRead(JdbcDialect mode) {
+        DataSource rawDs = createDataSource(mode, "evt_poll_opt");
+        AtomicInteger connectionCheckouts = new AtomicInteger();
+        AtomicInteger streamMetaSelects = new AtomicInteger();
+        AtomicInteger runEventsSelects = new AtomicInteger();
+        DataSource countingDs = wrapCountingDataSource(rawDs, connectionCheckouts, streamMetaSelects, runEventsSelects);
+
+        try (JdbcEventStreamLog log = JdbcEventStreamLog.builder(countingDs)
+                .dialect(mode)
+                .schemaAutoInit(true)
+                .build()) {
+
+            String runId = "run-poll-opt";
+            log.append(runId, new AgUiEvent.RunStarted("t1", runId, 1L, Map.of()));
+            log.append(runId, new AgUiEvent.TextMessageContent("m1", "hi", 2L, Map.of()));
+
+            // 1. lastSeq == afterSeq (2 <= 2): must short-circuit run_events SELECT in 1 connection checkout!
+            connectionCheckouts.set(0);
+            streamMetaSelects.set(0);
+            runEventsSelects.set(0);
+            JdbcEventStreamLog.PollResult idle = log.readAfterWithTerminal(runId, 2L, 100);
+            assertTrue(idle.events().isEmpty());
+            assertFalse(idle.terminal());
+            assertEquals(1, connectionCheckouts.get(), "Must check out exactly 1 connection");
+            assertEquals(1, streamMetaSelects.get(), "Must read run_streams once");
+            assertEquals(0, runEventsSelects.get(), "Must short-circuit run_events SELECT when lastSeq <= afterSeq");
+
+            // 2. Mark terminal: detects terminal in 1 read with 0 run_events SELECTs!
+            log.markTerminal(runId);
+            connectionCheckouts.set(0);
+            streamMetaSelects.set(0);
+            runEventsSelects.set(0);
+            JdbcEventStreamLog.PollResult termIdle = log.readAfterWithTerminal(runId, 2L, 100);
+            assertTrue(termIdle.events().isEmpty());
+            assertTrue(termIdle.terminal());
+            assertEquals(1, connectionCheckouts.get());
+            assertEquals(1, streamMetaSelects.get());
+            assertEquals(0, runEventsSelects.get());
+
+            // 3. Reading with new events available fetches both events and terminal flag in 1 connection checkout
+            connectionCheckouts.set(0);
+            streamMetaSelects.set(0);
+            runEventsSelects.set(0);
+            JdbcEventStreamLog.PollResult catchUp = log.readAfterWithTerminal(runId, 0L, 100);
+            assertEquals(2, catchUp.events().size());
+            assertTrue(catchUp.terminal());
+            assertEquals(1, connectionCheckouts.get(), "Must fetch events + terminal in 1 connection checkout");
+            assertEquals(1, streamMetaSelects.get());
+            assertEquals(1, runEventsSelects.get());
+        }
+    }
+
+    private static DataSource wrapCountingDataSource(
+            DataSource delegate,
+            AtomicInteger connectionCheckouts,
+            AtomicInteger streamMetaSelects,
+            AtomicInteger runEventsSelects
+    ) {
+        return new DataSource() {
+            @Override
+            public Connection getConnection() throws SQLException {
+                connectionCheckouts.incrementAndGet();
+                return wrapConnection(delegate.getConnection(), streamMetaSelects, runEventsSelects);
+            }
+
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                connectionCheckouts.incrementAndGet();
+                return wrapConnection(delegate.getConnection(username, password), streamMetaSelects, runEventsSelects);
+            }
+
+            @Override public PrintWriter getLogWriter() throws SQLException { return delegate.getLogWriter(); }
+            @Override public void setLogWriter(PrintWriter out) throws SQLException { delegate.setLogWriter(out); }
+            @Override public void setLoginTimeout(int seconds) throws SQLException { delegate.setLoginTimeout(seconds); }
+            @Override public int getLoginTimeout() throws SQLException { return delegate.getLoginTimeout(); }
+            @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException { return delegate.getParentLogger(); }
+            @Override public <T> T unwrap(Class<T> iface) throws SQLException { return delegate.unwrap(iface); }
+            @Override public boolean isWrapperFor(Class<?> iface) throws SQLException { return delegate.isWrapperFor(iface); }
+        };
+    }
+
+    private static Connection wrapConnection(
+            Connection delegate,
+            AtomicInteger streamMetaSelects,
+            AtomicInteger runEventsSelects
+    ) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String sql) {
+                        String lower = sql.toLowerCase(Locale.ROOT);
+                        if (lower.startsWith("select") && lower.contains("run_streams")) {
+                            streamMetaSelects.incrementAndGet();
+                        } else if (lower.startsWith("select") && lower.contains("run_events")) {
+                            runEventsSelects.incrementAndGet();
+                        }
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getTargetException();
+                    }
+                });
     }
 }

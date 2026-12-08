@@ -16,7 +16,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 
 /**
  * Cross-pod background poller and ordered local subscriber dispatcher for {@link JdbcEventStreamLog}.
@@ -31,12 +30,11 @@ final class JdbcEventStreamPoller implements AutoCloseable {
 
     @FunctionalInterface
     interface EventBatchReader {
-        List<SequencedEvent> readAfter(String runId, long afterSequenceId, int limit);
+        JdbcEventStreamLog.PollResult readAfterWithTerminal(String runId, long afterSequenceId, int limit);
     }
 
     private final Duration pollInterval;
     private final EventBatchReader batchReader;
-    private final Predicate<String> terminalChecker;
 
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<EventSubscription>> eventSubscriptions =
             new ConcurrentHashMap<>();
@@ -48,12 +46,10 @@ final class JdbcEventStreamPoller implements AutoCloseable {
 
     JdbcEventStreamPoller(
             Duration pollInterval,
-            EventBatchReader batchReader,
-            Predicate<String> terminalChecker
+            EventBatchReader batchReader
     ) {
         this.pollInterval = pollInterval;
         this.batchReader = batchReader;
-        this.terminalChecker = terminalChecker;
     }
 
     AutoCloseable subscribe(String runId, long initialSeq, Consumer<SequencedEvent> listener) {
@@ -170,7 +166,15 @@ final class JdbcEventStreamPoller implements AutoCloseable {
 
     private void pollSingleRun(String runId) {
         CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
-        if (subs != null && !subs.isEmpty()) {
+        CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
+        boolean hasEventSubs = subs != null && !subs.isEmpty();
+        boolean hasTermSubs = termSubs != null && !termSubs.isEmpty();
+        if (!hasEventSubs && !hasTermSubs) {
+            return;
+        }
+
+        boolean terminal = false;
+        if (hasEventSubs) {
             long minSeq = Long.MAX_VALUE;
             for (EventSubscription sub : subs) {
                 long s = sub.lastDeliveredSeq;
@@ -181,7 +185,10 @@ final class JdbcEventStreamPoller implements AutoCloseable {
             if (minSeq != Long.MAX_VALUE) {
                 long cursor = minSeq;
                 while (!closed) {
-                    List<SequencedEvent> batch = batchReader.readAfter(runId, cursor, POLL_BATCH_SIZE);
+                    JdbcEventStreamLog.PollResult pollResult =
+                            batchReader.readAfterWithTerminal(runId, cursor, POLL_BATCH_SIZE);
+                    terminal = pollResult.terminal();
+                    List<SequencedEvent> batch = pollResult.events();
                     if (batch.isEmpty()) {
                         break;
                     }
@@ -193,11 +200,14 @@ final class JdbcEventStreamPoller implements AutoCloseable {
                         break;
                     }
                 }
+            } else if (hasTermSubs) {
+                terminal = batchReader.readAfterWithTerminal(runId, Long.MAX_VALUE, 1).terminal();
             }
+        } else {
+            terminal = batchReader.readAfterWithTerminal(runId, Long.MAX_VALUE, 1).terminal();
         }
 
-        CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
-        if (termSubs != null && !termSubs.isEmpty() && terminalChecker.test(runId)) {
+        if (terminal && hasTermSubs) {
             notifyLocalTerminalSubscribers(runId);
         }
     }

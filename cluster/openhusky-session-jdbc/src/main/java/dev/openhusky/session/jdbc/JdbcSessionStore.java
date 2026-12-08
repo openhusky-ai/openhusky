@@ -1,10 +1,14 @@
 package dev.openhusky.session.jdbc;
 
+import dev.openhusky.session.ActiveSessionWindow;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionCorruptionException;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionJsonCodec;
+import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
@@ -16,6 +20,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -83,7 +88,7 @@ public final class JdbcSessionStore implements SessionStore {
 
         return inTransaction(conn -> {
             try {
-                insertSessionHeader(conn, header, header.createdAt(), null, null, 0, 0L);
+                insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, null, 0, 0L);
                 return header;
             } catch (SQLException e) {
                 if (JdbcDialect.isDuplicateKey(e)) {
@@ -118,10 +123,14 @@ public final class JdbcSessionStore implements SessionStore {
                     SessionLockState state = lockSessionRow(conn, sessionId);
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0, 0L);
+                                entry.timestamp(), null, null, 0L, null, 0L, null, 0, 0L);
                     }
-                    insertEntry(conn, sessionId, entry);
-                    updateSessionAfterAppend(conn, sessionId, entry, state.fencingEpoch(), false);
+                    long insertedSeq = insertEntry(conn, sessionId, entry);
+                    if (state.exists() && !Objects.equals(entry.parentId(), state.activeLeafId())) {
+                        recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, state.fencingEpoch());
+                    } else {
+                        updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, state.exists(), state.fencingEpoch(), false);
+                    }
                     return entry;
                 },
                 MAX_AUTO_CREATE_RETRIES,
@@ -191,12 +200,13 @@ public final class JdbcSessionStore implements SessionStore {
 
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0, Math.max(0L, expectedEpoch));
+                                entry.timestamp(), null, null, 0L, null, 0L, null, 0, Math.max(0L, expectedEpoch));
                     }
 
-                    insertEntry(conn, sessionId, entry);
+                    long insertedSeq = insertEntry(conn, sessionId, entry);
                     long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
-                    int updated = updateSessionAfterAppend(conn, sessionId, entry, targetEpoch, expectedEpoch > 0L);
+                    int updated = updateSessionAfterAppend(
+                            conn, sessionId, entry, insertedSeq, state.exists(), targetEpoch, expectedEpoch > 0L);
                     if (updated == 0 && expectedEpoch > 0L) {
                         throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
                                 "Fencing epoch advanced concurrently for session '" + sessionId + "'");
@@ -229,18 +239,30 @@ public final class JdbcSessionStore implements SessionStore {
                 throw new SessionException("Entry not found in session " + sessionId + ": " + leafEntryId);
             }
             List<SessionEntry> branch = queryExecutor.extractBranch(conn, sessionId, leafEntryId);
-            String title = SessionProjector.project(branch).title();
+            SessionProjection projection = SessionProjector.project(branch);
+            BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+            String title = projection.title();
+            String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+            long leafSeq = queryExecutor.findEntrySeq(conn, sessionId, leafEntryId);
+            long windowStartSeq = windowStartId != null
+                    ? queryExecutor.findEntrySeq(conn, sessionId, windowStartId)
+                    : 0L;
             Timestamp nowTs = toTimestamp(Instant.now());
             String sql = "UPDATE " + sessionsTable
-                    + " SET active_leaf_id = ?, title = ?,"
+                    + " SET active_leaf_id = ?, active_leaf_seq = ?, window_start_entry_id = ?,"
+                    + " window_start_seq = ?, title = ?, head_snapshot_json = ?,"
                     + " updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END"
                     + " WHERE session_id = ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, leafEntryId);
-                ps.setString(2, title);
-                JdbcSupport.setTimestampUtc(ps, 3, nowTs);
-                JdbcSupport.setTimestampUtc(ps, 4, nowTs);
-                ps.setString(5, sessionId);
+                ps.setLong(2, leafSeq);
+                ps.setString(3, windowStartId);
+                ps.setLong(4, windowStartSeq);
+                ps.setString(5, title);
+                ps.setString(6, SessionJsonCodec.encodeBranchSnapshot(snapshot));
+                JdbcSupport.setTimestampUtc(ps, 7, nowTs);
+                JdbcSupport.setTimestampUtc(ps, 8, nowTs);
+                ps.setString(9, sessionId);
                 ps.executeUpdate();
             }
             return null;
@@ -257,6 +279,23 @@ public final class JdbcSessionStore implements SessionStore {
         } catch (SQLException e) {
             throw new SessionException("JDBC error reading branch for session " + sessionId, e);
         }
+    }
+
+    @Override
+    public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        return queryExecutor.loadActiveWindow(sessionId);
+    }
+
+    @Override
+    public Optional<SessionHead> loadHead(String sessionId) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        return queryExecutor.loadHead(sessionId);
+    }
+
+    @Override
+    public Optional<String> findSessionIdByApprovalId(String approvalId) {
+        return queryExecutor.findSessionIdByApprovalId(approvalId);
     }
 
     @Override
@@ -330,17 +369,38 @@ public final class JdbcSessionStore implements SessionStore {
                             customTargetHeader.metadata());
 
             String leafId = branch.isEmpty() ? null : branch.get(branch.size() - 1).id();
-            String title = SessionProjector.project(branch).title();
+            SessionProjection projection = SessionProjector.project(branch);
+            BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+            String title = projection.title();
+            String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+            String snapshotJson = branch.isEmpty() ? null : SessionJsonCodec.encodeBranchSnapshot(snapshot);
             try {
-                insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title, leafId, branch.size(), 0L);
+                insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
+                        leafId, 0L, windowStartId, 0L, snapshotJson, branch.size(), 0L);
             } catch (SQLException e) {
                 if (JdbcDialect.isDuplicateKey(e)) {
                     throw new SessionException("Target session already exists: " + targetHeader.id(), e);
                 }
                 throw e;
             }
+            long lastSeq = 0L;
+            long windowStartSeq = 0L;
             for (SessionEntry entry : branch) {
-                insertEntry(conn, targetHeader.id(), entry);
+                long seq = insertEntry(conn, targetHeader.id(), entry);
+                lastSeq = seq;
+                if (windowStartId != null && windowStartId.equals(entry.id())) {
+                    windowStartSeq = seq;
+                }
+            }
+            if (!branch.isEmpty()) {
+                String updSeqSql = "UPDATE " + sessionsTable
+                        + " SET active_leaf_seq = ?, window_start_seq = ? WHERE session_id = ?";
+                try (PreparedStatement ps = conn.prepareStatement(updSeqSql)) {
+                    ps.setLong(1, lastSeq);
+                    ps.setLong(2, windowStartSeq);
+                    ps.setString(3, targetHeader.id());
+                    ps.executeUpdate();
+                }
             }
             return targetHeader.id();
         }, "Failed to fork session " + sourceSessionId);
@@ -387,14 +447,19 @@ public final class JdbcSessionStore implements SessionStore {
             Instant updatedAt,
             String title,
             String leafEntryId,
+            long activeLeafSeq,
+            String windowStartEntryId,
+            long windowStartSeq,
+            String headSnapshotJson,
             int entryCount,
             long fencingEpoch
     ) throws SQLException {
         String sql = "INSERT INTO " + sessionsTable + " ("
                 + "session_id, version, tenant_id, principal_id, agent_id, session_key, "
-                + "parent_session_id, parent_entry_id, title, active_leaf_id, entry_count, "
+                + "parent_session_id, parent_entry_id, title, active_leaf_id, active_leaf_seq, "
+                + "window_start_entry_id, window_start_seq, head_snapshot_json, entry_count, "
                 + "fencing_epoch, metadata_json, created_at, updated_at"
-                + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, header.id());
             ps.setInt(2, header.version());
@@ -406,30 +471,44 @@ public final class JdbcSessionStore implements SessionStore {
             ps.setString(8, header.parentEntryId());
             ps.setString(9, title);
             ps.setString(10, leafEntryId);
-            ps.setInt(11, entryCount);
-            ps.setLong(12, fencingEpoch);
-            ps.setString(13, SessionJsonCodec.encodeMetadata(header.metadata()));
-            JdbcSupport.setTimestampUtc(ps, 14, toTimestamp(header.createdAt()));
-            JdbcSupport.setTimestampUtc(ps, 15, toTimestamp(updatedAt != null ? updatedAt : header.createdAt()));
+            ps.setLong(11, activeLeafSeq);
+            ps.setString(12, windowStartEntryId);
+            ps.setLong(13, windowStartSeq);
+            ps.setString(14, headSnapshotJson);
+            ps.setInt(15, entryCount);
+            ps.setLong(16, fencingEpoch);
+            ps.setString(17, SessionJsonCodec.encodeMetadata(header.metadata()));
+            JdbcSupport.setTimestampUtc(ps, 18, toTimestamp(header.createdAt()));
+            JdbcSupport.setTimestampUtc(ps, 19, toTimestamp(updatedAt != null ? updatedAt : header.createdAt()));
             ps.executeUpdate();
         }
     }
 
-    private void insertEntry(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
+    private long insertEntry(Connection conn, String sessionId, SessionEntry entry) throws SQLException {
         String payloadJson = SessionJsonCodec.encodeEntry(entry);
         String searchable = SessionProjector.searchableText(entry);
+        String approvalId = entry instanceof SessionEntry.PendingApprovalEntry pa ? pa.approvalId() : null;
         String sql = "INSERT INTO " + entriesTable + " ("
-                + "entry_id, session_id, parent_id, entry_type, payload_json, searchable_text, created_at"
-                + ") VALUES (?, ?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                + "entry_id, session_id, parent_id, entry_type, approval_id, payload_json, searchable_text, created_at"
+                + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = dialect == JdbcDialect.POSTGRESQL
+                ? conn.prepareStatement(sql, new String[]{"seq_no"})
+                : conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, entry.id());
             ps.setString(2, sessionId);
             ps.setString(3, entry.parentId());
             ps.setString(4, entryTypeName(entry));
-            ps.setString(5, payloadJson);
-            ps.setString(6, searchable.isBlank() ? null : searchable);
-            JdbcSupport.setTimestampUtc(ps, 7, toTimestamp(entry.timestamp()));
+            ps.setString(5, approvalId);
+            ps.setString(6, payloadJson);
+            ps.setString(7, searchable.isBlank() ? null : searchable);
+            JdbcSupport.setTimestampUtc(ps, 8, toTimestamp(entry.timestamp()));
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    return keys.getLong(1);
+                }
+            }
+            return queryExecutor.findEntrySeq(conn, sessionId, entry.id());
         } catch (SQLException e) {
             if (JdbcDialect.isDuplicateKey(e)) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId, e);
@@ -442,18 +521,51 @@ public final class JdbcSessionStore implements SessionStore {
             Connection conn,
             String sessionId,
             SessionEntry entry,
+            long insertedSeq,
+            boolean sessionExistedBeforeAppend,
             long targetEpoch,
             boolean checkEpochInWhere
     ) throws SQLException {
         String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
+        boolean updateWindow = false;
+        String newWindowStartId = null;
+        long newWindowStartSeq = 0L;
+        if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+            updateWindow = true;
+            long firstKeptSeq = queryExecutor.findEntrySeq(conn, sessionId, ce.firstKeptEntryId());
+            if (firstKeptSeq > 0L && firstKeptSeq <= insertedSeq) {
+                newWindowStartId = ce.firstKeptEntryId();
+                newWindowStartSeq = firstKeptSeq;
+            } else {
+                newWindowStartId = ce.id();
+                newWindowStartSeq = insertedSeq;
+            }
+        }
+
+        boolean updateSnapshot = BranchSnapshot.isSnapshotMutating(entry);
+        String newSnapshotJson = null;
+        if (updateSnapshot) {
+            BranchSnapshot current = sessionExistedBeforeAppend
+                    ? SessionJsonCodec.decodeBranchSnapshot(queryExecutor.readHeadSnapshotJson(conn, sessionId))
+                    : BranchSnapshot.EMPTY;
+            newSnapshotJson = SessionJsonCodec.encodeBranchSnapshot(current.apply(entry));
+        }
+
         Timestamp entryTs = toTimestamp(entry.timestamp());
         StringBuilder sql = new StringBuilder("UPDATE " + sessionsTable + " SET "
                 + "active_leaf_id = ?, "
+                + "active_leaf_seq = ?, "
                 + "entry_count = entry_count + 1, "
                 + "updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END, "
                 + "fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END");
         if (newTitle != null) {
             sql.append(", title = ?");
+        }
+        if (updateWindow) {
+            sql.append(", window_start_entry_id = ?, window_start_seq = ?");
+        }
+        if (updateSnapshot) {
+            sql.append(", head_snapshot_json = ?");
         }
         sql.append(" WHERE session_id = ?");
         if (checkEpochInWhere) {
@@ -463,6 +575,7 @@ public final class JdbcSessionStore implements SessionStore {
         try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             int idx = 1;
             ps.setString(idx++, entry.id());
+            ps.setLong(idx++, insertedSeq);
             JdbcSupport.setTimestampUtc(ps, idx++, entryTs);
             JdbcSupport.setTimestampUtc(ps, idx++, entryTs);
             ps.setLong(idx++, targetEpoch);
@@ -470,11 +583,57 @@ public final class JdbcSessionStore implements SessionStore {
             if (newTitle != null) {
                 ps.setString(idx++, newTitle);
             }
+            if (updateWindow) {
+                ps.setString(idx++, newWindowStartId);
+                ps.setLong(idx++, newWindowStartSeq);
+            }
+            if (updateSnapshot) {
+                ps.setString(idx++, newSnapshotJson);
+            }
             ps.setString(idx++, sessionId);
             if (checkEpochInWhere) {
                 ps.setLong(idx, targetEpoch);
             }
             return ps.executeUpdate();
+        }
+    }
+
+    private void recomputeAndUpdateSessionAfterBranchAppend(
+            Connection conn,
+            String sessionId,
+            SessionEntry entry,
+            long insertedSeq,
+            long targetEpoch
+    ) throws SQLException {
+        List<SessionEntry> branch = queryExecutor.extractBranch(conn, sessionId, entry.id());
+        SessionProjection projection = SessionProjector.project(branch);
+        BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
+        String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
+        long windowStartSeq = windowStartId != null
+                ? queryExecutor.findEntrySeq(conn, sessionId, windowStartId)
+                : 0L;
+        Timestamp entryTs = toTimestamp(entry.timestamp());
+        String sql = "UPDATE " + sessionsTable + " SET "
+                + "active_leaf_id = ?, active_leaf_seq = ?, "
+                + "window_start_entry_id = ?, window_start_seq = ?, "
+                + "title = ?, head_snapshot_json = ?, "
+                + "entry_count = entry_count + 1, "
+                + "updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END, "
+                + "fencing_epoch = CASE WHEN fencing_epoch < ? THEN ? ELSE fencing_epoch END "
+                + "WHERE session_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, entry.id());
+            ps.setLong(2, insertedSeq);
+            ps.setString(3, windowStartId);
+            ps.setLong(4, windowStartSeq);
+            ps.setString(5, projection.title());
+            ps.setString(6, SessionJsonCodec.encodeBranchSnapshot(snapshot));
+            JdbcSupport.setTimestampUtc(ps, 7, entryTs);
+            JdbcSupport.setTimestampUtc(ps, 8, entryTs);
+            ps.setLong(9, targetEpoch);
+            ps.setLong(10, targetEpoch);
+            ps.setString(11, sessionId);
+            ps.executeUpdate();
         }
     }
 

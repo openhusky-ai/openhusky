@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -247,15 +248,42 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
     public AutoCloseable onTerminal(String runId, Runnable listener) {
         String validRunId = requireNonBlank(runId, "runId");
         Objects.requireNonNull(listener, "listener");
+        if (isTerminal(validRunId)) {
+            invokeTerminalListenerSafe(validRunId, listener);
+            return () -> {};
+        }
+        AtomicBoolean fired = new AtomicBoolean(false);
+        Runnable once = () -> {
+            if (fired.compareAndSet(false, true)) {
+                invokeTerminalListenerSafe(validRunId, listener);
+            }
+        };
         CopyOnWriteArrayList<Runnable> list = terminalListeners.computeIfAbsent(
                 validRunId, ignored -> new CopyOnWriteArrayList<>());
-        list.add(listener);
+        list.add(once);
+        if (isTerminal(validRunId)) {
+            list.remove(once);
+            if (list.isEmpty()) {
+                terminalListeners.remove(validRunId, list);
+            }
+            once.run();
+            return () -> {};
+        }
         return () -> {
-            list.remove(listener);
+            list.remove(once);
             if (list.isEmpty()) {
                 terminalListeners.remove(validRunId, list);
             }
         };
+    }
+
+    private static void invokeTerminalListenerSafe(String runId, Runnable listener) {
+        try {
+            listener.run();
+        } catch (RuntimeException ex) {
+            log.warn("EventStreamLog terminal listener threw exception for runId={}: {}",
+                    runId, ex.getMessage(), ex);
+        }
     }
 
     @Override

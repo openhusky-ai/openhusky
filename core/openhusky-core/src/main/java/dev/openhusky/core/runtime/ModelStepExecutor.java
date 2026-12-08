@@ -21,6 +21,7 @@ import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
@@ -78,6 +79,7 @@ final class ModelStepExecutor {
 
     ModelStepResult executeModelStep(String runId,
                                      int stepIndex,
+                                     RunWindowState windowState,
                                      AgentSession.ModelBinding binding,
                                      EffectiveRunConfig runConfig,
                                      boolean forceNoTools,
@@ -88,10 +90,10 @@ final class ModelStepExecutor {
                                      Consumer<AgentEvent> emitter,
                                      long fencingToken) {
         signal.throwIfAborted();
-        SessionStore store = runtime.sessionStore();
         long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
-        List<SessionEntry> branch = store.getActiveBranch(sessionId);
-        SessionProjection projection = SessionProjector.project(branch);
+        RunWindowState.Snapshot windowSnapshot = windowState.snapshotBranchAndProjection();
+        List<SessionEntry> branch = windowSnapshot.branch();
+        SessionProjection projection = windowSnapshot.projection();
         StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
 
         ModelSpec model = binding.model();
@@ -116,7 +118,7 @@ final class ModelStepExecutor {
                             + "' (mode=PROACTIVE, strategy=" + strategy.getClass().getName() + ")");
         }
         signal.throwIfAborted();
-        recordCompactionIfApplied(runId, branch, prepared, signal, emitter, fencingToken);
+        recordCompactionIfApplied(runId, windowState, branch, prepared, signal, emitter, fencingToken);
 
         List<Message> safeMessages = ToolPairSanitizer.sanitize(prepared.messages());
         ChatRequest request = assembleChatRequest(
@@ -138,8 +140,9 @@ final class ModelStepExecutor {
             final StepProjectionSnapshot retrySnapshot;
             if (prepared.compacted()) {
                 long retryPolicyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
-                emergencyBranch = store.getActiveBranch(sessionId);
-                retryProjection = SessionProjector.project(emergencyBranch);
+                RunWindowState.Snapshot retryWindowSnap = windowState.snapshotBranchAndProjection();
+                emergencyBranch = retryWindowSnap.branch();
+                retryProjection = retryWindowSnap.projection();
                 retrySnapshot = StepProjectionSnapshot.from(retryProjection, retryPolicyGen);
             } else {
                 emergencyBranch = branch;
@@ -169,7 +172,7 @@ final class ModelStepExecutor {
             if (!emergency.compacted() && !reducedContext) {
                 throw overflow;
             }
-            recordCompactionIfApplied(runId, emergencyBranch, emergency, signal, emitter, fencingToken);
+            recordCompactionIfApplied(runId, windowState, emergencyBranch, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = assembleChatRequest(
                     model, effort, runConfig, retrySystemPrompt, visibleTools, emergencySafeMessages, responseFormat);
             EagerToolDispatcher retryEager = (runConfig.eagerToolExecution() && !forceNoTools)
@@ -348,6 +351,22 @@ final class ModelStepExecutor {
                                        long fencingToken,
                                        List<SessionEntry> branch,
                                        ContextPipeline.PreparedContext prepared) {
+        CompactionPayload payload = buildCompactionPayload(sessionId, branch, prepared);
+        store.appendToLeafFenced(sessionId, fencingToken, parentId -> payload.toEntry(parentId));
+    }
+
+    static void persistCompactionEntry(RunWindowState windowState,
+                                       String sessionId,
+                                       long fencingToken,
+                                       List<SessionEntry> branch,
+                                       ContextPipeline.PreparedContext prepared) {
+        CompactionPayload payload = buildCompactionPayload(sessionId, branch, prepared);
+        windowState.appendFenced(fencingToken, parentId -> payload.toEntry(parentId));
+    }
+
+    private static CompactionPayload buildCompactionPayload(String sessionId,
+                                                            List<SessionEntry> branch,
+                                                            ContextPipeline.PreparedContext prepared) {
         String firstKeptEntryId = prepared.firstKeptEntryId();
         if (firstKeptEntryId != null && !firstKeptEntryId.isBlank()) {
             boolean found = false;
@@ -365,24 +384,45 @@ final class ModelStepExecutor {
                         firstKeptEntryId, sessionId, branch == null ? 0 : branch.size());
             }
         }
+        BranchSnapshot baseSnapshot = SessionProjector.computeBaseSnapshot(branch, firstKeptEntryId);
         Map<String, Object> metadata = new LinkedHashMap<>();
         if (prepared.compactionMetadata() != null && !prepared.compactionMetadata().isEmpty()) {
             metadata.putAll(prepared.compactionMetadata());
         }
         metadata.put("messagesBefore", prepared.messagesBefore());
         metadata.put("messagesAfter", prepared.messagesAfter());
-        store.appendToLeafFenced(sessionId, fencingToken, parentId -> new SessionEntry.CompactionEntry(
-                UUID.randomUUID().toString(),
-                parentId,
-                Instant.now(),
+        return new CompactionPayload(
                 prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
                 firstKeptEntryId,
                 prepared.tokensBefore(),
-                metadata
-        ));
+                metadata,
+                baseSnapshot
+        );
+    }
+
+    private record CompactionPayload(
+            String summary,
+            String firstKeptEntryId,
+            int tokensBefore,
+            Map<String, Object> metadata,
+            BranchSnapshot baseSnapshot
+    ) {
+        SessionEntry.CompactionEntry toEntry(String parentId) {
+            return new SessionEntry.CompactionEntry(
+                    UUID.randomUUID().toString(),
+                    parentId,
+                    Instant.now(),
+                    summary,
+                    firstKeptEntryId,
+                    tokensBefore,
+                    metadata,
+                    baseSnapshot
+            );
+        }
     }
 
     void recordCompactionIfApplied(String runId,
+                                   RunWindowState windowState,
                                    List<SessionEntry> branch,
                                    ContextPipeline.PreparedContext prepared,
                                    AbortSignal signal,
@@ -392,7 +432,7 @@ final class ModelStepExecutor {
             return;
         }
         signal.throwIfAborted();
-        persistCompactionEntry(runtime.sessionStore(), sessionId, fencingToken, branch, prepared);
+        persistCompactionEntry(windowState, sessionId, fencingToken, branch, prepared);
         AgentLoop.emit(emitter, new AgentEvent.CompactionApplied(
                 sessionId, runId, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now()));
     }

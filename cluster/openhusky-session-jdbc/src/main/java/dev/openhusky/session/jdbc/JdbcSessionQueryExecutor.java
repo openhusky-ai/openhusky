@@ -1,10 +1,14 @@
 package dev.openhusky.session.jdbc;
 
+import dev.openhusky.session.ActiveSessionWindow;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
 import dev.openhusky.session.SessionFormatException;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionJsonCodec;
+import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionSummary;
 
@@ -181,6 +185,184 @@ final class JdbcSessionQueryExecutor {
                 return rs.next();
             }
         }
+    }
+
+    long findEntrySeq(Connection conn, String sessionId, String entryId) throws SQLException {
+        if (entryId == null || entryId.isBlank()) {
+            return 0L;
+        }
+        String sql = "SELECT seq_no FROM " + entriesTable + " WHERE session_id = ? AND entry_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, entryId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }
+    }
+
+    String readHeadSnapshotJson(Connection conn, String sessionId) throws SQLException {
+        String sql = "SELECT head_snapshot_json FROM " + sessionsTable + " WHERE session_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    Optional<SessionHead> loadHead(String sessionId) {
+        String sql = "SELECT version, session_id, created_at, tenant_id, principal_id, agent_id, "
+                + "session_key, parent_session_id, parent_entry_id, metadata_json, "
+                + "active_leaf_id, active_leaf_seq, fencing_epoch, head_snapshot_json "
+                + "FROM " + sessionsTable + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection()) {
+            final SessionHeader header;
+            final String activeLeafId;
+            final long activeLeafSeq;
+            final long fencingEpoch;
+            final String rawSnapshotJson;
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    header = decodeHeaderRow(rs);
+                    activeLeafId = rs.getString(11);
+                    activeLeafSeq = rs.getLong(12);
+                    fencingEpoch = rs.getLong(13);
+                    rawSnapshotJson = rs.getString(14);
+                }
+            }
+            BranchSnapshot snapshot;
+            if (activeLeafId != null && rawSnapshotJson == null && activeLeafSeq == 0L) {
+                // Legacy pre-migration row: active_leaf_seq & head_snapshot_json not backfilled yet.
+                snapshot = BranchSnapshot.fromProjection(
+                        SessionProjector.project(extractBranch(conn, sessionId, activeLeafId)));
+            } else {
+                snapshot = SessionJsonCodec.decodeBranchSnapshot(rawSnapshotJson);
+            }
+            return Optional.of(new SessionHead(header, activeLeafId, fencingEpoch, snapshot));
+        } catch (SessionException se) {
+            throw se;
+        } catch (SQLException e) {
+            throw new SessionException("JDBC error loading head for session " + sessionId, e);
+        }
+    }
+
+    Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+        String headSql = "SELECT version, session_id, created_at, tenant_id, principal_id, agent_id, "
+                + "session_key, parent_session_id, parent_entry_id, metadata_json, "
+                + "active_leaf_id, active_leaf_seq, window_start_entry_id, window_start_seq, fencing_epoch "
+                + "FROM " + sessionsTable + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection()) {
+            final SessionHeader header;
+            final String activeLeafId;
+            final long activeLeafSeq;
+            final String windowStartEntryId;
+            final long windowStartSeq;
+            final long fencingEpoch;
+            try (PreparedStatement ps = conn.prepareStatement(headSql)) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    header = decodeHeaderRow(rs);
+                    activeLeafId = rs.getString(11);
+                    activeLeafSeq = rs.getLong(12);
+                    windowStartEntryId = rs.getString(13);
+                    windowStartSeq = rs.getLong(14);
+                    fencingEpoch = rs.getLong(15);
+                }
+            }
+            if (activeLeafId == null) {
+                return Optional.of(new ActiveSessionWindow(header, null, fencingEpoch, List.of()));
+            }
+            Map<String, SessionEntry> byId = new HashMap<>();
+            if (activeLeafSeq > 0L) {
+                String rangeSql = "SELECT entry_id, payload_json FROM " + entriesTable
+                        + " WHERE session_id = ? AND seq_no >= ? AND seq_no <= ? ORDER BY seq_no ASC";
+                try (PreparedStatement ps = conn.prepareStatement(rangeSql)) {
+                    ps.setString(1, sessionId);
+                    ps.setLong(2, windowStartSeq);
+                    ps.setLong(3, activeLeafSeq);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            byId.put(rs.getString(1), SessionJsonCodec.decodeEntry(rs.getString(2)));
+                        }
+                    }
+                }
+            } else {
+                String fullSql = "SELECT entry_id, payload_json FROM " + entriesTable
+                        + " WHERE session_id = ? ORDER BY seq_no ASC";
+                try (PreparedStatement ps = conn.prepareStatement(fullSql)) {
+                    ps.setString(1, sessionId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            byId.put(rs.getString(1), SessionJsonCodec.decodeEntry(rs.getString(2)));
+                        }
+                    }
+                }
+            }
+            List<SessionEntry> reversed = new ArrayList<>();
+            Set<String> visited = new HashSet<>();
+            String cursor = activeLeafId;
+            while (cursor != null && visited.add(cursor)) {
+                SessionEntry current = byId.get(cursor);
+                if (current == null) {
+                    break;
+                }
+                reversed.add(current);
+                if (windowStartEntryId != null && windowStartEntryId.equals(current.id())) {
+                    break;
+                }
+                cursor = current.parentId();
+            }
+            Collections.reverse(reversed);
+            return Optional.of(new ActiveSessionWindow(header, activeLeafId, fencingEpoch, List.copyOf(reversed)));
+        } catch (SessionException se) {
+            throw se;
+        } catch (SQLException e) {
+            throw new SessionException("JDBC error loading active window for session " + sessionId, e);
+        }
+    }
+
+    Optional<String> findSessionIdByApprovalId(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = "SELECT session_id FROM " + entriesTable
+                + " WHERE approval_id = ? ORDER BY seq_no ASC LIMIT 1";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, approvalId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.ofNullable(rs.getString(1)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new SessionException("JDBC error looking up session for approvalId " + approvalId, e);
+        }
+    }
+
+    private static SessionHeader decodeHeaderRow(ResultSet rs) throws SQLException {
+        int version = rs.getInt(1);
+        if (version > SessionHeader.CURRENT_FORMAT_VERSION) {
+            throw new SessionFormatException("Unsupported session version: " + version);
+        }
+        return new SessionHeader(
+                version,
+                rs.getString(2),
+                JdbcSupport.getInstantUtc(rs, 3),
+                rs.getString(4),
+                rs.getString(5),
+                rs.getString(6),
+                rs.getString(7),
+                rs.getString(8),
+                rs.getString(9),
+                SessionJsonCodec.decodeMetadata(rs.getString(10))
+        );
     }
 
     List<SessionEntry> extractBranch(Connection conn, String sessionId, String leafEntryId) throws SQLException {

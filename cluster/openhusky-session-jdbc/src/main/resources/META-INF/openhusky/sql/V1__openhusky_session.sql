@@ -4,21 +4,25 @@
 -- `TEXT` with `LONGTEXT`, `TIMESTAMP` with `TIMESTAMP(6)`, and omit `IF NOT EXISTS` on `CREATE INDEX`.
 
 CREATE TABLE IF NOT EXISTS openhusky_sessions (
-    session_id        VARCHAR(128) PRIMARY KEY,
-    version           INT          NOT NULL DEFAULT 1,
-    tenant_id         VARCHAR(128) NOT NULL DEFAULT 'default',
-    principal_id      VARCHAR(128) NOT NULL DEFAULT 'anonymous',
-    agent_id          VARCHAR(128),
-    session_key       VARCHAR(256),
-    parent_session_id VARCHAR(128),
-    parent_entry_id   VARCHAR(128),
-    title             VARCHAR(512),
-    active_leaf_id    VARCHAR(128),
-    entry_count       INT          NOT NULL DEFAULT 0,
-    fencing_epoch     BIGINT       NOT NULL DEFAULT 0,
-    metadata_json     TEXT,
-    created_at        TIMESTAMP    NOT NULL,
-    updated_at        TIMESTAMP    NOT NULL
+    session_id            VARCHAR(128) PRIMARY KEY,
+    version               INT          NOT NULL DEFAULT 1,
+    tenant_id             VARCHAR(128) NOT NULL DEFAULT 'default',
+    principal_id          VARCHAR(128) NOT NULL DEFAULT 'anonymous',
+    agent_id              VARCHAR(128),
+    session_key           VARCHAR(256),
+    parent_session_id     VARCHAR(128),
+    parent_entry_id       VARCHAR(128),
+    title                 VARCHAR(512),
+    active_leaf_id        VARCHAR(128),
+    active_leaf_seq       BIGINT       NOT NULL DEFAULT 0,
+    window_start_entry_id VARCHAR(128),
+    window_start_seq      BIGINT       NOT NULL DEFAULT 0,
+    head_snapshot_json    TEXT,
+    entry_count           INT          NOT NULL DEFAULT 0,
+    fencing_epoch         BIGINT       NOT NULL DEFAULT 0,
+    metadata_json         TEXT,
+    created_at            TIMESTAMP    NOT NULL,
+    updated_at            TIMESTAMP    NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_oh_sessions_tenant_updated
@@ -36,6 +40,7 @@ CREATE TABLE IF NOT EXISTS openhusky_session_entries (
     session_id      VARCHAR(128) NOT NULL,
     parent_id       VARCHAR(128),
     entry_type      VARCHAR(64)  NOT NULL,
+    approval_id     VARCHAR(128),
     payload_json    TEXT         NOT NULL,
     searchable_text TEXT,
     created_at      TIMESTAMP    NOT NULL,
@@ -45,3 +50,6 @@ CREATE TABLE IF NOT EXISTS openhusky_session_entries (
 
 CREATE INDEX IF NOT EXISTS idx_oh_entries_session_seq
     ON openhusky_session_entries (session_id, seq_no);
+
+CREATE INDEX IF NOT EXISTS idx_oh_entries_approval
+    ON openhusky_session_entries (approval_id);

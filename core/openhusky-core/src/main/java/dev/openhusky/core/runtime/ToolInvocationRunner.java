@@ -71,6 +71,7 @@ final class ToolInvocationRunner {
     }
 
     SingleToolOutcome executeSingleTool(String runId,
+                                        RunWindowState windowState,
                                         ContentBlock.ToolCallBlock call,
                                         StepProjectionSnapshot stepSnapshot,
                                         EffectiveRunConfig runConfig,
@@ -122,7 +123,7 @@ final class ToolInvocationRunner {
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
         if (requiresApproval) {
             ToolApprovalGate.ApprovalOutcome approvalOutcome = approvalGate.evaluateApproval(
-                    runId, call, tool, parsedArgs, beforePolicy, stepSnapshot, runConfig, signal,
+                    runId, windowState, call, tool, parsedArgs, beforePolicy, stepSnapshot, runConfig, signal,
                     emitter, ledger, fencingToken, startNanos);
             if (!approvalOutcome.proceed()) {
                 return approvalOutcome.terminalOutcome();

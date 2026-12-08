@@ -27,8 +27,10 @@ import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
@@ -132,9 +134,11 @@ class StepProjectionSnapshotTest {
                     "Sequential tool must observe parallel tool stateDelta without extra DB read");
             assertEquals(2, approvalPrompts.get(),
                     "pre_approved_write should skip prompt while write_one & write_two prompt");
-            // 1 (pre-run crash recovery) + 1 (step 1 model) + 1 (step 2 model) = 3
-            assertEquals(3, store.activeBranchReads(),
-                    "Expected exactly 3 getActiveBranch reads (recovery + step1 + step2)");
+            // Single-run RunWindowState loads active window once (0 getActiveBranch reads)
+            assertEquals(0, store.activeBranchReads(),
+                    "Expected 0 getActiveBranch reads with RunWindowState");
+            assertEquals(1, store.activeWindowReads(),
+                    "Expected exactly 1 loadActiveWindow read for the entire multi-step run");
         }
     }
 
@@ -230,8 +234,12 @@ class StepProjectionSnapshotTest {
                     "Blank namespace must be normalized to 'default' in StateDelta event");
             assertEquals(session.projectedState(), seq2SawState.get(),
                     "In-memory CoW state must exactly match SessionProjector.project(branch).state()");
-            assertEquals(3, store.activeBranchReads() - 1,
-                    "Run itself should read activeBranch only 3 times (excluding trailing session.projectedState() call)");
+            assertEquals(0, store.activeBranchReads(),
+                    "Run and projectedState() must use 0 getActiveBranch reads");
+            assertEquals(1, store.activeWindowReads(),
+                    "Run itself should load active window only once");
+            assertEquals(1, store.headReads(),
+                    "Trailing session.projectedState() should use O(1) loadHead");
         }
     }
 
@@ -300,7 +308,8 @@ class StepProjectionSnapshotTest {
             store.resetBranchReads();
             sessionB.prompt("t2");
             assertEquals(0, promptsB.get());
-            assertEquals(3, store.activeBranchReads());
+            assertEquals(0, store.activeBranchReads());
+            assertEquals(1, store.activeWindowReads());
 
             // Pod A revokes session approvals via setPermissionPolicy -> appends cleared=true
             sessionA.setPermissionPolicy(PermissionPolicy.requireApprovalForWrites());
@@ -317,7 +326,8 @@ class StepProjectionSnapshotTest {
             store.resetBranchReads();
             sessionB.prompt("t4");
             assertEquals(1, promptsB.get(), "Wildcard '*' grant must approve without prompting");
-            assertEquals(3, store.activeBranchReads());
+            assertEquals(0, store.activeBranchReads());
+            assertEquals(1, store.activeWindowReads());
         }
     }
 
@@ -478,9 +488,11 @@ class StepProjectionSnapshotTest {
             assertEquals("v1", readSawResumedState.get());
             assertEquals("v2", secondWriteSawReadState.get());
             assertEquals(2, writeExecs.get());
-            // 1 (AgentSession.resumeApproval) + 1 (step 2 model) = 2
-            assertEquals(2, store.activeBranchReads(),
-                    "resumeApproval should read activeBranch only once before continuing remaining tools");
+            // 1 loadActiveWindow shared across resumeApproval + remaining tools + step 2 model
+            assertEquals(0, store.activeBranchReads(),
+                    "resumeApproval should use 0 getActiveBranch reads");
+            assertEquals(1, store.activeWindowReads(),
+                    "resumeApproval should load active window only once for the entire resumed run");
         }
     }
 
@@ -585,9 +597,8 @@ class StepProjectionSnapshotTest {
             }
 
             @Override
-            public List<SessionEntry> getBranch(String sessionId, String leafEntryId) {
-                if (leafEntryId == null
-                        && Thread.currentThread() == t2ThreadRef.get()
+            public Optional<SessionHead> loadHead(String sessionId) {
+                if (Thread.currentThread() == t2ThreadRef.get()
                         && interceptT2Read.compareAndSet(true, false)) {
                     t2PausedBeforeRead.countDown();
                     try {
@@ -597,7 +608,7 @@ class StepProjectionSnapshotTest {
                         throw new RuntimeException(e);
                     }
                 }
-                return super.getBranch(sessionId, leafEntryId);
+                return super.loadHead(sessionId);
             }
         };
 
@@ -766,14 +777,16 @@ class StepProjectionSnapshotTest {
             store.resetBranchReads();
             assertEquals("ok-2", sessionA.prompt("t1").finalText());
             assertEquals(1, promptsA.get(), "Second write_doc in same step must reuse step-scoped APPROVE_SESSION");
-            assertEquals(3, store.activeBranchReads(),
-                    "Turn 1 should read activeBranch only 3 times (recovery + step1 + step2)");
+            assertEquals(0, store.activeBranchReads());
+            assertEquals(1, store.activeWindowReads(),
+                    "Turn 1 should load active window only once across recovery + step1 + step2");
 
             // Turn 2 on SAME sessionA handle: uses fresh DB StepProjectionSnapshot with 0 prompts & 0 extra reads
             store.resetBranchReads();
             assertEquals("ok-4", sessionA.prompt("t2").finalText());
             assertEquals(1, promptsA.get(), "Persisted APPROVE_SESSION should apply on Turn 2");
-            assertEquals(3, store.activeBranchReads());
+            assertEquals(0, store.activeBranchReads());
+            assertEquals(1, store.activeWindowReads());
 
             // Pod B revokes session approvals via setPermissionPolicy -> appends cleared=true
             sessionB.setPermissionPolicy(PermissionPolicy.requireApprovalForWrites());
@@ -848,6 +861,104 @@ class StepProjectionSnapshotTest {
         }
     }
 
+    @Test
+    void openSessionAndMultiStepToolRunUsesOneLoadHeadOneActiveWindowZeroGetActiveBranch() {
+        CountingSessionStore store = new CountingSessionStore(new InMemorySessionStore());
+        String sid = "s-single-head-window";
+        Instant t0 = Instant.parse("2026-12-08T11:00:00Z");
+        store.create(SessionHeader.defaults(sid));
+        store.appendToLeaf(sid, p -> new SessionEntry.StatePatchEntry("sp1", p, t0, "cart", Map.of("item", "hat")));
+        store.appendToLeaf(sid, p -> new SessionEntry.ModelChangeEntry("mc1", p, t0.plusSeconds(1), "custom", MODEL.id(), "NONE"));
+
+        AtomicInteger calls = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            int n = calls.incrementAndGet();
+            if (n <= 2) {
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(new ContentBlock.ToolCallBlock("c-" + n, "step_tool", "{}")),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("three-steps-done"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        AtomicReference<Map<String, Map<String, Object>>> runStartedState = new AtomicReference<>();
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .tool(tool("step_tool", ToolExecutionMode.SEQUENTIAL, true,
+                        (ctx, args) -> ToolResult.okWithState("ok", "cart", Map.of("step", calls.get()))))
+                .build()) {
+
+            store.resetBranchReads();
+            AgentSession session = runtime.openSession(sid, Principal.anonymous());
+            RunResult result = session.prompt("multi-step", event -> {
+                if (event instanceof AgentEvent.RunStarted rs) {
+                    runStartedState.set(rs.initialState());
+                }
+            });
+
+            assertEquals("three-steps-done", result.finalText());
+            assertEquals(Map.of("cart", Map.of("item", "hat")), runStartedState.get());
+            assertEquals(1, store.headReads(), "openSession must perform exactly 1 O(1) loadHead");
+            assertEquals(1, store.activeWindowReads(), "Multi-step run must perform exactly 1 loadActiveWindow");
+            assertEquals(0, store.activeBranchReads(), "openSession + multi-step run must perform 0 getActiveBranch");
+        }
+    }
+
+    @Test
+    void midRunConcurrentSetModelAndSetPermissionPolicyTriggerCleanWindowReload() {
+        CountingSessionStore store = new CountingSessionStore(new InMemorySessionStore());
+        String sid = "s-midrun-reload";
+        store.create(SessionHeader.defaults(sid));
+
+        AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+        AtomicInteger calls = new AtomicInteger();
+        ModelSpec model2 = ModelSpec.custom("test-model-v2", 128_000, 4_096);
+        LlmProvider provider = (req, sig, onEvent) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                // Trigger mid-run external mutations on the session handle
+                sessionRef.get().setModel(model2);
+                sessionRef.get().setPermissionPolicy(PermissionPolicy.allowAll(), "relaxed");
+                return new ChatResponse(
+                        new Message.AssistantMessage(
+                                List.of(new ContentBlock.ToolCallBlock("c1", "echo_tool", "{}")),
+                                StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            assertEquals(model2.id(), req.model().id(), "Step 2 should use updated model2");
+            return new ChatResponse(
+                    Message.AssistantMessage.text("reloaded-ok"),
+                    StopReason.END_TURN, TokenUsage.ZERO, model2.id());
+        };
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .tool(tool("echo_tool", ToolExecutionMode.SEQUENTIAL, true, (ctx, args) -> ToolResult.ok("echo")))
+                .build()) {
+
+            AgentSession session = runtime.openSession(sid, Principal.anonymous());
+            sessionRef.set(session);
+            store.resetBranchReads();
+
+            RunResult result = session.prompt("trigger reload");
+            assertEquals("reloaded-ok", result.finalText());
+            assertEquals(0, store.activeBranchReads(), "Reload must use loadActiveWindow, not getActiveBranch");
+            assertTrue(store.activeWindowReads() >= 2,
+                    "Mid-run setModel/setPermissionPolicy must trigger a clean RunWindowState reload (actual="
+                            + store.activeWindowReads() + ")");
+        }
+    }
+
     private static AgentTool tool(String name,
                                   ToolExecutionMode mode,
                                   boolean readOnly,
@@ -866,6 +977,8 @@ class StepProjectionSnapshotTest {
     private static class CountingSessionStore implements SessionStore {
         private final SessionStore delegate;
         private final AtomicInteger branchReads = new AtomicInteger();
+        private final AtomicInteger activeWindowReads = new AtomicInteger();
+        private final AtomicInteger headReads = new AtomicInteger();
 
         CountingSessionStore(SessionStore delegate) {
             this.delegate = delegate;
@@ -875,8 +988,18 @@ class StepProjectionSnapshotTest {
             return branchReads.get();
         }
 
+        int activeWindowReads() {
+            return activeWindowReads.get();
+        }
+
+        int headReads() {
+            return headReads.get();
+        }
+
         void resetBranchReads() {
             branchReads.set(0);
+            activeWindowReads.set(0);
+            headReads.set(0);
         }
 
         @Override public SessionHeader create(SessionHeader header) { return delegate.create(header); }
@@ -898,6 +1021,17 @@ class StepProjectionSnapshotTest {
                 branchReads.incrementAndGet();
             }
             return delegate.getBranch(sessionId, leafEntryId);
+        }
+        @Override public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
+            activeWindowReads.incrementAndGet();
+            return delegate.loadActiveWindow(sessionId);
+        }
+        @Override public Optional<SessionHead> loadHead(String sessionId) {
+            headReads.incrementAndGet();
+            return delegate.loadHead(sessionId);
+        }
+        @Override public Optional<String> findSessionIdByApprovalId(String approvalId) {
+            return delegate.findSessionIdByApprovalId(approvalId);
         }
         @Override public List<SessionEntry> getAllEntries(String sessionId) { return delegate.getAllEntries(sessionId); }
         @Override public String fork(String sourceSessionId, String fromEntryId, String targetSessionId) {

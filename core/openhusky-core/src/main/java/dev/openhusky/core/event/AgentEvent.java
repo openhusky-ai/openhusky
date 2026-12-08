@@ -44,7 +44,33 @@ public sealed interface AgentEvent permits
 
     Instant timestamp();
 
-    record RunStarted(String sessionId, String runId, Instant timestamp) implements AgentEvent {}
+    record RunStarted(
+            String sessionId,
+            String runId,
+            Instant timestamp,
+            Map<String, Map<String, Object>> initialState
+    ) implements AgentEvent {
+        public RunStarted {
+            if (initialState == null || initialState.isEmpty()) {
+                initialState = Map.of();
+            } else {
+                Map<String, Map<String, Object>> copy = new LinkedHashMap<>(initialState.size());
+                for (Map.Entry<String, Map<String, Object>> entry : initialState.entrySet()) {
+                    if (entry.getKey() != null) {
+                        Map<String, Object> ns = entry.getValue();
+                        copy.put(entry.getKey(), ns == null || ns.isEmpty()
+                                ? Map.of()
+                                : Collections.unmodifiableMap(new LinkedHashMap<>(ns)));
+                    }
+                }
+                initialState = copy.isEmpty() ? Map.of() : Collections.unmodifiableMap(copy);
+            }
+        }
+
+        public RunStarted(String sessionId, String runId, Instant timestamp) {
+            this(sessionId, runId, timestamp, Map.of());
+        }
+    }
 
     record TurnStarted(String sessionId, String runId, int turnIndex, String userPrompt, Instant timestamp) implements AgentEvent {}
 

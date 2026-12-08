@@ -50,17 +50,21 @@ final class ToolBatchExecutor {
         this.toolRunner = toolRunner;
     }
 
-    BatchResultLedger newLedger(long fencingToken, Map<String, Map<String, Object>> initialProjectedState) {
-        Consumer<Message> msgAppender = msg -> runtime.sessionStore().appendToLeafFenced(
-                sessionId, fencingToken, parentId -> new SessionEntry.MessageEntry(
+    BatchResultLedger newLedger(RunWindowState windowState,
+                                long fencingToken,
+                                Map<String, Map<String, Object>> initialProjectedState) {
+        Objects.requireNonNull(windowState, "windowState");
+        Consumer<Message> msgAppender = msg -> windowState.appendFenced(
+                fencingToken, parentId -> new SessionEntry.MessageEntry(
                         UUID.randomUUID().toString(), parentId, Instant.now(), msg));
-        BiConsumer<String, Map<String, Object>> patchAppender = (ns, patch) -> runtime.sessionStore().appendToLeafFenced(
-                sessionId, fencingToken, parentId -> new SessionEntry.StatePatchEntry(
+        BiConsumer<String, Map<String, Object>> patchAppender = (ns, patch) -> windowState.appendFenced(
+                fencingToken, parentId -> new SessionEntry.StatePatchEntry(
                         UUID.randomUUID().toString(), parentId, Instant.now(), ns, patch));
         return new BatchResultLedger(sessionId, msgAppender, patchAppender, initialProjectedState);
     }
 
     ToolBatchOutcome executeToolBatch(String runId,
+                                      RunWindowState windowState,
                                       int turnIndex,
                                       int stepIndex,
                                       String assistantMessageEntryId,
@@ -74,10 +78,11 @@ final class ToolBatchExecutor {
                                       Consumer<AgentEvent> emitter,
                                       long fencingToken,
                                       EagerToolDispatcher eagerDispatcher) {
+        Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
-        BatchResultLedger ledger = newLedger(fencingToken, stepSnapshot.state());
+        BatchResultLedger ledger = newLedger(windowState, fencingToken, stepSnapshot.state());
         BatchContext ctx = new BatchContext(
-                runId, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
+                runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
                 runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
@@ -115,6 +120,7 @@ final class ToolBatchExecutor {
     }
 
     ToolBatchOutcome continueRemainingBatch(String runId,
+                                            RunWindowState windowState,
                                             int turnIndex,
                                             int stepIndex,
                                             String assistantMessageEntryId,
@@ -129,9 +135,10 @@ final class ToolBatchExecutor {
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> emitter,
                                             long fencingToken) {
+        Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         BatchContext ctx = new BatchContext(
-                runId, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
+                runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
                 runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
@@ -333,7 +340,7 @@ final class ToolBatchExecutor {
             }
             ContentBlock.ToolCallBlock call = sequential.get(i);
             ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
-                    ctx.runId(), call, ctx.stepSnapshot(), ctx.runConfig(), ctx.signal(),
+                    ctx.runId(), ctx.windowState(), call, ctx.stepSnapshot(), ctx.runConfig(), ctx.signal(),
                     ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
@@ -363,7 +370,7 @@ final class ToolBatchExecutor {
         String modelId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().id() : null;
         String providerId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().provider() : null;
 
-        runtime.sessionStore().appendToLeafFenced(sessionId, ctx.fencingToken(), parentId ->
+        ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.PendingApprovalEntry(
                         UUID.randomUUID().toString(),
                         parentId,
@@ -569,6 +576,7 @@ final class ToolBatchExecutor {
 
     private record BatchContext(
             String runId,
+            RunWindowState windowState,
             int turnIndex,
             int stepIndex,
             String assistantMessageEntryId,
