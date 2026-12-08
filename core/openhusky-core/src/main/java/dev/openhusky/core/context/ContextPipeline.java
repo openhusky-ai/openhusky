@@ -13,6 +13,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -24,11 +26,13 @@ import java.util.Optional;
  * <p>Stages:</p>
  * <ul>
  *   <li>L1: {@link ToolPairSanitizer} ensures protocol-valid tool_call / tool_result pairing.</li>
- *   <li>L2: Micro-pruning trims oversized older tool outputs without ever stripping {@code ToolCallBlock}s.</li>
- *   <li>L3: Cut-point-safe compaction trigger when estimated tokens exceed the model-derived budget.</li>
+ *   <li>L2: Micro-pruning (or custom {@link MessagePruner}) trims or offloads older tool outputs
+ *       without ever stripping {@code ToolCallBlock}s.</li>
+ *   <li>L3: Cut-point-safe compaction trigger (using {@link CompactionCutPoint} or a custom
+ *       {@link CutPointSelector}) when estimated tokens exceed the model-derived budget.</li>
  * </ul>
  */
-public final class ContextPipeline {
+public final class ContextPipeline implements ContextStrategy {
 
     private static final Logger LOG = LoggerFactory.getLogger(ContextPipeline.class);
 
@@ -44,6 +48,8 @@ public final class ContextPipeline {
     private final TokenEstimator tokenEstimator;
     private final int reserveTokens;
     private final int maxContextTokens;
+    private final MessagePruner messagePruner;
+    private final CutPointSelector cutPointSelector;
 
     public ContextPipeline(double compactionThresholdRatio,
                            int maxOldToolResultChars,
@@ -52,7 +58,8 @@ public final class ContextPipeline {
                            Compactor compactor) {
         this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
                 keepRecentTokens, 0, compactor,
-                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0);
+                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0,
+                null, null);
     }
 
     public ContextPipeline(double compactionThresholdRatio,
@@ -63,7 +70,8 @@ public final class ContextPipeline {
                            Compactor compactor) {
         this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
                 keepRecentTokens, maxRecentTurns, compactor,
-                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0);
+                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0,
+                null, null);
     }
 
     public ContextPipeline(double compactionThresholdRatio,
@@ -75,6 +83,23 @@ public final class ContextPipeline {
                            TokenEstimator tokenEstimator,
                            int reserveTokens,
                            int maxContextTokens) {
+        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
+                keepRecentTokens, maxRecentTurns, compactor,
+                tokenEstimator, reserveTokens, maxContextTokens,
+                null, null);
+    }
+
+    private ContextPipeline(double compactionThresholdRatio,
+                            int maxOldToolResultChars,
+                            int protectedTailMessages,
+                            int keepRecentTokens,
+                            int maxRecentTurns,
+                            Compactor compactor,
+                            TokenEstimator tokenEstimator,
+                            int reserveTokens,
+                            int maxContextTokens,
+                            MessagePruner messagePruner,
+                            CutPointSelector cutPointSelector) {
         if (maxRecentTurns < 0) {
             throw new IllegalArgumentException("maxRecentTurns must be >= 0: " + maxRecentTurns);
         }
@@ -93,6 +118,8 @@ public final class ContextPipeline {
         this.tokenEstimator = tokenEstimator == null ? HeuristicTokenEstimator.DEFAULT : tokenEstimator;
         this.reserveTokens = reserveTokens;
         this.maxContextTokens = maxContextTokens;
+        this.messagePruner = messagePruner;
+        this.cutPointSelector = cutPointSelector;
     }
 
     /**
@@ -111,7 +138,9 @@ public final class ContextPipeline {
                 compactor,
                 tokenEstimator,
                 reserveTokens,
-                maxContextTokens
+                maxContextTokens,
+                messagePruner,
+                cutPointSelector
         );
     }
 
@@ -143,6 +172,8 @@ public final class ContextPipeline {
     public TokenEstimator tokenEstimator() { return tokenEstimator; }
     public int reserveTokens() { return reserveTokens; }
     public int maxContextTokens() { return maxContextTokens; }
+    public MessagePruner messagePruner() { return messagePruner; }
+    public CutPointSelector cutPointSelector() { return cutPointSelector; }
 
     public enum CompactionMode {
         /** Triggered only when estimated tokens exceed the configured threshold. */
@@ -171,39 +202,97 @@ public final class ContextPipeline {
                                          List<ToolSpec> tools,
                                          CompactionMode mode,
                                          AbortSignal signal) {
-        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-        effectiveSignal.throwIfAborted();
-        CompactionMode effectiveMode = mode == null ? CompactionMode.PROACTIVE : mode;
+        return prepare(new ContextStrategy.Request(
+                null,
+                null,
+                activeBranch,
+                null,
+                modelSpec,
+                activeClient,
+                systemPrompt,
+                tools,
+                mode,
+                null,
+                signal
+        ));
+    }
 
-        List<Message> projected = SessionProjector.project(activeBranch).messages();
-        List<Message> windowed = windowRecentTurns(projected, maxRecentTurns);
+    @Override
+    public PreparedContext prepare(ContextStrategy.Request request) {
+        Objects.requireNonNull(request, "request");
+        AbortSignal effectiveSignal = request.signal() == null ? AbortSignal.none() : request.signal();
+        effectiveSignal.throwIfAborted();
+        CompactionMode effectiveMode = request.mode() == null ? CompactionMode.PROACTIVE : request.mode();
+        int effectiveMaxRecentTurns = request.maxRecentTurnsOverride() != null
+                ? request.maxRecentTurnsOverride()
+                : this.maxRecentTurns;
+        if (effectiveMaxRecentTurns < 0) {
+            throw new IllegalArgumentException("maxRecentTurns must be >= 0: " + effectiveMaxRecentTurns);
+        }
+
+        List<SessionEntry> activeBranch = request.activeBranch();
+        List<Message> projected = request.projection() != null
+                ? request.projection().messages()
+                : SessionProjector.project(activeBranch).messages();
+        List<Message> windowed = windowRecentTurns(projected, effectiveMaxRecentTurns);
         boolean anchorEligible = windowed.size() == projected.size();
         List<Message> sanitized = ToolPairSanitizer.sanitize(windowed);
-        List<Message> pruned = microPruneOldToolResults(sanitized);
+        int threshold = computeThreshold(request.modelSpec());
 
-        int estimatedTokens = estimateContextTokensInternal(
-                activeBranch, pruned, systemPrompt, tools, tokenEstimator, anchorEligible);
-        int threshold = computeThreshold(modelSpec);
+        List<Message> pruned;
+        int estimatedTokens;
+        if (messagePruner == null) {
+            pruned = microPruneOldToolResults(sanitized, protectedTailMessages, maxOldToolResultChars);
+            estimatedTokens = estimateContextTokensInternal(
+                    activeBranch, pruned, request.systemPrompt(), request.tools(), tokenEstimator, anchorEligible);
+        } else {
+            int prePruneTokens = estimateContextTokensInternal(
+                    activeBranch, sanitized, request.systemPrompt(), request.tools(), tokenEstimator, anchorEligible);
+            List<Message> prunedResult = messagePruner.prune(
+                    sanitized,
+                    new PruneContext(request, protectedTailMessages, maxOldToolResultChars, prePruneTokens, threshold));
+            effectiveSignal.throwIfAborted();
+            if (prunedResult == null || prunedResult == sanitized) {
+                pruned = sanitized;
+                estimatedTokens = prePruneTokens;
+            } else {
+                pruned = List.copyOf(prunedResult);
+                if (pruned.equals(sanitized)) {
+                    estimatedTokens = prePruneTokens;
+                } else {
+                    estimatedTokens = estimateContextTokensInternal(
+                            activeBranch, pruned, request.systemPrompt(), request.tools(), tokenEstimator, false);
+                }
+            }
+        }
+
         boolean forceCompact = effectiveMode != CompactionMode.PROACTIVE;
 
         if ((forceCompact || estimatedTokens >= threshold) && compactor != null) {
-            Optional<CompactionCutPoint.CutResult> cutOpt =
-                    CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages, tokenEstimator);
-            if (cutOpt.isEmpty() && keepRecentTokens > 0) {
-                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages, tokenEstimator);
+            Optional<CompactionCutPoint.CutResult> cutOpt;
+            if (cutPointSelector == null) {
+                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages, tokenEstimator);
+                if (cutOpt.isEmpty() && keepRecentTokens > 0) {
+                    cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages, tokenEstimator);
+                }
+                boolean allowMinimumTailRelaxation = effectiveMode == CompactionMode.EMERGENCY
+                        || estimatedTokens >= threshold;
+                if (cutOpt.isEmpty() && allowMinimumTailRelaxation && protectedTailMessages > 1) {
+                    cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, 1, tokenEstimator);
+                }
+            } else {
+                Optional<CompactionCutPoint.CutResult> selected = cutPointSelector.select(new CutPointContext(
+                        request, keepRecentTokens, protectedTailMessages, tokenEstimator, estimatedTokens, threshold));
+                cutOpt = selected == null ? Optional.empty() : selected;
             }
-            boolean allowMinimumTailRelaxation = effectiveMode == CompactionMode.EMERGENCY
-                    || estimatedTokens >= threshold;
-            if (cutOpt.isEmpty() && allowMinimumTailRelaxation && protectedTailMessages > 1) {
-                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, 1, tokenEstimator);
-            }
+            effectiveSignal.throwIfAborted();
             if (cutOpt.isPresent()) {
                 CompactionCutPoint.CutResult cut = cutOpt.get();
                 List<Message> toCompact = ToolPairSanitizer.sanitize(
                         SessionProjector.project(cut.entriesToCompact()).messages());
                 List<Message> kept = SessionProjector.project(cut.keptEntries()).messages();
                 CompactionOutcome outcome = compactor.compact(new CompactionRequest(
-                        toCompact, modelSpec, activeClient, estimatedTokens, cut.previousSummary(), effectiveSignal));
+                        toCompact, request.modelSpec(), request.activeClient(), estimatedTokens, cut.previousSummary(), effectiveSignal));
                 effectiveSignal.throwIfAborted();
                 if (outcome != null) {
                     String summary = outcome.summary() != null ? outcome.summary() : "";
@@ -223,7 +312,8 @@ public final class ContextPipeline {
                                 cut.firstKeptEntryId(),
                                 pruned.size(),
                                 finalMessages.size(),
-                                estimatedTokens
+                                estimatedTokens,
+                                Map.of()
                         );
                     }
                 }
@@ -234,7 +324,7 @@ public final class ContextPipeline {
             }
         }
 
-        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size(), estimatedTokens);
+        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size(), estimatedTokens, Map.of());
     }
 
     /**
@@ -347,8 +437,15 @@ public final class ContextPipeline {
         return (int) Math.min(Integer.MAX_VALUE, total);
     }
 
-    private static List<Message> windowRecentTurns(List<Message> messages, int maxRecentTurns) {
-        if (maxRecentTurns <= 0 || messages == null || messages.isEmpty()) {
+    /**
+     * Retains only the most recent {@code maxRecentTurns} real user turns (and all subsequent
+     * assistant/tool messages) in memory without mutating persisted session history.
+     */
+    public static List<Message> windowRecentTurns(List<Message> messages, int maxRecentTurns) {
+        if (messages == null) {
+            return List.of();
+        }
+        if (maxRecentTurns <= 0 || messages.isEmpty()) {
             return messages;
         }
         List<Integer> turnStartIndices = new ArrayList<>();
@@ -391,8 +488,22 @@ public final class ContextPipeline {
         return maxContextTokens > 0 ? Math.min(ratioThreshold, maxContextTokens) : ratioThreshold;
     }
 
-    private List<Message> microPruneOldToolResults(List<Message> messages) {
-        int cutoff = Math.max(0, messages.size() - protectedTailMessages);
+    /**
+     * Trims oversized {@link ContentBlock.ToolResultBlock} payloads outside the protected tail while
+     * preserving all {@code toolCallId} bindings and assistant tool calls.
+     */
+    public static List<Message> microPruneOldToolResults(List<Message> messages,
+                                                         int protectedTailMessages,
+                                                         int maxOldToolResultChars) {
+        if (messages == null) {
+            return List.of();
+        }
+        if (messages.isEmpty()) {
+            return messages;
+        }
+        int effectiveProtected = Math.max(0, protectedTailMessages);
+        int effectiveMaxChars = Math.max(0, maxOldToolResultChars);
+        int cutoff = Math.max(0, messages.size() - effectiveProtected);
         if (cutoff == 0) {
             return messages;
         }
@@ -403,8 +514,8 @@ public final class ContextPipeline {
                 List<ContentBlock.ToolResultBlock> trimmed = new ArrayList<>();
                 for (ContentBlock.ToolResultBlock tr : tm.toolResults()) {
                     String text = tr.plainText();
-                    if (text.length() > maxOldToolResultChars) {
-                        String preview = text.substring(0, maxOldToolResultChars)
+                    if (text.length() > effectiveMaxChars) {
+                        String preview = text.substring(0, effectiveMaxChars)
                                 + "\n... [pruned older tool output from " + text.length() + " chars]";
                         trimmed.add(ContentBlock.ToolResultBlock.text(tr.toolCallId(), tr.toolName(), preview, tr.isError()));
                     } else {
@@ -424,6 +535,33 @@ public final class ContextPipeline {
      */
     public static int estimateTokens(List<Message> messages) {
         return HeuristicTokenEstimator.DEFAULT.estimateMessages(messages);
+    }
+
+    public record PruneContext(
+            ContextStrategy.Request request,
+            int protectedTailMessages,
+            int maxOldToolResultChars,
+            int estimatedTokens,
+            int threshold
+    ) {}
+
+    @FunctionalInterface
+    public interface MessagePruner {
+        List<Message> prune(List<Message> messages, PruneContext context);
+    }
+
+    public record CutPointContext(
+            ContextStrategy.Request request,
+            int keepRecentTokens,
+            int protectedTailMessages,
+            TokenEstimator tokenEstimator,
+            int estimatedTokens,
+            int threshold
+    ) {}
+
+    @FunctionalInterface
+    public interface CutPointSelector {
+        Optional<CompactionCutPoint.CutResult> select(CutPointContext context);
     }
 
     public record CompactionRequest(
@@ -454,15 +592,33 @@ public final class ContextPipeline {
             String firstKeptEntryId,
             int messagesBefore,
             int messagesAfter,
-            int tokensBefore
+            int tokensBefore,
+            Map<String, Object> compactionMetadata
     ) {
+        public PreparedContext {
+            messages = messages == null ? List.of() : List.copyOf(messages);
+            compactionMetadata = (compactionMetadata == null || compactionMetadata.isEmpty())
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(compactionMetadata));
+        }
+
         public PreparedContext(List<Message> messages,
                                boolean compacted,
                                String compactionSummary,
                                String firstKeptEntryId,
                                int messagesBefore,
                                int messagesAfter) {
-            this(messages, compacted, compactionSummary, firstKeptEntryId, messagesBefore, messagesAfter, 0);
+            this(messages, compacted, compactionSummary, firstKeptEntryId, messagesBefore, messagesAfter, 0, Map.of());
+        }
+
+        public PreparedContext(List<Message> messages,
+                               boolean compacted,
+                               String compactionSummary,
+                               String firstKeptEntryId,
+                               int messagesBefore,
+                               int messagesAfter,
+                               int tokensBefore) {
+            this(messages, compacted, compactionSummary, firstKeptEntryId, messagesBefore, messagesAfter, tokensBefore, Map.of());
         }
     }
 
@@ -476,6 +632,8 @@ public final class ContextPipeline {
         private TokenEstimator tokenEstimator = HeuristicTokenEstimator.DEFAULT;
         private int reserveTokens = DEFAULT_RESERVE_TOKENS;
         private int maxContextTokens = 0;
+        private MessagePruner messagePruner;
+        private CutPointSelector cutPointSelector;
 
         private Builder() {}
 
@@ -533,6 +691,24 @@ public final class ContextPipeline {
             return this;
         }
 
+        /**
+         * Installs a custom stage-2 {@link MessagePruner}, or resets to the built-in micro-pruner
+         * when {@code null}.
+         */
+        public Builder messagePruner(MessagePruner messagePruner) {
+            this.messagePruner = messagePruner;
+            return this;
+        }
+
+        /**
+         * Installs a custom stage-3 {@link CutPointSelector}, or resets to the built-in
+         * {@link CompactionCutPoint} selector when {@code null}.
+         */
+        public Builder cutPointSelector(CutPointSelector cutPointSelector) {
+            this.cutPointSelector = cutPointSelector;
+            return this;
+        }
+
         public ContextPipeline build() {
             return new ContextPipeline(
                     compactionThresholdRatio,
@@ -543,7 +719,9 @@ public final class ContextPipeline {
                     compactor,
                     tokenEstimator,
                     reserveTokens,
-                    maxContextTokens
+                    maxContextTokens,
+                    messagePruner,
+                    cutPointSelector
             );
         }
     }

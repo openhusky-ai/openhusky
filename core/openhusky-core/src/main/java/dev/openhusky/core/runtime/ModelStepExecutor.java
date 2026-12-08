@@ -12,6 +12,8 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.context.ToolPairSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -21,6 +23,8 @@ import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -41,6 +45,8 @@ import java.util.function.Consumer;
  * failure, and single-retry emergency compaction on {@link ContextOverflowException}.
  */
 final class ModelStepExecutor {
+
+    private static final Logger LOG = LoggerFactory.getLogger(ModelStepExecutor.class);
 
     private final AgentRuntime runtime;
     private final String sessionId;
@@ -85,19 +91,27 @@ final class ModelStepExecutor {
         ModelSpec model = binding.model();
         LlmClient llmClient = binding.client();
         ReasoningEffort effort = binding.reasoningEffort();
-        ContextPipeline pipeline = runConfig.contextPipeline();
+        ContextStrategy strategy = runConfig.contextStrategy();
 
         List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
         String systemPrompt = resolveSystemPrompt(model, runConfig, projection.state());
 
-        ContextPipeline.PreparedContext prepared = pipeline.prepareBranch(
-                branch, model, llmClient, systemPrompt, visibleTools,
-                ContextPipeline.CompactionMode.PROACTIVE, signal);
+        ContextStrategy.Request contextRequest = new ContextStrategy.Request(
+                sessionId, principal, branch, projection, model, llmClient,
+                systemPrompt, visibleTools, ContextPipeline.CompactionMode.PROACTIVE,
+                runConfig.maxRecentTurnsOverride(), signal);
+        ContextPipeline.PreparedContext prepared = strategy.prepare(contextRequest);
+        if (prepared == null) {
+            throw new IllegalStateException(
+                    "ContextStrategy.prepare() returned null for session '" + sessionId
+                            + "' (mode=PROACTIVE, strategy=" + strategy.getClass().getName() + ")");
+        }
         signal.throwIfAborted();
-        recordCompactionIfApplied(runId, prepared, signal, emitter, fencingToken);
+        recordCompactionIfApplied(runId, branch, prepared, signal, emitter, fencingToken);
 
+        List<Message> safeMessages = ToolPairSanitizer.sanitize(prepared.messages());
         ChatRequest request = assembleChatRequest(
-                model, effort, runConfig, systemPrompt, visibleTools, prepared.messages(), responseFormat);
+                model, effort, runConfig, systemPrompt, visibleTools, safeMessages, responseFormat);
         EagerToolDispatcher eagerDispatcher = (runConfig.eagerToolExecution() && !forceNoTools)
                 ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
                         projection.state(), signal, steeringPending, inheritedAttributes)
@@ -110,22 +124,34 @@ final class ModelStepExecutor {
             }
             signal.throwIfAborted();
             List<SessionEntry> emergencyBranch = prepared.compacted() ? store.getActiveBranch(sessionId) : branch;
-            Map<String, Map<String, Object>> retryState = prepared.compacted()
-                    ? SessionProjector.project(emergencyBranch).state()
-                    : projection.state();
+            SessionProjection retryProjection = prepared.compacted()
+                    ? SessionProjector.project(emergencyBranch)
+                    : projection;
+            Map<String, Map<String, Object>> retryState = retryProjection.state();
             String retrySystemPrompt = prepared.compacted()
                     ? resolveSystemPrompt(model, runConfig, retryState)
                     : systemPrompt;
-            ContextPipeline.PreparedContext emergency = pipeline.prepareBranch(
-                    emergencyBranch, model, llmClient, retrySystemPrompt, visibleTools,
-                    ContextPipeline.CompactionMode.EMERGENCY, signal);
+            ContextStrategy.Request emergencyRequest = new ContextStrategy.Request(
+                    sessionId, principal, emergencyBranch, retryProjection, model, llmClient,
+                    retrySystemPrompt, visibleTools, ContextPipeline.CompactionMode.EMERGENCY,
+                    runConfig.maxRecentTurnsOverride(), signal);
+            ContextPipeline.PreparedContext emergency = strategy.prepare(emergencyRequest);
+            if (emergency == null) {
+                throw new IllegalStateException(
+                        "ContextStrategy.prepare() returned null for session '" + sessionId
+                                + "' (mode=EMERGENCY, strategy=" + strategy.getClass().getName() + ")");
+            }
             signal.throwIfAborted();
-            if (!emergency.compacted()) {
+            List<Message> emergencySafeMessages = ToolPairSanitizer.sanitize(emergency.messages());
+            boolean reducedContext = !emergencySafeMessages.isEmpty()
+                    && (emergencySafeMessages.size() < safeMessages.size()
+                            || ContextPipeline.estimateTokens(emergencySafeMessages) < ContextPipeline.estimateTokens(safeMessages));
+            if (!emergency.compacted() && !reducedContext) {
                 throw overflow;
             }
-            recordCompactionIfApplied(runId, emergency, signal, emitter, fencingToken);
+            recordCompactionIfApplied(runId, emergencyBranch, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = assembleChatRequest(
-                    model, effort, runConfig, retrySystemPrompt, visibleTools, emergency.messages(), responseFormat);
+                    model, effort, runConfig, retrySystemPrompt, visibleTools, emergencySafeMessages, responseFormat);
             EagerToolDispatcher retryEager = (runConfig.eagerToolExecution() && !forceNoTools)
                     ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
                             retryState, signal, steeringPending, inheritedAttributes)
@@ -277,7 +303,47 @@ final class ModelStepExecutor {
         return new ModelStepResult(enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(), eagerDispatcher);
     }
 
+    static void persistCompactionEntry(SessionStore store,
+                                       String sessionId,
+                                       long fencingToken,
+                                       List<SessionEntry> branch,
+                                       ContextPipeline.PreparedContext prepared) {
+        String firstKeptEntryId = prepared.firstKeptEntryId();
+        if (firstKeptEntryId != null && !firstKeptEntryId.isBlank()) {
+            boolean found = false;
+            if (branch != null) {
+                for (SessionEntry entry : branch) {
+                    if (firstKeptEntryId.equals(entry.id())) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                LOG.warn("Compaction firstKeptEntryId '{}' was not found in active branch of session '{}' ({} entries); "
+                                + "persisting CompactionEntry anyway, check custom ContextStrategy / CutPointSelector configuration.",
+                        firstKeptEntryId, sessionId, branch == null ? 0 : branch.size());
+            }
+        }
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        if (prepared.compactionMetadata() != null && !prepared.compactionMetadata().isEmpty()) {
+            metadata.putAll(prepared.compactionMetadata());
+        }
+        metadata.put("messagesBefore", prepared.messagesBefore());
+        metadata.put("messagesAfter", prepared.messagesAfter());
+        store.appendToLeafFenced(sessionId, fencingToken, parentId -> new SessionEntry.CompactionEntry(
+                UUID.randomUUID().toString(),
+                parentId,
+                Instant.now(),
+                prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
+                firstKeptEntryId,
+                prepared.tokensBefore(),
+                metadata
+        ));
+    }
+
     void recordCompactionIfApplied(String runId,
+                                   List<SessionEntry> branch,
                                    ContextPipeline.PreparedContext prepared,
                                    AbortSignal signal,
                                    Consumer<AgentEvent> emitter,
@@ -286,19 +352,7 @@ final class ModelStepExecutor {
             return;
         }
         signal.throwIfAborted();
-        SessionStore store = runtime.sessionStore();
-        store.appendToLeafFenced(sessionId, fencingToken, parentId -> new SessionEntry.CompactionEntry(
-                UUID.randomUUID().toString(),
-                parentId,
-                Instant.now(),
-                prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
-                prepared.firstKeptEntryId(),
-                prepared.tokensBefore(),
-                Map.of(
-                        "messagesBefore", prepared.messagesBefore(),
-                        "messagesAfter", prepared.messagesAfter()
-                )
-        ));
+        persistCompactionEntry(runtime.sessionStore(), sessionId, fencingToken, branch, prepared);
         AgentLoop.emit(emitter, new AgentEvent.CompactionApplied(
                 sessionId, runId, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now()));
     }

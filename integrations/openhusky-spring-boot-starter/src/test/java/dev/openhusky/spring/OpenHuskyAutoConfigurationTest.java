@@ -10,6 +10,8 @@ import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.agui.AgUiApprovalBroker;
 import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.RunResult;
@@ -309,6 +311,36 @@ class OpenHuskyAutoConfigurationTest {
                     assertThat(context).hasSingleBean(AgentRuntime.class);
                     assertThat(context).doesNotHaveBean("openHuskyAgUiApprovalBroker");
                     assertThat(context).doesNotHaveBean("openHuskyOtelCustomizer");
+                });
+    }
+
+    @Test
+    void customContextStrategyAndContextPipelineBeansAutoWireIntoAgentRuntime() {
+        ContextStrategy customStrategy = req -> new ContextPipeline.PreparedContext(
+                req.projection().messages(), false, null, null, 0, 0, 0);
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.provider.type=openai",
+                        "openhusky.provider.api-key=sk-test"
+                )
+                .withBean("customContextStrategy", ContextStrategy.class, () -> customStrategy)
+                .run(context -> {
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.contextStrategy()).isSameAs(customStrategy);
+                    assertThat(runtime.contextPipeline()).isNull();
+                });
+
+        ContextPipeline customPipeline = ContextPipeline.builder().protectedTailMessages(4).build();
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.provider.type=openai",
+                        "openhusky.provider.api-key=sk-test"
+                )
+                .withBean("customContextPipeline", ContextPipeline.class, () -> customPipeline)
+                .run(context -> {
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.contextStrategy()).isSameAs(customPipeline);
+                    assertThat(runtime.contextPipeline()).isSameAs(customPipeline);
                 });
     }
 

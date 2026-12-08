@@ -10,6 +10,7 @@ import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.interceptor.StepInterceptor;
@@ -102,7 +103,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ApprovalDecision.Handler approvalHandler;
     private final SessionStore sessionStore;
     private final SessionAccessPolicy sessionAccessPolicy;
-    private final ContextPipeline contextPipeline;
+    private final ContextStrategy contextStrategy;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
     private final List<BiConsumer<EventContext, AgentEvent>> eventListeners;
@@ -147,8 +148,8 @@ public final class AgentRuntime implements AutoCloseable {
         this.sessionAccessPolicy = builder.sessionAccessPolicy != null
                 ? builder.sessionAccessPolicy
                 : SessionAccessPolicy.TENANT_ISOLATED;
-        this.contextPipeline = builder.contextPipeline != null
-                ? builder.contextPipeline
+        this.contextStrategy = builder.contextStrategy != null
+                ? builder.contextStrategy
                 : ContextPipeline.withDefaultCompactor();
         this.stepInterceptors = List.copyOf(builder.stepInterceptors);
         this.toolInterceptors = List.copyOf(builder.toolInterceptors);
@@ -213,7 +214,7 @@ public final class AgentRuntime implements AutoCloseable {
                 .approvalHandler(approvalHandler)
                 .sessionStore(sessionStore)
                 .sessionAccessPolicy(sessionAccessPolicy)
-                .contextPipeline(contextPipeline)
+                .contextStrategy(contextStrategy)
                 .leaseTtl(leaseTtl)
                 .concurrentRunPolicy(concurrentRunPolicy)
                 .interruptGracePeriod(interruptGracePeriod)
@@ -409,7 +410,10 @@ public final class AgentRuntime implements AutoCloseable {
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
     public SessionStore sessionStore() { return sessionStore; }
     public SessionAccessPolicy sessionAccessPolicy() { return sessionAccessPolicy; }
-    public ContextPipeline contextPipeline() { return contextPipeline; }
+    public ContextStrategy contextStrategy() { return contextStrategy; }
+    public ContextPipeline contextPipeline() {
+        return contextStrategy instanceof ContextPipeline cp ? cp : null;
+    }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
     public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return eventListeners; }
@@ -445,7 +449,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ApprovalDecision.Handler approvalHandler;
         private SessionStore sessionStore;
         private SessionAccessPolicy sessionAccessPolicy = SessionAccessPolicy.TENANT_ISOLATED;
-        private ContextPipeline contextPipeline;
+        private ContextStrategy contextStrategy;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
         private final List<BiConsumer<EventContext, AgentEvent>> eventListeners = new ArrayList<>();
@@ -617,9 +621,13 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        public Builder contextPipeline(ContextPipeline contextPipeline) {
-            this.contextPipeline = contextPipeline;
+        public Builder contextStrategy(ContextStrategy contextStrategy) {
+            this.contextStrategy = contextStrategy;
             return this;
+        }
+
+        public Builder contextPipeline(ContextPipeline contextPipeline) {
+            return contextStrategy(contextPipeline);
         }
 
         public Builder stepInterceptor(StepInterceptor interceptor) {

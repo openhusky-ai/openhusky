@@ -9,6 +9,7 @@ import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
 import dev.openhusky.core.interceptor.StepInterceptor;
@@ -197,6 +198,7 @@ public class OpenHuskyAutoConfiguration {
             ModelSpec modelSpec,
             SessionStore sessionStore,
             PermissionPolicy permissionPolicy,
+            ObjectProvider<ContextStrategy> contextStrategyProvider,
             ObjectProvider<ApprovalDecision.Handler> approvalHandlerProvider,
             ObjectProvider<SessionLeaseManager> leaseManagerProvider,
             ObjectProvider<RunControlPlane> controlPlaneProvider,
@@ -255,6 +257,7 @@ public class OpenHuskyAutoConfiguration {
         leaseManagerProvider.ifUnique(builder::leaseManager);
         controlPlaneProvider.ifUnique(builder::controlPlane);
         modelBindingResolverProvider.ifUnique(builder::modelBindingResolver);
+        contextStrategyProvider.ifUnique(builder::contextStrategy);
 
         ApprovalDecision.Handler effectiveApprovalHandler = approvalHandlerProvider.orderedStream()
                 .filter(handler -> !AGUI_BROKER_CLASS.equals(handler.getClass().getName()))

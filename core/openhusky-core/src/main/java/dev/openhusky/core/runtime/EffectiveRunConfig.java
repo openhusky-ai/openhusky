@@ -1,6 +1,6 @@
 package dev.openhusky.core.runtime;
 
-import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 
 import java.time.Duration;
 import java.util.Map;
@@ -18,7 +18,8 @@ record EffectiveRunConfig(
         Integer maxOutputTokens,
         String systemPromptOverride,
         Function<AgentRuntime.SessionContext, String> systemPromptSupplierOverride,
-        ContextPipeline contextPipeline,
+        ContextStrategy contextStrategy,
+        Integer maxRecentTurnsOverride,
         int maxStepsPerTurn,
         int maxTotalTokensPerRun,
         Duration maxRunDuration,
@@ -37,12 +38,9 @@ record EffectiveRunConfig(
             Supplier<AgentSession.PolicyState> policyStateSupplier
     ) {
         RunOptions opts = options != null ? options : RunOptions.empty();
-        ContextPipeline basePipeline = opts.contextPipeline() != null
-                ? opts.contextPipeline()
-                : runtime.contextPipeline();
-        ContextPipeline effectivePipeline = opts.maxRecentTurns() != null
-                ? basePipeline.withMaxRecentTurns(opts.maxRecentTurns())
-                : basePipeline;
+        ContextStrategy effectiveStrategy = opts.contextStrategy() != null
+                ? opts.contextStrategy()
+                : runtime.contextStrategy();
 
         return new EffectiveRunConfig(
                 modelBindingSupplier,
@@ -51,7 +49,8 @@ record EffectiveRunConfig(
                 opts.maxOutputTokens() != null ? opts.maxOutputTokens() : runtime.maxOutputTokens(),
                 opts.systemPrompt(),
                 opts.systemPromptSupplier(),
-                effectivePipeline,
+                effectiveStrategy,
+                opts.maxRecentTurns(),
                 opts.maxStepsPerTurn() != null ? opts.maxStepsPerTurn() : runtime.maxStepsPerTurn(),
                 opts.maxTotalTokensPerRun() != null ? opts.maxTotalTokensPerRun() : runtime.maxTotalTokensPerRun(),
                 opts.maxRunDuration() != null ? opts.maxRunDuration() : runtime.maxRunDuration(),

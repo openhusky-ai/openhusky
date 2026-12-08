@@ -4,6 +4,7 @@ import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.policy.PermissionPolicy;
 
 import java.time.Duration;
@@ -31,7 +32,7 @@ public final class RunOptions {
     private final PermissionPolicy permissionPolicy;
     private final String systemPrompt;
     private final Function<AgentRuntime.SessionContext, String> systemPromptSupplier;
-    private final ContextPipeline contextPipeline;
+    private final ContextStrategy contextStrategy;
     private final Integer maxRecentTurns;
     private final Integer maxStepsPerTurn;
     private final Integer maxTotalTokensPerRun;
@@ -53,7 +54,7 @@ public final class RunOptions {
         this.permissionPolicy = builder.permissionPolicy;
         this.systemPrompt = builder.systemPrompt;
         this.systemPromptSupplier = builder.systemPromptSupplier;
-        this.contextPipeline = builder.contextPipeline;
+        this.contextStrategy = builder.contextStrategy;
         this.maxRecentTurns = builder.maxRecentTurns;
         this.maxStepsPerTurn = builder.maxStepsPerTurn;
         this.maxTotalTokensPerRun = builder.maxTotalTokensPerRun;
@@ -87,7 +88,7 @@ public final class RunOptions {
                 .permissionPolicy(permissionPolicy)
                 .systemPrompt(systemPrompt)
                 .systemPromptSupplier(systemPromptSupplier)
-                .contextPipeline(contextPipeline)
+                .contextStrategy(contextStrategy)
                 .maxRecentTurns(maxRecentTurns)
                 .maxStepsPerTurn(maxStepsPerTurn)
                 .maxTotalTokensPerRun(maxTotalTokensPerRun)
@@ -109,7 +110,10 @@ public final class RunOptions {
     public PermissionPolicy permissionPolicy() { return permissionPolicy; }
     public String systemPrompt() { return systemPrompt; }
     public Function<AgentRuntime.SessionContext, String> systemPromptSupplier() { return systemPromptSupplier; }
-    public ContextPipeline contextPipeline() { return contextPipeline; }
+    public ContextStrategy contextStrategy() { return contextStrategy; }
+    public ContextPipeline contextPipeline() {
+        return contextStrategy instanceof ContextPipeline cp ? cp : null;
+    }
     public Integer maxRecentTurns() { return maxRecentTurns; }
     public Integer maxStepsPerTurn() { return maxStepsPerTurn; }
     public Integer maxTotalTokensPerRun() { return maxTotalTokensPerRun; }
@@ -131,7 +135,7 @@ public final class RunOptions {
         private PermissionPolicy permissionPolicy;
         private String systemPrompt;
         private Function<AgentRuntime.SessionContext, String> systemPromptSupplier;
-        private ContextPipeline contextPipeline;
+        private ContextStrategy contextStrategy;
         private Integer maxRecentTurns;
         private Integer maxStepsPerTurn;
         private Integer maxTotalTokensPerRun;
@@ -186,9 +190,13 @@ public final class RunOptions {
             return this;
         }
 
-        public Builder contextPipeline(ContextPipeline contextPipeline) {
-            this.contextPipeline = contextPipeline;
+        public Builder contextStrategy(ContextStrategy contextStrategy) {
+            this.contextStrategy = contextStrategy;
             return this;
+        }
+
+        public Builder contextPipeline(ContextPipeline contextPipeline) {
+            return contextStrategy(contextPipeline);
         }
 
         public Builder maxRecentTurns(Integer maxRecentTurns) {

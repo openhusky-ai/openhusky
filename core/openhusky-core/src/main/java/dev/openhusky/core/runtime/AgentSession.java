@@ -10,6 +10,7 @@ import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -584,26 +585,30 @@ public final class AgentSession {
                     ? runtime.systemPromptSupplier().apply(
                             new AgentRuntime.SessionContext(sessionId, principal, binding.model(), projection.state()))
                     : runtime.systemPrompt();
-            ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
-                    .prepareBranch(branch, binding.model(), binding.client(),
-                            systemPrompt, visibleTools,
-                            ContextPipeline.CompactionMode.MANUAL, compactCtrl.signal());
+            ContextStrategy strategy = runtime.contextStrategy();
+            ContextPipeline.PreparedContext prepared = strategy.prepare(new ContextStrategy.Request(
+                    sessionId,
+                    principal,
+                    branch,
+                    projection,
+                    binding.model(),
+                    binding.client(),
+                    systemPrompt,
+                    visibleTools,
+                    ContextPipeline.CompactionMode.MANUAL,
+                    null,
+                    compactCtrl.signal()
+            ));
+            if (prepared == null) {
+                throw new IllegalStateException(
+                        "ContextStrategy.prepare() returned null for session '" + sessionId
+                                + "' (mode=MANUAL, strategy=" + strategy.getClass().getName() + ")");
+            }
             compactCtrl.signal().throwIfAborted();
             if (!prepared.compacted()) {
                 return false;
             }
-            store.appendToLeafFenced(sessionId, lease.fencingToken(), parentId -> new SessionEntry.CompactionEntry(
-                    UUID.randomUUID().toString(),
-                    parentId,
-                    Instant.now(),
-                    prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
-                    prepared.firstKeptEntryId(),
-                    prepared.tokensBefore(),
-                    Map.of(
-                            "messagesBefore", prepared.messagesBefore(),
-                            "messagesAfter", prepared.messagesAfter()
-                    )
-            ));
+            ModelStepExecutor.persistCompactionEntry(store, sessionId, lease.fencingToken(), branch, prepared);
             AgentEvent.CompactionApplied event = new AgentEvent.CompactionApplied(
                     sessionId, null, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now());
             broadcastToSubscribers(event);
