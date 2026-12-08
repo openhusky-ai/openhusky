@@ -131,7 +131,9 @@ final class AgentLoop {
                 drainFollowUpTurns(state, initialUserMessage, ctx));
     }
 
-    RunResult resumeApproval(SessionEntry.PendingApprovalEntry pending,
+    RunResult resumeApproval(List<SessionEntry> branch,
+                             StepProjectionSnapshot stepSnapshot,
+                             SessionEntry.PendingApprovalEntry pending,
                              ApprovalDecision decision,
                              EffectiveRunConfig runConfig,
                              AbortSignal.Controller controller,
@@ -152,12 +154,12 @@ final class AgentLoop {
 
             ApprovalCheckpointRecovery.ResumedPendingContext resumed =
                     approvalRecovery.executeResumedPendingTool(
-                            state.runId, pending, decision, ctx.runConfig(), ctx.controller(),
+                            state.runId, branch, stepSnapshot, pending, decision, ctx.runConfig(), ctx.controller(),
                             ctx.fencingToken(), ctx.inheritedAttributes(), ctx.emitter());
 
             ToolBatchExecutor.ToolBatchOutcome remainingOutcome = toolBatchExecutor.continueRemainingBatch(
                     state.runId, turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
-                    resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(),
+                    resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(), stepSnapshot,
                     ctx.runConfig(), resumed.binding(), controlPlane::drainSteeringMerged,
                     signal, ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
 
@@ -339,8 +341,8 @@ final class AgentLoop {
 
                 ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
                         state.runId, turnIndex, state.totalSteps, assistantEntry.id(), toolCalls,
-                        ctx.runConfig(), binding, controlPlane::drainSteeringMerged, ctx.signal(),
-                        ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
+                        stepResult.projectionSnapshot(), ctx.runConfig(), binding, controlPlane::drainSteeringMerged,
+                        ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
                 eagerDispatcher = null;
                 BatchCommitDecision commitDecision = commitToolBatchOutcome(state, toolCalls, batchOutcome, ctx);
                 if (commitDecision == BatchCommitDecision.STOP_OUTER_LOOP) {

@@ -30,14 +30,26 @@ final class BatchResultLedger {
     private final Map<String, ContentBlock.ToolResultBlock> byCallId = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> toolDetailsByCallId = new LinkedHashMap<>();
     private final Map<String, String> approvalModificationsByCallId = new LinkedHashMap<>();
+    private Map<String, Map<String, Object>> projectedState;
     private boolean closed;
 
     BatchResultLedger(String sessionId,
                       Consumer<Message> messageAppender,
-                      BiConsumer<String, Map<String, Object>> statePatchAppender) {
+                      BiConsumer<String, Map<String, Object>> statePatchAppender,
+                      Map<String, Map<String, Object>> initialProjectedState) {
         this.sessionId = sessionId;
         this.messageAppender = messageAppender;
         this.statePatchAppender = statePatchAppender;
+        this.projectedState = initialProjectedState != null ? initialProjectedState : Map.of();
+    }
+
+    Map<String, Map<String, Object>> snapshotProjectedState() {
+        stateLock.lock();
+        try {
+            return projectedState;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     void seedFromCheckpoint(List<ContentBlock.ToolResultBlock> completedResults,
@@ -160,8 +172,11 @@ final class BatchResultLedger {
                     toolDetailsByCallId.put(call.id(), result.details());
                 }
                 if (result.hasStateDelta()) {
-                    String ns = result.stateNamespace() != null ? result.stateNamespace() : "default";
+                    String ns = (result.stateNamespace() == null || result.stateNamespace().isBlank())
+                            ? "default"
+                            : result.stateNamespace();
                     statePatchAppender.accept(ns, result.stateDelta());
+                    projectedState = applyStatePatchCopyOnWrite(projectedState, ns, result.stateDelta());
                     stateDeltaEvent = new AgentEvent.StateDelta(
                             sessionId, runId, ns, result.stateDelta(), Instant.now());
                 }
@@ -299,6 +314,29 @@ final class BatchResultLedger {
                 "Skipped because user sent a steering instruction mid-turn.",
                 true
         );
+    }
+
+    private static Map<String, Map<String, Object>> applyStatePatchCopyOnWrite(
+            Map<String, Map<String, Object>> currentState,
+            String namespace,
+            Map<String, Object> delta) {
+        Map<String, Object> existingNs = currentState.get(namespace);
+        Map<String, Object> nextNs = existingNs == null || existingNs.isEmpty()
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(existingNs);
+        for (Map.Entry<String, Object> kv : delta.entrySet()) {
+            if (kv.getValue() == null) {
+                nextNs.remove(kv.getKey());
+            } else {
+                nextNs.put(kv.getKey(), kv.getValue());
+            }
+        }
+        Map<String, Object> immutableNs = nextNs.isEmpty()
+                ? Map.of()
+                : Collections.unmodifiableMap(nextNs);
+        Map<String, Map<String, Object>> nextState = new LinkedHashMap<>(currentState);
+        nextState.put(namespace, immutableNs);
+        return Collections.unmodifiableMap(nextState);
     }
 
     private static String truncate(String s, int max) {

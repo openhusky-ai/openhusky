@@ -12,7 +12,6 @@ import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
-import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.StaleSessionWriteException;
 
 import java.time.Duration;
@@ -20,6 +19,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -50,14 +50,14 @@ final class ToolBatchExecutor {
         this.toolRunner = toolRunner;
     }
 
-    BatchResultLedger newLedger(long fencingToken) {
+    BatchResultLedger newLedger(long fencingToken, Map<String, Map<String, Object>> initialProjectedState) {
         Consumer<Message> msgAppender = msg -> runtime.sessionStore().appendToLeafFenced(
                 sessionId, fencingToken, parentId -> new SessionEntry.MessageEntry(
                         UUID.randomUUID().toString(), parentId, Instant.now(), msg));
         BiConsumer<String, Map<String, Object>> patchAppender = (ns, patch) -> runtime.sessionStore().appendToLeafFenced(
                 sessionId, fencingToken, parentId -> new SessionEntry.StatePatchEntry(
                         UUID.randomUUID().toString(), parentId, Instant.now(), ns, patch));
-        return new BatchResultLedger(sessionId, msgAppender, patchAppender);
+        return new BatchResultLedger(sessionId, msgAppender, patchAppender, initialProjectedState);
     }
 
     ToolBatchOutcome executeToolBatch(String runId,
@@ -65,6 +65,7 @@ final class ToolBatchExecutor {
                                       int stepIndex,
                                       String assistantMessageEntryId,
                                       List<ContentBlock.ToolCallBlock> calls,
+                                      StepProjectionSnapshot stepSnapshot,
                                       EffectiveRunConfig runConfig,
                                       AgentSession.ModelBinding binding,
                                       Supplier<String> steeringDrainer,
@@ -73,9 +74,10 @@ final class ToolBatchExecutor {
                                       Consumer<AgentEvent> emitter,
                                       long fencingToken,
                                       EagerToolDispatcher eagerDispatcher) {
-        BatchResultLedger ledger = newLedger(fencingToken);
+        Objects.requireNonNull(stepSnapshot, "stepSnapshot");
+        BatchResultLedger ledger = newLedger(fencingToken, stepSnapshot.state());
         BatchContext ctx = new BatchContext(
-                runId, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger,
+                runId, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
                 runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
@@ -119,6 +121,7 @@ final class ToolBatchExecutor {
                                             List<ContentBlock.ToolCallBlock> allOriginalCalls,
                                             List<ContentBlock.ToolCallBlock> remainingCalls,
                                             BatchResultLedger ledger,
+                                            StepProjectionSnapshot stepSnapshot,
                                             EffectiveRunConfig runConfig,
                                             AgentSession.ModelBinding binding,
                                             Supplier<String> steeringDrainer,
@@ -126,8 +129,9 @@ final class ToolBatchExecutor {
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> emitter,
                                             long fencingToken) {
+        Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         BatchContext ctx = new BatchContext(
-                runId, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger,
+                runId, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
                 runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
@@ -244,8 +248,7 @@ final class ToolBatchExecutor {
 
         if (!runnableParallel.isEmpty()) {
             ctx.signal().throwIfAborted();
-            Map<String, Map<String, Object>> projectedState =
-                    SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
+            Map<String, Map<String, Object>> projectedState = ctx.ledger().snapshotProjectedState();
             dispatchParallelCalls(ctx, runnableParallel, projectedState);
             ctx.signal().throwIfAborted();
         }
@@ -330,7 +333,7 @@ final class ToolBatchExecutor {
             }
             ContentBlock.ToolCallBlock call = sequential.get(i);
             ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
-                    ctx.runId(), call, ctx.runConfig(), ctx.signal(),
+                    ctx.runId(), call, ctx.stepSnapshot(), ctx.runConfig(), ctx.signal(),
                     ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
@@ -436,7 +439,7 @@ final class ToolBatchExecutor {
             PreparedParallelCall prep,
             Map<String, Map<String, Object>> projectedState) {
         Supplier<AgentSession.PolicyState> policyStateSupplier = ctx.policyStateSupplier();
-        // Finding 3 Check #1: verify policy right before dispatch (after SessionProjector I/O).
+        // Finding 3 Check #1: verify policy right before dispatch (after pre-flight checks).
         String preDispatchPolicyErr = toolRunner.verifyPolicyBeforeExecution(
                 prep.tool(), prep.beforePolicy(), false, policyStateSupplier);
         if (preDispatchPolicyErr != null) {
@@ -571,6 +574,7 @@ final class ToolBatchExecutor {
             String assistantMessageEntryId,
             List<ContentBlock.ToolCallBlock> allCalls,
             BatchResultLedger ledger,
+            StepProjectionSnapshot stepSnapshot,
             EffectiveRunConfig runConfig,
             AgentSession.ModelBinding binding,
             Supplier<String> steeringDrainer,

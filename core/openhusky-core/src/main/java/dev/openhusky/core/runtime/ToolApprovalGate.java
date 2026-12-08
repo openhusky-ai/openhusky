@@ -81,12 +81,17 @@ final class ToolApprovalGate {
         }
     }
 
-    boolean isApprovedForSession(String toolName, AgentSession.PolicyState policyState) {
+    boolean isApprovedForSession(String toolName,
+                                 AgentSession.PolicyState policyState,
+                                 StepProjectionSnapshot stepSnapshot) {
         if (Objects.equals(policyState.generation(), sessionApprovedToolGenerations.get(toolName))) {
             return true;
         }
         if (policyState.perRunOverride()) {
             return false;
+        }
+        if (stepSnapshot != null && stepSnapshot.matchesPolicyGeneration(policyState.generation())) {
+            return stepSnapshot.isToolApprovedForPolicy(policyState.policy().fingerprint(), toolName);
         }
         SessionProjection projection = SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId));
         Set<String> granted = projection.approvedToolsByPolicy().get(policyState.policy().fingerprint());
@@ -98,6 +103,7 @@ final class ToolApprovalGate {
                                      AgentTool tool,
                                      Map<String, Object> parsedArgs,
                                      AgentSession.PolicyState beforePolicy,
+                                     StepProjectionSnapshot stepSnapshot,
                                      EffectiveRunConfig runConfig,
                                      AbortSignal signal,
                                      Consumer<AgentEvent> emitter,
@@ -105,7 +111,7 @@ final class ToolApprovalGate {
                                      long fencingToken,
                                      long startNanos) {
         String toolName = call.name();
-        if (isApprovedForSession(toolName, beforePolicy)) {
+        if (isApprovedForSession(toolName, beforePolicy, stepSnapshot)) {
             return ApprovalOutcome.approved(parsedArgs, null, 0L);
         }
 

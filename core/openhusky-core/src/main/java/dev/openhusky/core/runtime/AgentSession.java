@@ -251,13 +251,17 @@ public final class AgentSession {
     public void setPermissionPolicy(PermissionPolicy policy, String modeName) {
         Objects.requireNonNull(policy, "policy");
         String effectiveModeName = (modeName == null || modeName.isBlank()) ? "custom" : modeName.trim();
-        policyState.updateAndGet(prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
+        PolicyState updated = policyState.updateAndGet(
+                prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
         this.loop.clearSessionApprovedTools();
         SessionStore store = runtime.sessionStore();
         if (store.getHeader(sessionId).isPresent()
                 && !SessionProjector.project(store.getActiveBranch(sessionId)).approvedToolsByPolicy().isEmpty()) {
             store.appendToLeaf(sessionId, parentId -> new SessionEntry.ApprovalGrantEntry(
                     UUID.randomUUID().toString(), parentId, Instant.now(), null, "", true));
+            // 落盘后再推高一次代际，使写库期间抓到旧授权的 StepProjectionSnapshot 自动失效并回退读库
+            policyState.compareAndSet(updated, new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
+            this.loop.clearSessionApprovedTools();
         }
         AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
                 sessionId, null, effectiveModeName, Instant.now());
@@ -338,8 +342,10 @@ public final class AgentSession {
 
         return runAdmission.runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
                 (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
+                    long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
                     List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
                     SessionProjection projection = SessionProjector.project(branch);
+                    StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
                     SessionEntry.PendingApprovalEntry pending = projection.activePendingApproval()
                             .filter(pa -> approvalId.equals(pa.approvalId()))
                             .orElseThrow(() -> new IllegalStateException(
@@ -350,6 +356,8 @@ public final class AgentSession {
                                 "Approval '" + approvalId + "' has already been claimed or resolved");
                     }
                     return loop.resumeApproval(
+                            branch,
+                            stepSnapshot,
                             pending,
                             decision,
                             runConfig,

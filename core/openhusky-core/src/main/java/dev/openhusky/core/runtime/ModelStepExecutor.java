@@ -72,7 +72,8 @@ final class ModelStepExecutor {
             long generationMs,
             long totalMs,
             boolean doomLoopBroken,
-            EagerToolDispatcher eagerDispatcher
+            EagerToolDispatcher eagerDispatcher,
+            StepProjectionSnapshot projectionSnapshot
     ) {}
 
     ModelStepResult executeModelStep(String runId,
@@ -88,8 +89,10 @@ final class ModelStepExecutor {
                                      long fencingToken) {
         signal.throwIfAborted();
         SessionStore store = runtime.sessionStore();
+        long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
         List<SessionEntry> branch = store.getActiveBranch(sessionId);
         SessionProjection projection = SessionProjector.project(branch);
+        StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
 
         ModelSpec model = binding.model();
         LlmClient llmClient = binding.client();
@@ -123,16 +126,26 @@ final class ModelStepExecutor {
                         projection.state(), signal, steeringPending, inheritedAttributes)
                 : null;
         try {
-            return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter, eagerDispatcher, stepEstimator);
+            return invokeStepChain(
+                    runId, stepIndex, llmClient, request, signal, emitter, eagerDispatcher, stepEstimator, stepSnapshot);
         } catch (ContextOverflowException overflow) {
             if (eagerDispatcher != null) {
                 eagerDispatcher.cancelAndDiscard();
             }
             signal.throwIfAborted();
-            List<SessionEntry> emergencyBranch = prepared.compacted() ? store.getActiveBranch(sessionId) : branch;
-            SessionProjection retryProjection = prepared.compacted()
-                    ? SessionProjector.project(emergencyBranch)
-                    : projection;
+            final List<SessionEntry> emergencyBranch;
+            final SessionProjection retryProjection;
+            final StepProjectionSnapshot retrySnapshot;
+            if (prepared.compacted()) {
+                long retryPolicyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
+                emergencyBranch = store.getActiveBranch(sessionId);
+                retryProjection = SessionProjector.project(emergencyBranch);
+                retrySnapshot = StepProjectionSnapshot.from(retryProjection, retryPolicyGen);
+            } else {
+                emergencyBranch = branch;
+                retryProjection = projection;
+                retrySnapshot = stepSnapshot;
+            }
             Map<String, Map<String, Object>> retryState = retryProjection.state();
             String retrySystemPrompt = prepared.compacted()
                     ? resolveSystemPrompt(model, runConfig, retryState)
@@ -164,7 +177,8 @@ final class ModelStepExecutor {
                             retryState, signal, steeringPending, inheritedAttributes)
                     : null;
             try {
-                return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter, retryEager, stepEstimator);
+                return invokeStepChain(
+                        runId, stepIndex, llmClient, retriedRequest, signal, emitter, retryEager, stepEstimator, retrySnapshot);
             } catch (Throwable t) {
                 if (retryEager != null) {
                     retryEager.cancelAndDiscard();
@@ -236,19 +250,9 @@ final class ModelStepExecutor {
                                     ChatRequest request,
                                     AbortSignal signal,
                                     Consumer<AgentEvent> emitter,
-                                    EagerToolDispatcher eagerDispatcher) {
-        return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter,
-                eagerDispatcher, HeuristicTokenEstimator.DEFAULT);
-    }
-
-    ModelStepResult invokeStepChain(String runId,
-                                    int stepIndex,
-                                    LlmClient llmClient,
-                                    ChatRequest request,
-                                    AbortSignal signal,
-                                    Consumer<AgentEvent> emitter,
                                     EagerToolDispatcher eagerDispatcher,
-                                    TokenEstimator estimator) {
+                                    TokenEstimator estimator,
+                                    StepProjectionSnapshot projectionSnapshot) {
         TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
         Map<String, String> activeToolNames = new ConcurrentHashMap<>();
         AtomicLong attemptStartNanos = new AtomicLong(System.nanoTime());
@@ -335,7 +339,8 @@ final class ModelStepExecutor {
         }
         ChatResponse enriched = withStepMetadata(
                 response, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
-        return new ModelStepResult(enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(), eagerDispatcher);
+        return new ModelStepResult(
+                enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(), eagerDispatcher, projectionSnapshot);
     }
 
     static void persistCompactionEntry(SessionStore store,

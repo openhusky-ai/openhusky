@@ -13,7 +13,6 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
-import dev.openhusky.session.SessionProjector;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -71,12 +70,9 @@ final class ToolInvocationRunner {
         approvalGate.recordLocalSessionApproval(toolName, policyGeneration);
     }
 
-    boolean isApprovedForSession(String toolName, AgentSession.PolicyState policyState) {
-        return approvalGate.isApprovedForSession(toolName, policyState);
-    }
-
     SingleToolOutcome executeSingleTool(String runId,
                                         ContentBlock.ToolCallBlock call,
+                                        StepProjectionSnapshot stepSnapshot,
                                         EffectiveRunConfig runConfig,
                                         AbortSignal signal,
                                         Map<String, Object> inheritedAttributes,
@@ -126,7 +122,7 @@ final class ToolInvocationRunner {
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
         if (requiresApproval) {
             ToolApprovalGate.ApprovalOutcome approvalOutcome = approvalGate.evaluateApproval(
-                    runId, call, tool, parsedArgs, beforePolicy, runConfig, signal,
+                    runId, call, tool, parsedArgs, beforePolicy, stepSnapshot, runConfig, signal,
                     emitter, ledger, fencingToken, startNanos);
             if (!approvalOutcome.proceed()) {
                 return approvalOutcome.terminalOutcome();
@@ -159,10 +155,9 @@ final class ToolInvocationRunner {
         long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
         String toolName = call.name();
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
-        Map<String, Map<String, Object>> projectedState =
-                SessionProjector.project(runtime.sessionStore().getActiveBranch(sessionId)).state();
+        Map<String, Map<String, Object>> projectedState = ledger.snapshotProjectedState();
 
-        // Finding 3 Check #1: verify policy right before invoking tool execution (after ApprovalResolved & projection I/O).
+        // Finding 3 Check #1: verify policy right before invoking tool execution (after ApprovalResolved).
         String preExecPolicyError = verifyPolicyBeforeExecution(tool, beforePolicy, requiresApproval, policyStateSupplier);
         if (preExecPolicyError != null) {
             return ledger.commitAndEmit(runId, call, ToolResult.error(preExecPolicyError),

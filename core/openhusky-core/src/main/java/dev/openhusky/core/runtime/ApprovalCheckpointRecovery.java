@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -75,6 +76,8 @@ final class ApprovalCheckpointRecovery {
     }
 
     ResumedPendingContext executeResumedPendingTool(String runId,
+                                                    List<SessionEntry> branch,
+                                                    StepProjectionSnapshot stepSnapshot,
                                                     SessionEntry.PendingApprovalEntry pending,
                                                     ApprovalDecision decision,
                                                     EffectiveRunConfig runConfig,
@@ -82,11 +85,12 @@ final class ApprovalCheckpointRecovery {
                                                     long fencingToken,
                                                     Map<String, Object> inheritedAttributes,
                                                     Consumer<AgentEvent> emitter) {
-        List<SessionEntry> branch = runtime.sessionStore().getActiveBranch(sessionId);
+        Objects.requireNonNull(branch, "branch");
+        Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         List<ContentBlock.ToolCallBlock> allOriginalCalls = resolveOriginalToolCalls(branch, pending);
         ContentBlock.ToolCallBlock pendingCall = findToolCall(allOriginalCalls, pending);
 
-        BatchResultLedger ledger = toolBatchExecutor.newLedger(fencingToken);
+        BatchResultLedger ledger = toolBatchExecutor.newLedger(fencingToken, stepSnapshot.state());
         ledger.seedFromCheckpoint(
                 pending.completedResults(),
                 pending.completedToolDetails(),
