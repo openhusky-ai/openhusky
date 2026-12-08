@@ -38,6 +38,8 @@ public final class ContextPipeline implements ContextStrategy {
 
     public static final int DEFAULT_KEEP_RECENT_TOKENS = 8_000;
     public static final int DEFAULT_RESERVE_TOKENS = 16_384;
+    public static final String META_SENT_REQUEST_TOKENS = "sentRequestTokens";
+    public static final String META_SENT_ESTIMATOR_ID = "sentEstimatorId";
 
     private final double compactionThresholdRatio;
     private final int maxOldToolResultChars;
@@ -362,12 +364,51 @@ public final class ContextPipeline implements ContextStrategy {
         return estimateContextTokensInternal(activeBranch, null, systemPrompt, tools, effectiveEstimator, true);
     }
 
+    /**
+     * Returns a stable fingerprint identifying the {@link TokenEstimator} configuration used to
+     * compute a persisted {@link #META_SENT_REQUEST_TOKENS} baseline.
+     */
+    public static String estimatorFingerprint(TokenEstimator estimator) {
+        TokenEstimator eff = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
+        if (eff instanceof HeuristicTokenEstimator hte) {
+            return "heuristic:" + hte.tokensPerImage();
+        }
+        return eff.getClass().getName();
+    }
+
+    /**
+     * Estimates total request tokens for the given system prompt, tool definitions, and messages
+     * using the supplied {@link TokenEstimator} (defaulting to {@link HeuristicTokenEstimator#DEFAULT}).
+     */
+    public static int estimateRequestTokens(String systemPrompt,
+                                            List<ToolSpec> tools,
+                                            List<Message> messages,
+                                            TokenEstimator estimator) {
+        TokenEstimator eff = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
+        long total = 0L;
+        if (systemPrompt != null && !systemPrompt.isEmpty()) {
+            total += Math.max(0, eff.estimateText(systemPrompt));
+        }
+        if (tools != null && !tools.isEmpty()) {
+            total += Math.max(0, eff.estimateTools(tools));
+        }
+        if (messages != null && !messages.isEmpty()) {
+            total += Math.max(0, eff.estimateMessages(messages));
+        }
+        if (total == 0L) {
+            return 0;
+        }
+        total += HeuristicTokenEstimator.REQUEST_PRIMING_TOKENS;
+        return (int) Math.min(Integer.MAX_VALUE, total);
+    }
+
     private static int estimateContextTokensInternal(List<SessionEntry> activeBranch,
                                                      List<Message> prunedProjected,
                                                      String systemPrompt,
                                                      List<ToolSpec> tools,
                                                      TokenEstimator estimator,
                                                      boolean anchorEligible) {
+        TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
         if (anchorEligible && activeBranch != null && !activeBranch.isEmpty()) {
             int lastCompactionIdx = -1;
             for (int i = 0; i < activeBranch.size(); i++) {
@@ -390,25 +431,93 @@ public final class ContextPipeline implements ContextStrategy {
 
             if (lastReportedIdx >= 0 && lastReportedMsg != null) {
                 TokenUsage usage = lastReportedMsg.usage();
-                int estimatedAssistant = Math.max(0, estimator.estimateMessage(lastReportedMsg));
-                int assistantContribution = usage.outputTokens() > 0
-                        ? Math.min(usage.outputTokens(), estimatedAssistant)
-                        : estimatedAssistant;
-                long total = (long) usage.totalInputTokens() + assistantContribution;
-
-                List<Message> trailing = new ArrayList<>();
-                for (int i = lastReportedIdx + 1; i < activeBranch.size(); i++) {
-                    SessionEntry entry = activeBranch.get(i);
-                    if (entry instanceof SessionEntry.MessageEntry me) {
-                        trailing.add(me.message());
-                    } else if (entry instanceof SessionEntry.CustomEntry ce && ce.modelVisible()) {
-                        trailing.addAll(SessionProjector.project(List.of(ce)).messages());
+                long lastInputTokens = usage.totalInputTokens();
+                if (prunedProjected != null) {
+                    Map<String, Object> meta = lastReportedMsg.metadata();
+                    Object rawSent = meta != null ? meta.get(META_SENT_REQUEST_TOKENS) : null;
+                    Integer sentRequestTokens = null;
+                    if (rawSent instanceof Number n) {
+                        long val = n.longValue();
+                        if (val >= 0L && val <= Integer.MAX_VALUE) {
+                            sentRequestTokens = (int) val;
+                        }
                     }
+                    Object storedEstId = meta != null ? meta.get(META_SENT_ESTIMATOR_ID) : null;
+                    boolean estimatorMatches = storedEstId == null
+                            || estimatorFingerprint(effectiveEstimator).equals(storedEstId);
+
+                    if (sentRequestTokens != null && estimatorMatches) {
+                        // Anchor against the exact heuristic baseline sent on the previous model step so
+                        // append-only L2 pruning/offloading reflects delta savings immediately on Turn k
+                        // without double-subtracting on Turn k+1 (when provider usage already reflects it).
+                        long currentHeuristic = estimateRequestTokens(
+                                systemPrompt, tools, prunedProjected, effectiveEstimator);
+                        if (currentHeuristic == 0L) {
+                            return 0;
+                        }
+                        long baseline = sentRequestTokens;
+                        long delta = currentHeuristic - baseline;
+                        long estimated;
+                        // When shrinking a request that the heuristic previously overestimated (U < H),
+                        // scale proportionally (U * H' / H) so the estimate stays positive instead of underflowing.
+                        if (delta < 0L && lastInputTokens < baseline && baseline > 0L) {
+                            estimated = (lastInputTokens * currentHeuristic) / baseline;
+                        } else {
+                            estimated = lastInputTokens + delta;
+                        }
+                        return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, estimated));
+                    }
+
+                    // Legacy fallback without sentRequestTokens or on estimator mismatch:
+                    // anchor on lastReportedMsg inside prunedProjected and estimate only trailing messages.
+                    int anchorPos = -1;
+                    for (int i = prunedProjected.size() - 1; i >= 0; i--) {
+                        if (prunedProjected.get(i) == lastReportedMsg) {
+                            anchorPos = i;
+                            break;
+                        }
+                    }
+                    if (anchorPos < 0) {
+                        for (int i = prunedProjected.size() - 1; i >= 0; i--) {
+                            if (lastReportedMsg.equals(prunedProjected.get(i))) {
+                                anchorPos = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (anchorPos >= 0) {
+                        int estimatedAssistant = Math.max(0, effectiveEstimator.estimateMessage(lastReportedMsg));
+                        int assistantContribution = usage.outputTokens() > 0
+                                ? Math.min(usage.outputTokens(), estimatedAssistant)
+                                : estimatedAssistant;
+                        long total = lastInputTokens + assistantContribution;
+                        if (anchorPos + 1 < prunedProjected.size()) {
+                            total += Math.max(0, effectiveEstimator.estimateMessages(
+                                    prunedProjected.subList(anchorPos + 1, prunedProjected.size())));
+                        }
+                        return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
+                    }
+                } else {
+                    int estimatedAssistant = Math.max(0, effectiveEstimator.estimateMessage(lastReportedMsg));
+                    int assistantContribution = usage.outputTokens() > 0
+                            ? Math.min(usage.outputTokens(), estimatedAssistant)
+                            : estimatedAssistant;
+                    long total = lastInputTokens + assistantContribution;
+
+                    List<Message> trailing = new ArrayList<>();
+                    for (int i = lastReportedIdx + 1; i < activeBranch.size(); i++) {
+                        SessionEntry entry = activeBranch.get(i);
+                        if (entry instanceof SessionEntry.MessageEntry me) {
+                            trailing.add(me.message());
+                        } else if (entry instanceof SessionEntry.CustomEntry ce && ce.modelVisible()) {
+                            trailing.addAll(SessionProjector.project(List.of(ce)).messages());
+                        }
+                    }
+                    if (!trailing.isEmpty()) {
+                        total += Math.max(0, effectiveEstimator.estimateMessages(trailing));
+                    }
+                    return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
                 }
-                if (!trailing.isEmpty()) {
-                    total += Math.max(0, estimator.estimateMessages(trailing));
-                }
-                return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
             }
         }
 
@@ -418,21 +527,7 @@ public final class ContextPipeline implements ContextStrategy {
                     ? List.of()
                     : SessionProjector.project(activeBranch).messages();
         }
-        long total = 0L;
-        if (systemPrompt != null && !systemPrompt.isEmpty()) {
-            total += Math.max(0, estimator.estimateText(systemPrompt));
-        }
-        if (tools != null && !tools.isEmpty()) {
-            total += Math.max(0, estimator.estimateTools(tools));
-        }
-        if (!effectiveMessages.isEmpty()) {
-            total += Math.max(0, estimator.estimateMessages(effectiveMessages));
-        }
-        if (total == 0L) {
-            return 0;
-        }
-        total += HeuristicTokenEstimator.REQUEST_PRIMING_TOKENS;
-        return (int) Math.min(Integer.MAX_VALUE, total);
+        return estimateRequestTokens(systemPrompt, tools, effectiveMessages, effectiveEstimator);
     }
 
     /**

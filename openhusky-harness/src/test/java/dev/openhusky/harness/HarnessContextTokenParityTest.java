@@ -53,5 +53,26 @@ class HarnessContextTokenParityTest {
         assertEquals(
                 ContextPipeline.estimateBranchContextTokens(postCompaction),
                 HarnessSessionViewMapper.computeBranchStats(postCompaction).contextTokens());
+
+        // 4. Branch with persisted A2 sentRequestTokens metadata preserves raw-branch parity in UI meter
+        Message.AssistantMessage assistantWithA2Meta = new Message.AssistantMessage(
+                List.of(new ContentBlock.TextBlock("All set.")),
+                StopReason.END_TURN,
+                new TokenUsage(3_000, 4_000, 5_000, 500),
+                Map.of(
+                        ContextPipeline.META_SENT_REQUEST_TOKENS, 7_200,
+                        ContextPipeline.META_SENT_ESTIMATOR_ID, ContextPipeline.estimatorFingerprint(null)
+                )
+        );
+        List<SessionEntry> a2Branch = List.of(
+                activeBranch.get(0),
+                new SessionEntry.MessageEntry("e2", "e1", Instant.now(), assistantWithA2Meta),
+                activeBranch.get(2)
+        );
+        int a2CoreBranchEstimate = ContextPipeline.estimateBranchContextTokens(a2Branch);
+        HarnessSessionViewMapper.BranchStats a2Stats = HarnessSessionViewMapper.computeBranchStats(a2Branch);
+        assertEquals(a2CoreBranchEstimate, a2Stats.contextTokens());
+        assertEquals(coreEstimate, a2Stats.contextTokens(),
+                "UI branch meter (prunedProjected == null) must stay 100% consistent with live raw-branch trailing formula");
     }
 }

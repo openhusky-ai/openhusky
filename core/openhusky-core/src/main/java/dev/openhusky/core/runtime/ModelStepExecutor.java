@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -94,6 +95,9 @@ final class ModelStepExecutor {
         LlmClient llmClient = binding.client();
         ReasoningEffort effort = binding.reasoningEffort();
         ContextStrategy strategy = runConfig.contextStrategy();
+        TokenEstimator stepEstimator = strategy instanceof ContextPipeline cp
+                ? cp.tokenEstimator()
+                : HeuristicTokenEstimator.DEFAULT;
 
         List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
         String systemPrompt = resolveSystemPrompt(model, runConfig, projection.state());
@@ -119,7 +123,7 @@ final class ModelStepExecutor {
                         projection.state(), signal, steeringPending, inheritedAttributes)
                 : null;
         try {
-            return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter, eagerDispatcher);
+            return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter, eagerDispatcher, stepEstimator);
         } catch (ContextOverflowException overflow) {
             if (eagerDispatcher != null) {
                 eagerDispatcher.cancelAndDiscard();
@@ -145,13 +149,10 @@ final class ModelStepExecutor {
             }
             signal.throwIfAborted();
             List<Message> emergencySafeMessages = ToolPairSanitizer.sanitize(emergency.messages());
-            TokenEstimator emergencyEstimator = strategy instanceof ContextPipeline cp
-                    ? cp.tokenEstimator()
-                    : HeuristicTokenEstimator.DEFAULT;
             boolean reducedContext = !emergencySafeMessages.isEmpty()
                     && (emergencySafeMessages.size() < safeMessages.size()
-                            || emergencyEstimator.estimateMessages(emergencySafeMessages)
-                                    < emergencyEstimator.estimateMessages(safeMessages));
+                            || stepEstimator.estimateMessages(emergencySafeMessages)
+                                    < stepEstimator.estimateMessages(safeMessages));
             if (!emergency.compacted() && !reducedContext) {
                 throw overflow;
             }
@@ -163,7 +164,7 @@ final class ModelStepExecutor {
                             retryState, signal, steeringPending, inheritedAttributes)
                     : null;
             try {
-                return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter, retryEager);
+                return invokeStepChain(runId, stepIndex, llmClient, retriedRequest, signal, emitter, retryEager, stepEstimator);
             } catch (Throwable t) {
                 if (retryEager != null) {
                     retryEager.cancelAndDiscard();
@@ -236,10 +237,24 @@ final class ModelStepExecutor {
                                     AbortSignal signal,
                                     Consumer<AgentEvent> emitter,
                                     EagerToolDispatcher eagerDispatcher) {
+        return invokeStepChain(runId, stepIndex, llmClient, request, signal, emitter,
+                eagerDispatcher, HeuristicTokenEstimator.DEFAULT);
+    }
+
+    ModelStepResult invokeStepChain(String runId,
+                                    int stepIndex,
+                                    LlmClient llmClient,
+                                    ChatRequest request,
+                                    AbortSignal signal,
+                                    Consumer<AgentEvent> emitter,
+                                    EagerToolDispatcher eagerDispatcher,
+                                    TokenEstimator estimator) {
+        TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
         Map<String, String> activeToolNames = new ConcurrentHashMap<>();
         AtomicLong attemptStartNanos = new AtomicLong(System.nanoTime());
         AtomicLong firstOutputNanos = new AtomicLong(0L);
         AtomicBoolean doomLoopBroken = new AtomicBoolean(false);
+        AtomicReference<ChatRequest> sentRequestRef = new AtomicReference<>();
         StepInterceptor.Chain terminal = ctx -> {
             if (eagerDispatcher != null) {
                 eagerDispatcher.resetForRetry();
@@ -247,6 +262,7 @@ final class ModelStepExecutor {
             firstOutputNanos.set(0L);
             attemptStartNanos.set(System.nanoTime());
             activeToolNames.clear();
+            sentRequestRef.set(ctx.request());
             return llmClient.stream(ctx.request(), signal, streamEvent -> {
                 if (streamEvent instanceof StreamEvent.TextDelta td) {
                     firstOutputNanos.compareAndSet(0L, System.nanoTime());
@@ -305,7 +321,20 @@ final class ModelStepExecutor {
                 ? Math.max(0L, Math.min(totalMs, TimeUnit.NANOSECONDS.toMillis(firstNanos - startNanos)))
                 : totalMs;
         long generationMs = Math.max(0L, totalMs - ttftMs);
-        ChatResponse enriched = withTimingMetadata(response, ttftMs, generationMs, Math.max(1L, totalMs));
+        ChatRequest sentRequest = sentRequestRef.get();
+        Integer sentRequestTokens = null;
+        String sentEstimatorId = null;
+        if (sentRequest != null
+                && response != null
+                && response.message() != null
+                && response.message().usage() != null
+                && response.message().usage().totalInputTokens() > 0) {
+            sentRequestTokens = ContextPipeline.estimateRequestTokens(
+                    sentRequest.systemPrompt(), sentRequest.tools(), sentRequest.messages(), effectiveEstimator);
+            sentEstimatorId = ContextPipeline.estimatorFingerprint(effectiveEstimator);
+        }
+        ChatResponse enriched = withStepMetadata(
+                response, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
         return new ModelStepResult(enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(), eagerDispatcher);
     }
 
@@ -363,7 +392,12 @@ final class ModelStepExecutor {
                 sessionId, runId, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now()));
     }
 
-    private static ChatResponse withTimingMetadata(ChatResponse response, long ttftMs, long generationMs, long durationMs) {
+    private static ChatResponse withStepMetadata(ChatResponse response,
+                                                 long ttftMs,
+                                                 long generationMs,
+                                                 long durationMs,
+                                                 Integer sentRequestTokens,
+                                                 String sentEstimatorId) {
         if (response == null || response.message() == null) {
             return response;
         }
@@ -372,6 +406,12 @@ final class ModelStepExecutor {
         merged.put("ttftMs", ttftMs);
         merged.put("generationMs", generationMs);
         merged.put("durationMs", durationMs);
+        if (sentRequestTokens != null) {
+            merged.put(ContextPipeline.META_SENT_REQUEST_TOKENS, sentRequestTokens);
+        }
+        if (sentEstimatorId != null) {
+            merged.put(ContextPipeline.META_SENT_ESTIMATOR_ID, sentEstimatorId);
+        }
         Message.AssistantMessage enriched = new Message.AssistantMessage(
                 orig.content(), orig.stopReason(), orig.usage(), merged);
         return new ChatResponse(enriched, response.stopReason(), response.usage(), response.modelId());

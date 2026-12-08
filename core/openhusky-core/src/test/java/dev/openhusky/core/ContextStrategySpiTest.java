@@ -599,6 +599,182 @@ class ContextStrategySpiTest {
         assertEquals(2, calls.get());
     }
 
+    @Test
+    void thresholdTriggeredOffloadPrunerAvoidsDoubleSubtractionAndTurnOscillationAcrossMultiTurnSession() {
+        ModelSpec model200k = ModelSpec.custom("test-200k", 200_000, 8_192);
+        int threshold = 80_000;
+        int providerResidual = 10_000;
+        // Turn 1 tool output: 180_000 ASCII chars (~45k tokens) -> with +10k residual = ~55k < 80k (unpruned)
+        // Turn 2 tool output: 120_000 ASCII chars (~30k tokens) -> combined ~85k >= 80k (triggers offload of tc-1!)
+        String payload1 = "A".repeat(180_000);
+        String payload2 = "B".repeat(120_000);
+
+        InMemorySessionStore store = new InMemorySessionStore();
+        Map<String, String> offloadedStore = new ConcurrentHashMap<>();
+        List<Integer> observedPrePruneTokens = new ArrayList<>();
+        List<Boolean> observedOffloadFired = new ArrayList<>();
+        AtomicInteger compactorCalls = new AtomicInteger();
+
+        // Threshold-triggered S3-style MessagePruner: only offloads when ctx.estimatedTokens() >= ctx.threshold()
+        ContextPipeline.MessagePruner thresholdPruner = (messages, ctx) -> {
+            observedPrePruneTokens.add(ctx.estimatedTokens());
+            if (ctx.estimatedTokens() < ctx.threshold()) {
+                observedOffloadFired.add(false);
+                return messages;
+            }
+            int cutoff = Math.max(0, messages.size() - ctx.protectedTailMessages());
+            if (cutoff == 0) {
+                observedOffloadFired.add(false);
+                return messages;
+            }
+            List<Message> out = new ArrayList<>(messages.size());
+            boolean changed = false;
+            for (int i = 0; i < messages.size(); i++) {
+                Message msg = messages.get(i);
+                if (i < cutoff && msg instanceof Message.ToolMessage tm) {
+                    List<ContentBlock.ToolResultBlock> rewritten = new ArrayList<>();
+                    for (ContentBlock.ToolResultBlock tr : tm.toolResults()) {
+                        String text = tr.plainText();
+                        if (text.length() > ctx.maxOldToolResultChars()) {
+                            String key = "s3://" + ctx.request().sessionId() + "/" + tr.toolCallId();
+                            offloadedStore.putIfAbsent(key, text);
+                            rewritten.add(ContentBlock.ToolResultBlock.text(
+                                    tr.toolCallId(), tr.toolName(), "[offloaded:" + key + "]", tr.isError()));
+                            changed = true;
+                        } else {
+                            rewritten.add(tr);
+                        }
+                    }
+                    out.add(Message.ToolMessage.of(rewritten));
+                } else {
+                    out.add(msg);
+                }
+            }
+            observedOffloadFired.add(changed);
+            return changed ? List.copyOf(out) : messages;
+        };
+
+        AgentTool fetchHuge = simpleTool("fetch_huge", (ctx, args) -> {
+            String which = String.valueOf(args.get("which"));
+            return ToolResult.ok("1".equals(which) ? payload1 : payload2);
+        });
+
+        AtomicInteger step = new AtomicInteger();
+        List<Map<String, String>> toolPayloadsSeenByLlm = new ArrayList<>();
+        LlmProvider simulatedProvider = (req, sig, ev) -> {
+            int n = step.incrementAndGet();
+            // Simulate realistic provider token counting: heuristic(actually sent request) + 10k residual
+            int sentHeuristic = ContextPipeline.estimateRequestTokens(
+                    req.systemPrompt(), req.tools(), req.messages(), dev.openhusky.core.context.HeuristicTokenEstimator.DEFAULT);
+            TokenUsage reportedUsage = new TokenUsage(sentHeuristic + providerResidual, 30, 0, 0);
+
+            Map<String, String> seenTools = new ConcurrentHashMap<>();
+            for (Message m : req.messages()) {
+                if (m instanceof Message.ToolMessage tm) {
+                    for (ContentBlock.ToolResultBlock tr : tm.toolResults()) {
+                        seenTools.put(tr.toolCallId(), tr.plainText());
+                    }
+                }
+            }
+            toolPayloadsSeenByLlm.add(seenTools);
+
+            if (n == 1) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("tc-1", "fetch_huge", "{\"which\":\"1\"}")),
+                        StopReason.TOOL_USE, reportedUsage, Map.of()), StopReason.TOOL_USE, reportedUsage, model200k.id());
+            }
+            if (n == 3) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("tc-2", "fetch_huge", "{\"which\":\"2\"}")),
+                        StopReason.TOOL_USE, reportedUsage, Map.of()), StopReason.TOOL_USE, reportedUsage, model200k.id());
+            }
+            return new ChatResponse(new Message.AssistantMessage(
+                    List.of(new ContentBlock.TextBlock("Done step " + n)),
+                    StopReason.END_TURN, reportedUsage, Map.of()), StopReason.END_TURN, reportedUsage, model200k.id());
+        };
+
+        ContextPipeline pipeline = ContextPipeline.builder()
+                .maxContextTokens(threshold)
+                .protectedTailMessages(2)
+                .maxOldToolResultChars(256)
+                .messagePruner(thresholdPruner)
+                .compactor(req -> {
+                    compactorCalls.incrementAndGet();
+                    return new ContextPipeline.CompactionOutcome("Unexpected compaction", List.of());
+                })
+                .build();
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(simulatedProvider)
+                .model(model200k)
+                .sessionStore(store)
+                .tools(fetchHuge)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .contextPipeline(pipeline)
+                .build();
+
+        AgentSession session = runtime.openSession("s-s3-steady", Principal.anonymous());
+        // Turn 1 (steps 1-2): builds up ~55k (< 80k threshold) unpruned
+        assertEquals("Done step 2", session.prompt("Turn 1: fetch part 1").finalText());
+        // Turn 2 (steps 3-4): step 4 hits ~85k >= 80k -> offloads tc-1 -> postPrune ~40k < 80k -> no L3!
+        assertEquals("Done step 4", session.prompt("Turn 2: fetch part 2").finalText());
+        // Turn 3 (step 5): repeat prune! prePrune MUST still see ~85k >= 80k (NO oscillation!) -> offloads tc-1 & tc-2 -> ~10k!
+        assertEquals("Done step 5", session.prompt("Turn 3: continue").finalText());
+        // Turn 4 (step 6): steady-state repeat prune! prePrune ~85k >= 80k -> offloads tc-1 & tc-2 -> ~10k (NO double subtraction!)
+        assertEquals("Done step 6", session.prompt("Turn 4: final check").finalText());
+
+        assertEquals(0, compactorCalls.get(), "L3 compaction must never fire while L2 offloading keeps context under threshold");
+        assertEquals(6, observedPrePruneTokens.size());
+
+        // Steps 1-3 (indices 0, 1, 2) are under threshold -> no offload
+        assertFalse(observedOffloadFired.get(0));
+        assertFalse(observedOffloadFired.get(1));
+        assertFalse(observedOffloadFired.get(2));
+
+        // Steps 4, 5, 6 (indices 3, 4, 5) MUST all see unpruned prePruneTokens >= threshold and offload consistently!
+        for (int idx = 3; idx < 6; idx++) {
+            assertTrue(observedPrePruneTokens.get(idx) >= threshold,
+                    "Step " + (idx + 1) + " prePruneTokens must reflect unpruned cost >= " + threshold
+                            + " to prevent oscillation, got " + observedPrePruneTokens.get(idx));
+            assertTrue(observedOffloadFired.get(idx),
+                    "Step " + (idx + 1) + " must keep offloading without oscillating back to raw payload");
+        }
+
+        // Verify what the LLM actually saw on each step:
+        assertEquals(payload1, toolPayloadsSeenByLlm.get(1).get("tc-1"));
+        assertEquals(payload1, toolPayloadsSeenByLlm.get(2).get("tc-1"));
+        // Step 4: tc-1 offloaded, tc-2 raw (inside protected tail)
+        assertEquals("[offloaded:s3://s-s3-steady/tc-1]", toolPayloadsSeenByLlm.get(3).get("tc-1"));
+        assertEquals(payload2, toolPayloadsSeenByLlm.get(3).get("tc-2"));
+        // Steps 5 & 6: BOTH tc-1 and tc-2 remain offloaded (never flip back to raw payload!)
+        assertEquals("[offloaded:s3://s-s3-steady/tc-1]", toolPayloadsSeenByLlm.get(4).get("tc-1"));
+        assertEquals("[offloaded:s3://s-s3-steady/tc-2]", toolPayloadsSeenByLlm.get(4).get("tc-2"));
+        assertEquals("[offloaded:s3://s-s3-steady/tc-1]", toolPayloadsSeenByLlm.get(5).get("tc-1"));
+        assertEquals("[offloaded:s3://s-s3-steady/tc-2]", toolPayloadsSeenByLlm.get(5).get("tc-2"));
+
+        // Verify post-prune estimate stays accurate (~10k residual + small message tokens, NEVER double-subtracted near 0)
+        List<SessionEntry> finalBranch = store.getActiveBranch("s-s3-steady");
+        List<Message> projected = SessionProjector.project(finalBranch).messages();
+        List<Message> prunedFinal = ContextPipeline.microPruneOldToolResults(projected, 2, 256);
+        int postPruneEstimate = pipeline.estimateContextTokens(finalBranch, prunedFinal, null, List.of());
+        assertTrue(postPruneEstimate >= providerResidual && postPruneEstimate < 15_000,
+                "Post-prune anchored estimate must preserve residual (~10k) without double subtraction, got "
+                        + postPruneEstimate);
+
+        // Every persisted AssistantMessage with usage > 0 carries sentRequestTokens + sentEstimatorId
+        List<Message.AssistantMessage> assistants = finalBranch.stream()
+                .filter(SessionEntry.MessageEntry.class::isInstance)
+                .map(e -> ((SessionEntry.MessageEntry) e).message())
+                .filter(Message.AssistantMessage.class::isInstance)
+                .map(Message.AssistantMessage.class::cast)
+                .toList();
+        assertEquals(6, assistants.size());
+        for (Message.AssistantMessage am : assistants) {
+            assertInstanceOf(Number.class, am.metadata().get(ContextPipeline.META_SENT_REQUEST_TOKENS));
+            assertNotNull(am.metadata().get(ContextPipeline.META_SENT_ESTIMATOR_ID));
+        }
+    }
+
     private static SessionEntry.MessageEntry msgEntry(String id, String parentId, Message message) {
         return new SessionEntry.MessageEntry(id, parentId, Instant.now(), message);
     }
