@@ -21,7 +21,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Wire driver for OpenAI Responses API ({@code /v1/responses}) modeled after {@code pi-ai/src/api/openai-responses.ts}.
+ * Wire driver for OpenAI Responses API ({@code /v1/responses}).
  */
 public final class OpenAiResponsesProvider implements LlmProvider {
 

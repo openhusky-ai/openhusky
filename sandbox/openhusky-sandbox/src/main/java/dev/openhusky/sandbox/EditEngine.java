@@ -8,8 +8,7 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 /**
- * Pure JDK 21 surgical file-edit engine faithfully porting
- * {@code pi-coding-agent/src/core/tools/edit-diff.ts} and {@code edit.ts}.
+ * Pure JDK 21 surgical file-edit engine.
  *
  * <p>Provides UTF-8 BOM stripping/restoration, line-ending normalization with
  * untouched-byte preservation, exact-first + fuzzy fallback matching, multi-edit

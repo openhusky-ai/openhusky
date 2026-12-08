@@ -260,7 +260,7 @@ function extractWebSearchSources(toolCall: LiveToolCall): WebSearchSourceChip[] 
     if (chips.length > 0) return chips;
   }
 
-  // Replay fallback: parse DSH formatted `Sources:\n- [Title](https://...) — snippet (date)`
+  // Replay fallback: parse markdown-formatted `Sources:\n- [Title](https://...) — snippet (date)`
   if (!toolCall.resultContent) return [];
   const chips: WebSearchSourceChip[] = [];
   const lineRegex = /^- \[([^\]]+)\]\((https?:\/\/[^)\s]+)\)(?: — (.*))?$/;

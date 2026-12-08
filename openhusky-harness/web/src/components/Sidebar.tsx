@@ -120,7 +120,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
 
-          {/* DSH-style Elevated Full-Width New Session Action */}
+          {/* Elevated Full-Width New Session Action */}
           <div className="px-3 pb-2.5 shrink-0">
             <button
               type="button"
@@ -262,7 +262,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
 
-          {/* Bottom Settings Trigger Footer (DSH SettingsRoot style) */}
+          {/* Bottom Settings Trigger Footer */}
           <div className="px-2 py-2 border-t border-[var(--border-l1)] shrink-0">
             <button
               type="button"

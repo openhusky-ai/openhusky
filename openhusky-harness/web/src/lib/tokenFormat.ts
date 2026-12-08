@@ -21,7 +21,7 @@ export function totalUsageTokens(usage: TokenUsage): number {
 }
 
 /**
- * Compact token count matching DSH style: 517 / 12.2K / 517K / 1.5M.
+ * Compact token count formatter: 517 / 12.2K / 517K / 1.5M.
  */
 export function formatCompactTokenCount(value: number): string {
   const safe = Math.max(0, Math.round(value));

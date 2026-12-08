@@ -3,8 +3,7 @@ package dev.openhusky.ai.transport;
 import java.util.Locale;
 
 /**
- * Immutable wire-dialect descriptor for OpenAI Chat Completions compatible endpoints
- * (modeled after {@code pi-ai/src/providers/compat-schema.ts} and {@code detectCompat}).
+ * Immutable wire-dialect descriptor for OpenAI Chat Completions compatible endpoints.
  *
  * <p>Eliminates hardcoded provider checks inside {@link OpenAiChatCompletionsProvider} so
  * OpenAI, DeepSeek, Qwen (DashScope), Zhipu GLM, Mistral, Ollama, vLLM, and LiteLLM

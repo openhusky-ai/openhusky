@@ -16,6 +16,7 @@ OpenHusky 将声明式 `@Tool` 注解扫描、虚拟线程并发调度、运行�
 | `description` | `String` | *必填* | 向模型与人工审批界面展示的工具语义描述。 |
 | `mode` | `ToolExecutionMode` | `ToolExecutionMode.SEQUENTIAL` | 同一步内多工具调用时的并发调度模式（`PARALLEL_SAFE` 或 `SEQUENTIAL`）。 |
 | `readOnly` | `boolean` | `false` | 是否为严格只读且无外部副作用的工具。默认 `false`（遵循 Fail-Closed 基线）。 |
+| `endsTurnOnSuccess` | `boolean` | `false` | 设为 `true` 时，若同批全部工具均成功执行且均声明该标记，允许 `AgentLoop` 在落盘 `ToolMessage` 后直接以 `END_TURN` 结束本轮，省去额外 LLM 往返。 |
 | `timeoutSeconds` | `long` | `-1` | 单工具执行超时（秒）；`<= 0` 时继承 `AgentRuntime.toolTimeout()`（默认 2 分钟）。 |
 
 ### `@ToolParam` 属性参考
@@ -144,6 +145,7 @@ public final class DynamicSqlLookupTool implements AgentTool {
 | `ToolResult.ok(List<ContentBlock> content, Map<String, Object> details)` | 返回多模态结果并附带前端展示元数据 `details`。 |
 | `ToolResult.okWithDetails(String text, Map<String, Object> details)` | 返回文本结果与 `details`（同时透传至 `AgentEvent.ToolCallFinished` 并持久化在 `Message.ToolMessage.metadata()` 的 `"toolDetails"` 下，供 `AgUiSessionProjector` 重建历史 UI 卡片，不计入模型提示词文本）。 |
 | `ToolResult.okWithState(String text, String namespace, Map<String, Object> stateDelta)` | 在返回模型文本的同时，持久化一条 `StatePatchEntry` 并广播 `AgentEvent.StateDelta`。 |
+| `result.withDetails(Map<String, Object> mergedDetails)` | 在任意 `ToolResult` 上合并前端/审计 `details`——支持单个工具同时输出模型 `content`、`stateDelta` 与 UI `details` 三条通道。 |
 | `ToolResult.error(String message)` / `error(String message, Map<String, Object> details)` | 返回标记为 `isError = true` 的错误结果（不会中断循环，由模型根据报错自主调整下一步）。 |
 
 ::: tip `stateDelta` 的 `null` 键删除语义
@@ -159,6 +161,88 @@ patch.put("cart", updatedCart);
 patch.put("temporaryPromoBanner", null); // 从命名空间状态中删除该键
 return ToolResult.okWithState("购物车已更新。", "storefront", patch);
 ```
+
+---
+
+## 展示型工具与零额外轮次结束（`endsTurnOnSuccess`）
+
+在高并发 C 端与电商导购场景中，*「UI 组件即强类型工具」* 模式允许模型直接调用结构化展示工具渲染商品卡片、对比表或上下文 Next Actions 推荐胶囊——既避免模型在正文中重复吐出冗长商品 JSON 浪费 Token，又无需再发起一轮毫无信息量的 LLM 总结往返。
+
+### 提前结束本轮的精确触发条件
+
+通过 `@Tool(..., endsTurnOnSuccess = true)`（或覆写 `AgentTool.endsTurnOnSuccess()` 返回 `true`）声明展示型工具。当一批工具执行完毕后，`AgentLoop` **始终先持久化 `Message.ToolMessage`**（确保下一轮对话在 Anthropic、OpenAI、Gemini 下都保持严格的 `ToolCallBlock` ↔ `ToolResultBlock` 配对完整性），随后在**同时满足以下全部条件**时直接以 `StopReason.END_TURN`（`RunTerminationReason.COMPLETED`）干净收尾：
+
+1. 本步批内全部工具调用均执行完成且成功（`!isError`）。
+2. 本步批内被调用的每一个工具均声明 `endsTurnOnSuccess() == true`。
+3. 不存在挂起审批（`ApprovalMode.SUSPEND`）、运行中纠偏（`steer()` / 跳过工具）或 `promptStructured(...)` 校验任务。
+
+若批内任意工具返回 `isError == true`、与非终止型查数工具混合调用，或触发了 `steer()`，`AgentLoop` 会按常规流程继续推进下一步，由模型完成报错恢复或文本总结。
+
+### `ToolResult` 的三条正交输出通道
+
+单次工具调用可以按需写入其中一条、两条或**同时写入全部三条通道**：
+
+| 通道 | API | 面向消费者与生命周期 |
+|---|---|---|
+| **模型内容（`content`）** | `TextBlock` / `ImageBlock` | 写回后续轮次的模型对话上下文，应保持精简以节省 Token。 |
+| **全局工作区状态（`stateDelta`）** | `okWithState(text, namespace, patch)` | 持久化为 `StatePatchEntry` 并经 AG-UI `STATE_SNAPSHOT` / RFC 6902 `STATE_DELTA` 同步，驱动购物车、筛选条件、结账抽屉等跨轮次持久化 UI。 |
+| **时间线 UI 详情（`details`）** | `okWithDetails(...)` / `.withDetails(...)` | **不计入模型提示词 Token**；实时经 AG-UI `TOOL_CALL_RESULT`（`metadata.toolName` + `metadata.details`）推送，并落盘于 `Message.ToolMessage.metadata().get("toolDetails")`，刷新页面后经 `MESSAGES_SNAPSHOT` 原位还原。 |
+
+```java
+// 单个工具同时输出模型文本 + 全局工作区状态增量 + 时间线 UI 详情：
+return ToolResult.okWithState("已将 " + sku + " 加入购物车。", "storefront", Map.of("cart", updatedCart))
+        .withDetails(Map.of("kind", "cart_toast", "sku", sku, "itemCount", updatedCart.itemCount()));
+```
+
+### 服务端 ID 溯源校验与权威事实回填模式
+
+严禁依赖大模型复述权威价格、实时库存或图片 URL，也切勿将会话私有溯源表写入对前端可见的 AG-UI `STATE_SNAPSHOT`。推荐将候选 ID 溯源记录保存在业务自有存储（如按 `ToolContext.sessionId()` 索引的 Redis 或数据库）中，并在展示型工具里完成校验与回填：
+
+```java
+public final class PresentationShopTools {
+
+    private final CatalogRepository catalog;
+    private final SessionProvenanceStore provenance; // 业务自有 Redis/DB，按 sessionId 隔离，不暴露给前端 STATE_SNAPSHOT
+
+    @Tool(name = "search_catalog", description = "检索商品并返回候选 SKU 列表。",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
+    public ToolResult searchCatalog(
+            ToolContext ctx,
+            @ToolParam(name = "query") String query,
+            @ToolParam(name = "maxPrice", required = false) Optional<Double> maxPrice) {
+        List<ProductSummary> hits = catalog.search(ctx.principal().tenantId(), query, maxPrice.orElse(null));
+        // 在服务端记录本会话检索过的候选 SKU 溯源，绝不泄露到 AG-UI STATE_SNAPSHOT
+        provenance.recordCandidateSkus(ctx.sessionId(), hits.stream().map(ProductSummary::sku).toList());
+        return ToolResult.ok(toCompactJson(hits)); // 仅向模型返回精简 ID 与核心卖点
+    }
+
+    @Tool(name = "present_products", description = "展示已核验的商品卡片并直接结束本轮。",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
+    public ToolResult presentProducts(
+            ToolContext ctx,
+            @ToolParam(name = "skus") List<String> skus,
+            @ToolParam(name = "nextActions", required = false) Optional<List<String>> nextActions) {
+        // 1. 校验模型挑选的每个 SKU 均真实来自本会话溯源记录
+        List<String> verifiedSkus = provenance.filterVerified(ctx.sessionId(), skus);
+        if (verifiedSkus.isEmpty()) {
+            // 返回 error 会保持轮次继续，让模型自动纠错！
+            return ToolResult.error("请求的 SKU 均未出现在当前会话的检索结果中，请重新选择有效 SKU。");
+        }
+        // 2. 直接从权威商品库回填实时价格、库存、评分与高清图
+        List<ProductCard> cards = catalog.loadCanonicalCards(ctx.principal().tenantId(), verifiedSkus);
+        return ToolResult.okWithDetails(
+                "已展示 " + cards.size() + " 张已核验商品卡片。",
+                Map.of(
+                        "kind", "product_cards",
+                        "cards", cards,
+                        "nextActions", nextActions.orElse(List.of("对比前两款", "筛选 120 美元以下"))
+                )
+        );
+    }
+}
+```
+
+当模型调用 `present_products`（或同批搭配另一个 `endsTurnOnSuccess = true` 工具如 `present_suggestions`）且全部成功时，`AgentLoop` 会先落盘 `ToolMessage` 与 `toolDetails`，随后推送携带 `metadata.toolName` 与 `metadata.details` 的 AG-UI `TOOL_CALL_RESULT` 并以 `END_TURN` 结束本轮——**整整省去一次 LLM 往返延迟与 Token 开销**。
 
 ---
 

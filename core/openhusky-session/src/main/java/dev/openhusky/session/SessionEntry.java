@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Immutable append-only session tree node (inspired by pi's JSONL tree and dsh's SessionEvent log).
+ * Immutable append-only session tree node.
  * Every entry points to its {@code parentId}, enabling non-destructive compaction, fork, and rewind.
  */
 public sealed interface SessionEntry permits

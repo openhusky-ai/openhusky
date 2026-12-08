@@ -116,7 +116,7 @@ export const App: React.FC = () => {
   const pendingAttachmentsRef = useRef<PendingImageAttachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
 
-  // Persisted DSH-aligned UI Preferences
+  // Persisted UI Preferences
   const [prefs, setPrefs] = useState<HarnessPreferences>(() => loadPreferences());
   const updatePreferences = useCallback((patch: Partial<HarnessPreferences>) => {
     setPrefs((prev) => {
@@ -201,7 +201,7 @@ export const App: React.FC = () => {
     setPendingAttachments((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  // Full-pane DSH-style drag-and-drop listeners with drag-depth counter (zero child flicker)
+  // Full-pane drag-and-drop listeners with drag-depth counter (zero child flicker)
   useEffect(() => {
     const hasFiles = (e: DragEvent): DataTransfer | null => {
       const dt = e.dataTransfer;

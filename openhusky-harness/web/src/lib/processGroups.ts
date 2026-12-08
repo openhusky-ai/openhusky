@@ -40,8 +40,8 @@ export function isToolReadOnly(tc: LiveToolCall, knownReadOnlyTools: ReadonlySet
 }
 
 /**
- * Determines whether a tool call belongs inside a compact ProcessGroup (aligned with DSH:
- * "Stable process container; display policy changes visibility, never member parents").
+ * Determines whether a tool call belongs inside a compact ProcessGroup
+ * ("Stable process container; display policy changes visibility, never member parents").
  * Streaming, running, and completed non-error tools all stay inside the same ProcessGroup
  * from start to finish; only tools requiring approval or surfacing an error render standalone.
  */
@@ -209,7 +209,7 @@ function latestNonEmptyThinkingLine(block: string): string {
 }
 
 /**
- * Extracts a single-line preview summary from thinking text (aligned with DSH ReasoningRow):
+ * Extracts a single-line preview summary from thinking text:
  * - While streaming: first non-empty line of the latest completed paragraph, falling back to
  *   the latest non-empty line if no paragraph has completed yet.
  * - When settled: first non-empty line.

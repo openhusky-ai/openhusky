@@ -1,6 +1,6 @@
 # RFC-005: `openhusky-session` 与 `openhusky-session-sqlite` 详细设计方案与契约（精简定稿版）
 
-> **定位**：单一核心隐喻 —— **只追加消息树（`pi` / Claude SDK）+ 共享状态折叠（Google ADK / AG-UI `STATE_DELTA`）+ 企业多租户隔离**。不混入 token 级事件流噪声，保持通用、极简、零框架依赖。
+> **定位**：单一核心隐喻 —— **只追加消息树（Append-only Session Tree）+ 共享状态折叠（Google ADK / AG-UI `STATE_DELTA`）+ 企业多租户隔离**。不混入 token 级事件流噪声，保持通用、极简、零框架依赖。
 
 ---
 

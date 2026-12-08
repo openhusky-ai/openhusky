@@ -19,7 +19,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Cross-provider message normalizer (modeled after {@code pi-ai}'s {@code transformMessages}).
+ * Cross-provider message normalizer for portable multi-turn conversation history.
  *
  * <p>Guarantees lossless thinking-signature handoff within the same model/provider, safe stripping
  * of incompatible thinking blocks across providers, deterministic {@code toolCallId} normalization

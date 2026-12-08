@@ -23,7 +23,7 @@ export const EmptyHero: React.FC<EmptyHeroProps> = ({
   return (
     <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center justify-center px-4 sm:px-6 py-6 sm:py-10 [@media(max-height:520px)]:py-2.5">
       <div className={`w-full ${widthClass} mx-auto flex flex-col items-center text-center min-w-0`}>
-        {/* Calm Brand Mark + Title Row (DSH HeroShell inspired) */}
+        {/* Calm Brand Mark + Title Row */}
         <div className="flex items-center justify-center gap-3 [@media(max-height:520px)]:gap-2 mb-2.5 [@media(max-height:520px)]:mb-1">
           <div className="w-10 h-10 sm:w-11 sm:h-11 [@media(max-height:520px)]:w-8 [@media(max-height:520px)]:h-8 rounded-2xl [@media(max-height:520px)]:rounded-xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center shrink-0 transition-transform duration-200 hover:scale-105">
             <Code2 className="w-5 h-5 [@media(max-height:520px)]:w-4 [@media(max-height:520px)]:h-4 text-emerald-500" />

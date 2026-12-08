@@ -7,7 +7,8 @@
 <h1 align="center">OpenHusky</h1>
 
 <p align="center">
-  <strong>The durable, embeddable Agent Runtime foundation for Java.</strong>
+  <strong>The Production-Grade Agent Harness &amp; Embeddable Agent Runtime for Java.</strong><br/>
+  <sub>Java 17+ microkernel (native JDK 21+ Virtual Threads) built for high-concurrency consumer apps, e-commerce copilots, coding workbenches, and enterprise automation.</sub>
 </p>
 
 <p align="center">
@@ -23,9 +24,42 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://openhusky.dev/guide/getting-started">Quickstart</a> · <a href="https://openhusky.dev/manual/spring-boot-integration">Spring Boot Manual</a> · <a href="https://openhusky.dev/reference/api-core">API Reference</a> · <a href="https://demo.openhusky.dev">Live Demo</a>
 </p>
 
-OpenHusky provides the core runtime building blocks for production AI Agents in Java — streaming multi-provider LLM gateway, append-only tree sessions, steerable virtual-thread execution loop, fail-closed permissions & human-in-the-loop approvals, pluggable execution sandboxes, and open protocol adapters (MCP, Agent Skills, AG-UI, A2A).
+**OpenHusky** is an independently engineered **Agent Harness & embeddable Agent Runtime for Java** built to bridge the engineering gap between toy LLM demos and **high-concurrency consumer (ToC) apps & strict enterprise (ToB) systems** — from e-commerce shopping and merchant copilots to AI search, multi-tenant customer support desks, coding workbenches, and enterprise workflow automation.
 
-Instead of locking you into a single vertical agent or a heavy application stack, OpenHusky gives Java teams a clean, modular runtime foundation so you can build **any** agent — coding, operations, customer support, e-commerce, data analysis, or enterprise workflow automation — and focus solely on your domain tools, skills, policies, and product experience.
+---
+
+## Why OpenHusky?
+
+1. **A Real Agent Harness, Not Another LLM/RAG Wrapper (Zero-Framework Microkernel)**
+   - General LLM SDKs focus on model calls and RAG pipelines; production agents fail on **runtime governance** — multi-step tool orchestration, live intervention, failure recovery, authorization boundaries, and offline regression.
+   - OpenHusky isolates the runtime into a zero-framework **Java 17+** microkernel (auto-enabling native **JDK 21+ Virtual Threads**; **zero Spring, zero Reactor, zero Netty, zero JPA** across core, protocol, sandbox, cluster, and eval modules, enforced by **13 ArchUnit suites**), while shipping a thin `openhusky-spring-boot-starter` that embeds straight into existing Spring Boot services, transactions, and AOP proxies.
+2. **Built for High-Concurrency Consumer & E-Commerce Latency**
+   - **Parallel + Eager Tool Execution (`eagerToolExecution(true)`)**: Dispatches `PARALLEL_SAFE` + `ALLOW` tools mid-stream the instant each `ToolCallEnd` arrives, trimming critical-path tail latency.
+   - **Zero-Extra-Round-Trip Presentation Tools (`endsTurnOnSuccess()`) + Dual-Track UI**: First-class support for *"UI Components as Typed Tools"* (product cards, comparison tables, contextual next-action chips). The model passes lightweight decision IDs; your server validates provenance and enriches canonical facts into `ToolResult.details` (streamed via AG-UI `TOOL_CALL_RESULT` with `metadata.toolName` + `metadata.details`, kept out of LLM tokens, and restored in-place on reload via `MESSAGES_SNAPSHOT`), while workspace state (cart, filters, checkout drawer) syncs via `STATE_SNAPSHOT` / RFC 6902 `STATE_DELTA`. A single tool can return LLM `content` + `stateDelta` + UI `details` simultaneously — and pure presentation batches with `endsTurnOnSuccess() == true` persist `ToolMessage` and close the turn cleanly (`END_TURN`), **saving an entire LLM round-trip**.
+   - **Prompt Caching + Progressive Skills (`agentskills.io`)**: Native cache accounting and progressive skill disclosure keep system prompts lean and TTFT fast.
+3. **Stateless Multi-Pod Cluster & Strict Cancel / Recovery Boundaries**
+   - **Pure-JDBC Cluster (`openhusky-session-jdbc` + `openhusky-cluster-jdbc`)**: Deploy statelessly on Kubernetes over PostgreSQL or MySQL with **zero extra middleware**. Monotonic **Fencing leases** prevent zombie/split-brain pods from overwriting session state after failover, with durable cross-pod `steer()`, `followUp()`, and `abort()`.
+   - **Deterministic Cancel & Recovery**: Request-scoped cascading `AbortSignal`, **3-stage `CancelTiming`** (*cancel accepted → output stopped → cleanup completed*), safe pre-stream retries (no spliced mid-stream output), and `SIGTERM` graceful draining.
+   - **Fail-Closed Auth & Zero-Secret Cross-Pod Suspended HITL (`ApprovalMode.SUSPEND`)**: Tool execution defaults to deny. High-risk mutations (orders, refunds, price or code edits) suspend durably with zero secrets persisted, release virtual threads and leases immediately, support modified-argument approval, and resume hours later on any pod — paired with **resumable `Last-Event-ID` AG-UI SSE streams** for seamless mobile/web reconnection.
+4. **Separation of Model Context & Execution Facts + Open Protocol Stack**
+   - Event-sourced, append-only **tree sessions** (`fork`, `rewindTo`, tool-pair sanitization, cut-point-safe compaction) keep full audit/replay history decoupled from bounded model prompts.
+   - Native open-protocol coverage: **AG-UI v1.0**, **A2A** (mount remote specialist agents as governed tools or expose local agents as standard A2A services), **MCP 2025-11-25** (Stdio & Streamable HTTP + OAuth 2.1 PKCE), **Agent Skills**, and **vendor-neutral L0–L4 Sandboxes** (in-memory, host jail, OS sandbox, Docker, plus L4 Remote Sandbox SPI & InstaBox Firecracker adapter).
+5. **Production Stability: Fine-Grained Telemetry, Fail-Closed Replay & RL/Eval Loop**
+   - Separate latency accounting (TTFT, generation, approval wait, tool execution, cancel cleanup) + **OpenTelemetry GenAI 2025–2026** tracing across virtual threads.
+   - **`openhusky-eval`**: Redacted JSONL trajectory recording, **fail-closed zero-side-effect offline replay** (reproduce production incidents safely without touching real external systems), chaos `FaultInjector` regression testing, ATIF v1.2 & **OpenAI RL JSONL export**, and deterministic `pass@k` / `pass^k` evaluation.
+
+### At a Glance: OpenHusky vs. General Java LLM SDKs
+
+OpenHusky complements general LLM/RAG SDKs such as **Spring AI** and **LangChain4j** (you can wrap any existing `VectorStore` / `EmbeddingStore` as a `PARALLEL_SAFE` `@Tool`):
+
+| Capability | OpenHusky (`0.5.1`) | General Java LLM SDKs (Spring AI / LangChain4j) |
+|---|---|---|
+| **Core Focus** | **Production Agent Harness & Runtime** (durable loop, governance, multi-pod state, protocols, replay/eval) | Model clients, prompt templates, RAG & `VectorStore` / `EmbeddingStore` pipelines |
+| **Framework Coupling** | **Zero** in core, protocol, sandbox, cluster & eval (13 ArchUnit suites) + thin Spring Boot starter | Coupled to Spring or toolkit-specific abstractions |
+| **Latency & Generative UI** | **Eager mid-stream tool execution**, **`endsTurnOnSuccess()`** zero-extra-round-trip presentation tools, dual-track AG-UI `details` + RFC 6902 `STATE_DELTA` | Sequential/blocking tool rounds; custom UI protocol wiring |
+| **Cluster, Cancel & HITL** | Pure-JDBC **Fencing leases**, cross-pod `steer`/`followUp`/`abort`, 3-stage `CancelTiming`, zero-secret **`ApprovalMode.SUSPEND`** HITL, resumable `Last-Event-ID` SSE | Flat `ChatMemory`; cluster coordination, cancel boundaries & suspended HITL left to app code |
+| **Protocols & Sandboxes** | Native **AG-UI v1.0**, **A2A**, **MCP 2025-11-25**, **Agent Skills**, vendor-neutral **L0–L4 Sandboxes** | MCP & basic callbacks; AG-UI, A2A, Skills & multi-tier sandboxes require custom integration |
+| **Replay, Chaos & RL Eval** | Built-in **`openhusky-eval`**: redacted JSONL cassettes, **fail-closed offline replay**, chaos `FaultInjector`, ATIF v1.2 / OpenAI RL export, `pass@k` / `pass^k` | External tooling required |
 
 ---
 
@@ -36,28 +70,11 @@ Three end-to-end applications built on the exact same `AgentRuntime` microkernel
 | Coding Agent Workbench (`openhusky-harness`) | Consumer E-Commerce Copilot (`openhusky-examples`) |
 | :---: | :---: |
 | ![OpenHusky Harness Demo](docs/assets/demos/harness-coding-agent-en.gif) | ![HuskyGear E-Commerce Copilot Demo](docs/assets/demos/ecommerce-shop-agent-en.gif) |
-| *`read_file` → HITL `edit_file` approval + unified diff → `shell_exec` `javac` check* | *Parallel catalog/review tools → AG-UI `StateDelta` storefront highlights → HITL checkout* |
+| *`read_file` → HITL `edit_file` approval + unified diff → `shell_exec` `javac` check* | *Parallel catalog/review tools → `STATE_DELTA` storefront & presentation cards → HITL checkout* |
 
 **Enterprise Multi-Tenant Support Desk (`openhusky-examples`)** — *Tenant isolation → SOP Skills & cross-session memory → Supervisor HITL refund approval → OpenTelemetry trace waterfall*
 
 ![TrailPeak Multi-Tenant Support Desk Demo](docs/assets/demos/ecommerce-support-hitl-en.gif)
-
----
-
-## Core Design Principles
-
-- **Control Plane & Execution Plane Separation**
-  - `openhusky-core` is a zero-framework agent microkernel: loop orchestration, dual-queue live control, typed interceptors, fail-closed permissions, context compaction, and bounded subagents — with zero hardcoded I/O or domain assumptions.
-  - Concrete execution lives outside the core: file & shell primitives run through `openhusky-sandbox` (L0 in-memory, L1 host jail, L2 OS sandbox, L3 Docker, plus vendor-neutral L4 remote sandbox SPI with optional vendor adapters under `sandbox/` such as `sandbox/openhusky-sandbox-instabox`), external tools connect via `openhusky-mcp`, domain instructions load progressively via `openhusky-skills`, and streaming clients connect via `openhusky-agui`.
-- **Durable, Steerable & Safe by Default**
-  - **Append-Only Tree Sessions**: Every run persists to an event-sourced session tree supporting `fork`, `rewind`, and non-destructive context compaction. Storage is an open `SessionStore` SPI (In-Memory, JSONL, optional SQLite + FTS5, or your own database).
-  - **Live Mid-Run Control**: Dual queues allow callers to interrupt and redirect a running agent (`steer`) or queue follow-up turns (`followUp`) without restarting sessions.
-  - **Fail-Closed Permissions & HITL**: Tool execution defaults to explicit allowlists and interactive approval decisions.
-  - **Three-Track Runtime**: Clear separation between the **Control Track** (`AgentSession`), **Extension Track** (`LlmInterceptor` / `StepInterceptor` / `ToolInterceptor`), and **Event & Persistence Track** (`AgentEvent` + `SessionStore`).
-- **Lightweight & Standard-Library-First**
-  - Built directly on standard JDK capabilities (Virtual Threads, `java.net.http.HttpClient`, `jdk.httpserver`, sealed types) with minimal dependencies and strict ArchUnit module boundaries, making it effortless to embed inside any existing Java service.
-- **Open Protocols, Multi-Provider Portability**
-  - Native streaming drivers for OpenAI (Chat Completions & Responses), Anthropic Messages, Google Gemini, and OpenAI-compatible gateways (DeepSeek, Qwen, Zhipu, Mistral, Ollama, LiteLLM) with mid-session model switching, thinking signature preservation, and prompt cache accounting.
 
 ---
 
@@ -142,31 +159,53 @@ Pick only the modules your agent needs (`dev.openhusky:0.5.1` on Maven Central; 
 
 > **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.5.1` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
 
-### 2. Embed an Agent in Java
+### 2. Embed a Production Agent with Dual-Track UI & Zero-Round-Trip Presentation Tools
 
 ```java
+public final class CommerceTools {
+
+    @Tool(name = "add_to_cart", description = "Add a verified SKU to the active cart.",
+          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
+    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
+        CartState cart = cartService.add(ctx.principal(), sku);
+        // Sync workspace state via AG-UI STATE_DELTA + attach timeline details in one call
+        return ToolResult.okWithState("Added " + sku + " to cart.", "storefront", Map.of("cart", cart))
+                .withDetails(Map.of("action", "cart_updated", "sku", sku, "itemCount", cart.itemCount()));
+    }
+
+    @Tool(name = "present_products", description = "Render verified product cards and end the turn.",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
+    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
+        // Model picks lightweight IDs; server verifies provenance & enriches canonical UI facts
+        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
+        // Pure presentation batch persists ToolMessage and closes END_TURN — zero extra LLM round-trip!
+        return ToolResult.okWithDetails("Presented " + cards.size() + " product cards.",
+                Map.of("kind", "product_cards", "cards", cards));
+    }
+}
+
 try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
      McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"));
      AgentRuntime runtime = AgentRuntime.builder()
              .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY"))))
              .model(ModelSpec.custom("gpt-4.1", 1_047_576, 32_768))
              .sessionStore(store)
-             .toolsFrom(new OrderTools())        // Your domain @Tool methods
+             .eagerToolExecution(true)           // Dispatch PARALLEL_SAFE + ALLOW tools mid-stream
+             .toolsFrom(new CommerceTools())     // Your domain & presentation @Tool methods
              .tools(mcp.tools())                 // External MCP tools
              .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("lookup_order", "mcp__docs__*")
-                     .requireApproval("create_order")
+                     .allow("present_products", "mcp__catalog__*")
+                     .requireApproval("add_to_cart", "place_order")
                      .build())
              .build()) {
 
-    // Run directly in-process
-    AgentSession session = runtime.openSession();
-    RunResult result = session.prompt("Check order #1042 and summarize its status.");
-    System.out.println(result.finalText());
+    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
+    RunResult result = session.prompt("Find waterproof trail shoes under $160 and show the top 3.");
+    System.out.println(result.stopReason()); // END_TURN — saved a full LLM round-trip
 }
 ```
 
-Need isolated file/command execution, multi-tenant BYOK overrides, or a streaming HTTP endpoint? Compose them cleanly without touching your core logic:
+Need isolated file/command execution, multi-tenant BYOK overrides, or multi-pod clustering? Compose them cleanly without touching your core logic:
 - **BYOK & Per-Run Multi-Tenancy (`RunOptions`)**: Share a single `AgentRuntime` (even built without a default `llmClient`/`model`) and supply per-request `llmClient`, `model`, `permissionPolicy` (isolated `APPROVE_SESSION` scope), `systemPrompt`, `maxRecentTurns`, budgets, and `toolAttributes` via `session.prompt(msg, runOptions, listener)` or `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...)`.
 - **Modified HITL Arguments & Replay**: Approve tool calls with edited parameters via `ApprovalDecision.approveOnceWithModifiedArgs(...)` (or `/approve` `modifiedArguments`), persist `ToolResult.okWithDetails(...)` & `approvalModifications` on `Message.ToolMessage`, and replay full uncompacted threads with `AgUiSessionProjector`.
 - **Connectivity Probe & Turn Windowing**: Validate BYOK credentials non-destructively via `LlmClient.ping(model)` and bound active prompt windows in memory via `ContextPipeline.builder().maxRecentTurns(n)`.
@@ -201,9 +240,9 @@ Modules are grouped by capability domain in the repository (`core/`, `protocols/
 |---|---|---|---|---|
 | **Core (`core/`)** | **`openhusky-ai`** | `core/openhusky-ai` | Unified streaming LLM gateway (OpenAI Chat & Responses, Anthropic Messages, Google Gemini, DeepSeek/Qwen/Zhipu/Mistral/Ollama/LiteLLM), cross-provider message transformation, retries, fallback, and cost/cache tracking. | [README](core/openhusky-ai/README.md) |
 | **Core (`core/`)** | **`openhusky-session`** | `core/openhusky-session` | Append-only tree session model (`fork`, `rewind`, non-destructive compaction, state patches) and `SessionStore` SPI with built-in In-Memory and JSONL stores. | [README](core/openhusky-session/README.md) |
-| **Core (`core/`)** | **`openhusky-core`** | `core/openhusky-core` | Pure agent runtime microkernel: virtual-thread `AgentLoop`, dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](core/openhusky-core/README.md) |
+| **Core (`core/`)** | **`openhusky-core`** | `core/openhusky-core` | Pure agent runtime microkernel: virtual-thread `AgentLoop`, eager parallel & zero-round-trip presentation tools (`endsTurnOnSuccess`), dual-queue `steer`/`followUp`, typed interceptors, fail-closed `PermissionPolicy` & HITL approval, multi-tenant `SessionAccessPolicy`, runtime-level `eventListener`, typed `promptStructured` output, declarative `@Tool` scanning, context compaction, and `SubagentTool`. | [README](core/openhusky-core/README.md) |
 | **Protocols (`protocols/`)** | **`openhusky-mcp`** | `protocols/openhusky-mcp` | MCP (`2025-11-25`) client over Stdio and Streamable HTTP (SSE, sessions, OAuth 2.1 PKCE, progress & cancellation) bridging external MCP servers into `AgentTool`. | [README](protocols/openhusky-mcp/README.md) |
-| **Protocols (`protocols/`)** | **`openhusky-agui`** | `protocols/openhusky-agui` | AG-UI v1.0 streaming protocol adapter (SSE codec, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](protocols/openhusky-agui/README.md) |
+| **Protocols (`protocols/`)** | **`openhusky-agui`** | `protocols/openhusky-agui` | AG-UI v1.0 streaming protocol adapter (SSE codec, `TOOL_CALL_RESULT` `metadata.toolName` + `metadata.details`, RFC 6902 state deltas, interactive & suspended HITL approvals, resumable `EventStreamLog` streams, HTTP `AgUiHttpPrincipalResolver` auth SPI, configurable heartbeats & disconnect policy). | [README](protocols/openhusky-agui/README.md) |
 | **Protocols (`protocols/`)** | **`openhusky-a2a`** | `protocols/openhusky-a2a` | Agent2Agent (A2A) Client & Server protocol adapter (`A2aToolkit` remote-agent tools, `A2aTaskRunner`, `A2aJdkHttpHandler`, JSON-RPC 2.0 + SSE, `input-required` ↔ HITL suspend/resume). | [README](protocols/openhusky-a2a/README.md) |
 | **Protocols (`protocols/`)** | **`openhusky-skills`** | `protocols/openhusky-skills` | Progressive skill discovery (`agentskills.io`) and `AGENTS.md` instruction loading with prompt-cache-friendly context composition. | [README](protocols/openhusky-skills/README.md) |
 | **Protocols (`protocols/`)** | **`openhusky-otel`** | `protocols/openhusky-otel` | Optional OpenTelemetry GenAI 2025-2026 semantic-convention instrumentation (`invoke_agent`, `chat`, `execute_tool`, opt-in `ContentCaptureMode` / `parts[]` / `gen_ai.truncated`, and trajectory `_ref` correlation) with virtual-thread span propagation for parallel tools and subagents. | [README](protocols/openhusky-otel/README.md) |
@@ -234,7 +273,7 @@ Detailed design specs live in [`docs/rfc/`](docs/rfc/):
 - [RFC-008: `openhusky-agui` AG-UI v1.0 Protocol Adapter](docs/rfc/008-openhusky-agui-spec.md)
 - [RFC-009: Universal Permission Modes & `openhusky-skills`](docs/rfc/009-openhusky-skills-spec.md)
 - [RFC-010: `openhusky-sandbox` Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
-- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
+- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-sandbox-tools-hardening.md)
 - [RFC-011: `openhusky-harness` Reference Web Workbench (originally `openhusky-studio`)](docs/rfc/011-openhusky-studio-spec.md)
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: Multi-Tenant `RunOptions`, BYOK Runtime, Modified HITL Arguments & AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)

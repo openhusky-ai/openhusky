@@ -7,7 +7,7 @@ import dev.openhusky.core.tool.ToolResult;
 import java.util.Map;
 
 /**
- * Strongly-typed waterfall interceptor around every tool execution (inspired by dsh's tools/* pipeline).
+ * Strongly-typed waterfall interceptor around every tool execution.
  * Used for permissions, approval gates, rate limits, output offloading, redaction, and audit logging.
  */
 @FunctionalInterface

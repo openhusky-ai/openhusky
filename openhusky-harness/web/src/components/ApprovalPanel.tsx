@@ -15,7 +15,7 @@ interface ApprovalPanelProps {
 }
 
 /**
- * DSH-style docked approval panel anchored directly above InputBar whenever any pending
+ * Docked approval panel anchored directly above InputBar whenever any pending
  * HITL tool approval exists, so users never need to scroll to find pending approvals.
  */
 export const ApprovalPanel: React.FC<ApprovalPanelProps> = ({
@@ -77,7 +77,7 @@ const DockedApprovalItem: React.FC<{
 
   return (
     <div className="rounded-2xl border border-amber-500/45 bg-[var(--bg-composer)] shadow-lg overflow-hidden min-w-0 max-w-full">
-      {/* Amber status strip matching DSH ApprovalPanel */}
+      {/* Amber pending-approval status strip */}
       <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-amber-500/12 border-b border-amber-500/20 text-xs text-amber-700 dark:text-amber-300">
         <div className="flex items-center gap-2 min-w-0">
           <span className="relative flex h-2 w-2 shrink-0">

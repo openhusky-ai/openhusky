@@ -6,7 +6,7 @@
     --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
     --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
 
-    /* DSH-inspired calm neutral-bluish light palette */
+    /* Calm neutral-bluish light palette */
     --bg-base: #ffffff;
     --bg-sidebar: #f9fafb;
     --bg-surface: #ffffff;
@@ -46,7 +46,7 @@
   }
 
   :root.dark {
-    /* DSH-inspired calm neutral-bluish dark palette */
+    /* Calm neutral-bluish dark palette */
     --bg-base: #151517;
     --bg-sidebar: #1b1b1c;
     --bg-surface: #202022;
@@ -174,7 +174,7 @@
   display: none;
 }
 
-/* Subtle DSH-aligned scrollbars */
+/* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

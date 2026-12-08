@@ -1,8 +1,8 @@
 import { defineConfig } from 'vitepress'
 
-const ogTitle = 'OpenHusky — Durable, Embeddable Agent Runtime for Java'
+const ogTitle = 'OpenHusky — Production Agent Harness & Embeddable Runtime for Java'
 const ogDescription =
-  'Java 17+ Agent Runtime microkernel (with automatic JDK 21+ Virtual Threads): streaming multi-provider LLM gateway, append-only tree sessions, stateless multi-pod JDBC cluster, opt-in eager tool execution, fail-closed HITL approvals, L0-L4 sandboxes, AG-UI, A2A, MCP, Skills, OTel GenAI, and lossless trajectory replay & eval.'
+  'Zero-framework Java 17+ Agent Harness & embeddable Runtime (native JDK 21+ Virtual Threads) for high-concurrency consumer apps, e-commerce copilots & enterprise systems: eager parallel & zero-round-trip presentation tools, stateless multi-pod JDBC fencing cluster, fail-closed suspend HITL, L0-L4 sandboxes, AG-UI, A2A, MCP, Skills, OTel GenAI & fail-closed trajectory replay/RL eval.'
 
 const enGuideSidebar = [
   {
@@ -313,7 +313,7 @@ export default defineConfig({
       link: '/zh/',
       title: 'OpenHusky',
       description:
-        '面向 Java 生态的持久化、可嵌入 AI Agent 运行时基座：多厂商流式模型网关、事件溯源会话树、无状态多 Pod JDBC 集群、流式提前工具执行、默认拒绝权限审批，以及 AG-UI / A2A / MCP / Skills / L0–L4 沙箱 / OTel GenAI / 轨迹回放评测。',
+        '面向 Java 的生产级 Agent Harness 与可嵌入 Agent 运行时（JDK 17+，JDK 21+ 自动原生虚拟线程），专为高并发 ToC、电商导购与企业级 ToB 系统打造：流式提前执行与零额外轮次展示工具、无状态多 Pod JDBC Fencing 集群、挂起式 HITL、L0–L4 沙箱、AG-UI/A2A/MCP/Skills、OTel GenAI 与零副作用回放评测。',
       themeConfig: {
         nav: [
           { text: '文档指南', link: '/zh/guide/getting-started', activeMatch: '/zh/guide/' },

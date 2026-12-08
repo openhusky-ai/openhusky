@@ -43,7 +43,7 @@ implementation("dev.openhusky:openhusky-agui:0.5.1")
 | `AgentEvent.TextDelta` | `TEXT_MESSAGE_START` → `TEXT_MESSAGE_CONTENT` | 若存在未关闭推理段则先闭合推理，随后流式推送助手正文增量。 |
 | `AgentEvent.ToolCallDelta` | `TOOL_CALL_START` → `TOOL_CALL_ARGS` | 自动闭合前序推理与文本段，流式输出工具参数 JSON 增量。 |
 | `AgentEvent.ToolCallStarted` | `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` | 若此前未经过流式参数帧则补齐 `START`/`ARGS`，随后闭合参数流（`TOOL_CALL_END`）。 |
-| `AgentEvent.ToolCallFinished` | `TOOL_CALL_RESULT`（必要时补齐 `END`） | 携带 `content`、`role="tool"`，并在 `metadata` 中附带 `isError`、`durationMs` 与 `details`。 |
+| `AgentEvent.ToolCallFinished` | `TOOL_CALL_RESULT`（必要时补齐 `END`） | 携带 `content`、`role="tool"`，并在 `metadata` 中附带 `toolName`、`isError`、`durationMs` 与 `details`（面向前端卡片的结构化载荷，不计入模型 Token）。 |
 | `AgentEvent.StateDelta` | `STATE_DELTA` | 转换为 `/<namespace>/<key>` 路径的 RFC 6902 `JsonPatchOp`：`null` 值生成 `remove`，非空值生成 `add`。 |
 | `AgentEvent.RunFinished` | `STEP_FINISHED` → `RUN_FINISHED` | 闭合全部未关闭段落，映射 `outcome`（`success` / `aborted` / `error`）、`usage` 与 `metadata.terminationReason` / `durationMs`。 |
 | `AgentEvent.RunError` | `STEP_FINISHED` → `RUN_ERROR` | 闭合全部未关闭段落，携带 `message` 与异常全类名 `code`。 |
@@ -158,13 +158,24 @@ server.start();
 | `DETACH` *（默认值）* | SSE 写入失败（客户端断连或页面刷新）时停止写流与心跳，但允许后端运行继续完成并持久化至 `SessionStore` | 移动端弱网、多端重连、不允许后台工具写操作半途中断的持久化任务 |
 | `ABORT` | SSE 写入失败时立即触发 `AbortSignal.Controller.abort(...)`，级联终止 LLM 流、工具执行与挂起审批 | 强交互即时取消场景，避免无人消费的下游 Token 消耗 |
 
-### 会话历史回放与标题派生（`AgUiSessionProjector`）
+### 会话历史回放、双轨 UI 渲染与标题派生（`AgUiSessionProjector`）
 
 使用 `AgUiSessionProjector` 可从 `session.history()`（包含 `CompactionEntry` 之前的完整 `MessageEntry` 历史）无损重构 AG-UI 标准消息列表：
 
 - `AgUiSessionProjector.toMessages(branch)`：输出标准 `user`（文本/多模态）、`assistant`（`content`、`reasoning`、AG-UI `{id, type:"function", function:{name, arguments}}`）与 `tool`（`toolCallId`、`toolName`、`content`、`isError`、持久化 `details`、`modifiedArguments`）。
 - `AgUiSessionProjector.toMessagesSnapshot(branch)`：构建 `AgUiEvent.MessagesSnapshot`。
 - `AgUiSessionProjector.deriveTitle(branch)`：优先返回最新 `SessionInfoEntry.title()`，否则回退为折叠空白后的首条真实用户提问。
+
+#### 双轨前端渲染模式（时间线卡片 vs. 全局工作区状态）
+
+OpenHusky 将**锚定在对话时间线上的卡片组件**与**跨轮次持久化的全局工作区状态**清晰拆分为两条轨道，让实时流式推送与刷新回放共用同一套渲染逻辑：
+
+| UI 轨道 | 实时 SSE 事件 | 刷新 / 重连回放来源 | 典型组件 |
+|---|---|---|---|
+| **轨道一：时间线卡片与 Next Actions** | `TOOL_CALL_RESULT`（`event.metadata.toolName` + `event.metadata.details`） | `MESSAGES_SNAPSHOT`（`msg.role === 'tool'` 的 `msg.toolName` + `msg.details`） | 商品卡片、参数对比表、订单凭证、上下文 Next Actions 推荐胶囊（常搭配 `@Tool(endsTurnOnSuccess = true)` 实现零额外 LLM 轮次渲染）。 |
+| **轨道二：全局工作区状态** | `STATE_SNAPSHOT` + RFC 6902 `STATE_DELTA` | `STATE_SNAPSHOT`（启动运行或重连时自动下发） | 跨轮次常驻面板：购物车、商城筛选条件、结账抽屉、侧边栏表单或已打开文件列表。 |
+
+由于 `AgUiEventMapper` 在实时 `TOOL_CALL_RESULT` 中同时提供 `metadata.toolName` 与 `metadata.details`，而 `AgUiSessionProjector` 在 `MESSAGES_SNAPSHOT` 中同样提供 `msg.toolName` 与 `msg.details`，前端可直接用同一张组件路由表渲染实时帧与历史回放，无需在全局 `STATE_SNAPSHOT` 中冗余拷贝每轮卡片数据。
 
 ---
 
@@ -206,8 +217,16 @@ while (true) {
       case 'TEXT_MESSAGE_CONTENT':
         appendAssistantDelta(event.delta)
         break
+      case 'TOOL_CALL_RESULT':
+        // 轨道一：通过 metadata.toolName + metadata.details 渲染时间线卡片 / Next Actions
+        // 刷新页面时直接用 MESSAGES_SNAPSHOT 中 tool 消息的 msg.toolName + msg.details 走同一渲染器
+        if (event.metadata?.details) {
+          renderTimelineCard(event.toolCallId, event.metadata.toolName, event.metadata.details)
+        }
+        break
       case 'STATE_DELTA':
-        applyJsonPatch(event.delta) // RFC 6902 patch array
+        // 轨道二：通过 RFC 6902 patch 增量同步购物车、侧边栏等全局状态
+        applyJsonPatch(event.delta)
         break
       case 'CUSTOM':
         if (event.name === 'openhusky:approval_requested') {

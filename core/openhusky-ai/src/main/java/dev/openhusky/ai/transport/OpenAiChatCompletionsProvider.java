@@ -189,7 +189,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
 
         JsonNode delta = choice.get("delta");
         if (delta != null && delta.isObject()) {
-            // Handle reasoning before content (per pi-ai: LiteLLM/proxies may merge both in one delta).
+            // Handle reasoning before content (LiteLLM/proxies may merge both in one delta).
             for (String field : REASONING_FIELDS) {
                 JsonNode rNode = delta.get(field);
                 if (rNode != null && rNode.isTextual() && !rNode.asText().isEmpty()) {

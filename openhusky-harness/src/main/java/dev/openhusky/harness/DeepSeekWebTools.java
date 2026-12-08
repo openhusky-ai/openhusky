@@ -16,9 +16,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Pure JDK 21 implementation of DeepSeek native {@code web_search}, {@code web_fetch},
- * and {@code /user/balance} APIs, 1:1 aligned with {@code @deepseek-ai/dsh-web-deepseek-api}
- * and {@code @deepseek-ai/dsh-tool-web}.
+ * Pure JDK 21 implementation of DeepSeek's native {@code web_search}, {@code web_fetch},
+ * and {@code /user/balance} HTTP APIs.
  *
  * <p>Virtual-thread safe: uses {@link java.util.concurrent.locks.ReentrantLock} only for short in-memory
  * timestamp deque updates, never holding a lock across sleep or network I/O. Never logs or exposes {@code apiKey}.

@@ -8,7 +8,7 @@ interface DropOverlayProps {
 }
 
 /**
- * Full-viewport DSH-style translucent drop overlay shown while dragging files over the chat pane.
+ * Full-viewport translucent drop overlay shown while dragging files over the chat pane.
  * Uses `pointer-events-none` so underlying drag targeting and drag-depth tracking stay accurate.
  */
 export const DropOverlay: React.FC<DropOverlayProps> = ({ disabled, t }) => {

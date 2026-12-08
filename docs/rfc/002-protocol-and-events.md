@@ -25,4 +25,4 @@ OpenHusky strictly separates three concerns that are often conflated:
 - **Agent ↔ UI**: Align `AgentEvent` directly with **AG-UI** so `openhusky-agui` is a thin 1:1 serializer to SSE/WebSocket.
 - **Agent ↔ Tools**: Native `AgentTool` SPI + 1:1 bridge to **MCP (Model Context Protocol)**.
 - **Agent ↔ Agent**: In-process `SubAgent` reuses `AgentSession` directly; cross-service delegation maps cleanly to **A2A**.
-- **Agent ↔ LLMs**: Pure Java `LlmProvider` (`openhusky-ai`) modeled after `pi-ai`, with **LiteLLM Proxy** supported as a first-class upstream gateway provider.
+- **Agent ↔ LLMs**: Pure Java `LlmProvider` (`openhusky-ai`) with unified multi-provider wire protocols and **LiteLLM Proxy** supported as a first-class upstream gateway provider.

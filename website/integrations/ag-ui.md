@@ -33,7 +33,7 @@ implementation("dev.openhusky:openhusky-agui:0.5.1")
 | `TextDelta` | `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT` | Closes any open reasoning block; opens assistant text message lazily. |
 | `ToolCallDelta` | `TOOL_CALL_START`, `TOOL_CALL_ARGS` | Closes open reasoning/text; links `parentMessageId` to last assistant message. |
 | `ToolCallStarted` | `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END` | Emits `START` + `ARGS` if not already streamed, then `TOOL_CALL_END`. |
-| `ToolCallFinished` | (`TOOL_CALL_END`), `TOOL_CALL_RESULT` | Includes `metadata.isError`, `metadata.durationMs`, and `metadata.details`. |
+| `ToolCallFinished` | (`TOOL_CALL_END`), `TOOL_CALL_RESULT` | Includes `metadata.toolName`, `metadata.isError`, `metadata.durationMs`, and `metadata.details` (rich UI payload excluded from LLM tokens). |
 | `StateDelta` | `STATE_DELTA` | Converts each entry in `patch` to RFC 6902 `JsonPatchOp` under `/<namespace>/<key>` (`null` value → `"remove"`, non-null → `"add"`). |
 | `RunError` | `RUN_ERROR` | Closes all open blocks; sets `code` to exception class name. |
 | `RunFinished` | `RUN_FINISHED` | Closes all open blocks; sets `outcome` (`success` / `error` / `aborted`), `usage`, `metadata.terminationReason`, `metadata.contextTokens`, `metadata.durationMs`. |
@@ -131,13 +131,24 @@ server.start();
 
 ---
 
-## Thread Replay & Snapshots (`AgUiSessionProjector`)
+## Thread Replay, Snapshots & Dual-Track UI (`AgUiSessionProjector`)
 
 Use `AgUiSessionProjector` (`dev.openhusky.agui.AgUiSessionProjector`) to reconstruct AG-UI UI timelines from `session.history()` / `SessionStore.getActiveBranch(threadId)` without losing pre-compaction messages:
 
 - `AgUiSessionProjector.toMessages(branch)`: projects all `MessageEntry` nodes across compaction boundaries into AG-UI standard `user` (text/multimodal), `assistant` (`content`, `reasoning`, `{id, type:"function", function:{name, arguments}}`), and `tool` (`toolCallId`, `toolName`, `content`, `isError`, persisted `details`, `modifiedArguments`) maps.
 - `AgUiSessionProjector.toMessagesSnapshot(branch)`: wraps `toMessages(branch)` into an `AgUiEvent.MessagesSnapshot`.
 - `AgUiSessionProjector.deriveTitle(branch)`: returns the latest `SessionInfoEntry.title()`, falling back to the collapsed first real user prompt.
+
+### Dual-Track Frontend Rendering Pattern
+
+OpenHusky separates **conversation-timeline UI components** from **global workspace state** so both live streaming and page-reload hydration share one clean contract:
+
+| UI Track | Live SSE Event | Reload / Replay Source | Best For |
+|---|---|---|---|
+| **Track 1: Timeline Cards & Next Actions** | `TOOL_CALL_RESULT` (`event.metadata.toolName` + `event.metadata.details`) | `MESSAGES_SNAPSHOT` (`msg.toolName` + `msg.details` where `msg.role === 'tool'`) | Product cards, comparison tables, order receipts, contextual next-action suggestion chips anchored to a specific turn (especially paired with `@Tool(endsTurnOnSuccess = true)`). |
+| **Track 2: Global Workspace State** | `STATE_SNAPSHOT` + RFC 6902 `STATE_DELTA` | `STATE_SNAPSHOT` (emitted automatically on run start / reconnect) | Persistent cross-turn surfaces: shopping cart, active storefront filters, checkout drawer, open workspace tabs. |
+
+Because `AgUiEventMapper` emits `metadata.toolName` alongside `metadata.details` on live `TOOL_CALL_RESULT` frames—and `AgUiSessionProjector` emits `msg.toolName` alongside `msg.details` in `MESSAGES_SNAPSHOT`—your frontend can route both live and replayed payloads through the exact same component registry (`switch (toolName)` / `details.kind`) without storing duplicate UI state in `STATE_SNAPSHOT`.
 
 ---
 
@@ -178,8 +189,16 @@ while (true) {
       case 'TEXT_MESSAGE_CONTENT':
         appendAssistantDelta(event.delta)
         break
+      case 'TOOL_CALL_RESULT':
+        // Track 1: render timeline-anchored cards / Next Actions via metadata.toolName + metadata.details
+        // On page reload, hydrate the exact same component from MESSAGES_SNAPSHOT tool msg.toolName + msg.details
+        if (event.metadata?.details) {
+          renderTimelineCard(event.toolCallId, event.metadata.toolName, event.metadata.details)
+        }
+        break
       case 'STATE_DELTA':
-        applyJsonPatch(storefrontState, event.delta) // RFC 6902 patch array
+        // Track 2: sync global workspace surfaces (cart, filters, sidebar) via RFC 6902 patch array
+        applyJsonPatch(storefrontState, event.delta)
         break
       case 'CUSTOM':
         if (event.name === 'openhusky:approval_requested') {

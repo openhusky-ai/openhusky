@@ -31,7 +31,7 @@ import java.util.function.Supplier;
 /**
  * Pure Java 17+ / Virtual-Thread Agent Loop.
  *
- * <p>Combines pi-agent-core's Steering &amp; Follow-up queues with dsh's append-only session log,
+ * <p>Combines live steering &amp; follow-up queues with an append-only session log,
  * typed waterfall interceptors, fenced cluster writes, and Archetype B suspended HITL checkpoints.</p>
  */
 final class AgentLoop {

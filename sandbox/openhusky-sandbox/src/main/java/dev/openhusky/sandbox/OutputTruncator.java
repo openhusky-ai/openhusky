@@ -7,8 +7,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Shared truncation utilities for tool outputs, faithfully porting
- * {@code pi-coding-agent/src/core/tools/truncate.ts}.
+ * Shared line- and byte-bounded truncation utilities for sandbox tool outputs.
  *
  * <p>Truncation is based on two independent limits — whichever is hit first wins:
  * <ul>
@@ -58,7 +57,7 @@ public final class OutputTruncator {
     public record LineTruncation(String text, boolean wasTruncated) {}
 
     /**
-     * Format bytes as human-readable size matching Pi's {@code formatSize}.
+     * Format bytes as a compact human-readable size (e.g. {@code 512B}, {@code 50.0KB}, {@code 1.5MB}).
      */
     public static String formatSize(long bytes) {
         if (bytes < 1024L) {

@@ -1,20 +1,20 @@
 # RFC-003: `openhusky-ai` v0.1 详细设计方案、接口契约与测试验收标准
 
-> **定位**：纯 Java 21 零框架 LLM 接入与轻量网关层。以 **`pi-ai`** 的协议抽象与跨厂商转换机制为主干，吸收 **`LiteLLM`** 的路由/降级/重试/成本统计网关能力，同时无缝兼容外部 LiteLLM Proxy。
+> **定位**：纯 Java 21 零框架 LLM 接入与轻量网关层。提供统一的协议抽象与跨厂商转换机制，并内置 **`LiteLLM`** 风格的路由/降级/重试/成本统计网关能力，同时无缝兼容外部 LiteLLM Proxy。
 
 ---
 
 ## 1. 目标能力矩阵（v0.1 必须具备）
 
-| 能力域 | 具体能力 | 对标来源 |
+| 能力域 | 具体能力 | 设计归属 |
 | :--- | :--- | :--- |
-| **统一数据模型** | `ContentBlock`（Text / Thinking+Signature / Image / ToolCall / ToolResult）、`Message`、`ModelSpec`、`ReasoningEffort`、`CacheRetention`、`TokenUsage`（含 CacheRead/CacheWrite）、`CostBreakdown` | `pi-ai` |
-| **模型目录与计费** | `ModelCatalog`（内置 OpenAI / Anthropic / DeepSeek / Gemini 主流模型窗口、最大输出、能力与定价；支持动态注册与自定义覆盖；精确美元费用计算） | `pi-ai` / `LiteLLM` |
-| **标准错误分类体系** | `LlmException` 层次：`RateLimitException`（解析 `Retry-After`）、`ContextOverflowException`、`AuthException`、`TransientLlmException`、`InvalidRequestException` + 跨厂商 `ContextOverflowDetector` | `pi-ai` / `LiteLLM` |
-| **跨厂商消息转换** | `MessageTransformer`：同模型保留 `ThinkingBlock(signature)`、跨厂商安全降级；`toolCallId` 字符集/长度规范化（Anthropic 严格正则 `^[a-zA-Z0-9_-]{1,64}$`、OpenAI Responses `call_xxx\|fc_xxx`）；空/中断消息清洗 | `pi-ai` |
-| **三大核心 Wire 驱动** | 1. `OpenAiChatCompletionsProvider`（覆盖 OpenAI / DeepSeek / Qwen / OpenRouter / vLLM / Ollama / **LiteLLM Proxy**）<br>2. `OpenAiResponsesProvider`（新版 OpenAI `/v1/responses`）<br>3. `AnthropicMessagesProvider`（Thinking Signature 往返 + 自动 `cache_control: ephemeral` 断点 + 连续 `tool_result` 合并 + 多模态） | `pi-ai` + `OpenHuskyAgent` 实战经验 |
-| **厂商快捷工厂** | `Providers` 门面：`openai(...)`、`openaiResponses(...)`、`anthropic(...)`、`deepseek(...)`、`openRouter(...)`、`ollama(...)`、`litellm(...)` | `pi-ai` / `LiteLLM` |
-| **真流式取消** | `AbortSignal` 绑定底层 `HttpResponse<InputStream>`，触发 `abort()` 立即关闭流并抛出 `AbortSignal.AbortedException`，不浪费 token | `pi-ai` |
+| **统一数据模型** | `ContentBlock`（Text / Thinking+Signature / Image / ToolCall / ToolResult）、`Message`、`ModelSpec`、`ReasoningEffort`、`CacheRetention`、`TokenUsage`（含 CacheRead/CacheWrite）、`CostBreakdown` | `OpenHusky AI` 协议层 |
+| **模型目录与计费** | `ModelCatalog`（内置 OpenAI / Anthropic / DeepSeek / Gemini 主流模型窗口、最大输出、能力与定价；支持动态注册与自定义覆盖；精确美元费用计算） | `OpenHusky AI` / `LiteLLM` |
+| **标准错误分类体系** | `LlmException` 层次：`RateLimitException`（解析 `Retry-After`）、`ContextOverflowException`、`AuthException`、`TransientLlmException`、`InvalidRequestException` + 跨厂商 `ContextOverflowDetector` | `OpenHusky AI` / `LiteLLM` |
+| **跨厂商消息转换** | `MessageTransformer`：同模型保留 `ThinkingBlock(signature)`、跨厂商安全降级；`toolCallId` 字符集/长度规范化（Anthropic 严格正则 `^[a-zA-Z0-9_-]{1,64}$`、OpenAI Responses `call_xxx\|fc_xxx`）；空/中断消息清洗 | `OpenHusky AI` 协议层 |
+| **三大核心 Wire 驱动** | 1. `OpenAiChatCompletionsProvider`（覆盖 OpenAI / DeepSeek / Qwen / OpenRouter / vLLM / Ollama / **LiteLLM Proxy**）<br>2. `OpenAiResponsesProvider`（新版 OpenAI `/v1/responses`）<br>3. `AnthropicMessagesProvider`（Thinking Signature 往返 + 自动 `cache_control: ephemeral` 断点 + 连续 `tool_result` 合并 + 多模态） | `OpenHusky AI` 传输层 |
+| **厂商快捷工厂** | `Providers` 门面：`openai(...)`、`openaiResponses(...)`、`anthropic(...)`、`deepseek(...)`、`openRouter(...)`、`ollama(...)`、`litellm(...)` | `OpenHusky AI` / `LiteLLM` |
+| **真流式取消** | `AbortSignal` 绑定底层 `HttpResponse<InputStream>`，触发 `abort()` 立即关闭流并抛出 `AbortSignal.AbortedException`，不浪费 token | `OpenHusky AI` 协议层 |
 | **LiteLLM 风格网关中间件** | 1. `RetryInterceptor`（指数退避 + Jitter + `Retry-After` + 感知 `AbortSignal` + 空响应重试）<br>2. `FallbackProvider`（有序主备降级 + 429/5xx 冷却窗口摘除 + 自动替换候选 `ModelSpec`）<br>3. `CostTrackerInterceptor`（累计 & 回调每次调用精确 USD 费用与缓存节省） | `LiteLLM` |
 | **架构硬约束** | 零 Spring / Reactor / LangGraph4j / 第三方 HTTP SDK（仅用 JDK 21 `java.net.http.HttpClient` + Jackson + SLF4J），受 ArchUnit 持续守卫 | `OpenHusky` |
 
@@ -183,20 +183,20 @@ JAVA_HOME="$HOME/.jdks/temurin-21" PATH="$HOME/.jdks/temurin-21/bin:$PATH" ./mvn
 
 ---
 
-## 5. `pi-ai` 代码 1:1 对标清单与 JDK 21 极简高性能准则
+## 5. 核心模块实现清单与 JDK 21 极简高性能准则
 
-实现时直接对照上游 `badlogic/pi-mono`（`packages/ai/src/`）的真实源码，不做过度抽象（**禁止**无意义的 `XxxService` / `DefaultXxxImpl` / `AbstractXxxManager` 套娃），全量用扁平 `final` 类 + `record` + `sealed interface` 实现：
+实现时严格遵循零框架、低分配与扁平化设计原则，不做过度抽象（**禁止**无意义的 `XxxService` / `DefaultXxxImpl` / `AbstractXxxManager` 套娃），全量用扁平 `final` 类 + `record` + `sealed interface` 实现：
 
-| `pi-ai` 源码参考 | `openhusky-ai` 目标类（扁平实现） | 关键对标细节 |
+| 模块职责 | `openhusky-ai` 目标类（扁平实现） | 关键实现细节 |
 | :--- | :--- | :--- |
-| `utils/sse.ts` | `transport/SseReader` (`final`) | 单遍线性 UTF-8 行扫描，支持 LF/CRLF/CR、多行 `data:`、`:` 注释与无尾空行 flush；零整串重复拷贝 |
-| `utils/overflow.ts` | `error/ContextOverflowDetector` (`final` 工具类) | 预编译静态 `Pattern`；完整覆盖 `OVERFLOW_PATTERNS` + **`NON_OVERFLOW_PATTERNS`**（防止 TPM 限流误判溢出）+ 静默溢出（`input+cacheRead > contextWindow`）+ 零输出截断溢出 |
-| `api/transform-messages.ts` | `transform/MessageTransformer` (`final` 纯函数类) | 直接静态/无状态转换：同模型保留 `ThinkingBlock(signature)`、跨厂商安全降级、Anthropic `toolCallId` 规范化与同步映射 |
-| `model-catalog.ts` / `models.ts` | `catalog/ModelCatalog` (`final` 线程安全类) | `ConcurrentHashMap` 单例/实例目录，直接内置主流模型规格与 `calculateCost` |
-| `api/openai-completions.ts` + `openai-completions-reasoning.ts` | `transport/OpenAiChatCompletionsProvider` (`final`) | 复用全局 `ObjectMapper` 与 `HttpClient`；流式 `stream_options.include_usage`、`reasoning_content`、工具 JSON 分片拼接、`AbortSignal` 直接关闭 `InputStream` |
-| `api/openai-responses.ts` + `openai-prompt-cache.ts` | `transport/OpenAiResponsesProvider` (`final`) | `/v1/responses` 请求体 + `prompt_cache_key` + `reasoning.effort` + 完整 SSE 事件状态机 |
-| `api/anthropic-messages.ts` | `transport/AnthropicMessagesProvider` (`final`) | `thinking` + `signature` 往返、自动 `cache_control: ephemeral` 断点、连续 `tool_result` 合并、多模态与完整缓存 Usage 汇总 |
-| `utils/retry.ts` + LiteLLM Router | `gateway/RetryInterceptor`, `FallbackProvider`, `CostTrackerInterceptor` | 保持仅有的两个多态扩展点（`LlmProvider` / `LlmInterceptor`），零反射、低分配 |
+| 流式 SSE 解码 | `transport/SseReader` (`final`) | 单遍线性 UTF-8 行扫描，支持 LF/CRLF/CR、多行 `data:`、`:` 注释与无尾空行 flush；零整串重复拷贝 |
+| 跨厂商溢出检测 | `error/ContextOverflowDetector` (`final` 工具类) | 预编译静态 `Pattern`；完整覆盖 `OVERFLOW_PATTERNS` + **`NON_OVERFLOW_PATTERNS`**（防止 TPM 限流误判溢出）+ 静默溢出（`input+cacheRead > contextWindow`）+ 零输出截断溢出 |
+| 跨厂商消息规范化 | `transform/MessageTransformer` (`final` 纯函数类) | 直接静态/无状态转换：同模型保留 `ThinkingBlock(signature)`、跨厂商安全降级、Anthropic `toolCallId` 规范化与同步映射 |
+| 模型目录与计费 | `catalog/ModelCatalog` (`final` 线程安全类) | `ConcurrentHashMap` 单例/实例目录，直接内置主流模型规格与 `calculateCost` |
+| OpenAI Chat Completions 传输 | `transport/OpenAiChatCompletionsProvider` (`final`) | 复用全局 `ObjectMapper` 与 `HttpClient`；流式 `stream_options.include_usage`、`reasoning_content`、工具 JSON 分片拼接、`AbortSignal` 直接关闭 `InputStream` |
+| OpenAI Responses 传输 | `transport/OpenAiResponsesProvider` (`final`) | `/v1/responses` 请求体 + `prompt_cache_key` + `reasoning.effort` + 完整 SSE 事件状态机 |
+| Anthropic Messages 传输 | `transport/AnthropicMessagesProvider` (`final`) | `thinking` + `signature` 往返、自动 `cache_control: ephemeral` 断点、连续 `tool_result` 合并、多模态与完整缓存 Usage 汇总 |
+| 网关中间件与路由 | `gateway/RetryInterceptor`, `FallbackProvider`, `CostTrackerInterceptor` | 保持仅有的两个多态扩展点（`LlmProvider` / `LlmInterceptor`），零反射、低分配 |
 
 ### JDK 21 性能与简洁硬要求
 1. **零多余抽象层**：只有 `LlmProvider` 和 `LlmInterceptor` 保留接口，其余算法/目录/解析器一律扁平 `final` 类，不写 `Interface + DefaultImpl`。

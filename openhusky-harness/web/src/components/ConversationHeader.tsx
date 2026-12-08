@@ -121,7 +121,7 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = ({
 
       {/* Right: ContextMeter Pill + Reading Width Toggle + Collapsed Settings + Inspector Toggle */}
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-        {/* DSH-style ContextMeter pill; clicking triggers Compact when available */}
+        {/* ContextMeter pill; clicking triggers Compact when available */}
         <button
           type="button"
           disabled={!canCompact}

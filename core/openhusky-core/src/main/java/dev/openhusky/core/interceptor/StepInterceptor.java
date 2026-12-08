@@ -7,7 +7,7 @@ import dev.openhusky.core.event.AgentEvent;
 import java.util.function.Consumer;
 
 /**
- * Strongly-typed waterfall interceptor around each reasoning step (inspired by dsh's agent/pre-step & agent/request).
+ * Strongly-typed waterfall interceptor around each reasoning step.
  */
 @FunctionalInterface
 public interface StepInterceptor {

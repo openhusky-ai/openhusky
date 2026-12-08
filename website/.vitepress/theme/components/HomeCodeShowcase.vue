@@ -25,17 +25,27 @@ const tabs = computed<TabItem[]>(() => {
     return [
       {
         id: 'embed',
-        title: '嵌入运行时与 @Tool',
-        file: 'OrderAgent.java',
-        proves: '零 Spring / 零反射代理依赖，基于 Java 17+ 声明式 @Tool、SQLite 会话树与 Fail-Closed 审批一步到位（JDK 21+ 自动虚拟线程）。',
-        code: `public class OrderTools {
-    @Tool(name = "lookup_order", description = "Query order status",
-          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
-    public ToolResult lookupOrder(
-            ToolContext ctx,
-            @ToolParam(name = "orderId") String orderId) {
-        ctx.emitProgress("Checking warehouse ledger for " + orderId);
-        return ToolResult.ok("{\"orderId\":\"" + orderId + "\",\"status\":\"SHIPPED\"}");
+        title: '展示型 @Tool 与双轨 UI',
+        badge: '0-RTT',
+        file: 'CommerceCopilot.java',
+        proves: '零框架微内核 + 流式提前执行 + endsTurnOnSuccess() 零额外轮次展示工具 + 单工具同时返回 STATE_DELTA 与 UI details。',
+        code: `public class CommerceTools {
+    @Tool(name = "add_to_cart", description = "Add verified SKU to cart",
+          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
+    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
+        CartState cart = cartService.add(ctx.principal(), sku);
+        // 单次调用同步 AG-UI STATE_DELTA 购物车状态并附带时间线 details
+        return ToolResult.okWithState("Added " + sku, "storefront", Map.of("cart", cart))
+                .withDetails(Map.of("action", "cart_updated", "sku", sku));
+    }
+
+    @Tool(name = "present_products", description = "Render verified product cards",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
+    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
+        // 模型仅传轻量 ID，服务端校验归属并回填权威事实；纯展示批直接 END_TURN 省去一轮 LLM
+        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
+        return ToolResult.okWithDetails("Presented " + cards.size() + " cards.",
+                Map.of("kind", "product_cards", "cards", cards));
     }
 }
 
@@ -45,17 +55,16 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
                      .withInterceptor(RetryInterceptor.defaults()))
              .model(ModelCatalog.defaults().require("gpt-4.1"))
              .sessionStore(store)
-             .toolsFrom(new OrderTools())
+             .eagerToolExecution(true)           // 流式收到 ToolCallEnd 即提前并行调度
+             .toolsFrom(new CommerceTools())
              .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("lookup_order")
-                     .requireApproval("refund_order")
+                     .allow("present_products")
+                     .requireApproval("add_to_cart")
                      .build())
-             .approvalHandler((req, signal) -> ApprovalDecision.approveOnce())
              .build()) {
-
-    AgentSession session = runtime.openSession("order-1042", Principal.of("buyer-42"));
-    RunResult result = session.prompt("Check order #1042 and summarize delivery ETA.");
-    System.out.println(result.finalText());
+    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
+    RunResult result = session.prompt("推荐 3 双防水越野鞋并用卡片展示。");
+    System.out.println(result.stopReason()); // END_TURN — 省去整轮额外 LLM 往返
 }`,
       },
       {
@@ -154,17 +163,27 @@ System.out.printf("pass@3=%s pass^3=%s%n", report.passAtK(), report.passPowerK()
   return [
     {
       id: 'embed',
-      title: 'Embed & @Tool',
-      file: 'OrderAgent.java',
-      proves: 'Declarative Java 17+ @Tool methods, SQLite WAL+FTS5 persistence, and fail-closed HITL approvals with zero framework lock-in (auto Virtual Threads on JDK 21+).',
-      code: `public class OrderTools {
-    @Tool(name = "lookup_order", description = "Query order status",
-          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
-    public ToolResult lookupOrder(
-            ToolContext ctx,
-            @ToolParam(name = "orderId") String orderId) {
-        ctx.emitProgress("Checking warehouse ledger for " + orderId);
-        return ToolResult.ok("{\\"orderId\\":\\"" + orderId + "\\",\\"status\\":\\"SHIPPED\\"}");
+      title: 'Dual-Track UI & @Tool',
+      badge: '0-RTT',
+      file: 'CommerceCopilot.java',
+      proves: 'Zero-framework microkernel + eager mid-stream tool execution + endsTurnOnSuccess() presentation tools + combined STATE_DELTA and UI details in one call.',
+      code: `public class CommerceTools {
+    @Tool(name = "add_to_cart", description = "Add verified SKU to cart",
+          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
+    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
+        CartState cart = cartService.add(ctx.principal(), sku);
+        // Sync AG-UI STATE_DELTA cart + timeline details in a single ToolResult
+        return ToolResult.okWithState("Added " + sku, "storefront", Map.of("cart", cart))
+                .withDetails(Map.of("action", "cart_updated", "sku", sku));
+    }
+
+    @Tool(name = "present_products", description = "Render verified product cards",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
+    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
+        // Model picks lightweight IDs; server verifies & enriches UI facts, closing END_TURN directly
+        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
+        return ToolResult.okWithDetails("Presented " + cards.size() + " cards.",
+                Map.of("kind", "product_cards", "cards", cards));
     }
 }
 
@@ -174,17 +193,16 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
                      .withInterceptor(RetryInterceptor.defaults()))
              .model(ModelCatalog.defaults().require("gpt-4.1"))
              .sessionStore(store)
-             .toolsFrom(new OrderTools())
+             .eagerToolExecution(true)           // Dispatch PARALLEL_SAFE + ALLOW mid-stream
+             .toolsFrom(new CommerceTools())
              .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("lookup_order")
-                     .requireApproval("refund_order")
+                     .allow("present_products")
+                     .requireApproval("add_to_cart")
                      .build())
-             .approvalHandler((req, signal) -> ApprovalDecision.approveOnce())
              .build()) {
-
-    AgentSession session = runtime.openSession("order-1042", Principal.of("buyer-42"));
-    RunResult result = session.prompt("Check order #1042 and summarize delivery ETA.");
-    System.out.println(result.finalText());
+    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
+    RunResult result = session.prompt("Recommend 3 waterproof trail shoes and show product cards.");
+    System.out.println(result.stopReason()); // END_TURN — saved a full LLM round-trip
 }`,
     },
     {
@@ -309,7 +327,7 @@ const highlightedCode = computed(() => {
       )
       // Highlight key OpenHusky types
       html = html.replace(
-        /\b(AgentRuntime|AgentSession|RunResult|StructuredRunResult|RunTerminationReason|SqliteSessionStore|JdbcSessionStore|JdbcSessionLeaseManager|JdbcRunControlPlane|ApprovalMode|ConcurrentRunPolicy|PermissionPolicy|ApprovalDecision|ToolResult|ToolContext|ToolExecutionMode|Principal|ModelCatalog|LlmClient|Providers|RetryInterceptor|SessionAccessPolicy|AgUiApprovalBroker|AgUiRunner|AgUiJdkHttpHandler|A2aToolkit|OpenHuskyOtel|OpenHuskyOtelConfig|TrajectoryCassette|TrajectoryCodec|ReplayToolInterceptor|ReplayMissPolicy|FaultInjector|TrajectoryGrader|TrajectoryAssertions|EvalRunner|EvalCase|EvalCaseReport|HttpServer|Duration|Path|List|URI)\b/g,
+        /\b(AgentRuntime|AgentSession|RunResult|StructuredRunResult|RunTerminationReason|SqliteSessionStore|JdbcSessionStore|JdbcSessionLeaseManager|JdbcRunControlPlane|ApprovalMode|ConcurrentRunPolicy|PermissionPolicy|ApprovalDecision|ToolResult|ToolContext|ToolExecutionMode|Principal|ModelCatalog|LlmClient|Providers|RetryInterceptor|SessionAccessPolicy|AgUiApprovalBroker|AgUiRunner|AgUiJdkHttpHandler|A2aToolkit|OpenHuskyOtel|OpenHuskyOtelConfig|TrajectoryCassette|TrajectoryCodec|ReplayToolInterceptor|ReplayMissPolicy|FaultInjector|TrajectoryGrader|TrajectoryAssertions|EvalRunner|EvalCase|EvalCaseReport|CartState|ProductCard|HttpServer|Duration|Path|List|Map|URI)\b/g,
         '<span class="tok-type">$1</span>'
       )
       return html

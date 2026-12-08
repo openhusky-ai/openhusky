@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * Cross-provider context overflow detector ported from {@code pi-ai/src/utils/overflow.ts}.
+ * Cross-provider context overflow detector.
  *
  * <p>Covers explicit error message patterns across OpenAI, Anthropic, DeepSeek, LiteLLM,
  * OpenRouter, vLLM, Google, Bedrock, xAI, Groq, Together, llama.cpp, LM Studio, Ollama, and

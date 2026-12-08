@@ -268,7 +268,7 @@ export const InputBar: React.FC<InputBarProps> = ({
           </div>
         )}
 
-        {/* DSH-style Elevated Composer Card */}
+        {/* Elevated Composer Card */}
         <div
           className={`composer-card rounded-[20px] sm:rounded-[22px] [@media(max-height:520px)]:rounded-2xl px-3 pt-2.5 pb-2 [@media(max-height:520px)]:px-2.5 [@media(max-height:520px)]:py-1.5 min-w-0 ${
             isRunning ? 'ring-1 ring-amber-500/35' : ''
@@ -284,7 +284,7 @@ export const InputBar: React.FC<InputBarProps> = ({
             onChange={handleFileChange}
           />
 
-          {/* DSH-style Thumbnail Attachment Rail */}
+          {/* Thumbnail Attachment Rail */}
           {attachments.length > 0 && (
             <div
               role="group"

@@ -1,4 +1,4 @@
-# RFC-011: `openhusky-studio` — DeepSeek-Harness-Aligned Web Workbench (Pure JDK 21 Daemon + React/Vite/TS Frontend)
+# RFC-011: `openhusky-studio` — Coding & Agent Web Workbench (Pure JDK 21 Daemon + React/Vite/TS Frontend)
 
 - **Status**: Approved for Implementation
 - **Target Modules**:
@@ -48,7 +48,7 @@ Demonstrates that Business Agents and Coding Agents run on the exact same runtim
      - `SkillRegistry` loading user-configured skill directories + built-in sample skills (`quote-calculator` with `scripts/calc_quote.sh`, `code-review` SOP), mounted into sandbox `.skills/` via `sandbox.mountBundles(".skills", skills.exportAllFiles())`.
      - `InstructionLoader.load(workspaceDir, workspaceDir)` (`AGENTS.md`).
      - `SkillToolkit.builder(skills).workspacePathResolver(m -> ".skills/" + m.name()).build()`.
-     - `SandboxToolkit.tools(sandbox)` (all 6 `pi-coding-agent` tools: `read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`).
+     - `SandboxToolkit.tools(sandbox)` (all 6 core sandbox tools: `read_file`, `glob_files`, `grep_files`, `write_file`, `edit_file`, `shell_exec`).
      - Read-only `SubagentTool` (`research_subagent`, `PermissionPolicy.readOnly()` with `read_file`/`glob_files`/`grep_files`/`load_skill`/`read_skill_resource`, supporting `session_id` resume!).
      - Optional `McpToolkit` if `mcp.json` is configured.
      - `OutputOffloadToolInterceptor` + `DoomLoopGuardInterceptor`.
@@ -103,7 +103,7 @@ Pure JDK 21 `HttpServer` with `Executors.newVirtualThreadPerTaskExecutor()`, def
 
 ## 3. Frontend Design (`openhusky-studio/web/`, React 19 + Vite + TypeScript + Tailwind CSS)
 
-Aesthetic & UX benchmarked directly against **DeepSeek Harness (`dsh`)** & modern IDE workbenches (Linear / Vercel / T3 Code):
+Aesthetic & UX designed for clean, calm, modern IDE workbenches (Linear / Vercel / T3 Code):
 
 - **Visual Polish**:
   - Crisp dark mode default (`#0b0d12` canvas, `#12151e` elevated panels, `#1f2433` 1px subtle borders, emerald/amber/rose semantic status tones) + 1-click Light/Dark theme toggle.

@@ -7,7 +7,8 @@
 <h1 align="center">OpenHusky</h1>
 
 <p align="center">
-  <strong>面向 Java 生态的持久化、可嵌入 AI Agent 运行时基座。</strong>
+  <strong>面向 Java 的生产级 Agent Harness 与可嵌入 Agent 运行时。</strong><br/>
+  <sub>兼容 JDK 17+（JDK 21+ 自动启用原生虚拟线程）的零框架微内核，专为高并发 ToC 应用、电商导购/商家助手、编程工作台与企业级 ToB 自动化而设计。</sub>
 </p>
 
 <p align="center">
@@ -23,9 +24,42 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://openhusky.dev/zh/guide/getting-started">快速开始</a> · <a href="https://openhusky.dev/zh/manual/spring-boot-integration">Spring Boot 手册</a> · <a href="https://openhusky.dev/zh/reference/api-core">接口文档</a> · <a href="https://demo.openhusky.dev">在线演示</a>
 </p>
 
-OpenHusky 为 Java 生产级 AI Agent 提供完整的底层运行时基础设施：多厂商流式模型网关、事件溯源的可分叉会话树、支持实时介入的虚拟线程执行循环、默认拒绝（Fail-Closed）的权限与人工审批体系、可插拔执行沙箱，以及 MCP / Agent Skills / AG-UI / A2A 开放协议适配层。
+**OpenHusky** 是一款独立工程化打造的**Java 生产级 Agent Harness 与可嵌入 Agent 运行时**，专注填平「玩具级 LLM Demo」到**高并发 C 端（ToC）产品与严苛企业级（ToB）系统**之间的工程鸿沟——覆盖电商导购与商家助手、AI 搜索、多租户企业客服台、编程工作台及企业流程自动化等核心场景。
 
-OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层应用架构。它的目标是成为 Java 团队构建**各类**生产级 Agent（研发助手、运维排查、智能客服、电商导购、数据分析、企业流程自动化等）的通用底座——让你无需反复重造运行时轮子，只需专注在自己的领域工具、Skills、权限规则与产品体验上。
+---
+
+## 为什么选择 OpenHusky？
+
+1. **真正的 Agent Harness，而非又一个 LLM/RAG 封装（零框架微内核）**
+   - 通用 LLM SDK 聚焦于模型调用与 RAG 管线；而生产级 Agent 真正容易失控的是**运行时治理**——多步工具编排、运行中人工介入、故障恢复、权限边界与离线回归验证。
+   - OpenHusky 将运行时收敛为一套零框架的 **Java 17+** 微内核（在 **JDK 21+** 上自动启用原生虚拟线程；核心、协议、沙箱、集群与评测模块**零 Spring、零 Reactor、零 Netty、零 JPA**，由 **13 套 ArchUnit 架构测试**自动守卫），同时提供超薄 `openhusky-spring-boot-starter`，无缝嵌入现有 Spring Boot 业务服务、事务与 AOP 代理。
+2. **专为高并发 C 端与电商延迟优化而生**
+   - **并行 + 流式提前工具执行（`eagerToolExecution(true)`）**：模型流式输出每完成一个 `ToolCallEnd`，立即提前派发 `PARALLEL_SAFE` + `ALLOW` 工具并行执行，显著压缩关键路径尾延迟。
+   - **零额外轮次的展示型工具（`endsTurnOnSuccess()`）与双轨 UI 同步**：原生支持 *「UI 组件即强类型工具」* 模式（商品卡片、参数对比表、上下文 Next Actions 推荐胶囊）。模型只需决策轻量 ID，服务端校验归属并回填权威业务事实到 `ToolResult.details`（经 AG-UI `TOOL_CALL_RESULT` 携带 `metadata.toolName` + `metadata.details` 推送、不占用模型 Token，且页面刷新后通过 `MESSAGES_SNAPSHOT` 原位还原）；购物车、筛选器、结账抽屉等全局状态经 `STATE_SNAPSHOT` / RFC 6902 `STATE_DELTA` 增量同步。单个工具可同时返回模型文本 `content` + `stateDelta` + 前端 `details`；纯展示型工具批若全部成功且声明 `endsTurnOnSuccess() == true`，会先落盘 `ToolMessage` 再直接正常结束本轮（`END_TURN`），**整整省去一轮 LLM 往返**。
+   - **Prompt Caching + 渐进式 Skills（`agentskills.io`）**：原生缓存记账与按需技能披露，保持系统提示精简、TTFT 稳定低延迟。
+3. **无状态多 Pod 集群与严格的取消 / 恢复边界**
+   - **纯 JDBC 多 Pod 集群（`openhusky-session-jdbc` + `openhusky-cluster-jdbc`）**：基于 PostgreSQL / MySQL 无状态部署，**无需额外中间件**。单调递增 **Fencing 租约**杜绝故障切换后僵尸节点/脑裂覆写会话状态，支持跨 Pod 持久化 `steer()`、`followUp()` 与 `abort()`。
+   - **确定性取消与容错恢复**：请求级联取消 `AbortSignal`、**三阶段 `CancelTiming`**（*接受取消 → 停止输出 → 清理完成*）、流前安全重试（杜绝半截流式拼接）与 `SIGTERM` 优雅排空。
+   - **默认拒绝（Fail-Closed）权限与零密钥跨 Pod 挂起式 HITL（`ApprovalMode.SUSPEND`）**：工具执行默认拒绝；高风险写操作（下单、退款、调价、改代码）零密钥持久化挂起，立即释放虚拟线程与租约，支持审批时修改参数放行，数小时后可在任意 Pod 恢复续跑——并搭配**可续传 `Last-Event-ID` AG-UI SSE 流**实现移动端与 Web 无缝断线重连。
+4. **模型上下文与执行事实彻底解耦 + 全栈开放协议**
+   - 事件溯源的只追加**会话树**（`fork`、`rewindTo`、工具配对自修复、切点安全压缩），让完整审计/回放历史与受控模型窗口完全分离。
+   - 全栈开放协议覆盖：**AG-UI v1.0**、**A2A**（既可将远端专家 Agent 挂载为受控工具，也可将本地 Agent 暴露为标准 A2A 服务）、**MCP 2025-11-25**（Stdio 与 Streamable HTTP + OAuth 2.1 PKCE）、**Agent Skills**，以及**厂商中立的 L0–L4 沙箱执行面**（内存、宿主机边界、OS 沙箱、Docker、L4 远端沙箱 SPI 与 InstaBox Firecracker 适配器）。
+5. **生产级稳定性：细粒度观测、防副作用离线回放与 RL / 评测闭环**
+   - 独立分项延迟统计（TTFT、生成、审批等待、工具执行、取消清理）+ 跨虚拟线程传播的 **OpenTelemetry GenAI 2025–2026** 追踪。
+   - **`openhusky-eval`**：默认敏感脱敏的 JSONL 轨迹录制、**Fail-Closed 零副作用离线回放**（不触碰任何真实外部系统即可安全复现线上故障）、混沌 `FaultInjector` 回归测试、ATIF v1.2 与 **OpenAI RL JSONL 导出**，以及确定性 `pass@k` / `pass^k` 评测。
+
+### 一览对比：OpenHusky vs. 通用 Java LLM SDK
+
+OpenHusky 与 **Spring AI**、**LangChain4j** 等通用 LLM/RAG SDK 天然互补（可将既有 `VectorStore` / `EmbeddingStore` 直接包装为 `PARALLEL_SAFE` `@Tool`）：
+
+| 能力维度 | OpenHusky (`0.5.1`) | 通用 Java LLM SDK（Spring AI / LangChain4j） |
+|---|---|---|
+| **核心定位** | **生产级 Agent Harness 与运行时**（持久循环、治理、多 Pod 状态、开放协议、回放评测） | 模型客户端、Prompt 模板、RAG 与 `VectorStore` / `EmbeddingStore` 管线 |
+| **框架耦合度** | 核心、协议、沙箱、集群与评测**零框架依赖**（13 套 ArchUnit 守卫）+ 超薄 Spring Boot Starter | 绑定 Spring 或工具链自有抽象 |
+| **延迟与生成式 UI** | **流式提前工具执行**、**`endsTurnOnSuccess()`** 零额外轮次展示工具、AG-UI `details` + RFC 6902 `STATE_DELTA` 双轨同步 | 常规顺序/阻塞工具轮次；前端协议需自行定制 |
+| **集群、取消与 HITL** | 纯 JDBC **Fencing 租约**、跨 Pod `steer`/`followUp`/`abort`、三阶段 `CancelTiming`、零密钥 **`ApprovalMode.SUSPEND`** 挂起审批、可续传 `Last-Event-ID` SSE | 扁平 `ChatMemory`；多节点协调、取消边界与挂起审批需业务自建 |
+| **协议与执行沙箱** | 原生 **AG-UI v1.0**、**A2A**、**MCP 2025-11-25**、**Agent Skills**、厂商中立 **L0–L4 沙箱** | MCP 与基础回调；AG-UI、A2A、Skills 与分级沙箱需自行集成 |
+| **回放、混沌与 RL 评测** | 内置 **`openhusky-eval`**：脱敏 JSONL 轨迹、**Fail-Closed 零副作用离线回放**、混沌 `FaultInjector`、ATIF v1.2 / OpenAI RL 导出、`pass@k` / `pass^k` | 需依赖外部工具链 |
 
 ---
 
@@ -36,28 +70,11 @@ OpenHusky 不是某一个垂直场景的单一 Agent，也不强绑任何上层�
 | 编程智能体工作台（`openhusky-harness`） | C 端电商智能导购（`openhusky-examples`） |
 | :---: | :---: |
 | ![OpenHusky Harness 演示](docs/assets/demos/harness-coding-agent-zh.gif) | ![HuskyGear 电商导购演示](docs/assets/demos/ecommerce-shop-agent-zh.gif) |
-| *读代码 → HITL 编辑审批与彩色 Diff → `javac` 编译验证* | *并行检索库存/评价 → AG-UI `StateDelta` 商城高亮 → HITL 审批下单* |
+| *读代码 → HITL 编辑审批与彩色 Diff → `javac` 编译验证* | *并行检索库存/评价 → `STATE_DELTA` 商城状态与展示卡片 → HITL 审批下单* |
 
 **B 端多租户电商售后客服台（`openhusky-examples`）** — *租户隔离 → 渐进式 SOP 技能与跨会话记忆 → 主管 HITL 退款审批 → OpenTelemetry 调用链瀑布图*
 
 ![TrailPeak 多租户售后客服台演示](docs/assets/demos/ecommerce-support-hitl-zh.gif)
-
----
-
-## 核心设计理念
-
-- **控制面与执行面分离，外设按需插拔**
-  - `openhusky-core` 保持无框架微内核形态：只负责 Agent 循环、双队列控制、类型化拦截器、Fail-Closed 权限策略、上下文压缩与有界子 Agent，不包含具体 I/O 或业务假设。
-  - 具体执行与外部接入全部解耦在核外：文件读写/编辑与命令行工具通过 `openhusky-sandbox`（L0 内存 / L1 宿主机边界 / L2 OS 沙箱 / L3 Docker + 厂商中立 L4 远端沙箱 SPI，厂商适配位于 `sandbox/` 下如 `sandbox/openhusky-sandbox-instabox`）隔离执行；外部工具经 `openhusky-mcp` 桥接；领域知识经 `openhusky-skills` 渐进式披露；流式交互经 `openhusky-agui` 对外暴露。
-- **持久化、可实时介入、默认安全**
-  - **只追加可分叉会话树**：每次执行均以事件溯源形式落盘，原生支持分支分叉（`fork`）、回溯（`rewind`）与无损上下文压缩；底层存储通过 `SessionStore` SPI 开放扩展（内置内存、JSONL，可选 SQLite + FTS5，亦可接入任意自有数据库）。
-  - **运行中双队列控制**：任务执行过程中可随时通过 `steer` 实时纠偏，或通过 `followUp` 排队追问，无需中断重建会话。
-  - **Fail-Closed 权限与 HITL 审批**：工具执行默认受白名单与交互式人工审批策略保护。
-  - **三轨分离架构**：清晰划分**控制轨**（`AgentSession`）、**扩展轨**（`LlmInterceptor` / `StepInterceptor` / `ToolInterceptor` 同步瀑布拦截链）与**事件持久化轨**（`AgentEvent` + `SessionStore`）。
-- **轻量、原生标准库优先、易于嵌入**
-  - 基于 JDK 原生能力（虚拟线程、`HttpClient`、`HttpServer`、`sealed` 类型）构建，依赖极简且由 ArchUnit 守卫模块边界，可无侵入嵌入任意现有 Java 服务。
-- **开放协议与跨模型可移植性**
-  - 原生支持 OpenAI（Chat Completions & Responses）、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 等兼容网关，支持会话中途无损切换模型、思考签名保真与 Prompt Cache 记账。
 
 ---
 
@@ -142,31 +159,53 @@ flowchart TD
 
 > **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.5.1` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
 
-### 2. 在 Java 应用中嵌入 Agent 运行时
+### 2. 在 Java 应用中嵌入支持双轨 UI 与零额外轮次展示工具的 Agent
 
 ```java
+public final class CommerceTools {
+
+    @Tool(name = "add_to_cart", description = "将已校验 SKU 加入当前购物车。",
+          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
+    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
+        CartState cart = cartService.add(ctx.principal(), sku);
+        // 一次调用同时推送 AG-UI STATE_DELTA 全局状态增量与时间线卡片 details
+        return ToolResult.okWithState("已将 " + sku + " 加入购物车。", "storefront", Map.of("cart", cart))
+                .withDetails(Map.of("action", "cart_updated", "sku", sku, "itemCount", cart.itemCount()));
+    }
+
+    @Tool(name = "present_products", description = "渲染已核验的商品卡片并结束本轮回复。",
+          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
+    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
+        // 模型只决策轻量 ID；服务端校验来源并回填权威价格、库存与图片
+        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
+        // 纯展示工具批成功后自动落盘 ToolMessage 并以 END_TURN 收尾——省去整轮 LLM 往返！
+        return ToolResult.okWithDetails("已展示 " + cards.size() + " 张商品卡片。",
+                Map.of("kind", "product_cards", "cards", cards));
+    }
+}
+
 try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
      McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"));
      AgentRuntime runtime = AgentRuntime.builder()
              .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY"))))
              .model(ModelSpec.custom("gpt-4.1", 1_047_576, 32_768))
              .sessionStore(store)
-             .toolsFrom(new OrderTools())        // 注册你的业务 @Tool 方法
+             .eagerToolExecution(true)           // 流式收到 ToolCallEnd 即提前并行调度只读工具
+             .toolsFrom(new CommerceTools())     // 注册业务与展示型 @Tool 方法
              .tools(mcp.tools())                 // 接入外部 MCP 工具
              .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("lookup_order", "mcp__docs__*")
-                     .requireApproval("create_order")
+                     .allow("present_products", "mcp__catalog__*")
+                     .requireApproval("add_to_cart", "place_order")
                      .build())
              .build()) {
 
-    // 直接在进程内运行
-    AgentSession session = runtime.openSession();
-    RunResult result = session.prompt("查询订单 #1042 并汇总当前状态。");
-    System.out.println(result.finalText());
+    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
+    RunResult result = session.prompt("推荐 3 双 160 美元以内的防水越野跑鞋并用卡片展示。");
+    System.out.println(result.stopReason()); // END_TURN —— 省去一次完整 LLM 往返
 }
 ```
 
-需要隔离的文件/命令行执行能力、多租户 BYOK 单次覆盖，或对外暴露流式 HTTP 接口？只需按需组合模块，无需改动核心逻辑：
+需要隔离的文件/命令行执行能力、多租户 BYOK 单次覆盖或无状态多 Pod 集群？只需按需组合模块，无需改动核心逻辑：
 - **多租户 BYOK 与单次运行覆盖（`RunOptions`）**：共享同一个 `AgentRuntime`（甚至无需配置默认 `llmClient`/`model`），通过 `session.prompt(msg, runOptions, listener)` 或 `AgUiJdkHttpHandler.builder(runner).runOptionsResolver(...)` 按请求注入 `llmClient`、`model`、`permissionPolicy`（隔离 `APPROVE_SESSION` 授权作用域）、`systemPrompt`、`maxRecentTurns`、预算与 `toolAttributes`。
 - **HITL 参数改写审批与历史回放**：通过 `ApprovalDecision.approveOnceWithModifiedArgs(...)`（或 `/approve` 的 `modifiedArguments`）在放行前修改工具参数，持久化 `ToolResult.okWithDetails(...)` 与 `approvalModifications` 至 `Message.ToolMessage`，并通过 `AgUiSessionProjector` 无损回放未压缩完整历史。
 - **连通性探针与滑窗截断**：使用非抛出异常的 `LlmClient.ping(model)` 探测 BYOK 密钥连通性，使用 `ContextPipeline.builder().maxRecentTurns(n)` 在内存中按真实用户轮次滑窗裁剪上下文。
@@ -201,9 +240,9 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 |---|---|---|---|---|
 | **微内核 (`core/`)** | **`openhusky-ai`** | `core/openhusky-ai` | 统一流式大模型网关（OpenAI Chat & Responses、Anthropic Messages、Google Gemini 及 DeepSeek / Qwen / Zhipu / Mistral / Ollama / LiteLLM 兼容网关），内置跨厂商消息转换、重试、降级与成本/缓存统计。 | [README](core/openhusky-ai/README.md) |
 | **微内核 (`core/`)** | **`openhusky-session`** | `core/openhusky-session` | 只追加可分叉会话树模型（`fork`、`rewind`、无损压缩、状态 Patch）与 `SessionStore` SPI，内置内存与 JSONL 两种默认存储实现。 | [README](core/openhusky-session/README.md) |
-| **微内核 (`core/`)** | **`openhusky-core`** | `core/openhusky-core` | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、多租户 `SessionAccessPolicy`、全局 `eventListener`、强类型 `promptStructured` 输出、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](core/openhusky-core/README.md) |
+| **微内核 (`core/`)** | **`openhusky-core`** | `core/openhusky-core` | 纯净 Agent 微内核：虚拟线程 `AgentLoop`、流式提前并行与零额外轮次展示工具（`endsTurnOnSuccess`）、双队列 `steer`/`followUp`、三级同步拦截器、Fail-Closed 权限策略与 HITL 审批、多租户 `SessionAccessPolicy`、全局 `eventListener`、强类型 `promptStructured` 输出、声明式 `@Tool` 扫描、切点安全压缩与 `SubagentTool`。 | [README](core/openhusky-core/README.md) |
 | **协议与观测 (`protocols/`)** | **`openhusky-mcp`** | `protocols/openhusky-mcp` | MCP（`2025-11-25`）客户端（Stdio 与 Streamable HTTP，支持 SSE、会话管理、OAuth 2.1 PKCE、进度回报与取消），将外部 MCP Server 桥接为 `AgentTool`。 | [README](protocols/openhusky-mcp/README.md) |
-| **协议与观测 (`protocols/`)** | **`openhusky-agui`** | `protocols/openhusky-agui` | AG-UI v1.0 标准流式协议适配层（SSE 编解码、RFC 6902 状态增量、阻塞与挂起恢复式 HITL 审批、可续传 `EventStreamLog`、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](protocols/openhusky-agui/README.md) |
+| **协议与观测 (`protocols/`)** | **`openhusky-agui`** | `protocols/openhusky-agui` | AG-UI v1.0 标准流式协议适配层（SSE 编解码、`TOOL_CALL_RESULT` `metadata.toolName` + `metadata.details`、RFC 6902 状态增量、阻塞与挂起恢复式 HITL 审批、可续传 `EventStreamLog`、HTTP 鉴权 `AgUiHttpPrincipalResolver` SPI、可配置心跳保活与断连策略）。 | [README](protocols/openhusky-agui/README.md) |
 | **协议与观测 (`protocols/`)** | **`openhusky-a2a`** | `protocols/openhusky-a2a` | Agent2Agent（A2A）客户端与服务端协议适配层（`A2aToolkit` 远端 Agent 工具桥接、`A2aTaskRunner`、`A2aJdkHttpHandler`、JSON-RPC 2.0 + SSE、`input-required` ↔ 挂起恢复式 HITL）。 | [README](protocols/openhusky-a2a/README.md) |
 | **协议与观测 (`protocols/`)** | **`openhusky-skills`** | `protocols/openhusky-skills` | 支持 `agentskills.io` 渐进式技能披露与 `AGENTS.md` 规范加载，并对 Prompt Cache 友好地组装系统上下文。 | [README](protocols/openhusky-skills/README.md) |
 | **协议与观测 (`protocols/`)** | **`openhusky-otel`** | `protocols/openhusky-otel` | 可选 OpenTelemetry GenAI 2025-2026 语义规范追踪插件（`invoke_agent` / `chat` / `execute_tool`、可选 `ContentCaptureMode`/`parts[]`/`gen_ai.truncated` 与轨迹 `_ref` 关联），支持并发虚拟线程工具与子 Agent 自动嵌套 Span 传递。 | [README](protocols/openhusky-otel/README.md) |
@@ -234,7 +273,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 - [RFC-008: `openhusky-agui` AG-UI v1.0 Protocol Adapter](docs/rfc/008-openhusky-agui-spec.md)
 - [RFC-009: Universal Permission Modes & `openhusky-skills`](docs/rfc/009-openhusky-skills-spec.md)
 - [RFC-010: `openhusky-sandbox` Unified Execution Plane](docs/rfc/010-openhusky-sandbox-spec.md)
-- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-pi-tools-parity-hardening.md)
+- [RFC-010.1: Sandbox Tool Parity & `SubagentTool` Hardening](docs/rfc/010.1-sandbox-tools-hardening.md)
 - [RFC-011: `openhusky-harness` 参考 Web 工作台（原 `openhusky-studio`）](docs/rfc/011-openhusky-studio-spec.md)
 - [RFC-012: `openhusky-bom` & Thin `openhusky-spring-boot-starter`](docs/rfc/012-spring-boot-starter-spec.md)
 - [RFC-013: 多租户 `RunOptions`、BYOK 运行时、HITL 参数改写与 AG-UI DX](docs/rfc/013-multitenant-run-options-hitl-and-agui-dx.md)

@@ -86,7 +86,7 @@ class LocalHostSandboxTest {
                     .collect(java.util.stream.Collectors.toMap(t -> t.spec().name(), t -> t));
             ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
 
-            // read_file pagination (backward-compatible start_line + Pi continuation notice)
+            // read_file pagination (backward-compatible start_line + continuation notice)
             ToolResult page1 = tools.get("read_file").execute(ctx, Map.of("path", "doc.txt", "start_line", 2, "limit", 3));
             assertFalse(page1.isError());
             assertTrue(page1.plainText().contains("2 | line-2"));

@@ -16,8 +16,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Composes deterministic, prompt-cache-friendly system prompts for OpenHusky Harness
- * aligned with {@code @deepseek-ai/dsh} {@code standard} preset conventions.
+ * Composes deterministic, prompt-cache-friendly system prompts for OpenHusky Harness.
  *
  * <p>Runtime time context is intentionally date-only ({@code YYYY-MM-DD (ZoneId)}) so prompt
  * prefix caches stay warm across turns without volatile hour/minute/second churn.

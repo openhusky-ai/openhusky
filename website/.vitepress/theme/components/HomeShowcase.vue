@@ -18,10 +18,10 @@ const copy = computed(() =>
         guideLink: '/zh/guide/examples-and-harness',
         guideLabel: '查看架构解析',
         shop: {
-          tag: 'Demo 01 · AG-UI 实时状态协同',
+          tag: 'Demo 01 · 双轨 AG-UI 状态与展示卡片',
           title: 'HuskyGear 电商导购 Copilot',
-          desc: '10 款 SKU 实时商店，演示并行工具查询、STATE_DELTA 购物车增量同步、运行中实时纠偏（steer）、HITL 结账审批与强类型商品对比矩阵。',
-          chips: ['PARALLEL_SAFE 并行工具', 'RFC 6902 STATE_DELTA', 'steer() 实时纠偏', 'HITL 下单审批', 'ProductComparison 结构化输出'],
+          desc: '10 款 SKU 实时商店，演示并行工具查询、endsTurnOnSuccess() 零额外轮次商品展示卡片（ToolResult.details）与 RFC 6902 STATE_DELTA 购物车双轨同步、运行中实时纠偏（steer）、HITL 结账审批与强类型商品对比矩阵。',
+          chips: ['PARALLEL_SAFE 并行工具', 'endsTurnOnSuccess() 卡片', 'STATE_DELTA + details 双轨 UI', 'steer() 实时纠偏', 'HITL 下单审批'],
         },
         support: {
           tag: 'Demo 02 · 多租户隔离与可观测性',
@@ -38,10 +38,10 @@ const copy = computed(() =>
         guideLink: '/guide/examples-and-harness',
         guideLabel: 'Read Showcase Guide',
         shop: {
-          tag: 'Demo 01 · Live AG-UI State Sync',
+          tag: 'Demo 01 · Dual-Track AG-UI & Presentation Cards',
           title: 'HuskyGear E-Commerce Copilot',
-          desc: '10-SKU storefront synced in real time via AG-UI STATE_DELTA patches, parallel catalog/review/stock lookups, mid-run steering, HITL checkout, and typed ProductComparison matrices.',
-          chips: ['PARALLEL_SAFE Tools', 'RFC 6902 STATE_DELTA', 'Mid-Run steer()', 'HITL Checkout', 'Typed ProductComparison'],
+          desc: '10-SKU storefront pairing endsTurnOnSuccess() zero-round-trip presentation cards (ToolResult.details) with real-time RFC 6902 STATE_DELTA cart sync, parallel catalog lookups, mid-run steering, HITL checkout, and typed ProductComparison matrices.',
+          chips: ['PARALLEL_SAFE Tools', 'endsTurnOnSuccess() Cards', 'STATE_DELTA + details Dual-Track', 'Mid-Run steer()', 'HITL Checkout'],
         },
         support: {
           tag: 'Demo 02 · Multi-Tenant & Observability',

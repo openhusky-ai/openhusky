@@ -1,17 +1,17 @@
-# RFC-004: `openhusky-ai` `pi-ai` 完整度收口方案（v0.1.5 封版级打磨）
+# RFC-004: `openhusky-ai` 协议完整度收口方案（v0.1.5 封版级打磨）
 
-> **目标**：在不破坏零框架、低分配、扁平 JDK 21 原则的前提下，补齐 `openhusky-ai` 对标 `badlogic/pi-mono/packages/ai` 的最后 4 块高价值实战能力，使 `openhusky-ai` 达到可独立发布、通吃国内外主流模型的生产级标杆标准。
+> **目标**：在不破坏零框架、低分配、扁平 JDK 21 原则的前提下，补齐 `openhusky-ai` 的最后 4 块高价值实战能力，使 `openhusky-ai` 达到可独立发布、通吃国内外主流模型的生产级标杆标准。
 
 ---
 
 ## 1. 交付范围（4 个紧凑模块，零过度抽象）
 
-| 编号 | 目标类（全部 `final`） | 对标 `pi-ai` 源码 | 解决的核心实战问题 |
+| 编号 | 目标类（全部 `final`） | 能力域 | 解决的核心实战问题 |
 | :--- | :--- | :--- | :--- |
-| **1** | `transport/OpenAiCompat` (`record`) + 集成进 `ProviderConfig` / `OpenAiChatCompletionsProvider` / `Providers` | `providers/compat-schema.ts` + `api/openai-completions.ts` | 去掉硬编码 `isDeepSeek()`，通过轻量不可变 compat 配置通吃 **OpenAI / DeepSeek / Qwen(DashScope) / 智谱 GLM / Kimi / Mistral / vLLM / Ollama / LiteLLM** |
-| **2** | `transport/GoogleGeminiProvider` (`final class`) + `Providers.gemini(...)` + `MessageTransformer` 适配 | `api/google-generative-ai.ts` + `api/google-shared.ts` | 补齐 **Google Gemini 原生协议**（`:streamGenerateContent?alt=sse` & `:generateContent`、`thinkingBudget` / `thinkingLevel`、`thoughtSignature` 往返、多模态与工具调用） |
-| **3** | `util/UnicodeSanitizer` & `util/PartialJsonParser`（`final` 纯工具类） | `utils/sanitize-unicode.ts` + `utils/streaming-json.ts` | ① 零分配快路径清洗孤立 UTF-16 代理对，防止截断 Emoji/CJK 导致 400；② 流式半截工具参数 JSON 实时修复解析，供 TUI / AG-UI 实时渲染 |
-| **4** | `transport/EnvProxySelector` (`final class extends ProxySelector`) | `utils/node-http-proxy.ts` + `OpenHuskyAgent` `ProxyResolver` | 默认 `HttpClient` 自动识别 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`，并默认直连 `localhost`/`127.0.0.1`/`::1` |
+| **1** | `transport/OpenAiCompat` (`record`) + 集成进 `ProviderConfig` / `OpenAiChatCompletionsProvider` / `Providers` | OpenAI 方言适配层 | 去掉硬编码 `isDeepSeek()`，通过轻量不可变 compat 配置通吃 **OpenAI / DeepSeek / Qwen(DashScope) / 智谱 GLM / Kimi / Mistral / vLLM / Ollama / LiteLLM** |
+| **2** | `transport/GoogleGeminiProvider` (`final class`) + `Providers.gemini(...)` + `MessageTransformer` 适配 | Gemini 原生协议驱动 | 补齐 **Google Gemini 原生协议**（`:streamGenerateContent?alt=sse` & `:generateContent`、`thinkingBudget` / `thinkingLevel`、`thoughtSignature` 往返、多模态与工具调用） |
+| **3** | `util/UnicodeSanitizer` & `util/PartialJsonParser`（`final` 纯工具类） | 编解码与流式解析工具 | ① 零分配快路径清洗孤立 UTF-16 代理对，防止截断 Emoji/CJK 导致 400；② 流式半截工具参数 JSON 实时修复解析，供 TUI / AG-UI 实时渲染 |
+| **4** | `transport/EnvProxySelector` (`final class extends ProxySelector`) | 环境变量代理路由 | 默认 `HttpClient` 自动识别 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`，并默认直连 `localhost`/`127.0.0.1`/`::1` |
 
 ---
 
@@ -59,7 +59,7 @@ public record OpenAiCompat(
   - `generationConfig`：
     - `temperature`、`maxOutputTokens`
     - `thinkingConfig`（当 `reasoningEffort != NONE && model.capabilities().thinking()`）：
-      - 遵循 `pi-ai/src/api/google-shared.ts` 规则：Gemini 3/4 与 Gemma 4 系列发送 `{"includeThoughts": true, "thinkingLevel": "MINIMAL"|"LOW"|"MEDIUM"|"HIGH"|"XHIGH"}`；Gemini 2.5 系列发送 `{"includeThoughts": true, "thinkingBudget": <int>}`。
+      - 按 Gemini 模型家族规则映射：Gemini 3/4 与 Gemma 4 系列发送 `{"includeThoughts": true, "thinkingLevel": "MINIMAL"|"LOW"|"MEDIUM"|"HIGH"|"XHIGH"}`；Gemini 2.5 系列发送 `{"includeThoughts": true, "thinkingBudget": <int>}`。
 - **响应与 SSE 解析**：
   - 按 `candidates[0].content.parts` 逐项解析：`part.path("thought").asBoolean(false)` → `StreamEvent.ThinkingDelta` + `ThinkingBlock`；普通 `text` → `StreamEvent.TextDelta` + `TextBlock`；`functionCall` → 发射 `ToolCallStart/Delta/End` + `ToolCallBlock`（无 id 时生成确定性 `call_<index>`）。
   - `usageMetadata`：`cachedContentTokenCount` → `cacheReadTokens`，`promptTokenCount - cached` → `inputTokens`，`candidatesTokenCount + thoughtsTokenCount` → `outputTokens`。

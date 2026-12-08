@@ -16,7 +16,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Linear-time streaming UTF-8 Server-Sent Events (SSE) decoder ported from {@code pi-ai/src/utils/sse.ts}.
+ * Linear-time streaming UTF-8 Server-Sent Events (SSE) decoder.
  *
  * <p>Handles LF, CRLF, and CR line endings (including CRLF split across chunk boundaries),
  * multi-byte UTF-8 sequences split across reads, multi-line {@code data:} fields joined by

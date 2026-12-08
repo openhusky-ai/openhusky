@@ -22,8 +22,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Wire driver for Anthropic Messages API ({@code /v1/messages}) modeled after
- * {@code pi-ai/src/api/anthropic-messages.ts}.
+ * Wire driver for Anthropic Messages API ({@code /v1/messages}).
  */
 public final class AnthropicMessagesProvider implements LlmProvider {
 

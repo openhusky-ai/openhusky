@@ -7,7 +7,7 @@ import dev.openhusky.ai.model.StreamEvent;
 import java.util.function.Consumer;
 
 /**
- * Protocol-agnostic LLM provider seam (analogous to pi-ai providers).
+ * Protocol-agnostic LLM provider seam.
  */
 @FunctionalInterface
 public interface LlmProvider {

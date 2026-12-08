@@ -1,6 +1,6 @@
 # `openhusky-ai`
 
-Pure Java 21 unified LLM protocol & lightweight gateway library — zero Spring, zero Reactor, zero third-party HTTP SDKs. Inspired by **`pi-ai`** + **`LiteLLM`** gateway patterns.
+Pure Java 21 unified LLM protocol & lightweight gateway library — zero Spring, zero Reactor, zero third-party HTTP SDKs. Combines unified multi-provider wire protocols with **`LiteLLM`**-compatible gateway routing, failover, and cost tracking.
 
 ## Capabilities
 

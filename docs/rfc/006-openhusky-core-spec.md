@@ -2,7 +2,7 @@
 
 - **Status**: Approved for Implementation
 - **Modules**: `openhusky-ai` (minor `AbortSignal.createLinked` addition), `openhusky-core`
-- **Benchmarks**: `pi-agent-core` (`@mariozechner/pi-mono`), `dsh` (`deepseek-harness`), `OpenAI Agents SDK` / `Anthropic Agent SDK`, `Spring AI` / `Google ADK` Java ergonomics
+- **Design Targets**: Pure Java 21 agent microkernel ergonomics alongside modern agent runtime standards (`OpenAI Agents SDK`, `Anthropic Agent SDK`, `Spring AI`, `Google ADK`)
 - **Non-Negotiable Constraints**: Pure Java 21 LTS (Virtual Threads, `record`, `sealed interface`), zero Spring, zero Project Reactor, zero LangGraph4j, zero `TransmittableThreadLocal`, zero JDBC/SQLite in `openhusky-core`, all ArchUnit rules in `ArchitectureGuardrailTest` green.
 
 ---
@@ -15,11 +15,11 @@ Upgrade `openhusky-core` from its v0.1 skeleton into a production-ready, zero-fr
 1. **Fix 2 v0.1 bugs**:
    - Persist exact `CompactionEntry.firstKeptEntryId` (instead of `null`) so `SessionProjector` retains the protected recent tail across reloads.
    - Allow `null` values in `ToolResult.stateDelta` (key deletion semantics matching `openhusky-session`'s `StatePatchEntry`), plus add UI-only `ToolResult.details` and multimodal `ToolResult.ok(List<ContentBlock>)`.
-2. **Control Track Parity (`pi-agent-core`)**:
+2. **Control Track Completeness**:
    - `AgentRuntime.Builder`: `reasoningEffort`, `cacheRetention`, `cacheKey`, `systemPromptSupplier`, `toolTimeout`, `maxTotalTokensPerRun`, `maxRunDuration`, `toolsFrom(Object...)`, and `AgentRuntime.toBuilder()`.
    - `AgentSession`: multimodal `prompt(Message.UserMessage, ...)`, live `setModel(...)` / `setReasoningEffort(...)` (persisting `ModelChangeEntry` + emitting `AgentEvent.ModelChanged`), `compactNow()`, and single-active-run concurrency guard.
    - `AgentEvent`: add `ToolCallDelta`, `ModelChanged`, `DoomLoopDetected`, and `details` on `ToolCallFinished` (preserving backward-compatible constructors).
-3. **Loop & Tool Execution Hardening (`dsh` / `Claude Code`)**:
+3. **Loop & Tool Execution Hardening**:
    - `AbortSignal.createLinked(AbortSignal parent)` in `openhusky-ai` (returning an `AutoCloseable` controller that propagates parent cancellation without leaking listeners).
    - Per-tool execution timeout (`AgentTool.timeout()` overriding `AgentRuntime.toolTimeout()`) with linked child `AbortSignal` cancellation.
    - Malformed JSON tool arguments return an explicit `ToolResult.error(...)` so the model can self-correct instead of silently receiving `Map.of()`.

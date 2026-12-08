@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Rich protocol-neutral content blocks modeled after pi-ai.
+ * Rich protocol-neutral content blocks for multi-provider LLM conversations.
  * Supports lossless round-tripping of text, extended thinking (with cryptographic signature),
  * multimodal images, tool calls, and structured tool results across providers.
  */

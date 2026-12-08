@@ -29,7 +29,7 @@ const VERTICAL_GAP = 8;
 const ESTIMATED_HEIGHT = 230;
 
 /**
- * DSH-inspired completed-turn usage pill with a click-open accounting breakdown card.
+ * Completed-turn usage pill with a click-open accounting breakdown card.
  * Keeps the inline message footer compact (`Usage 1.5M tok · Cache hit 93.4% · 312 tok/s`)
  * while clearly separating uncached input, cache read, cache write, and output on click.
  */

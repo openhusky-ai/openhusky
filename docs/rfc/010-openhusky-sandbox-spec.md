@@ -11,7 +11,7 @@
 
 ## 1. Motivation & Unified Execution Plane Paradigm
 
-Modern agent runtimes (Anthropic Agent Skills + Sandbox Runtime, OpenAI Agents SDK `SandboxAgent`, LangChain DeepAgents, Pi) decouple the **Control Plane** (`openhusky-core` + `openhusky-skills`) from the **Execution Plane** (`openhusky-sandbox`).
+Modern agent runtimes (Anthropic Agent Skills + Sandbox Runtime, OpenAI Agents SDK `SandboxAgent`, LangChain DeepAgents) decouple the **Control Plane** (`openhusky-core` + `openhusky-skills`) from the **Execution Plane** (`openhusky-sandbox`).
 
 Customer support agents (ephemeral per-user container running pricing/PDF scripts), data analysis agents, and local/cloud coding agents all use the **exact same `AgentSandbox` SPI and 6 core tool primitives** — differing only in which isolation backend (L0–L4) and `PermissionPolicy` are attached:
 

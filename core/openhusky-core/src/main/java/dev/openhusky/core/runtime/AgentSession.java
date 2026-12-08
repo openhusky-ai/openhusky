@@ -601,7 +601,7 @@ public final class AgentSession {
     }
 
     /**
-     * Mid-run course correction (pi-agent-core style): published durably to {@link RunControlPlane}
+     * Mid-run course correction: published durably to {@link RunControlPlane}
      * and drained immediately at the next tool boundary, skipping remaining queued tools cleanly
      * without tearing down the session. Works across pods.
      */

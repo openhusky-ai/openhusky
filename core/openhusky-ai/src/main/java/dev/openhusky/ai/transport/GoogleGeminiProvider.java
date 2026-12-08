@@ -28,8 +28,7 @@ import java.util.regex.Pattern;
 
 /**
  * Pure JDK 21 wire driver for the Google Gemini Generative Language API
- * ({@code :streamGenerateContent?alt=sse} and {@code :generateContent}),
- * modeled after {@code pi-ai/src/api/google-generative-ai.ts} and {@code google-shared.ts}.
+ * ({@code :streamGenerateContent?alt=sse} and {@code :generateContent}).
  */
 public final class GoogleGeminiProvider implements LlmProvider {
 

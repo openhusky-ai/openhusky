@@ -12,7 +12,7 @@ import java.util.Objects;
 import java.util.function.Function;
 
 /**
- * Environment-aware {@link ProxySelector} modeled after {@code pi-ai/src/utils/node-http-proxy.ts}.
+ * Environment-aware {@link ProxySelector} for standard HTTP/HTTPS proxy variables.
  *
  * <p>Resolves {@code HTTPS_PROXY} / {@code https_proxy}, {@code HTTP_PROXY} / {@code http_proxy},
  * {@code ALL_PROXY} / {@code all_proxy}, and {@code NO_PROXY} / {@code no_proxy}, while always

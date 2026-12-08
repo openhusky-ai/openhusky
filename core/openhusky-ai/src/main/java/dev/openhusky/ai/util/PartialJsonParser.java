@@ -19,8 +19,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Single-pass {@code O(n)} tolerant parser for incomplete/streaming JSON tool-call arguments,
- * modeled after {@code pi-ai/src/utils/streaming-json.ts}.
+ * Single-pass {@code O(n)} tolerant parser for incomplete/streaming JSON tool-call arguments.
  *
  * <p>Handles unterminated strings, dangling escape sequences ({@code \}, incomplete hex escapes),
  * unclosed nested objects/arrays, trailing commas/colons, incomplete key/value pairs,
