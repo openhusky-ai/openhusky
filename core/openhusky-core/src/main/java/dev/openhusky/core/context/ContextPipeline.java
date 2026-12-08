@@ -257,12 +257,10 @@ public final class ContextPipeline implements ContextStrategy {
                 estimatedTokens = prePruneTokens;
             } else {
                 pruned = List.copyOf(prunedResult);
-                if (pruned.equals(sanitized)) {
-                    estimatedTokens = prePruneTokens;
-                } else {
-                    estimatedTokens = estimateContextTokensInternal(
-                            activeBranch, pruned, request.systemPrompt(), request.tools(), tokenEstimator, false);
-                }
+                estimatedTokens = pruned.equals(sanitized)
+                        ? prePruneTokens
+                        : estimateContextTokensInternal(
+                                activeBranch, pruned, request.systemPrompt(), request.tools(), tokenEstimator, anchorEligible);
             }
         }
 

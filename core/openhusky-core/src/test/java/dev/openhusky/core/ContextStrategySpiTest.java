@@ -511,6 +511,94 @@ class ContextStrategySpiTest {
         assertTrue(prunedText.contains("[pruned older tool output from 600 chars]"));
     }
 
+    @Test
+    void customMessagePrunerRetainsUsageAnchoringAcrossSubsequentTurns() {
+        // Branch where an earlier tool result gets rewritten on every step by a custom MessagePruner,
+        // and a subsequent AssistantMessage already carries provider-reported TokenUsage (12_000 input).
+        List<SessionEntry> branch = List.of(
+                msgEntry("e1", null, Message.UserMessage.of("Turn 1")),
+                msgEntry("e2", "e1", new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c1", "read", "{}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of())),
+                msgEntry("e3", "e2", Message.ToolMessage.of(
+                        ContentBlock.ToolResultBlock.text("c1", "read", "X".repeat(1_000), false))),
+                msgEntry("e4", "e3", new Message.AssistantMessage(
+                        List.of(new ContentBlock.TextBlock("Done.")),
+                        StopReason.END_TURN, new TokenUsage(12_000, 100, 0, 0), Map.of())),
+                msgEntry("e5", "e4", Message.UserMessage.of("Next step"))
+        );
+
+        ContextPipeline.MessagePruner pruner = (messages, ctx) ->
+                ContextPipeline.microPruneOldToolResults(messages, ctx.protectedTailMessages(), 50);
+
+        ContextPipeline customPrunerPipeline = ContextPipeline.builder()
+                .protectedTailMessages(2)
+                .maxOldToolResultChars(50)
+                .messagePruner(pruner)
+                .build();
+        ContextPipeline defaultPipeline = ContextPipeline.builder()
+                .protectedTailMessages(2)
+                .maxOldToolResultChars(50)
+                .build();
+
+        ContextPipeline.PreparedContext customRes = customPrunerPipeline.prepareBranch(
+                branch, MODEL, null, ContextPipeline.CompactionMode.PROACTIVE, AbortSignal.none());
+        ContextPipeline.PreparedContext defaultRes = defaultPipeline.prepareBranch(
+                branch, MODEL, null, ContextPipeline.CompactionMode.PROACTIVE, AbortSignal.none());
+
+        assertTrue(customRes.tokensBefore() >= 12_000,
+                "Custom MessagePruner must retain usage-anchored estimation instead of permanently disabling it, got "
+                        + customRes.tokensBefore());
+        assertEquals(defaultRes.tokensBefore(), customRes.tokensBefore(),
+                "Custom MessagePruner and default L2 micro-pruner must produce identical anchored estimates");
+    }
+
+    @Test
+    void emergencyInMemoryReductionUsesPipelineCustomTokenEstimator() {
+        AtomicInteger calls = new AtomicInteger();
+        LlmProvider overflowOnce = (req, sig, ev) -> {
+            if (calls.incrementAndGet() == 1) {
+                throw new ContextOverflowException("overflow");
+            }
+            return new ChatResponse(Message.AssistantMessage.text("recovered"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        // Custom TokenEstimator scores "HEAVY" as 5000 tokens and "LIGHT" as 5 tokens
+        // (same char length so default HeuristicTokenEstimator would consider them identical!).
+        TokenEstimator semanticEstimator = new TokenEstimator() {
+            @Override public int estimateText(String text) { return 0; }
+            @Override
+            public int estimateMessage(Message message) {
+                return message.plainText().contains("HEAVY") ? 5_000 : 5;
+            }
+            @Override public int estimateTools(List<ToolSpec> tools) { return 0; }
+        };
+
+        ContextPipeline.MessagePruner emergencyShrinker = (messages, ctx) -> {
+            if (ctx.request().mode() == ContextPipeline.CompactionMode.EMERGENCY) {
+                return List.of(Message.UserMessage.of("LIGHT"));
+            }
+            return messages;
+        };
+
+        ContextPipeline pipeline = ContextPipeline.builder()
+                .tokenEstimator(semanticEstimator)
+                .messagePruner(emergencyShrinker)
+                .build();
+
+        AgentRuntime runtime = AgentRuntime.builder()
+                .provider(overflowOnce)
+                .model(MODEL)
+                .contextPipeline(pipeline)
+                .build();
+
+        AgentSession session = runtime.openSession("s-custom-est-emergency", Principal.anonymous());
+        RunResult result = session.prompt("HEAVY");
+        assertEquals("recovered", result.finalText());
+        assertEquals(2, calls.get());
+    }
+
     private static SessionEntry.MessageEntry msgEntry(String id, String parentId, Message message) {
         return new SessionEntry.MessageEntry(id, parentId, Instant.now(), message);
     }

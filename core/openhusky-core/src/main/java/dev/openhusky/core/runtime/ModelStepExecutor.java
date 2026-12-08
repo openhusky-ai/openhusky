@@ -13,6 +13,8 @@ import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.context.HeuristicTokenEstimator;
+import dev.openhusky.core.context.TokenEstimator;
 import dev.openhusky.core.context.ToolPairSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.interceptor.StepInterceptor;
@@ -143,9 +145,13 @@ final class ModelStepExecutor {
             }
             signal.throwIfAborted();
             List<Message> emergencySafeMessages = ToolPairSanitizer.sanitize(emergency.messages());
+            TokenEstimator emergencyEstimator = strategy instanceof ContextPipeline cp
+                    ? cp.tokenEstimator()
+                    : HeuristicTokenEstimator.DEFAULT;
             boolean reducedContext = !emergencySafeMessages.isEmpty()
                     && (emergencySafeMessages.size() < safeMessages.size()
-                            || ContextPipeline.estimateTokens(emergencySafeMessages) < ContextPipeline.estimateTokens(safeMessages));
+                            || emergencyEstimator.estimateMessages(emergencySafeMessages)
+                                    < emergencyEstimator.estimateMessages(safeMessages));
             if (!emergency.compacted() && !reducedContext) {
                 throw overflow;
             }
