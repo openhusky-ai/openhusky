@@ -87,13 +87,17 @@ final class ModelStepExecutor {
         ReasoningEffort effort = binding.reasoningEffort();
         ContextPipeline pipeline = runConfig.contextPipeline();
 
-        ContextPipeline.PreparedContext prepared = pipeline
-                .prepareBranch(branch, model, llmClient, ContextPipeline.CompactionMode.PROACTIVE, signal);
+        List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
+        String systemPrompt = resolveSystemPrompt(model, runConfig, projection.state());
+
+        ContextPipeline.PreparedContext prepared = pipeline.prepareBranch(
+                branch, model, llmClient, systemPrompt, visibleTools,
+                ContextPipeline.CompactionMode.PROACTIVE, signal);
         signal.throwIfAborted();
         recordCompactionIfApplied(runId, prepared, signal, emitter, fencingToken);
 
-        ChatRequest request = buildChatRequest(
-                model, effort, runConfig, projection.state(), prepared.messages(), forceNoTools, responseFormat);
+        ChatRequest request = assembleChatRequest(
+                model, effort, runConfig, systemPrompt, visibleTools, prepared.messages(), responseFormat);
         EagerToolDispatcher eagerDispatcher = (runConfig.eagerToolExecution() && !forceNoTools)
                 ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
                         projection.state(), signal, steeringPending, inheritedAttributes)
@@ -106,16 +110,22 @@ final class ModelStepExecutor {
             }
             signal.throwIfAborted();
             List<SessionEntry> emergencyBranch = prepared.compacted() ? store.getActiveBranch(sessionId) : branch;
-            ContextPipeline.PreparedContext emergency = pipeline
-                    .prepareBranch(emergencyBranch, model, llmClient, ContextPipeline.CompactionMode.EMERGENCY, signal);
+            Map<String, Map<String, Object>> retryState = prepared.compacted()
+                    ? SessionProjector.project(emergencyBranch).state()
+                    : projection.state();
+            String retrySystemPrompt = prepared.compacted()
+                    ? resolveSystemPrompt(model, runConfig, retryState)
+                    : systemPrompt;
+            ContextPipeline.PreparedContext emergency = pipeline.prepareBranch(
+                    emergencyBranch, model, llmClient, retrySystemPrompt, visibleTools,
+                    ContextPipeline.CompactionMode.EMERGENCY, signal);
             signal.throwIfAborted();
             if (!emergency.compacted()) {
                 throw overflow;
             }
             recordCompactionIfApplied(runId, emergency, signal, emitter, fencingToken);
-            Map<String, Map<String, Object>> retryState = SessionProjector.project(emergencyBranch).state();
-            ChatRequest retriedRequest = buildChatRequest(
-                    model, effort, runConfig, retryState, emergency.messages(), forceNoTools, responseFormat);
+            ChatRequest retriedRequest = assembleChatRequest(
+                    model, effort, runConfig, retrySystemPrompt, visibleTools, emergency.messages(), responseFormat);
             EagerToolDispatcher retryEager = (runConfig.eagerToolExecution() && !forceNoTools)
                     ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
                             retryState, signal, steeringPending, inheritedAttributes)
@@ -143,18 +153,37 @@ final class ModelStepExecutor {
                                  List<Message> messages,
                                  boolean forceNoTools,
                                  ResponseFormat responseFormat) {
-        PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
-        List<ToolSpec> visibleTools = forceNoTools
-                ? List.of()
-                : runtime.tools().values().stream()
-                        .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
-                        .map(AgentTool::spec)
-                        .toList();
+        List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
+        String systemPrompt = resolveSystemPrompt(model, runConfig, state);
+        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, messages, responseFormat);
+    }
 
-        String systemPrompt = runConfig.resolveSystemPrompt(
+    private List<ToolSpec> resolveVisibleTools(EffectiveRunConfig runConfig, boolean forceNoTools) {
+        if (forceNoTools) {
+            return List.of();
+        }
+        PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
+        return runtime.tools().values().stream()
+                .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
+                .map(AgentTool::spec)
+                .toList();
+    }
+
+    private String resolveSystemPrompt(ModelSpec model,
+                                       EffectiveRunConfig runConfig,
+                                       Map<String, Map<String, Object>> state) {
+        return runConfig.resolveSystemPrompt(
                 runtime,
                 new AgentRuntime.SessionContext(sessionId, principal, model, state));
+    }
 
+    private ChatRequest assembleChatRequest(ModelSpec model,
+                                            ReasoningEffort effort,
+                                            EffectiveRunConfig runConfig,
+                                            String systemPrompt,
+                                            List<ToolSpec> visibleTools,
+                                            List<Message> messages,
+                                            ResponseFormat responseFormat) {
         return ChatRequest.builder(model)
                 .systemPrompt(systemPrompt)
                 .messages(messages)
@@ -264,8 +293,11 @@ final class ModelStepExecutor {
                 Instant.now(),
                 prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
                 prepared.firstKeptEntryId(),
-                prepared.messagesBefore(),
-                Map.of("messagesAfter", prepared.messagesAfter())
+                prepared.tokensBefore(),
+                Map.of(
+                        "messagesBefore", prepared.messagesBefore(),
+                        "messagesAfter", prepared.messagesAfter()
+                )
         ));
         AgentLoop.emit(emitter, new AgentEvent.CompactionApplied(
                 sessionId, runId, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now()));

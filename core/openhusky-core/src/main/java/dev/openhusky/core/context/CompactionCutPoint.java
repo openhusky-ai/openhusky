@@ -27,10 +27,18 @@ public final class CompactionCutPoint {
     public static Optional<CutResult> findCutPoint(List<SessionEntry> activeBranch,
                                                    int keepRecentTokens,
                                                    int protectedTailMessages) {
+        return findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages, HeuristicTokenEstimator.DEFAULT);
+    }
+
+    public static Optional<CutResult> findCutPoint(List<SessionEntry> activeBranch,
+                                                   int keepRecentTokens,
+                                                   int protectedTailMessages,
+                                                   TokenEstimator estimator) {
         if (activeBranch == null || activeBranch.isEmpty()) {
             return Optional.empty();
         }
 
+        TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
         int effectiveKeepTokens = Math.max(0, keepRecentTokens);
         int effectiveProtectedMessages = Math.max(1, protectedTailMessages);
 
@@ -46,13 +54,13 @@ public final class CompactionCutPoint {
         }
 
         int keptMessages = 0;
-        int keptTokens = 0;
+        long keptTokens = 0L;
         int cutIdx = windowEntries.size();
 
         for (int i = windowEntries.size() - 1; i >= 0; i--) {
             cutIdx = i;
             keptMessages++;
-            keptTokens += estimateEntryTokens(windowEntries.get(i));
+            keptTokens += estimateEntryTokens(windowEntries.get(i), effectiveEstimator);
             if (keptMessages >= effectiveProtectedMessages && keptTokens >= effectiveKeepTokens) {
                 break;
             }
@@ -127,11 +135,11 @@ public final class CompactionCutPoint {
         return entry instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.ToolMessage;
     }
 
-    private static int estimateEntryTokens(SessionEntry entry) {
+    private static int estimateEntryTokens(SessionEntry entry, TokenEstimator estimator) {
         if (entry instanceof SessionEntry.MessageEntry me) {
-            return ContextPipeline.estimateTokens(List.of(me.message()));
+            return Math.max(0, estimator.estimateMessage(me.message()));
         }
-        return ContextPipeline.estimateTokens(SessionProjector.project(List.of(entry)).messages());
+        return Math.max(0, estimator.estimateMessages(SessionProjector.project(List.of(entry)).messages()));
     }
 
     private static int findEntryIndex(List<SessionEntry> branch, String entryId, int limitExclusive) {

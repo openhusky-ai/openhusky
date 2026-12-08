@@ -28,7 +28,7 @@ import java.util.function.Predicate;
  */
 final class HarnessSessionViewMapper {
 
-    private record BranchStats(int messageCount, TokenUsage usage, int contextTokens) {}
+    record BranchStats(int messageCount, TokenUsage usage, int contextTokens) {}
 
     private final SessionStore store;
     private final HarnessProfiles profiles;
@@ -251,48 +251,15 @@ final class HarnessSessionViewMapper {
     static BranchStats computeBranchStats(List<SessionEntry> branch) {
         int msgCount = 0;
         TokenUsage total = TokenUsage.ZERO;
-        int lastCompactionIdx = -1;
-        for (int i = 0; i < branch.size(); i++) {
-            SessionEntry entry = branch.get(i);
-            if (entry instanceof SessionEntry.CompactionEntry) {
-                lastCompactionIdx = i;
-            } else if (entry instanceof SessionEntry.MessageEntry me) {
+        for (SessionEntry entry : branch) {
+            if (entry instanceof SessionEntry.MessageEntry me) {
                 msgCount++;
                 if (me.message() instanceof Message.AssistantMessage am && am.usage() != null) {
                     total = total.plus(am.usage());
                 }
             }
         }
-
-        // Current context window occupancy: use the latest provider-reported AssistantMessage usage
-        // after the last CompactionEntry (+ estimated tokens of any subsequent trailing messages),
-        // or fall back to projected active-window estimate immediately after compaction.
-        int lastReportedIdx = -1;
-        int lastReportedTokens = 0;
-        for (int i = lastCompactionIdx + 1; i < branch.size(); i++) {
-            if (branch.get(i) instanceof SessionEntry.MessageEntry me
-                    && me.message() instanceof Message.AssistantMessage am
-                    && am.usage() != null
-                    && am.usage().totalTokens() > 0) {
-                lastReportedIdx = i;
-                lastReportedTokens = am.usage().totalTokens();
-            }
-        }
-
-        int contextTokens;
-        if (lastReportedIdx >= 0) {
-            List<Message> trailing = new ArrayList<>();
-            for (int i = lastReportedIdx + 1; i < branch.size(); i++) {
-                if (branch.get(i) instanceof SessionEntry.MessageEntry me) {
-                    trailing.add(me.message());
-                }
-            }
-            contextTokens = lastReportedTokens + ContextPipeline.estimateTokens(trailing);
-        } else {
-            List<Message> projected = SessionProjector.project(branch).messages();
-            contextTokens = ContextPipeline.estimateTokens(projected);
-        }
-
+        int contextTokens = ContextPipeline.estimateBranchContextTokens(branch);
         return new BranchStats(msgCount, total, contextTokens);
     }
 

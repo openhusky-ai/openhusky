@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.cluster.RunControlPlane;
@@ -13,6 +14,7 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
@@ -572,8 +574,19 @@ public final class AgentSession {
             }
             SessionStore store = runtime.sessionStore();
             List<SessionEntry> branch = store.getActiveBranch(sessionId);
+            SessionProjection projection = SessionProjector.project(branch);
+            PermissionPolicy policy = policyState.get().policy();
+            List<ToolSpec> visibleTools = runtime.tools().values().stream()
+                    .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
+                    .map(AgentTool::spec)
+                    .toList();
+            String systemPrompt = runtime.systemPromptSupplier() != null
+                    ? runtime.systemPromptSupplier().apply(
+                            new AgentRuntime.SessionContext(sessionId, principal, binding.model(), projection.state()))
+                    : runtime.systemPrompt();
             ContextPipeline.PreparedContext prepared = runtime.contextPipeline()
                     .prepareBranch(branch, binding.model(), binding.client(),
+                            systemPrompt, visibleTools,
                             ContextPipeline.CompactionMode.MANUAL, compactCtrl.signal());
             compactCtrl.signal().throwIfAborted();
             if (!prepared.compacted()) {
@@ -585,8 +598,11 @@ public final class AgentSession {
                     Instant.now(),
                     prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
                     prepared.firstKeptEntryId(),
-                    prepared.messagesBefore(),
-                    Map.of("messagesAfter", prepared.messagesAfter())
+                    prepared.tokensBefore(),
+                    Map.of(
+                            "messagesBefore", prepared.messagesBefore(),
+                            "messagesAfter", prepared.messagesAfter()
+                    )
             ));
             AgentEvent.CompactionApplied event = new AgentEvent.CompactionApplied(
                     sessionId, null, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now());

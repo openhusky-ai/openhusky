@@ -3,6 +3,8 @@ package dev.openhusky.core.context;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.session.SessionEntry;
@@ -13,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -30,6 +33,7 @@ public final class ContextPipeline {
     private static final Logger LOG = LoggerFactory.getLogger(ContextPipeline.class);
 
     public static final int DEFAULT_KEEP_RECENT_TOKENS = 8_000;
+    public static final int DEFAULT_RESERVE_TOKENS = 16_384;
 
     private final double compactionThresholdRatio;
     private final int maxOldToolResultChars;
@@ -37,6 +41,9 @@ public final class ContextPipeline {
     private final int keepRecentTokens;
     private final int maxRecentTurns;
     private final Compactor compactor;
+    private final TokenEstimator tokenEstimator;
+    private final int reserveTokens;
+    private final int maxContextTokens;
 
     public ContextPipeline(double compactionThresholdRatio,
                            int maxOldToolResultChars,
@@ -44,7 +51,8 @@ public final class ContextPipeline {
                            int keepRecentTokens,
                            Compactor compactor) {
         this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
-                keepRecentTokens, 0, compactor);
+                keepRecentTokens, 0, compactor,
+                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0);
     }
 
     public ContextPipeline(double compactionThresholdRatio,
@@ -53,8 +61,28 @@ public final class ContextPipeline {
                            int keepRecentTokens,
                            int maxRecentTurns,
                            Compactor compactor) {
+        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
+                keepRecentTokens, maxRecentTurns, compactor,
+                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0);
+    }
+
+    public ContextPipeline(double compactionThresholdRatio,
+                           int maxOldToolResultChars,
+                           int protectedTailMessages,
+                           int keepRecentTokens,
+                           int maxRecentTurns,
+                           Compactor compactor,
+                           TokenEstimator tokenEstimator,
+                           int reserveTokens,
+                           int maxContextTokens) {
         if (maxRecentTurns < 0) {
             throw new IllegalArgumentException("maxRecentTurns must be >= 0: " + maxRecentTurns);
+        }
+        if (reserveTokens < 0) {
+            throw new IllegalArgumentException("reserveTokens must be >= 0: " + reserveTokens);
+        }
+        if (maxContextTokens < 0) {
+            throw new IllegalArgumentException("maxContextTokens must be >= 0: " + maxContextTokens);
         }
         this.compactionThresholdRatio = compactionThresholdRatio;
         this.maxOldToolResultChars = Math.max(256, maxOldToolResultChars);
@@ -62,6 +90,9 @@ public final class ContextPipeline {
         this.keepRecentTokens = Math.max(0, keepRecentTokens);
         this.maxRecentTurns = maxRecentTurns;
         this.compactor = compactor;
+        this.tokenEstimator = tokenEstimator == null ? HeuristicTokenEstimator.DEFAULT : tokenEstimator;
+        this.reserveTokens = reserveTokens;
+        this.maxContextTokens = maxContextTokens;
     }
 
     /**
@@ -77,7 +108,10 @@ public final class ContextPipeline {
                 protectedTailMessages,
                 keepRecentTokens,
                 maxRecentTurns,
-                compactor
+                compactor,
+                tokenEstimator,
+                reserveTokens,
+                maxContextTokens
         );
     }
 
@@ -106,6 +140,9 @@ public final class ContextPipeline {
     public int keepRecentTokens() { return keepRecentTokens; }
     public int maxRecentTurns() { return maxRecentTurns; }
     public Compactor compactor() { return compactor; }
+    public TokenEstimator tokenEstimator() { return tokenEstimator; }
+    public int reserveTokens() { return reserveTokens; }
+    public int maxContextTokens() { return maxContextTokens; }
 
     public enum CompactionMode {
         /** Triggered only when estimated tokens exceed the configured threshold. */
@@ -124,29 +161,41 @@ public final class ContextPipeline {
                                          LlmClient activeClient,
                                          CompactionMode mode,
                                          AbortSignal signal) {
+        return prepareBranch(activeBranch, modelSpec, activeClient, null, List.of(), mode, signal);
+    }
+
+    public PreparedContext prepareBranch(List<SessionEntry> activeBranch,
+                                         ModelSpec modelSpec,
+                                         LlmClient activeClient,
+                                         String systemPrompt,
+                                         List<ToolSpec> tools,
+                                         CompactionMode mode,
+                                         AbortSignal signal) {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         effectiveSignal.throwIfAborted();
         CompactionMode effectiveMode = mode == null ? CompactionMode.PROACTIVE : mode;
 
         List<Message> projected = SessionProjector.project(activeBranch).messages();
         List<Message> windowed = windowRecentTurns(projected, maxRecentTurns);
+        boolean anchorEligible = windowed.size() == projected.size();
         List<Message> sanitized = ToolPairSanitizer.sanitize(windowed);
         List<Message> pruned = microPruneOldToolResults(sanitized);
 
-        int estimatedTokens = estimateTokens(pruned);
+        int estimatedTokens = estimateContextTokensInternal(
+                activeBranch, pruned, systemPrompt, tools, tokenEstimator, anchorEligible);
         int threshold = computeThreshold(modelSpec);
         boolean forceCompact = effectiveMode != CompactionMode.PROACTIVE;
 
         if ((forceCompact || estimatedTokens >= threshold) && compactor != null) {
             Optional<CompactionCutPoint.CutResult> cutOpt =
-                    CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages);
+                    CompactionCutPoint.findCutPoint(activeBranch, keepRecentTokens, protectedTailMessages, tokenEstimator);
             if (cutOpt.isEmpty() && keepRecentTokens > 0) {
-                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages);
+                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, protectedTailMessages, tokenEstimator);
             }
             boolean allowMinimumTailRelaxation = effectiveMode == CompactionMode.EMERGENCY
                     || estimatedTokens >= threshold;
             if (cutOpt.isEmpty() && allowMinimumTailRelaxation && protectedTailMessages > 1) {
-                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, 1);
+                cutOpt = CompactionCutPoint.findCutPoint(activeBranch, 0, 1, tokenEstimator);
             }
             if (cutOpt.isPresent()) {
                 CompactionCutPoint.CutResult cut = cutOpt.get();
@@ -173,7 +222,8 @@ public final class ContextPipeline {
                                 summary,
                                 cut.firstKeptEntryId(),
                                 pruned.size(),
-                                finalMessages.size()
+                                finalMessages.size(),
+                                estimatedTokens
                         );
                     }
                 }
@@ -184,7 +234,117 @@ public final class ContextPipeline {
             }
         }
 
-        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size());
+        return new PreparedContext(pruned, false, null, null, sanitized.size(), pruned.size(), estimatedTokens);
+    }
+
+    /**
+     * Estimates current context occupancy for an active session branch using provider-reported
+     * {@link TokenUsage} anchoring when available, falling back to full estimation via this
+     * pipeline's configured {@link TokenEstimator}.
+     */
+    public int estimateContextTokens(List<SessionEntry> activeBranch,
+                                     List<Message> prunedProjected,
+                                     String systemPrompt,
+                                     List<ToolSpec> tools) {
+        boolean anchorEligible = true;
+        if (maxRecentTurns > 0 && activeBranch != null && !activeBranch.isEmpty()) {
+            List<Message> projected = SessionProjector.project(activeBranch).messages();
+            anchorEligible = windowRecentTurns(projected, maxRecentTurns).size() == projected.size();
+        }
+        return estimateContextTokensInternal(
+                activeBranch, prunedProjected, systemPrompt, tools, tokenEstimator, anchorEligible);
+    }
+
+    /**
+     * Single source of truth for usage-anchored branch context token estimation (shared by core and UI).
+     */
+    public static int estimateBranchContextTokens(List<SessionEntry> activeBranch) {
+        return estimateBranchContextTokens(activeBranch, null, List.of(), HeuristicTokenEstimator.DEFAULT);
+    }
+
+    /**
+     * Single source of truth for usage-anchored branch context token estimation with optional
+     * system prompt, tool schemas, and custom {@link TokenEstimator}.
+     */
+    public static int estimateBranchContextTokens(List<SessionEntry> activeBranch,
+                                                  String systemPrompt,
+                                                  List<ToolSpec> tools,
+                                                  TokenEstimator estimator) {
+        TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
+        return estimateContextTokensInternal(activeBranch, null, systemPrompt, tools, effectiveEstimator, true);
+    }
+
+    private static int estimateContextTokensInternal(List<SessionEntry> activeBranch,
+                                                     List<Message> prunedProjected,
+                                                     String systemPrompt,
+                                                     List<ToolSpec> tools,
+                                                     TokenEstimator estimator,
+                                                     boolean anchorEligible) {
+        if (anchorEligible && activeBranch != null && !activeBranch.isEmpty()) {
+            int lastCompactionIdx = -1;
+            for (int i = 0; i < activeBranch.size(); i++) {
+                if (activeBranch.get(i) instanceof SessionEntry.CompactionEntry) {
+                    lastCompactionIdx = i;
+                }
+            }
+
+            int lastReportedIdx = -1;
+            Message.AssistantMessage lastReportedMsg = null;
+            for (int i = lastCompactionIdx + 1; i < activeBranch.size(); i++) {
+                if (activeBranch.get(i) instanceof SessionEntry.MessageEntry me
+                        && me.message() instanceof Message.AssistantMessage am
+                        && am.usage() != null
+                        && am.usage().totalInputTokens() > 0) {
+                    lastReportedIdx = i;
+                    lastReportedMsg = am;
+                }
+            }
+
+            if (lastReportedIdx >= 0 && lastReportedMsg != null) {
+                TokenUsage usage = lastReportedMsg.usage();
+                int estimatedAssistant = Math.max(0, estimator.estimateMessage(lastReportedMsg));
+                int assistantContribution = usage.outputTokens() > 0
+                        ? Math.min(usage.outputTokens(), estimatedAssistant)
+                        : estimatedAssistant;
+                long total = (long) usage.totalInputTokens() + assistantContribution;
+
+                List<Message> trailing = new ArrayList<>();
+                for (int i = lastReportedIdx + 1; i < activeBranch.size(); i++) {
+                    SessionEntry entry = activeBranch.get(i);
+                    if (entry instanceof SessionEntry.MessageEntry me) {
+                        trailing.add(me.message());
+                    } else if (entry instanceof SessionEntry.CustomEntry ce && ce.modelVisible()) {
+                        trailing.addAll(SessionProjector.project(List.of(ce)).messages());
+                    }
+                }
+                if (!trailing.isEmpty()) {
+                    total += Math.max(0, estimator.estimateMessages(trailing));
+                }
+                return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
+            }
+        }
+
+        List<Message> effectiveMessages = prunedProjected;
+        if (effectiveMessages == null) {
+            effectiveMessages = (activeBranch == null || activeBranch.isEmpty())
+                    ? List.of()
+                    : SessionProjector.project(activeBranch).messages();
+        }
+        long total = 0L;
+        if (systemPrompt != null && !systemPrompt.isEmpty()) {
+            total += Math.max(0, estimator.estimateText(systemPrompt));
+        }
+        if (tools != null && !tools.isEmpty()) {
+            total += Math.max(0, estimator.estimateTools(tools));
+        }
+        if (!effectiveMessages.isEmpty()) {
+            total += Math.max(0, estimator.estimateMessages(effectiveMessages));
+        }
+        if (total == 0L) {
+            return 0;
+        }
+        total += HeuristicTokenEstimator.REQUEST_PRIMING_TOKENS;
+        return (int) Math.min(Integer.MAX_VALUE, total);
     }
 
     private static List<Message> windowRecentTurns(List<Message> messages, int maxRecentTurns) {
@@ -217,8 +377,18 @@ public final class ContextPipeline {
                 && meta.get("compactionEntryId") == null;
     }
 
-    private int computeThreshold(ModelSpec modelSpec) {
-        return (int) (Math.max(1024, modelSpec.contextWindow() - modelSpec.maxOutputTokens()) * compactionThresholdRatio);
+    /**
+     * Computes the proactive compaction trigger threshold for the given {@link ModelSpec}.
+     * Reserves at least {@code max(modelSpec.maxOutputTokens(), min(reserveTokens, contextWindow / 4))}
+     * for generation/summarization headroom (preventing small-window local models from being starved
+     * by the default reserve) and applies the optional {@link #maxContextTokens()} soft cap when configured.
+     */
+    public int computeThreshold(ModelSpec modelSpec) {
+        int boundedReserve = Math.min(reserveTokens, modelSpec.contextWindow() / 4);
+        int effectiveReserve = Math.max(modelSpec.maxOutputTokens(), boundedReserve);
+        int available = Math.max(1024, modelSpec.contextWindow() - effectiveReserve);
+        int ratioThreshold = (int) (available * compactionThresholdRatio);
+        return maxContextTokens > 0 ? Math.min(ratioThreshold, maxContextTokens) : ratioThreshold;
     }
 
     private List<Message> microPruneOldToolResults(List<Message> messages) {
@@ -249,30 +419,11 @@ public final class ContextPipeline {
         return List.copyOf(out);
     }
 
-    /** Fast CJK-friendly heuristic token estimator (pluggable tiktoken/jtokkit can be added later). */
+    /**
+     * Estimates tokens for a message list using the default script-aware {@link HeuristicTokenEstimator}.
+     */
     public static int estimateTokens(List<Message> messages) {
-        if (messages == null || messages.isEmpty()) {
-            return 0;
-        }
-        int chars = 0;
-        for (Message m : messages) {
-            for (ContentBlock block : m.content()) {
-                if (block instanceof ContentBlock.TextBlock tb) {
-                    chars += tb.text().length();
-                } else if (block instanceof ContentBlock.ThinkingBlock th) {
-                    chars += th.thinking().length();
-                } else if (block instanceof ContentBlock.ToolCallBlock tc) {
-                    chars += tc.name().length() + tc.argumentsJson().length();
-                } else if (block instanceof ContentBlock.ToolResultBlock tr) {
-                    chars += tr.plainText().length() + tr.toolName().length();
-                } else if (block instanceof ContentBlock.ImageBlock) {
-                    chars += 1000;
-                } else {
-                    throw new IllegalStateException("Unhandled ContentBlock: " + block);
-                }
-            }
-        }
-        return Math.max(1, chars / 3);
+        return HeuristicTokenEstimator.DEFAULT.estimateMessages(messages);
     }
 
     public record CompactionRequest(
@@ -302,8 +453,18 @@ public final class ContextPipeline {
             String compactionSummary,
             String firstKeptEntryId,
             int messagesBefore,
-            int messagesAfter
-    ) {}
+            int messagesAfter,
+            int tokensBefore
+    ) {
+        public PreparedContext(List<Message> messages,
+                               boolean compacted,
+                               String compactionSummary,
+                               String firstKeptEntryId,
+                               int messagesBefore,
+                               int messagesAfter) {
+            this(messages, compacted, compactionSummary, firstKeptEntryId, messagesBefore, messagesAfter, 0);
+        }
+    }
 
     public static final class Builder {
         private double compactionThresholdRatio = 0.80;
@@ -312,6 +473,9 @@ public final class ContextPipeline {
         private int keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS;
         private int maxRecentTurns = 0;
         private Compactor compactor;
+        private TokenEstimator tokenEstimator = HeuristicTokenEstimator.DEFAULT;
+        private int reserveTokens = DEFAULT_RESERVE_TOKENS;
+        private int maxContextTokens = 0;
 
         private Builder() {}
 
@@ -348,6 +512,27 @@ public final class ContextPipeline {
             return this;
         }
 
+        public Builder tokenEstimator(TokenEstimator tokenEstimator) {
+            this.tokenEstimator = Objects.requireNonNull(tokenEstimator, "tokenEstimator");
+            return this;
+        }
+
+        public Builder reserveTokens(int reserveTokens) {
+            if (reserveTokens < 0) {
+                throw new IllegalArgumentException("reserveTokens must be >= 0: " + reserveTokens);
+            }
+            this.reserveTokens = reserveTokens;
+            return this;
+        }
+
+        public Builder maxContextTokens(int maxContextTokens) {
+            if (maxContextTokens < 0) {
+                throw new IllegalArgumentException("maxContextTokens must be >= 0: " + maxContextTokens);
+            }
+            this.maxContextTokens = maxContextTokens;
+            return this;
+        }
+
         public ContextPipeline build() {
             return new ContextPipeline(
                     compactionThresholdRatio,
@@ -355,7 +540,10 @@ public final class ContextPipeline {
                     protectedTailMessages,
                     keepRecentTokens,
                     maxRecentTurns,
-                    compactor
+                    compactor,
+                    tokenEstimator,
+                    reserveTokens,
+                    maxContextTokens
             );
         }
     }
