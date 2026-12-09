@@ -23,6 +23,7 @@ import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -284,7 +285,7 @@ class AgUiDxAndProjectorTest {
         assertEquals("{\"cmd\":\"ls\"}", v2.get("effectiveArgumentsJson"));
 
         List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
-                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 42L, now));
+                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 42L, null, now));
         AgUiEvent.RunFinished rf = assertInstanceOf(AgUiEvent.RunFinished.class, finished.get(0));
         assertEquals(42L, rf.metadata().get("durationMs"));
     }
@@ -307,7 +308,7 @@ class AgUiDxAndProjectorTest {
                                 "toolDetails", Map.of("tc-1", Map.of("hits", 2)),
                                 "approvalModifications", Map.of("tc-1", "{\"q\":\"docs-safe\"}")
                         ))),
-                new SessionEntry.CompactionEntry("c1", "e3", t0, "Compacted summary", "e4", 10, Map.of()),
+                new SessionEntry.CompactionEntry("c1", "e3", t0, "Compacted summary", "e4", 10, Map.of(), BranchSnapshot.EMPTY),
                 new SessionEntry.MessageEntry("e4", "c1", t0, new Message.UserMessage(
                         List.of(
                                 new ContentBlock.TextBlock("Look at this image"),

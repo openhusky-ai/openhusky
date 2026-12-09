@@ -74,9 +74,9 @@ public sealed interface SessionEntry permits
      * Non-destructive compaction anchor: historical entries before {@code firstKeptEntryId} remain intact
      * for audit/replay/fork, while {@link SessionProjector} starts model history from this summary.
      *
-     * <p>When {@code baseSnapshot} is non-null, it captures the exact folded non-message branch state
+     * <p>{@code baseSnapshot} is strictly required and captures the exact folded non-message branch state
      * strictly before {@code firstKeptEntryId} (or strictly before this compaction entry when
-     * {@code firstKeptEntryId} is null or absent), making the active window self-contained.</p>
+     * {@code firstKeptEntryId} is null or absent), making every active window self-contained.</p>
      */
     record CompactionEntry(
             String id,
@@ -93,18 +93,7 @@ public sealed interface SessionEntry permits
             timestamp = timestamp == null ? Instant.now() : timestamp;
             summary = Objects.requireNonNull(summary, "summary");
             metadata = unmodifiableMap(metadata);
-        }
-
-        public CompactionEntry(
-                String id,
-                String parentId,
-                Instant timestamp,
-                String summary,
-                String firstKeptEntryId,
-                int tokensBefore,
-                Map<String, Object> metadata
-        ) {
-            this(id, parentId, timestamp, summary, firstKeptEntryId, tokensBefore, metadata, null);
+            baseSnapshot = Objects.requireNonNull(baseSnapshot, "baseSnapshot");
         }
     }
 

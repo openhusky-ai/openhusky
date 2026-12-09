@@ -4,13 +4,8 @@ import dev.openhusky.session.SessionException;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.HashSet;
-import java.util.Locale;
-import java.util.Set;
 
 /**
  * Multi-dialect idempotent DDL initializer for {@link JdbcSessionStore}.
@@ -46,15 +41,13 @@ final class JdbcSessionSchema {
                     + "active_leaf_seq BIGINT NOT NULL DEFAULT 0, "
                     + "window_start_entry_id VARCHAR(128), "
                     + "window_start_seq BIGINT NOT NULL DEFAULT 0, "
-                    + "head_snapshot_json " + textType + ", "
+                    + "head_snapshot_json " + textType + " NOT NULL, "
                     + "entry_count INT NOT NULL DEFAULT 0, "
                     + "fencing_epoch BIGINT NOT NULL DEFAULT 0, "
                     + "metadata_json " + textType + ", "
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
                     + ")");
-
-            ensureSessionColumns(st, sessionsTable, textType);
 
             JdbcDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "sessions_tenant_updated",
@@ -83,8 +76,6 @@ final class JdbcSessionSchema {
                     + "FOREIGN KEY (session_id) REFERENCES " + sessionsTable + " (session_id) ON DELETE CASCADE"
                     + ")");
 
-            ensureEntryColumns(st, entriesTable);
-
             JdbcDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "entries_session_seq",
                     entriesTable,
@@ -96,43 +87,5 @@ final class JdbcSessionSchema {
         } catch (SQLException e) {
             throw new SessionException("Failed to initialize JDBC session schema", e);
         }
-    }
-
-    private static void ensureSessionColumns(Statement st, String sessionsTable, String textType) throws SQLException {
-        Set<String> cols = readColumnNames(st, sessionsTable);
-        if (!cols.contains("active_leaf_seq")) {
-            st.execute("ALTER TABLE " + sessionsTable + " ADD COLUMN active_leaf_seq BIGINT NOT NULL DEFAULT 0");
-        }
-        if (!cols.contains("window_start_entry_id")) {
-            st.execute("ALTER TABLE " + sessionsTable + " ADD COLUMN window_start_entry_id VARCHAR(128)");
-        }
-        if (!cols.contains("window_start_seq")) {
-            st.execute("ALTER TABLE " + sessionsTable + " ADD COLUMN window_start_seq BIGINT NOT NULL DEFAULT 0");
-        }
-        if (!cols.contains("head_snapshot_json")) {
-            st.execute("ALTER TABLE " + sessionsTable + " ADD COLUMN head_snapshot_json " + textType);
-        }
-    }
-
-    private static void ensureEntryColumns(Statement st, String entriesTable) throws SQLException {
-        Set<String> cols = readColumnNames(st, entriesTable);
-        if (!cols.contains("approval_id")) {
-            st.execute("ALTER TABLE " + entriesTable + " ADD COLUMN approval_id VARCHAR(128)");
-        }
-    }
-
-    private static Set<String> readColumnNames(Statement st, String tableName) throws SQLException {
-        Set<String> cols = new HashSet<>();
-        try (ResultSet rs = st.executeQuery("SELECT * FROM " + tableName + " WHERE 1 = 0")) {
-            ResultSetMetaData meta = rs.getMetaData();
-            int count = meta.getColumnCount();
-            for (int i = 1; i <= count; i++) {
-                String name = meta.getColumnName(i);
-                if (name != null) {
-                    cols.add(name.toLowerCase(Locale.ROOT));
-                }
-            }
-        }
-        return cols;
     }
 }

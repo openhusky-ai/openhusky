@@ -319,23 +319,23 @@ class StructuredOutputWireTest {
     }
 
     @Test
-    void preservesLegacyConstructorsAndBuilderRoundTrip() {
+    void preservesCanonicalConstructorsAndBuilderRoundTrip() {
         ModelSpec model = ModelSpec.custom("m1", 8_192, 1_024);
-        ChatRequest legacyReq = new ChatRequest(
+        ChatRequest req = new ChatRequest(
                 model, "sys", List.of(), List.of(), 0.2, 500,
-                ReasoningEffort.LOW, CacheRetention.NONE, "k", Map.of(), Map.of());
-        assertNull(legacyReq.responseFormat());
+                ReasoningEffort.LOW, CacheRetention.NONE, "k", Map.of(), Map.of(), null);
+        assertNull(req.responseFormat());
 
-        ChatRequest withFmt = legacyReq.toBuilder()
+        ChatRequest withFmt = req.toBuilder()
                 .responseFormat(ResponseFormat.jsonObject())
                 .build();
         assertEquals(ResponseFormat.jsonObject(), withFmt.responseFormat());
         assertEquals(ResponseFormat.jsonObject(), withFmt.withModel(model).responseFormat());
 
-        OpenAiCompat legacyCompat = new OpenAiCompat(
+        OpenAiCompat compat = new OpenAiCompat(
                 OpenAiCompat.MaxTokensField.MAX_TOKENS,
                 OpenAiCompat.ThinkingFormat.NONE,
-                false, true, false, false, false);
-        assertEquals(OpenAiCompat.StructuredOutputMode.JSON_SCHEMA, legacyCompat.structuredOutputMode());
+                false, true, false, false, false, null);
+        assertEquals(OpenAiCompat.StructuredOutputMode.JSON_SCHEMA, compat.structuredOutputMode());
     }
 }

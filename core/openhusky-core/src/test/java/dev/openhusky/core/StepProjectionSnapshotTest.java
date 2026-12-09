@@ -13,6 +13,8 @@ import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
+import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -32,6 +34,8 @@ import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
+import dev.openhusky.session.SessionProjection;
+import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.SessionSummary;
@@ -416,6 +420,124 @@ class StepProjectionSnapshotTest {
                     "Snapshot captured between policyGen bump and cleared=true persist MUST NOT bypass revocation");
         } finally {
             bg.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentModelChangeDuringFullCompactionDoesNotDivergeHeadAndActiveWindow() {
+        InMemorySessionStore store = new InMemorySessionStore();
+        String sid = "s-concurrent-full-compact";
+        store.create(SessionHeader.defaults(sid));
+        store.appendToLeaf(sid, parent -> new SessionEntry.ModelChangeEntry(
+                "e1", parent, Instant.now(), "test", "model-v1", "initial"));
+        store.appendToLeaf(sid, parent -> new SessionEntry.MessageEntry(
+                "e2", parent, Instant.now(), Message.UserMessage.of("hello")));
+
+        LlmProvider provider = (req, sig, onEvent) -> new ChatResponse(
+                Message.AssistantMessage.text("ok"),
+                StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+
+        AtomicBoolean switchedModelDuringPrepare = new AtomicBoolean(false);
+        ContextStrategy strategy = req -> {
+            if (switchedModelDuringPrepare.compareAndSet(false, true)) {
+                // Simulate concurrent control-plane setModel landing while full compaction summarizes
+                store.appendToLeaf(sid, parent -> new SessionEntry.ModelChangeEntry(
+                        "e-concurrent-m2", parent, Instant.now(), "test", "model-v2", "switch"));
+            }
+            return new ContextPipeline.PreparedContext(
+                    List.of(Message.UserMessage.of("summary")),
+                    true,
+                    "Full summary",
+                    null, // full compaction (firstKeptEntryId == null)
+                    1,
+                    1,
+                    100,
+                    Map.of());
+        };
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .contextStrategy(strategy)
+                .build()) {
+            AgentSession session = runtime.openSession(sid, Principal.anonymous());
+            assertTrue(session.compactNow());
+
+            SessionHead head = store.loadHead(sid).orElseThrow();
+            ActiveSessionWindow window = store.loadActiveWindow(sid).orElseThrow();
+            SessionProjection windowProj = SessionProjector.project(window.entries());
+            SessionProjection fullProj = SessionProjector.project(store.getActiveBranch(sid));
+
+            assertEquals("model-v2", head.snapshot().activeModel().modelId());
+            assertNotNull(windowProj.activeModel());
+            assertEquals("model-v2", windowProj.activeModel().modelId());
+            assertNotNull(fullProj.activeModel());
+            assertEquals("model-v2", fullProj.activeModel().modelId());
+
+            SessionEntry.CompactionEntry persistedCompaction = store.getActiveBranch(sid).stream()
+                    .filter(SessionEntry.CompactionEntry.class::isInstance)
+                    .map(SessionEntry.CompactionEntry.class::cast)
+                    .reduce((first, second) -> second)
+                    .orElseThrow();
+            assertNotNull(persistedCompaction.baseSnapshot());
+            assertNotNull(persistedCompaction.baseSnapshot().activeModel());
+            assertEquals("model-v2", persistedCompaction.baseSnapshot().activeModel().modelId());
+        }
+    }
+
+    @Test
+    void fullCompactionFencingEpochLossImmediatelyRethrowsWithoutRetry() {
+        AtomicInteger fencedAppendAttempts = new AtomicInteger();
+        CountingSessionStore store = new CountingSessionStore(new InMemorySessionStore()) {
+            @Override
+            public SessionEntry appendToLeafFenced(String sessionId, long expectedEpoch,
+                                                   Function<String, SessionEntry> entryFactory) {
+                fencedAppendAttempts.incrementAndGet();
+                return super.appendToLeafFenced(sessionId, expectedEpoch, entryFactory);
+            }
+        };
+        String sid = "s-full-compact-fence-loss";
+        store.create(SessionHeader.defaults(sid));
+        store.appendToLeaf(sid, parent -> new SessionEntry.MessageEntry(
+                "e1", parent, Instant.now(), Message.UserMessage.of("hello")));
+
+        LlmProvider provider = (req, sig, onEvent) -> new ChatResponse(
+                Message.AssistantMessage.text("ok"),
+                StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+
+        ContextStrategy strategy = req -> {
+            // Simulate a newer pod advancing fencing epoch far ahead while compaction runs
+            store.appendToLeafFenced(sid, 999L, parent -> new SessionEntry.ModelChangeEntry(
+                    "e-newer-pod", parent, Instant.now(), "test", "model-newer", "takeover"));
+            return new ContextPipeline.PreparedContext(
+                    List.of(Message.UserMessage.of("summary")),
+                    true,
+                    "Full summary",
+                    null,
+                    1,
+                    1,
+                    100,
+                    Map.of());
+        };
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .contextStrategy(strategy)
+                .build()) {
+            AgentSession session = runtime.openSession(sid, Principal.anonymous());
+            store.resetBranchReads();
+            fencedAppendAttempts.set(0);
+
+            StaleSessionWriteException ex = assertThrows(StaleSessionWriteException.class, session::compactNow);
+            assertNotNull(ex.expectedEpoch(), "Fencing-epoch loss must preserve expectedEpoch");
+            // 1 append from strategy (epoch=999) + 1 fenced compaction attempt that immediately failed without retry
+            assertEquals(2, fencedAppendAttempts.get(),
+                    "Full compaction MUST NOT retry when StaleSessionWriteException carries expectedEpoch");
+            assertEquals(0, store.headReads(),
+                    "Fencing-epoch loss must immediately rethrow without calling loadHead()");
         }
     }
 

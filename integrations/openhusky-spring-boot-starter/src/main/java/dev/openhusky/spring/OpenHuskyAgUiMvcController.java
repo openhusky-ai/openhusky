@@ -27,11 +27,11 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -40,12 +40,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
 /**
  * Thin Spring MVC {@link RestController} bridging {@link AgUiRunner} to {@link SseEmitter}
  * via {@link SpringMvcSseBridge} and {@link AgUiHttpProtocol} with virtual-thread dispatch,
- * fail-closed authentication via {@link SpringAgUiPrincipalResolver}, and full RFC-014
+ * fail-closed authentication via {@link SpringAgUiPrincipalResolver}, bounded request body
+ * protection (HTTP 413), async Servlet thread release ({@link DeferredResult}), and full RFC-014
  * stateless multi-pod endpoint parity ({@code /run}, {@code /steer}, {@code /follow-up},
  * {@code /abort}, {@code /approve}, {@code /runs/{runId}/stream}, {@code /threads/{threadId}/status}).
  */
@@ -54,6 +56,8 @@ import java.util.function.Consumer;
 public class OpenHuskyAgUiMvcController {
 
     private static final Logger log = LoggerFactory.getLogger(OpenHuskyAgUiMvcController.class);
+    private static final ExecutorService ASYNC_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mvc-agui-async-");
 
     private final AgUiRunner runner;
     private final SpringAgUiPrincipalResolver principalResolver;
@@ -61,14 +65,9 @@ public class OpenHuskyAgUiMvcController {
     private final boolean allowAnonymous;
     private final Duration heartbeatInterval;
     private final OpenHuskyProperties.Agui.Mvc.DisconnectPolicy disconnectPolicy;
-
-    public OpenHuskyAgUiMvcController(
-            AgUiRunner runner,
-            SpringAgUiPrincipalResolver principalResolver,
-            OpenHuskyProperties properties
-    ) {
-        this(runner, principalResolver, properties, null);
-    }
+    private final Duration startupTimeout;
+    private final long sseTimeoutMillis;
+    private final int maxRequestBodyBytes;
 
     public OpenHuskyAgUiMvcController(
             AgUiRunner runner,
@@ -83,25 +82,31 @@ public class OpenHuskyAgUiMvcController {
         this.allowAnonymous = mvc.isAllowAnonymous();
         this.heartbeatInterval = mvc.getHeartbeatInterval();
         this.disconnectPolicy = mvc.getDisconnectPolicy();
+        this.startupTimeout = mvc.getStartupTimeout();
+        this.sseTimeoutMillis = SpringMvcSseBridge.resolveSseTimeoutMillis(mvc.getSseTimeout());
+        this.maxRequestBodyBytes = mvc.getMaxRequestBodyBytes();
     }
 
     @PostMapping(path = {"", "/", "/run"})
     public SseEmitter run(
             HttpServletRequest request,
-            HttpServletResponse response,
-            @RequestBody(required = false) String rawBody
+            HttpServletResponse response
     ) throws IOException {
         final Principal principal;
         final AgUiRunInput input;
         final RunOptions runOptions;
         try {
             principal = authenticate(request);
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             input = AgUiRunInput.fromJson(rawBody);
             if (input.extractLatestUserMessage().isEmpty()) {
                 writeJsonError(response, HttpStatus.BAD_REQUEST, "Request must contain at least one user message");
                 return null;
             }
             runOptions = resolveRunOptions(request, input, principal);
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            writeJsonError(response, HttpStatus.PAYLOAD_TOO_LARGE, ex.getMessage());
+            return null;
         } catch (RuntimeException ex) {
             if (writeMappedError(response, ex)) {
                 return null;
@@ -145,18 +150,18 @@ public class OpenHuskyAgUiMvcController {
     }
 
     @PostMapping("/steer")
-    public ResponseEntity<Map<String, Object>> steer(
-            HttpServletRequest request,
-            @RequestBody(required = false) String rawBody
-    ) {
+    public ResponseEntity<Map<String, Object>> steer(HttpServletRequest request) throws IOException {
         try {
             Principal principal = authenticate(request);
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.SteerRequest req = AgUiHttpProtocol.parseSteerRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
             boolean accepted = principal != null
                     ? runner.steer(req.threadId(), principal, req.instruction())
                     : runner.steer(req.threadId(), req.instruction());
             return ResponseEntity.ok(Map.of("accepted", accepted));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return payloadTooLargeEntity(ex);
         } catch (RuntimeException ex) {
             ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
             if (error != null) {
@@ -167,12 +172,10 @@ public class OpenHuskyAgUiMvcController {
     }
 
     @PostMapping("/follow-up")
-    public ResponseEntity<Map<String, Object>> followUp(
-            HttpServletRequest request,
-            @RequestBody(required = false) String rawBody
-    ) {
+    public ResponseEntity<Map<String, Object>> followUp(HttpServletRequest request) throws IOException {
         try {
             Principal principal = authenticate(request);
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.FollowUpRequest req = AgUiHttpProtocol.parseFollowUpRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
             RunOptions runOptions = resolveSyntheticRunOptions(
@@ -184,6 +187,8 @@ public class OpenHuskyAgUiMvcController {
             return ResponseEntity.status(HttpStatus.ACCEPTED)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(AgUiHttpProtocol.buildFollowUpPayload(req.threadId(), accepted));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return payloadTooLargeEntity(ex);
         } catch (RuntimeException ex) {
             ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
             if (error != null) {
@@ -194,16 +199,16 @@ public class OpenHuskyAgUiMvcController {
     }
 
     @PostMapping("/abort")
-    public ResponseEntity<Map<String, Object>> abort(
-            HttpServletRequest request,
-            @RequestBody(required = false) String rawBody
-    ) {
+    public ResponseEntity<Map<String, Object>> abort(HttpServletRequest request) throws IOException {
         try {
             Principal principal = authenticate(request);
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.AbortRequest req = AgUiHttpProtocol.parseAbortRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
             boolean aborted = runner.abort(req.threadId(), req.runId(), principal, req.reason());
             return ResponseEntity.ok(Map.of("aborted", aborted));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return payloadTooLargeEntity(ex);
         } catch (RuntimeException ex) {
             ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
             if (error != null) {
@@ -214,19 +219,22 @@ public class OpenHuskyAgUiMvcController {
     }
 
     @PostMapping("/approve")
-    public SseEmitter approve(
+    public Object approve(
             HttpServletRequest request,
-            HttpServletResponse response,
-            @RequestBody(required = false) String rawBody
+            HttpServletResponse response
     ) throws IOException {
         final Principal principal;
         final AgUiHttpProtocol.ApproveRequest req;
         try {
             principal = authenticate(request);
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             req = AgUiHttpProtocol.parseApproveRequest(AgUiHttpProtocol.parseJsonObject(rawBody));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return payloadTooLargeEntity(ex);
         } catch (RuntimeException ex) {
-            if (writeMappedError(response, ex)) {
-                return null;
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return error;
             }
             throw ex;
         }
@@ -237,13 +245,16 @@ public class OpenHuskyAgUiMvcController {
                 boolean resolved = principal != null
                         ? runner.approve(req.approvalId(), req.decision(), principal)
                         : runner.approve(req.approvalId(), req.decision());
-                SpringMvcSseBridge.writeJson(response, HttpStatus.OK, Map.of("resolved", resolved));
+                return ResponseEntity.ok()
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("resolved", resolved));
             } catch (RuntimeException ex) {
-                if (!writeMappedError(response, ex)) {
-                    throw ex;
+                ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+                if (error != null) {
+                    return error;
                 }
+                throw ex;
             }
-            return null;
         }
 
         // 2. Archetype B Suspend/Resume HITL path.
@@ -251,16 +262,18 @@ public class OpenHuskyAgUiMvcController {
                 || (req.threadId() != null && !req.threadId().isBlank()
                 && AgUiHttpProtocol.hasSuspendedApprovalRecord(runner, req.threadId(), req.approvalId()));
         if (!suspendMode) {
-            SpringMvcSseBridge.writeJson(response, HttpStatus.OK, Map.of("resolved", false));
-            return null;
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("resolved", false));
         }
 
         String resolvedThreadId = req.threadId();
         if (resolvedThreadId == null || resolvedThreadId.isBlank()) {
             Optional<String> found = AgUiHttpProtocol.findThreadIdForApproval(runner, req.approvalId());
             if (found.isEmpty()) {
-                writeJsonError(response, HttpStatus.NOT_FOUND, "Pending approval not found: " + req.approvalId());
-                return null;
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Pending approval not found: " + req.approvalId()));
             }
             resolvedThreadId = found.get();
         }
@@ -269,15 +282,15 @@ public class OpenHuskyAgUiMvcController {
         try {
             runOptions = resolveSyntheticRunOptions(request, resolvedThreadId, List.of(), principal);
         } catch (RuntimeException ex) {
-            if (writeMappedError(response, ex)) {
-                return null;
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return error;
             }
             throw ex;
         }
 
         if (AgUiHttpProtocol.wantsJsonOnly(request.getHeader("Accept"))) {
-            handleSuspendApproveJson(response, resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
-            return null;
+            return handleSuspendApproveJson(resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
         }
         return handleSuspendApproveSse(response, resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
     }
@@ -360,24 +373,51 @@ public class OpenHuskyAgUiMvcController {
         }
     }
 
-    private void handleSuspendApproveJson(
-            HttpServletResponse response,
+    private DeferredResult<ResponseEntity<?>> handleSuspendApproveJson(
             String threadId,
             String approvalId,
             ApprovalDecision decision,
             Principal principal,
             RunOptions runOptions
-    ) throws IOException {
-        try {
-            RunResult result = runner.resumeApprovalSequenced(
-                    threadId, approvalId, decision, principal, runOptions, AbortSignal.none(), ignored -> {});
-            SpringMvcSseBridge.writeJson(
-                    response, HttpStatus.OK, AgUiHttpProtocol.buildSuspendApprovePayload(threadId, result));
-        } catch (RuntimeException ex) {
-            if (!writeMappedError(response, ex)) {
-                throw ex;
+    ) {
+        DeferredResult<ResponseEntity<?>> deferred = new DeferredResult<>(sseTimeoutMillis);
+        AbortSignal.Controller controller = AbortSignal.create();
+        boolean abortOnDisconnect = disconnectPolicy == OpenHuskyProperties.Agui.Mvc.DisconnectPolicy.ABORT;
+
+        deferred.onTimeout(() -> {
+            try {
+                deferred.setResult(ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Approval resume timed out")));
+            } finally {
+                controller.abort("AG-UI JSON approval resume timed out");
             }
-        }
+        });
+        deferred.onError(ex -> {
+            if (abortOnDisconnect) {
+                controller.abort("AG-UI JSON approval resume client disconnected");
+            }
+        });
+
+        ASYNC_EXECUTOR.execute(() -> {
+            try (AbortSignal.Controller ctrl = controller) {
+                RunResult result = runner.resumeApprovalSequenced(
+                        threadId, approvalId, decision, principal, runOptions, ctrl.signal(), ignored -> {});
+                deferred.setResult(ResponseEntity.ok()
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(AgUiHttpProtocol.buildSuspendApprovePayload(threadId, result)));
+            } catch (RuntimeException ex) {
+                ResponseEntity<Map<String, Object>> mapped = mappedErrorEntity(ex);
+                if (mapped != null) {
+                    deferred.setResult(mapped);
+                } else {
+                    deferred.setErrorResult(ex);
+                }
+            } catch (Throwable t) {
+                deferred.setErrorResult(t);
+            }
+        });
+        return deferred;
     }
 
     private SseEmitter handleSuspendApproveSse(
@@ -455,8 +495,8 @@ public class OpenHuskyAgUiMvcController {
     ) {
         boolean abortOnDisconnect = effectiveDisconnectPolicy == OpenHuskyProperties.Agui.Mvc.DisconnectPolicy.ABORT;
         return awaitStartupHandshake
-                ? SpringMvcSseBridge.withStartupHandshake(logId, "SSE", 0L, heartbeatInterval, abortOnDisconnect)
-                : SpringMvcSseBridge.immediate(logId, "SSE", 0L, heartbeatInterval, abortOnDisconnect);
+                ? SpringMvcSseBridge.withStartupHandshake(logId, "SSE", sseTimeoutMillis, heartbeatInterval, abortOnDisconnect)
+                : SpringMvcSseBridge.immediate(logId, "SSE", sseTimeoutMillis, heartbeatInterval, abortOnDisconnect);
     }
 
     private static Consumer<EventStreamLog.SequencedEvent> sequencedSink(SpringMvcSseBridge bridge) {
@@ -481,13 +521,18 @@ public class OpenHuskyAgUiMvcController {
         )));
     }
 
-    private static SseEmitter awaitAgUiStartupOutcome(
+    private SseEmitter awaitAgUiStartupOutcome(
             HttpServletResponse response,
             SpringMvcSseBridge bridge
     ) throws IOException {
-        return bridge.awaitStartupOutcome(response, false, prefix ->
-                SpringMvcSseBridge.EarlyJsonResponse.error(
-                        HttpStatus.INTERNAL_SERVER_ERROR, prefix + " AG-UI run"));
+        return bridge.awaitStartupOutcome(
+                response,
+                false,
+                startupTimeout,
+                prefix -> SpringMvcSseBridge.EarlyJsonResponse.error(
+                        HttpStatus.INTERNAL_SERVER_ERROR, prefix + " AG-UI run"),
+                timeoutMsg -> SpringMvcSseBridge.EarlyJsonResponse.error(
+                        HttpStatus.GATEWAY_TIMEOUT, timeoutMsg));
     }
 
     private static AgUiHttpProtocol.HttpError mapRunException(Throwable ex) {
@@ -514,6 +559,14 @@ public class OpenHuskyAgUiMvcController {
             return true;
         }
         return false;
+    }
+
+    private static ResponseEntity<Map<String, Object>> payloadTooLargeEntity(
+            SpringMvcSseBridge.RequestBodyTooLargeException ex
+    ) {
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("error", ex.getMessage()));
     }
 
     private static ResponseEntity<Map<String, Object>> mappedErrorEntity(Throwable ex) {

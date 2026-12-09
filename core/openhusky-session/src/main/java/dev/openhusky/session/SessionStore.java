@@ -26,7 +26,9 @@ public interface SessionStore {
      * invokes {@code entryFactory} with that leaf ID, validates the resulting entry's parent linkage,
      * persists it, and advances the active leaf. Prevents sibling forks under concurrent writes.
      */
-    SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory);
+    default SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
+        return appendToLeafFenced(sessionId, 0L, entryFactory);
+    }
 
     /**
      * Atomically verifies that the current active leaf equals {@code expectedLeafId}
@@ -52,13 +54,11 @@ public interface SessionStore {
      * {@code expectedEpoch} (when {@code expectedEpoch > 0}) atomically with the append.
      * Prevents zombie pods resuming after GC pauses from corrupting a session taken over by another pod.
      */
-    default SessionEntry appendToLeafFenced(
+    SessionEntry appendToLeafFenced(
             String sessionId,
             long expectedEpoch,
             Function<String, SessionEntry> entryFactory
-    ) {
-        return appendToLeaf(sessionId, entryFactory);
-    }
+    );
 
     Optional<String> currentLeafId(String sessionId);
 
@@ -86,9 +86,7 @@ public interface SessionStore {
      * Loads the O(1) session head ({@link SessionHeader}, {@code activeLeafId}, {@code fencingEpoch},
      * and folded {@link BranchSnapshot}) without scanning session entries.
      */
-    default Optional<SessionHead> loadHead(String sessionId) {
-        return loadActiveWindow(sessionId).map(SessionHead::fromWindow);
-    }
+    Optional<SessionHead> loadHead(String sessionId);
 
     /**
      * Looks up the owning {@code sessionId} for a persisted {@link SessionEntry.PendingApprovalEntry}

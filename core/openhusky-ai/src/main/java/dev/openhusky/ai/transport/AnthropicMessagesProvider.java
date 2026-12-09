@@ -46,13 +46,13 @@ public final class AnthropicMessagesProvider implements LlmProvider {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         Consumer<StreamEvent> sink = onEvent == null ? ignored -> {} : onEvent;
 
-        ObjectNode payload = AnthropicRequestEncoder.buildPayload(request, config, true);
         String endpointUrl = TransportSupport.resolveEndpointUrl(config, DEFAULT_PATH);
         Map<String, String> protocolHeaders = buildHeaders();
 
         StreamState state = new StreamState(request.model().id());
 
-        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal,
+        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> AnthropicRequestEncoder.buildPayload(request, config, true), effectiveSignal,
                 sse -> handleSseEvent(sse, state, sink));
 
         effectiveSignal.throwIfAborted();
@@ -77,12 +77,12 @@ public final class AnthropicMessagesProvider implements LlmProvider {
         Objects.requireNonNull(request, "request");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
-        ObjectNode payload = AnthropicRequestEncoder.buildPayload(request, config, false);
         String endpointUrl = TransportSupport.resolveEndpointUrl(config, DEFAULT_PATH);
         Map<String, String> protocolHeaders = buildHeaders();
 
         JsonNode root = TransportSupport.executeJson(
-                config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal);
+                config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> AnthropicRequestEncoder.buildPayload(request, config, false), effectiveSignal);
         if ("error".equals(root.path("type").asText("")) || (root.has("error") && !root.get("error").isNull())) {
             JsonNode err = root.path("error");
             throw TransportSupport.classifyStreamError(

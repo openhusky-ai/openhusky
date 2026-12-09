@@ -204,7 +204,7 @@ class OpenHuskyAgUiMvcDistributedTest {
                     String approvalId2 = MAPPER.readTree(status2.getResponse().getContentAsString())
                             .get("pendingApproval").get("approvalId").asText();
 
-                    mockMvc.perform(post("/agui/approve")
+                    MvcResult approveJsonAsync = mockMvc.perform(post("/agui/approve")
                                     .accept(MediaType.APPLICATION_JSON)
                                     .header("X-Resume-Prompt", "resumed-json-prompt")
                                     .contentType(MediaType.APPLICATION_JSON)
@@ -212,6 +212,10 @@ class OpenHuskyAgUiMvcDistributedTest {
                                             "approvalId", approvalId2,
                                             "decision", "APPROVE_ONCE"
                                     ))))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    approveJsonAsync.getAsyncResult(5000);
+                    mockMvc.perform(asyncDispatch(approveJsonAsync))
                             .andExpect(status().isOk())
                             .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                             .andExpect(jsonPath("$.resolved").value(true))
@@ -220,8 +224,8 @@ class OpenHuskyAgUiMvcDistributedTest {
                             .andExpect(jsonPath("$.finalText").value("Refund done #4"));
                     assertThat(observedPrompt.get()).isEqualTo("resumed-json-prompt");
 
-                    // Duplicate JSON /approve -> 409 Conflict
-                    mockMvc.perform(post("/agui/approve")
+                    // Duplicate JSON /approve -> 409 Conflict (async DeferredResult)
+                    MvcResult dupJsonAsync = mockMvc.perform(post("/agui/approve")
                                     .accept(MediaType.APPLICATION_JSON)
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(MAPPER.writeValueAsString(Map.of(
@@ -229,6 +233,10 @@ class OpenHuskyAgUiMvcDistributedTest {
                                             "approvalId", approvalId2,
                                             "decision", "APPROVE_ONCE"
                                     ))))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    dupJsonAsync.getAsyncResult(5000);
+                    mockMvc.perform(asyncDispatch(dupJsonAsync))
                             .andExpect(status().isConflict());
                 });
     }

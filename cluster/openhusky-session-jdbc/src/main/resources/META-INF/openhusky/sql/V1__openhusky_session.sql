@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS openhusky_sessions (
     active_leaf_seq       BIGINT       NOT NULL DEFAULT 0,
     window_start_entry_id VARCHAR(128),
     window_start_seq      BIGINT       NOT NULL DEFAULT 0,
-    head_snapshot_json    TEXT,
+    head_snapshot_json    TEXT         NOT NULL,
     entry_count           INT          NOT NULL DEFAULT 0,
     fencing_epoch         BIGINT       NOT NULL DEFAULT 0,
     metadata_json         TEXT,

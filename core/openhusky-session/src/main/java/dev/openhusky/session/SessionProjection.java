@@ -21,6 +21,9 @@ public record SessionProjection(
         Map<String, Set<String>> approvedToolsByPolicy,
         SessionEntry.PendingApprovalEntry pendingApproval
 ) {
+    public static final SessionProjection EMPTY =
+            new SessionProjection(List.of(), Map.of(), null, null, Map.of(), null);
+
     public SessionProjection {
         messages = messages == null ? List.of() : List.copyOf(messages);
         if (state == null || state.isEmpty()) {
@@ -47,18 +50,6 @@ public record SessionProjection(
             }
             approvedToolsByPolicy = copy.isEmpty() ? Map.of() : Collections.unmodifiableMap(copy);
         }
-    }
-
-    /**
-     * Backward-compatible 4-argument constructor without approval grants or pending approval checkpoint.
-     */
-    public SessionProjection(
-            List<Message> messages,
-            Map<String, Map<String, Object>> state,
-            String title,
-            SessionEntry.ModelChangeEntry activeModel
-    ) {
-        this(messages, state, title, activeModel, Map.of(), null);
     }
 
     /**

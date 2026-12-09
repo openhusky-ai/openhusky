@@ -22,7 +22,7 @@ class AgUiEventMapperTest {
     void fullLifecycleWithStreamingToolCallMaintainsValidBracketing() {
         AgUiEventMapper mapper = new AgUiEventMapper("thread-1", null);
 
-        List<AgUiEvent> runStart = mapper.map(new AgentEvent.RunStarted("thread-1", "run-42", T0));
+        List<AgUiEvent> runStart = mapper.map(new AgentEvent.RunStarted("thread-1", "run-42", T0, Map.of()));
         assertEquals(1, runStart.size());
         AgUiEvent.RunStarted rs = assertInstanceOf(AgUiEvent.RunStarted.class, runStart.get(0));
         assertEquals("thread-1", rs.threadId());
@@ -80,7 +80,8 @@ class AgUiEventMapperTest {
 
         // ToolCallFinished emits TOOL_CALL_RESULT with metadata
         List<AgUiEvent> tcFinished = mapper.map(new AgentEvent.ToolCallFinished(
-                "thread-1", "run-42", "call-1", "weather", "72F sunny", false, 15L, Map.of("unit", "F"), T0));
+                "thread-1", "run-42", "call-1", "weather", "72F sunny", false, 15L, Map.of("unit", "F"),
+                0L, 15L, false, T0));
         assertEquals(List.of(AgUiEventType.TOOL_CALL_RESULT), types(tcFinished));
         AgUiEvent.ToolCallResult result = (AgUiEvent.ToolCallResult) tcFinished.get(0);
         assertEquals("call-1", result.toolCallId());
@@ -102,11 +103,11 @@ class AgUiEventMapperTest {
         assertTrue(mapper.map(new AgentEvent.TurnFinished("thread-1", "run-42", 1, Message.AssistantMessage.text("It is 72F."), TokenUsage.ZERO, T0)).isEmpty());
 
         assertTrue(mapper.map(new AgentEvent.StepFinished(
-                "thread-1", "run-42", 2, new TokenUsage(10, 20, 2, 1), T0)).isEmpty());
+                "thread-1", "run-42", 2, new TokenUsage(10, 20, 2, 1), 0L, 0L, 0L, T0)).isEmpty());
 
         List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
                 "thread-1", "run-42", StopReason.END_TURN, RunTerminationReason.COMPLETED,
-                new TokenUsage(10, 20, 2, 1), T0));
+                new TokenUsage(10, 20, 2, 1), 0L, null, T0));
         assertEquals(List.of(
                 AgUiEventType.TEXT_MESSAGE_END,
                 AgUiEventType.STEP_FINISHED,
@@ -173,13 +174,13 @@ class AgUiEventMapperTest {
         assertEquals(IllegalStateException.class.getName(), err.code());
 
         List<AgUiEvent> abortedFinish = mapper.map(new AgentEvent.RunFinished(
-                "t1", "r1", StopReason.ABORTED, RunTerminationReason.ABORTED, TokenUsage.ZERO, T0));
+                "t1", "r1", StopReason.ABORTED, RunTerminationReason.ABORTED, TokenUsage.ZERO, 0L, null, T0));
         assertEquals("aborted", ((AgUiEvent.RunFinished) abortedFinish.get(0)).outcome());
 
         // Custom Husky events
         assertCustom(mapper.map(new AgentEvent.ApprovalRequested("t1", "r1", "a1", "c1", "rm", "{}", "unsafe", T0)),
                 "openhusky:approval_requested");
-        assertCustom(mapper.map(new AgentEvent.ApprovalResolved("t1", "r1", "a1", "rm", true, null, T0)),
+        assertCustom(mapper.map(new AgentEvent.ApprovalResolved("t1", "r1", "a1", "rm", true, null, false, null, T0)),
                 "openhusky:approval_resolved");
         assertCustom(mapper.map(new AgentEvent.ToolCallProgress("t1", "r1", "c1", "rm", "50%", T0)),
                 "openhusky:tool_progress");

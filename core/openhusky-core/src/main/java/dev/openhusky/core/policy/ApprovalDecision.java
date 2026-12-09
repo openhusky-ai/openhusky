@@ -32,13 +32,6 @@ public record ApprovalDecision(
                 : modifiedArgumentsJson;
     }
 
-    /**
-     * Backward-compatible 2-argument constructor without modified arguments.
-     */
-    public ApprovalDecision(Kind kind, String reason) {
-        this(kind, reason, null);
-    }
-
     public boolean isApproved() {
         return kind == Kind.APPROVE_ONCE || kind == Kind.APPROVE_SESSION;
     }

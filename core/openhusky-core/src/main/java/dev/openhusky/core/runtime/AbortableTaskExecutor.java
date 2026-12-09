@@ -1,15 +1,17 @@
 package dev.openhusky.core.runtime;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.ai.util.HuskyExecutors;
 
 import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,6 +27,24 @@ import java.util.function.BooleanSupplier;
 final class AbortableTaskExecutor {
 
     static final long GRACE_NANOS = TimeUnit.SECONDS.toNanos(2);
+
+    private static final ScheduledThreadPoolExecutor TIMEOUT_SCHEDULER = createTimeoutScheduler();
+    private static final ExecutorService TIMEOUT_DISPATCH_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-task-timeout-");
+
+    private static ScheduledThreadPoolExecutor createTimeoutScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "openhusky-task-timeout-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    static int pendingTimeoutWatchdogCount() {
+        return TIMEOUT_SCHEDULER.getQueue().size();
+    }
 
     private AbortableTaskExecutor() {}
 
@@ -151,6 +171,7 @@ final class AbortableTaskExecutor {
         private final CompletableFuture<T> completion = new CompletableFuture<>();
         private final AtomicBoolean done = new AtomicBoolean(false);
         private final AtomicReference<Future<?>> workerFuture = new AtomicReference<>();
+        private final AtomicReference<ScheduledFuture<?>> timeoutFuture = new AtomicReference<>();
         private final long dispatchNanos;
         private final long deadlineNanos;
         private volatile boolean cancelled;
@@ -179,25 +200,35 @@ final class AbortableTaskExecutor {
                                 OutcomeMapper<R, T> typedMapper) {
 
             if (hasPositiveTimeout) {
-                // Register timeout watchdog at dispatch time so tasks queued on bounded pools still time out promptly.
-                Executor delayed = CompletableFuture.delayedExecutor(timeout.toNanos(), TimeUnit.NANOSECONDS);
-                delayed.execute(() -> {
-                    if (!done.get() && done.compareAndSet(false, true)) {
-                        if (isCancelledOrAborted()) {
-                            String reason = abortOrCancelReason();
-                            abortChildAndCancelWorker(reason);
-                            completion.completeExceptionally(new AbortSignal.AbortedException(reason));
-                            return;
-                        }
-                        String timeoutMsg = timeoutMessage();
-                        abortChildAndCancelWorker(timeoutMsg);
-                        try {
-                            completion.complete(typedMapper.onTimeout(timeoutMsg, elapsedMillis(dispatchNanos)));
-                        } catch (Throwable ex) {
-                            completion.completeExceptionally(ex);
-                        }
+                // Register cancelable timeout watchdog at dispatch time so tasks queued on bounded pools
+                // still time out promptly, and completed tasks are immediately evicted from the timer queue.
+                ScheduledFuture<?> scheduled = TIMEOUT_SCHEDULER.schedule(() -> {
+                    timeoutFuture.set(null);
+                    if (done.get()) {
+                        return;
                     }
-                });
+                    TIMEOUT_DISPATCH_EXECUTOR.execute(() -> {
+                        if (!done.get() && done.compareAndSet(false, true)) {
+                            if (isCancelledOrAborted()) {
+                                String reason = abortOrCancelReason();
+                                abortChildAndCancelWorker(reason);
+                                completion.completeExceptionally(new AbortSignal.AbortedException(reason));
+                                return;
+                            }
+                            String timeoutMsg = timeoutMessage();
+                            abortChildAndCancelWorker(timeoutMsg);
+                            try {
+                                completion.complete(typedMapper.onTimeout(timeoutMsg, elapsedMillis(dispatchNanos)));
+                            } catch (Throwable ex) {
+                                completion.completeExceptionally(ex);
+                            }
+                        }
+                    });
+                }, timeout.toNanos(), TimeUnit.NANOSECONDS);
+                timeoutFuture.set(scheduled);
+                if (done.get() || cancelled) {
+                    cancelTimeoutWatchdog();
+                }
             }
 
             final Future<?> submitted;
@@ -210,6 +241,7 @@ final class AbortableTaskExecutor {
                         }
                         if (parentSignal.isAborted()) {
                             if (done.compareAndSet(false, true)) {
+                                cancelTimeoutWatchdog();
                                 completion.completeExceptionally(new AbortSignal.AbortedException(parentSignal.reason()));
                             }
                             return;
@@ -223,6 +255,7 @@ final class AbortableTaskExecutor {
                             Thread.interrupted();
                         }
                         if (done.compareAndSet(false, true)) {
+                            cancelTimeoutWatchdog();
                             try {
                                 completion.complete(typedMapper.onSuccess(result, executionMs));
                             } catch (Throwable commitEx) {
@@ -235,6 +268,7 @@ final class AbortableTaskExecutor {
                             Thread.interrupted();
                         }
                         if (done.compareAndSet(false, true)) {
+                            cancelTimeoutWatchdog();
                             if (isCancelledOrAborted()) {
                                 if (ex instanceof AbortSignal.AbortedException ae) {
                                     completion.completeExceptionally(ae);
@@ -252,6 +286,7 @@ final class AbortableTaskExecutor {
                             }
                         }
                     } finally {
+                        cancelTimeoutWatchdog();
                         if (parentSignal.isAborted() || childAbort.signal().isAborted()) {
                             Thread.interrupted();
                         }
@@ -259,6 +294,7 @@ final class AbortableTaskExecutor {
                     }
                 });
             } catch (RejectedExecutionException rejected) {
+                cancelTimeoutWatchdog();
                 if (done.compareAndSet(false, true)) {
                     if (isCancelledOrAborted()) {
                         completion.completeExceptionally(new AbortSignal.AbortedException(abortOrCancelReason()));
@@ -272,10 +308,15 @@ final class AbortableTaskExecutor {
                 }
                 childAbort.close();
                 return;
+            } catch (Throwable t) {
+                cancelTimeoutWatchdog();
+                childAbort.close();
+                throw t;
             }
 
             workerFuture.set(submitted);
             if (isCancelledOrAborted() || childAbort.signal().isAborted()) {
+                cancelTimeoutWatchdog();
                 submitted.cancel(true);
             }
         }
@@ -286,6 +327,7 @@ final class AbortableTaskExecutor {
          * worker that just finished normal execution can still commit its real result to the ledger.
          */
         void abortFromParent(String reason) {
+            cancelTimeoutWatchdog();
             abortChildAndCancelWorker(reason);
             completion.completeExceptionally(new AbortSignal.AbortedException(reason != null ? reason : "Aborted"));
         }
@@ -297,6 +339,7 @@ final class AbortableTaskExecutor {
         void cancel(String reason) {
             String effectiveReason = reason != null ? reason : "Cancelled";
             cancelled = true;
+            cancelTimeoutWatchdog();
             abortChildAndCancelWorker(effectiveReason);
             if (done.compareAndSet(false, true)) {
                 completion.completeExceptionally(new CancellationException(effectiveReason));
@@ -305,6 +348,7 @@ final class AbortableTaskExecutor {
         }
 
         void close() {
+            cancelTimeoutWatchdog();
             childAbort.close();
         }
 
@@ -379,7 +423,15 @@ final class AbortableTaskExecutor {
             } catch (Exception ex) {
                 throw new RuntimeException(ex);
             } finally {
+                cancelTimeoutWatchdog();
                 childAbort.close();
+            }
+        }
+
+        private void cancelTimeoutWatchdog() {
+            ScheduledFuture<?> tf = timeoutFuture.getAndSet(null);
+            if (tf != null) {
+                tf.cancel(false);
             }
         }
 

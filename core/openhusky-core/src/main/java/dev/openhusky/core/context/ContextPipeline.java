@@ -53,44 +53,6 @@ public final class ContextPipeline implements ContextStrategy {
     private final MessagePruner messagePruner;
     private final CutPointSelector cutPointSelector;
 
-    public ContextPipeline(double compactionThresholdRatio,
-                           int maxOldToolResultChars,
-                           int protectedTailMessages,
-                           int keepRecentTokens,
-                           Compactor compactor) {
-        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
-                keepRecentTokens, 0, compactor,
-                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0,
-                null, null);
-    }
-
-    public ContextPipeline(double compactionThresholdRatio,
-                           int maxOldToolResultChars,
-                           int protectedTailMessages,
-                           int keepRecentTokens,
-                           int maxRecentTurns,
-                           Compactor compactor) {
-        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
-                keepRecentTokens, maxRecentTurns, compactor,
-                HeuristicTokenEstimator.DEFAULT, DEFAULT_RESERVE_TOKENS, 0,
-                null, null);
-    }
-
-    public ContextPipeline(double compactionThresholdRatio,
-                           int maxOldToolResultChars,
-                           int protectedTailMessages,
-                           int keepRecentTokens,
-                           int maxRecentTurns,
-                           Compactor compactor,
-                           TokenEstimator tokenEstimator,
-                           int reserveTokens,
-                           int maxContextTokens) {
-        this(compactionThresholdRatio, maxOldToolResultChars, protectedTailMessages,
-                keepRecentTokens, maxRecentTurns, compactor,
-                tokenEstimator, reserveTokens, maxContextTokens,
-                null, null);
-    }
-
     private ContextPipeline(double compactionThresholdRatio,
                             int maxOldToolResultChars,
                             int protectedTailMessages,
@@ -468,8 +430,8 @@ public final class ContextPipeline implements ContextStrategy {
                         return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, estimated));
                     }
 
-                    // Legacy fallback without sentRequestTokens or on estimator mismatch:
-                    // anchor on lastReportedMsg inside prunedProjected and estimate only trailing messages.
+                    // Fallback when sentRequestTokens is absent or the TokenEstimator changed:
+                    // recalculate by anchoring on lastReportedMsg inside prunedProjected and estimating trailing messages.
                     int anchorPos = -1;
                     for (int i = prunedProjected.size() - 1; i >= 0; i--) {
                         if (prunedProjected.get(i) == lastReportedMsg) {
@@ -693,15 +655,6 @@ public final class ContextPipeline implements ContextStrategy {
             compactionMetadata = (compactionMetadata == null || compactionMetadata.isEmpty())
                     ? Map.of()
                     : Collections.unmodifiableMap(new LinkedHashMap<>(compactionMetadata));
-        }
-
-        public PreparedContext(List<Message> messages,
-                               boolean compacted,
-                               String compactionSummary,
-                               String firstKeptEntryId,
-                               int messagesBefore,
-                               int messagesAfter) {
-            this(messages, compacted, compactionSummary, firstKeptEntryId, messagesBefore, messagesAfter, 0, Map.of());
         }
 
         public PreparedContext(List<Message> messages,

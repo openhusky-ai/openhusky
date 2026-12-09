@@ -2,6 +2,7 @@ package dev.openhusky.spring;
 
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
 import dev.openhusky.core.runtime.PendingApprovalPolicy;
@@ -114,6 +115,26 @@ public class OpenHuskyProperties {
          */
         private boolean retryEnabled = true;
 
+        /**
+         * TCP/TLS connect timeout for outbound LLM HTTP requests.
+         */
+        private Duration connectTimeout = ProviderConfig.DEFAULT_CONNECT_TIMEOUT;
+
+        /**
+         * Read timeout (time to first response headers / TTFB) for outbound LLM HTTP requests.
+         */
+        private Duration readTimeout = ProviderConfig.DEFAULT_READ_TIMEOUT;
+
+        /**
+         * Maximum idle gap between SSE chunks after HTTP 200 (Duration.ZERO disables).
+         */
+        private Duration streamIdleTimeout = ProviderConfig.DEFAULT_STREAM_IDLE_TIMEOUT;
+
+        /**
+         * Maximum total wall-clock duration for an LLM response stream (Duration.ZERO disables).
+         */
+        private Duration streamTotalTimeout = ProviderConfig.DEFAULT_STREAM_TOTAL_TIMEOUT;
+
         public String getType() {
             return type;
         }
@@ -168,6 +189,38 @@ public class OpenHuskyProperties {
 
         public void setRetryEnabled(boolean retryEnabled) {
             this.retryEnabled = retryEnabled;
+        }
+
+        public Duration getConnectTimeout() {
+            return connectTimeout;
+        }
+
+        public void setConnectTimeout(Duration connectTimeout) {
+            this.connectTimeout = connectTimeout;
+        }
+
+        public Duration getReadTimeout() {
+            return readTimeout;
+        }
+
+        public void setReadTimeout(Duration readTimeout) {
+            this.readTimeout = readTimeout;
+        }
+
+        public Duration getStreamIdleTimeout() {
+            return streamIdleTimeout;
+        }
+
+        public void setStreamIdleTimeout(Duration streamIdleTimeout) {
+            this.streamIdleTimeout = streamIdleTimeout;
+        }
+
+        public Duration getStreamTotalTimeout() {
+            return streamTotalTimeout;
+        }
+
+        public void setStreamTotalTimeout(Duration streamTotalTimeout) {
+            this.streamTotalTimeout = streamTotalTimeout;
         }
     }
 
@@ -596,6 +649,21 @@ public class OpenHuskyProperties {
              */
             private DisconnectPolicy disconnectPolicy = DisconnectPolicy.DETACH;
 
+            /**
+             * Maximum time to wait for initial run startup / SSE handoff before returning HTTP 504.
+             */
+            private Duration startupTimeout = Duration.ofSeconds(30);
+
+            /**
+             * Spring MVC SseEmitter / async request timeout (Duration.ZERO disables timeout -> 0L).
+             */
+            private Duration sseTimeout = Duration.ofMinutes(30);
+
+            /**
+             * Maximum allowed HTTP request body size in bytes (default 4 MiB; excess returns HTTP 413).
+             */
+            private int maxRequestBodyBytes = 4 * 1024 * 1024;
+
             public boolean isEnabled() {
                 return enabled;
             }
@@ -634,6 +702,30 @@ public class OpenHuskyProperties {
 
             public void setDisconnectPolicy(DisconnectPolicy disconnectPolicy) {
                 this.disconnectPolicy = disconnectPolicy;
+            }
+
+            public Duration getStartupTimeout() {
+                return startupTimeout;
+            }
+
+            public void setStartupTimeout(Duration startupTimeout) {
+                this.startupTimeout = startupTimeout;
+            }
+
+            public Duration getSseTimeout() {
+                return sseTimeout;
+            }
+
+            public void setSseTimeout(Duration sseTimeout) {
+                this.sseTimeout = sseTimeout;
+            }
+
+            public int getMaxRequestBodyBytes() {
+                return maxRequestBodyBytes;
+            }
+
+            public void setMaxRequestBodyBytes(int maxRequestBodyBytes) {
+                this.maxRequestBodyBytes = maxRequestBodyBytes;
             }
         }
     }
@@ -836,9 +928,19 @@ public class OpenHuskyProperties {
         private Duration heartbeatInterval = Duration.ofSeconds(15);
 
         /**
-         * Spring MVC SseEmitter timeout (Duration.ZERO disables emitter timeout, matching AG-UI MVC).
+         * Maximum time to wait for initial stream startup / SSE handoff before returning HTTP 504.
          */
-        private Duration sseTimeout = Duration.ZERO;
+        private Duration startupTimeout = Duration.ofSeconds(30);
+
+        /**
+         * Spring MVC SseEmitter / async request timeout (default 30m; Duration.ZERO disables timeout -> 0L).
+         */
+        private Duration sseTimeout = Duration.ofMinutes(30);
+
+        /**
+         * Maximum allowed HTTP request body size in bytes (default 4 MiB; excess returns HTTP 413).
+         */
+        private int maxRequestBodyBytes = 4 * 1024 * 1024;
 
         public boolean isEnabled() {
             return enabled;
@@ -928,12 +1030,28 @@ public class OpenHuskyProperties {
             this.heartbeatInterval = heartbeatInterval;
         }
 
+        public Duration getStartupTimeout() {
+            return startupTimeout;
+        }
+
+        public void setStartupTimeout(Duration startupTimeout) {
+            this.startupTimeout = startupTimeout;
+        }
+
         public Duration getSseTimeout() {
             return sseTimeout;
         }
 
         public void setSseTimeout(Duration sseTimeout) {
             this.sseTimeout = sseTimeout;
+        }
+
+        public int getMaxRequestBodyBytes() {
+            return maxRequestBodyBytes;
+        }
+
+        public void setMaxRequestBodyBytes(int maxRequestBodyBytes) {
+            this.maxRequestBodyBytes = maxRequestBodyBytes;
         }
     }
 }

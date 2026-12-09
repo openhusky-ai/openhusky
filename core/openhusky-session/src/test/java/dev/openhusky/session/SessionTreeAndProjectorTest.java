@@ -18,7 +18,7 @@ class SessionTreeAndProjectorTest {
 
         store.append(sid, new SessionEntry.MessageEntry("e1", null, Instant.now(), Message.UserMessage.of("msg1")));
         store.append(sid, new SessionEntry.MessageEntry("e2", "e1", Instant.now(), Message.AssistantMessage.text("reply1")));
-        store.append(sid, new SessionEntry.CompactionEntry("e3", "e2", Instant.now(), "Earlier summary", null, 2, Map.of()));
+        store.append(sid, new SessionEntry.CompactionEntry("e3", "e2", Instant.now(), "Earlier summary", null, 2, Map.of(), BranchSnapshot.EMPTY));
         store.append(sid, new SessionEntry.MessageEntry("e4", "e3", Instant.now(), Message.UserMessage.of("msg2")));
 
         // Full audit branch preserves all 4 entries

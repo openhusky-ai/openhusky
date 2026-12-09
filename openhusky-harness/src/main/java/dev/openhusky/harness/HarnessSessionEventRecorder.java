@@ -5,7 +5,6 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.session.SessionEntry;
-import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
 
 import java.time.Instant;
@@ -145,12 +144,15 @@ final class HarnessSessionEventRecorder {
     private void autoTitleIfBlank(HarnessSessionManager.ManagedSession managed) {
         String prompt = managed.lastUserPrompt;
         try {
-            List<SessionEntry> branch = store.getActiveBranch(managed.id);
-            String projectedTitle = SessionProjector.project(branch).title();
-            if (projectedTitle != null && !projectedTitle.isBlank()) {
+            String existingTitle = store.loadHead(managed.id)
+                    .map(head -> head.snapshot().title())
+                    .orElse(null);
+            if (existingTitle != null && !existingTitle.isBlank()) {
                 return;
             }
-            String autoTitle = deriveAutoTitle(prompt, branch);
+            String autoTitle = (prompt != null && !prompt.isBlank())
+                    ? deriveAutoTitle(prompt, List.of())
+                    : deriveAutoTitle(prompt, store.getActiveBranch(managed.id));
             if (autoTitle == null || autoTitle.isBlank()) {
                 return;
             }

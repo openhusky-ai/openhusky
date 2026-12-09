@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.util.HuskyExecutors;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,18 +12,22 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -32,19 +37,43 @@ import java.util.function.Supplier;
  * Package-private Spring MVC {@link SseEmitter} lifecycle bridge shared by
  * {@link OpenHuskyAgUiMvcController} and {@link OpenHuskyA2aMvcController}.
  *
- * <p>Coordinates {@link ReentrantLock}-guarded SSE writes, non-blocking {@code tryLock()}
- * periodic keepalive heartbeats on a single shared daemon scheduler, deferred
- * {@link CompletableFuture}&lt;{@link EarlyJsonResponse}&gt; startup handshakes, and
- * configurable {@code DETACH} vs {@code ABORT} client disconnect handling without depending
- * on optional protocol modules ({@code openhusky-agui} or {@code openhusky-a2a}).</p>
+ * <p>Coordinates {@link ReentrantLock}-guarded SSE writes, non-blocking activity-suppressed
+ * periodic keepalive heartbeats offloaded from the scheduler thread, bounded
+ * {@link CompletableFuture}&lt;{@link EarlyJsonResponse}&gt; startup handshakes with HTTP 504
+ * timeout protection, bounded HTTP request body reading (HTTP 413), and configurable
+ * {@code DETACH} vs {@code ABORT} client disconnect handling without depending on optional
+ * protocol modules ({@code openhusky-agui} or {@code openhusky-a2a}).</p>
  */
 final class SpringMvcSseBridge {
 
     private static final Logger log = LoggerFactory.getLogger(SpringMvcSseBridge.class);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
-    private static final ScheduledExecutorService HEARTBEAT_SCHEDULER =
-            Executors.newSingleThreadScheduledExecutor(
-                    HuskyExecutors.newThreadFactory("openhusky-spring-sse-heartbeat-", 0L));
+    private static final ScheduledThreadPoolExecutor HEARTBEAT_SCHEDULER = createHeartbeatScheduler();
+    private static final ExecutorService HEARTBEAT_WRITER =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-spring-sse-hb-writer-");
+
+    private static ScheduledThreadPoolExecutor createHeartbeatScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread thread = new Thread(r, "openhusky-spring-sse-heartbeat");
+            thread.setDaemon(true);
+            return thread;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    static final class RequestBodyTooLargeException extends RuntimeException {
+        private final int maxBytes;
+
+        RequestBodyTooLargeException(int maxBytes) {
+            super("Request body exceeds maximum size of " + maxBytes + " bytes");
+            this.maxBytes = maxBytes;
+        }
+
+        int maxBytes() {
+            return maxBytes;
+        }
+    }
 
     private final String logId;
     private final String disconnectLabel;
@@ -58,6 +87,8 @@ final class SpringMvcSseBridge {
     private final AtomicBoolean terminalErrorEmitted = new AtomicBoolean(false);
     private final AtomicBoolean streamBroken = new AtomicBoolean(false);
     private final AtomicBoolean completed = new AtomicBoolean(false);
+    private final AtomicBoolean heartbeatInFlight = new AtomicBoolean(false);
+    private final AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
     private final AtomicReference<ScheduledFuture<?>> heartbeatFutureRef = new AtomicReference<>();
     private final AbortSignal.Controller signalController = AbortSignal.create();
 
@@ -67,7 +98,8 @@ final class SpringMvcSseBridge {
             long timeoutMillis,
             Duration heartbeatInterval,
             boolean abortOnDisconnect,
-            boolean awaitStartupHandshake
+            boolean awaitStartupHandshake,
+            SseEmitter customEmitter
     ) {
         this.logId = logId;
         this.disconnectLabel = disconnectLabel;
@@ -75,7 +107,7 @@ final class SpringMvcSseBridge {
         this.abortOnDisconnect = abortOnDisconnect;
         this.heartbeatRequiresFirstEvent = awaitStartupHandshake;
         this.startupOutcome = awaitStartupHandshake ? new CompletableFuture<>() : null;
-        this.emitter = new SseEmitter(timeoutMillis);
+        this.emitter = customEmitter != null ? customEmitter : new SseEmitter(timeoutMillis);
 
         this.emitter.onTimeout(() -> handleDisconnect(this.disconnectLabel + " timeout"));
         this.emitter.onError(ex -> handleDisconnect(
@@ -103,7 +135,7 @@ final class SpringMvcSseBridge {
             boolean abortOnDisconnect
     ) {
         return new SpringMvcSseBridge(
-                logId, disconnectLabel, timeoutMillis, heartbeatInterval, abortOnDisconnect, true);
+                logId, disconnectLabel, timeoutMillis, heartbeatInterval, abortOnDisconnect, true, null);
     }
 
     /**
@@ -118,7 +150,74 @@ final class SpringMvcSseBridge {
             boolean abortOnDisconnect
     ) {
         return new SpringMvcSseBridge(
-                logId, disconnectLabel, timeoutMillis, heartbeatInterval, abortOnDisconnect, false);
+                logId, disconnectLabel, timeoutMillis, heartbeatInterval, abortOnDisconnect, false, null);
+    }
+
+    /**
+     * Package-private test hook allowing injection of a custom {@link SseEmitter} to deterministically
+     * test slow/stalled heartbeat writes and activity suppression.
+     */
+    static SpringMvcSseBridge forEmitter(
+            String logId,
+            String disconnectLabel,
+            SseEmitter emitter,
+            Duration heartbeatInterval,
+            boolean abortOnDisconnect,
+            boolean awaitStartupHandshake
+    ) {
+        return new SpringMvcSseBridge(
+                logId, disconnectLabel, 0L, heartbeatInterval, abortOnDisconnect, awaitStartupHandshake, emitter);
+    }
+
+    static long resolveSseTimeoutMillis(Duration sseTimeout) {
+        if (sseTimeout == null || sseTimeout.isZero() || sseTimeout.isNegative()) {
+            return 0L;
+        }
+        return sseTimeout.toMillis();
+    }
+
+    /**
+     * Reads the HTTP request body as UTF-8 while enforcing {@code maxRequestBodyBytes} against both
+     * the declared {@code Content-Length} header and actual streamed bytes (chunked transfer safe).
+     * Throws {@link RequestBodyTooLargeException} without buffering excess bytes when exceeded.
+     */
+    static String readRequestBodyUtf8(HttpServletRequest request, int maxRequestBodyBytes) throws IOException {
+        if (maxRequestBodyBytes > 0) {
+            long declared = request.getContentLengthLong();
+            if (declared > maxRequestBodyBytes) {
+                throw new RequestBodyTooLargeException(maxRequestBodyBytes);
+            }
+            String clHeader = request.getHeader("Content-Length");
+            if (clHeader != null && !clHeader.isBlank()) {
+                try {
+                    if (Long.parseLong(clHeader.trim()) > maxRequestBodyBytes) {
+                        throw new RequestBodyTooLargeException(maxRequestBodyBytes);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Fall through to bounded stream read.
+                }
+            }
+        }
+
+        InputStream in = request.getInputStream();
+        if (in == null) {
+            return null;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
+        byte[] buf = new byte[8192];
+        long total = 0L;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (maxRequestBodyBytes > 0 && total > maxRequestBodyBytes) {
+                throw new RequestBodyTooLargeException(maxRequestBodyBytes);
+            }
+            out.write(buf, 0, n);
+        }
+        if (total == 0L) {
+            return "";
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     SseEmitter emitter() {
@@ -166,6 +265,7 @@ final class SpringMvcSseBridge {
                 return;
             }
             emitter.send(eventBuilder);
+            lastActivityNanos.lazySet(System.nanoTime());
             firstEventSeen.set(true);
             if (startupOutcome != null) {
                 startupOutcome.complete(null);
@@ -216,32 +316,71 @@ final class SpringMvcSseBridge {
             return;
         }
         long intervalNanos = heartbeatInterval.toNanos();
+        long suppressionWindowNanos = suppressionWindowNanos(intervalNanos);
         ScheduledFuture<?> future = HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
             if (streamBroken.get() || completed.get()) {
                 cancelHeartbeat();
                 return;
             }
-            if (!writeLock.tryLock()) {
+            if (heartbeatRequiresFirstEvent && !firstEventSeen.get()) {
+                return;
+            }
+            if ((System.nanoTime() - lastActivityNanos.get()) < suppressionWindowNanos) {
+                return;
+            }
+            if (!heartbeatInFlight.compareAndSet(false, true)) {
                 return;
             }
             try {
-                if (streamBroken.get() || completed.get()) {
-                    return;
-                }
-                if (heartbeatRequiresFirstEvent && !firstEventSeen.get()) {
-                    return;
-                }
-                emitter.send(SseEmitter.event().comment("keepalive"));
-            } catch (IOException | IllegalStateException ioe) {
-                handleDisconnect("Heartbeat failed: " + ioe.getMessage());
-            } finally {
-                writeLock.unlock();
+                HEARTBEAT_WRITER.execute(() -> {
+                    try {
+                        writeHeartbeatFrame(suppressionWindowNanos);
+                    } finally {
+                        heartbeatInFlight.set(false);
+                    }
+                });
+            } catch (Throwable t) {
+                heartbeatInFlight.set(false);
+                log.debug("Failed to dispatch SSE heartbeat write: {}", t.getMessage());
             }
         }, intervalNanos, intervalNanos, TimeUnit.NANOSECONDS);
         heartbeatFutureRef.set(future);
         if (streamBroken.get() || completed.get()) {
             cancelHeartbeat();
         }
+    }
+
+    private void writeHeartbeatFrame(long suppressionWindowNanos) {
+        if (streamBroken.get() || completed.get()) {
+            cancelHeartbeat();
+            return;
+        }
+        if (!writeLock.tryLock()) {
+            return;
+        }
+        try {
+            if (streamBroken.get() || completed.get()) {
+                cancelHeartbeat();
+                return;
+            }
+            if (heartbeatRequiresFirstEvent && !firstEventSeen.get()) {
+                return;
+            }
+            if ((System.nanoTime() - lastActivityNanos.get()) < suppressionWindowNanos) {
+                return;
+            }
+            emitter.send(SseEmitter.event().comment("keepalive"));
+            lastActivityNanos.lazySet(System.nanoTime());
+        } catch (IOException | IllegalStateException ioe) {
+            handleDisconnect("Heartbeat failed: " + ioe.getMessage());
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private static long suppressionWindowNanos(long intervalNanos) {
+        long jitterTolerance = Math.min(TimeUnit.MILLISECONDS.toNanos(5), intervalNanos / 10L);
+        return Math.max(0L, intervalNanos - jitterTolerance);
     }
 
     void cancelHeartbeat() {
@@ -274,11 +413,15 @@ final class SpringMvcSseBridge {
     SseEmitter awaitStartupOutcome(
             HttpServletResponse response,
             boolean setNoCacheHeader,
-            Function<String, EarlyJsonResponse> startupFailureFactory
+            Duration startupTimeout,
+            Function<String, EarlyJsonResponse> startupFailureFactory,
+            Function<String, EarlyJsonResponse> startupTimeoutFactory
     ) throws IOException {
         Objects.requireNonNull(startupOutcome, "startupOutcome");
         try {
-            EarlyJsonResponse early = startupOutcome.get();
+            EarlyJsonResponse early = (startupTimeout != null && !startupTimeout.isZero() && !startupTimeout.isNegative())
+                    ? startupOutcome.get(startupTimeout.toNanos(), TimeUnit.NANOSECONDS)
+                    : startupOutcome.get();
             if (early != null) {
                 writeJsonBytes(response, early.status(), early.bodyBytes());
                 return null;
@@ -288,17 +431,41 @@ final class SpringMvcSseBridge {
                 response.setHeader("Cache-Control", "no-cache");
             }
             return emitter;
+        } catch (TimeoutException te) {
+            EarlyJsonResponse timeoutResp = startupTimeoutFactory.apply(
+                    "Timed out after " + startupTimeout + " waiting for stream startup");
+            if (startupOutcome.complete(timeoutResp)) {
+                streamBroken.set(true);
+                cancelHeartbeat();
+                signalController.abort("Startup timed out after " + startupTimeout);
+                writeJsonBytes(response, timeoutResp.status(), timeoutResp.bodyBytes());
+                return null;
+            }
+            EarlyJsonResponse winner = startupOutcome.getNow(null);
+            if (winner != null) {
+                writeJsonBytes(response, winner.status(), winner.bodyBytes());
+                return null;
+            }
+            response.setHeader("X-Accel-Buffering", "no");
+            if (setNoCacheHeader) {
+                response.setHeader("Cache-Control", "no-cache");
+            }
+            return emitter;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            streamBroken.set(true);
             cancelHeartbeat();
             signalController.abort("Servlet thread interrupted");
             EarlyJsonResponse failure = startupFailureFactory.apply("Interrupted while starting");
+            startupOutcome.complete(failure);
             writeJsonBytes(response, failure.status(), failure.bodyBytes());
             return null;
         } catch (ExecutionException e) {
+            streamBroken.set(true);
             cancelHeartbeat();
             signalController.abort("Startup failure");
             EarlyJsonResponse failure = startupFailureFactory.apply("Failed to start");
+            startupOutcome.complete(failure);
             writeJsonBytes(response, failure.status(), failure.bodyBytes());
             return null;
         }

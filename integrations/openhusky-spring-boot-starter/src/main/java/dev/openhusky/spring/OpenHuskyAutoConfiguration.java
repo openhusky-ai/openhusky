@@ -6,6 +6,8 @@ import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmInterceptor;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.ai.transport.OpenAiCompat;
+import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
@@ -69,27 +71,75 @@ public class OpenHuskyAutoConfiguration {
         String trimmedBaseUrl = hasBaseUrl ? baseUrl.trim() : null;
 
         return switch (type) {
-            case "openai" -> hasBaseUrl ? Providers.openai(apiKey, trimmedBaseUrl) : Providers.openai(apiKey);
-            case "openai-responses" -> hasBaseUrl
-                    ? Providers.openaiResponses(apiKey, trimmedBaseUrl)
-                    : Providers.openaiResponses(apiKey);
-            case "anthropic" -> hasBaseUrl ? Providers.anthropic(apiKey, trimmedBaseUrl) : Providers.anthropic(apiKey);
-            case "gemini" -> hasBaseUrl ? Providers.gemini(apiKey, trimmedBaseUrl) : Providers.gemini(apiKey);
-            case "deepseek" -> hasBaseUrl ? Providers.deepseek(apiKey, trimmedBaseUrl) : Providers.deepseek(apiKey);
-            case "qwen" -> hasBaseUrl ? Providers.qwen(apiKey, trimmedBaseUrl) : Providers.qwen(apiKey);
-            case "zhipu" -> hasBaseUrl ? Providers.zhipu(apiKey, trimmedBaseUrl) : Providers.zhipu(apiKey);
-            case "mistral" -> hasBaseUrl ? Providers.mistral(apiKey, trimmedBaseUrl) : Providers.mistral(apiKey);
-            case "openrouter" -> hasBaseUrl ? Providers.openRouter(apiKey, trimmedBaseUrl) : Providers.openRouter(apiKey);
-            case "ollama" -> hasBaseUrl ? Providers.ollama(trimmedBaseUrl) : Providers.ollama();
+            case "openai" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("openai",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENAI_BASE_URL).apiKey(apiKey), p).build());
+            case "openai-responses" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_RESPONSES,
+                    applyProviderTimeouts(ProviderConfig.builder("openai",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENAI_BASE_URL).apiKey(apiKey), p).build());
+            case "anthropic" -> Providers.forConfig(ModelSpec.Protocol.ANTHROPIC_MESSAGES,
+                    applyProviderTimeouts(ProviderConfig.builder("anthropic",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_ANTHROPIC_BASE_URL).apiKey(apiKey), p).build());
+            case "gemini" -> Providers.forConfig(ModelSpec.Protocol.GOOGLE_GEMINI,
+                    applyProviderTimeouts(ProviderConfig.builder("google",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_GEMINI_BASE_URL).apiKey(apiKey), p).build());
+            case "deepseek" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("deepseek",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_DEEPSEEK_BASE_URL).apiKey(apiKey), p).build());
+            case "qwen" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("qwen",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_QWEN_BASE_URL)
+                            .apiKey(apiKey).openAiCompat(OpenAiCompat.qwen()), p).build());
+            case "zhipu" -> {
+                ProviderConfig.Builder zhipu = ProviderConfig.builder("zhipu",
+                                hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_ZHIPU_BASE_URL)
+                        .apiKey(apiKey)
+                        .openAiCompat(OpenAiCompat.zhipu());
+                if (!hasBaseUrl) {
+                    zhipu.endpointPath("/chat/completions");
+                }
+                yield Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                        applyProviderTimeouts(zhipu, p).build());
+            }
+            case "mistral" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("mistral",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_MISTRAL_BASE_URL)
+                            .apiKey(apiKey).openAiCompat(OpenAiCompat.mistral()), p).build());
+            case "openrouter" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("openrouter",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENROUTER_BASE_URL).apiKey(apiKey), p).build());
+            case "ollama" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
+                    applyProviderTimeouts(ProviderConfig.builder("ollama",
+                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OLLAMA_BASE_URL).apiKey("ollama"), p).build());
             case "litellm" -> {
                 if (!hasBaseUrl) {
                     throw new IllegalStateException(
                             "openhusky.provider.base-url is required when openhusky.provider.type=litellm");
                 }
-                yield Providers.litellm(trimmedBaseUrl, apiKey);
+                yield Providers.forConfig(ModelSpec.Protocol.LITELLM_PROXY,
+                        applyProviderTimeouts(ProviderConfig.builder("litellm", trimmedBaseUrl).apiKey(apiKey), p).build());
             }
             default -> throw new IllegalArgumentException("Unsupported openhusky.provider.type: " + p.getType());
         };
+    }
+
+    private static ProviderConfig.Builder applyProviderTimeouts(
+            ProviderConfig.Builder builder,
+            OpenHuskyProperties.Provider p
+    ) {
+        if (p.getConnectTimeout() != null) {
+            builder.connectTimeout(p.getConnectTimeout());
+        }
+        if (p.getReadTimeout() != null) {
+            builder.readTimeout(p.getReadTimeout());
+        }
+        if (p.getStreamIdleTimeout() != null) {
+            builder.streamIdleTimeout(p.getStreamIdleTimeout());
+        }
+        if (p.getStreamTotalTimeout() != null) {
+            builder.streamTotalTimeout(p.getStreamTotalTimeout());
+        }
+        return builder;
     }
 
     @Bean

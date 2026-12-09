@@ -124,11 +124,6 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     @Override
-    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
-        return appendToLeafFenced(sessionId, 0L, entryFactory);
-    }
-
-    @Override
     public SessionEntry appendToLeafFenced(String sessionId,
                                            long expectedEpoch,
                                            Function<String, SessionEntry> entryFactory) {
@@ -247,6 +242,11 @@ public final class JsonlSessionStore implements SessionStore {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public Optional<SessionHead> loadHead(String sessionId) {
+        return loadActiveWindow(sessionId).map(SessionHead::fromWindow);
     }
 
     @Override

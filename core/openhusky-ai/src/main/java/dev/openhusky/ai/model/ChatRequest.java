@@ -32,26 +32,6 @@ public record ChatRequest(
         extraOptions = extraOptions == null ? Map.of() : Map.copyOf(extraOptions);
     }
 
-    /**
-     * 11-argument auxiliary constructor retained for binary and source compatibility with {@code 0.1.0}.
-     */
-    public ChatRequest(
-            ModelSpec model,
-            String systemPrompt,
-            List<Message> messages,
-            List<ToolSpec> tools,
-            Double temperature,
-            Integer maxOutputTokens,
-            ReasoningEffort reasoningEffort,
-            CacheRetention cacheRetention,
-            String cacheKey,
-            Map<String, String> extraHeaders,
-            Map<String, Object> extraOptions
-    ) {
-        this(model, systemPrompt, messages, tools, temperature, maxOutputTokens,
-                reasoningEffort, cacheRetention, cacheKey, extraHeaders, extraOptions, null);
-    }
-
     public static Builder builder(ModelSpec model) {
         return new Builder(model);
     }

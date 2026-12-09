@@ -171,13 +171,13 @@ class InMemoryEventStreamLogTest {
         Instant now = Instant.parse("2026-01-01T00:00:00Z");
         AgUiEventMapper mapper = new AgUiEventMapper("t1", "r1");
 
-        mapper.map(new AgentEvent.RunStarted("t1", "r1", now));
+        mapper.map(new AgentEvent.RunStarted("t1", "r1", now, Map.of()));
         mapper.map(new AgentEvent.StepStarted("t1", "r1", 1, now));
         mapper.map(new AgentEvent.ApprovalRequested("t1", "r1", "ap-99", "tc-9", "refund_order", "{\"amt\":50}", "Needs review", now));
 
         List<AgUiEvent> finishedEvents = mapper.map(new AgentEvent.RunFinished(
                 "t1", "r1", StopReason.TOOL_USE, RunTerminationReason.SUSPENDED_WAITING_APPROVAL,
-                TokenUsage.ZERO, 12L, now));
+                TokenUsage.ZERO, 12L, null, now));
         AgUiEvent.RunFinished rf = finishedEvents.stream()
                 .filter(AgUiEvent.RunFinished.class::isInstance)
                 .map(AgUiEvent.RunFinished.class::cast)
@@ -189,9 +189,9 @@ class InMemoryEventStreamLogTest {
         assertEquals("refund_order", rf.metadata().get("toolName"));
 
         // After approval is resolved, a normal COMPLETED RunFinished must NOT carry stale approvalId
-        mapper.map(new AgentEvent.ApprovalResolved("t1", "r1", "ap-99", "refund_order", true, null, now));
+        mapper.map(new AgentEvent.ApprovalResolved("t1", "r1", "ap-99", "refund_order", true, null, false, null, now));
         List<AgUiEvent> completedEvents = mapper.map(new AgentEvent.RunFinished(
-                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 20L, now));
+                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 20L, null, now));
         AgUiEvent.RunFinished completed = (AgUiEvent.RunFinished) completedEvents.get(0);
         assertEquals("COMPLETED", completed.metadata().get("terminationReason"));
         assertFalse(completed.metadata().containsKey("approvalId"));

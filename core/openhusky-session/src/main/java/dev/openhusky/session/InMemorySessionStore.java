@@ -79,11 +79,6 @@ public final class InMemorySessionStore implements SessionStore {
     }
 
     @Override
-    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
-        return appendToLeafFenced(sessionId, 0L, entryFactory);
-    }
-
-    @Override
     public SessionEntry appendToLeafFenced(String sessionId,
                                            long expectedEpoch,
                                            Function<String, SessionEntry> entryFactory) {
@@ -382,7 +377,7 @@ public final class InMemorySessionStore implements SessionStore {
         }
         if (Objects.equals(entry.parentId(), prevLeafId)) {
             tree.headSnapshot = tree.headSnapshot.apply(entry);
-            if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+            if (entry instanceof SessionEntry.CompactionEntry ce) {
                 if (isAncestorOnBranch(tree, prevLeafId, ce.firstKeptEntryId())) {
                     tree.windowStartEntryId = ce.firstKeptEntryId();
                 } else {

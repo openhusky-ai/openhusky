@@ -86,6 +86,8 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         return new SqliteSessionStore(dataSource, false);
     }
 
+    private static final String EMPTY_SNAPSHOT_JSON = SessionJsonCodec.encodeBranchSnapshot(BranchSnapshot.EMPTY);
+
     @Override
     public SessionHeader create(SessionHeader header) {
         ensureOpen();
@@ -96,7 +98,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             if (SqliteSessionQueryExecutor.sessionExists(conn, header.id())) {
                 throw new SessionException("Session already exists: " + header.id());
             }
-            insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, null, 0);
+            insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
             return header;
         }, "Failed to create session " + header.id());
     }
@@ -122,34 +124,31 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             boolean exists = false;
             String prevLeaf = null;
             long prevEpoch = 0L;
+            String prevSnapshotJson = null;
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT leaf_entry_id, fencing_epoch FROM sessions WHERE id = ?")) {
+                    "SELECT leaf_entry_id, fencing_epoch, head_snapshot_json FROM sessions WHERE id = ?")) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
                         exists = true;
                         prevLeaf = rs.getString(1);
                         prevEpoch = rs.getLong(2);
+                        prevSnapshotJson = rs.getString(3);
                     }
                 }
             }
             if (!exists) {
                 insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                        entry.timestamp(), null, null, 0L, null, 0L, null, 0);
+                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
             }
             long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
             if (exists && !Objects.equals(entry.parentId(), prevLeaf)) {
                 recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, prevEpoch);
             } else {
-                updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, prevEpoch);
+                updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, prevSnapshotJson, prevEpoch);
             }
             return entry;
         }, "Failed to append entry " + entry.id() + " to session " + sessionId);
-    }
-
-    @Override
-    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
-        return appendToLeafFenced(sessionId, 0L, entryFactory);
     }
 
     @Override
@@ -164,14 +163,16 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             boolean exists = false;
             String currentLeaf = null;
             long currentEpoch = 0L;
+            String currentSnapshotJson = null;
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT leaf_entry_id, fencing_epoch FROM sessions WHERE id = ?")) {
+                    "SELECT leaf_entry_id, fencing_epoch, head_snapshot_json FROM sessions WHERE id = ?")) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
                         exists = true;
                         currentLeaf = rs.getString(1);
                         currentEpoch = rs.getLong(2);
+                        currentSnapshotJson = rs.getString(3);
                     }
                 }
             }
@@ -187,10 +188,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             }
             if (!exists) {
                 insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                        entry.timestamp(), null, null, 0L, null, 0L, null, 0);
+                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
             }
             long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
-            updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists,
+            updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, currentSnapshotJson,
                     Math.max(currentEpoch, Math.max(0L, expectedEpoch)));
             return entry;
         }, "Failed to append entry atomically to session " + sessionId);
@@ -481,7 +482,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
             String title = projection.title();
             String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
-            String snapshotJson = branch.isEmpty() ? null : SessionJsonCodec.encodeBranchSnapshot(snapshot);
+            String snapshotJson = branch.isEmpty() ? EMPTY_SNAPSHOT_JSON : SessionJsonCodec.encodeBranchSnapshot(snapshot);
             insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
                     leafId, 0L, windowStartId, 0L, snapshotJson, branch.size());
 
@@ -512,12 +513,13 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                                                  SessionEntry entry,
                                                  long insertedSeq,
                                                  boolean sessionExistedBeforeAppend,
+                                                 String prevHeadSnapshotJson,
                                                  long newEpoch) throws SQLException {
         String newTitle = entry instanceof SessionEntry.SessionInfoEntry si ? si.title() : null;
         boolean updateWindow = false;
         String newWindowStartId = null;
         long newWindowStartSeq = 0L;
-        if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+        if (entry instanceof SessionEntry.CompactionEntry ce) {
             updateWindow = true;
             long firstKeptSeq = SqliteSessionQueryExecutor.findEntrySeq(conn, sessionId, ce.firstKeptEntryId());
             if (firstKeptSeq > 0L && firstKeptSeq <= insertedSeq) {
@@ -533,8 +535,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         String newSnapshotJson = null;
         if (updateSnapshot) {
             BranchSnapshot current = sessionExistedBeforeAppend
-                    ? SessionJsonCodec.decodeBranchSnapshot(
-                            SqliteSessionQueryExecutor.readHeadSnapshotJson(conn, sessionId))
+                    ? SessionJsonCodec.decodeBranchSnapshot(prevHeadSnapshotJson)
                     : BranchSnapshot.EMPTY;
             newSnapshotJson = SessionJsonCodec.encodeBranchSnapshot(current.apply(entry));
         }

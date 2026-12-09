@@ -47,13 +47,13 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         Consumer<StreamEvent> sink = onEvent == null ? ignored -> {} : onEvent;
 
-        ObjectNode payload = OpenAiChatRequestEncoder.buildPayload(request, config, true);
         String endpointUrl = TransportSupport.resolveEndpointUrl(config, DEFAULT_PATH);
         Map<String, String> protocolHeaders = TransportSupport.bearerAuthHeaders(config);
 
         StreamAccumulator acc = new StreamAccumulator(request.model().id());
 
-        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal,
+        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> OpenAiChatRequestEncoder.buildPayload(request, config, true), effectiveSignal,
                 sse -> handleSseEvent(sse, acc, sink));
 
         effectiveSignal.throwIfAborted();
@@ -85,12 +85,12 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         Objects.requireNonNull(request, "request");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
-        ObjectNode payload = OpenAiChatRequestEncoder.buildPayload(request, config, false);
         String endpointUrl = TransportSupport.resolveEndpointUrl(config, DEFAULT_PATH);
         Map<String, String> protocolHeaders = TransportSupport.bearerAuthHeaders(config);
 
         JsonNode root = TransportSupport.executeJson(
-                config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal);
+                config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> OpenAiChatRequestEncoder.buildPayload(request, config, false), effectiveSignal);
         if (root.has("error") && !root.get("error").isNull()) {
             JsonNode err = root.get("error");
             throw TransportSupport.classifyStreamError(

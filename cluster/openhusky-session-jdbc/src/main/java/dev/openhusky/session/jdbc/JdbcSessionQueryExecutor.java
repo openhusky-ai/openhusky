@@ -1,14 +1,12 @@
 package dev.openhusky.session.jdbc;
 
 import dev.openhusky.session.ActiveSessionWindow;
-import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
 import dev.openhusky.session.SessionFormatException;
 import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionJsonCodec;
-import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionSummary;
 
@@ -201,49 +199,24 @@ final class JdbcSessionQueryExecutor {
         }
     }
 
-    String readHeadSnapshotJson(Connection conn, String sessionId) throws SQLException {
-        String sql = "SELECT head_snapshot_json FROM " + sessionsTable + " WHERE session_id = ?";
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, sessionId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getString(1) : null;
-            }
-        }
-    }
-
     Optional<SessionHead> loadHead(String sessionId) {
         String sql = "SELECT version, session_id, created_at, tenant_id, principal_id, agent_id, "
                 + "session_key, parent_session_id, parent_entry_id, metadata_json, "
-                + "active_leaf_id, active_leaf_seq, fencing_epoch, head_snapshot_json "
+                + "active_leaf_id, fencing_epoch, head_snapshot_json "
                 + "FROM " + sessionsTable + " WHERE session_id = ?";
-        try (Connection conn = dataSource.getConnection()) {
-            final SessionHeader header;
-            final String activeLeafId;
-            final long activeLeafSeq;
-            final long fencingEpoch;
-            final String rawSnapshotJson;
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, sessionId);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) {
-                        return Optional.empty();
-                    }
-                    header = decodeHeaderRow(rs);
-                    activeLeafId = rs.getString(11);
-                    activeLeafSeq = rs.getLong(12);
-                    fencingEpoch = rs.getLong(13);
-                    rawSnapshotJson = rs.getString(14);
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
                 }
+                return Optional.of(new SessionHead(
+                        decodeHeaderRow(rs),
+                        rs.getString(11),
+                        rs.getLong(12),
+                        SessionJsonCodec.decodeBranchSnapshot(rs.getString(13))));
             }
-            BranchSnapshot snapshot;
-            if (activeLeafId != null && rawSnapshotJson == null && activeLeafSeq == 0L) {
-                // Legacy pre-migration row: active_leaf_seq & head_snapshot_json not backfilled yet.
-                snapshot = BranchSnapshot.fromProjection(
-                        SessionProjector.project(extractBranch(conn, sessionId, activeLeafId)));
-            } else {
-                snapshot = SessionJsonCodec.decodeBranchSnapshot(rawSnapshotJson);
-            }
-            return Optional.of(new SessionHead(header, activeLeafId, fencingEpoch, snapshot));
         } catch (SessionException se) {
             throw se;
         } catch (SQLException e) {
@@ -281,28 +254,15 @@ final class JdbcSessionQueryExecutor {
                 return Optional.of(new ActiveSessionWindow(header, null, fencingEpoch, List.of()));
             }
             Map<String, SessionEntry> byId = new HashMap<>();
-            if (activeLeafSeq > 0L) {
-                String rangeSql = "SELECT entry_id, payload_json FROM " + entriesTable
-                        + " WHERE session_id = ? AND seq_no >= ? AND seq_no <= ? ORDER BY seq_no ASC";
-                try (PreparedStatement ps = conn.prepareStatement(rangeSql)) {
-                    ps.setString(1, sessionId);
-                    ps.setLong(2, windowStartSeq);
-                    ps.setLong(3, activeLeafSeq);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            byId.put(rs.getString(1), SessionJsonCodec.decodeEntry(rs.getString(2)));
-                        }
-                    }
-                }
-            } else {
-                String fullSql = "SELECT entry_id, payload_json FROM " + entriesTable
-                        + " WHERE session_id = ? ORDER BY seq_no ASC";
-                try (PreparedStatement ps = conn.prepareStatement(fullSql)) {
-                    ps.setString(1, sessionId);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            byId.put(rs.getString(1), SessionJsonCodec.decodeEntry(rs.getString(2)));
-                        }
+            String rangeSql = "SELECT entry_id, payload_json FROM " + entriesTable
+                    + " WHERE session_id = ? AND seq_no >= ? AND seq_no <= ? ORDER BY seq_no ASC";
+            try (PreparedStatement ps = conn.prepareStatement(rangeSql)) {
+                ps.setString(1, sessionId);
+                ps.setLong(2, windowStartSeq);
+                ps.setLong(3, activeLeafSeq);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        byId.put(rs.getString(1), SessionJsonCodec.decodeEntry(rs.getString(2)));
                     }
                 }
             }

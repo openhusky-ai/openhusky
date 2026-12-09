@@ -62,29 +62,24 @@ public interface EventStreamLog {
 
     /**
      * Subscribes to terminal-state notification for {@code runId}.
-     * Implementations should invoke {@code listener} when {@link #markTerminal(String)} is called.
+     * Implementations must invoke {@code listener} when {@link #markTerminal(String)} is called
+     * (or immediately if already terminal).
      */
-    default AutoCloseable onTerminal(String runId, Runnable listener) {
-        return () -> {};
-    }
+    AutoCloseable onTerminal(String runId, Runnable listener);
 
     /**
-     * Optionally records the {@code threadId} owning {@code runId} for cross-pod status and
+     * Records the {@code threadId} owning {@code runId} for cross-pod status and
      * snapshot-fallback lookups.
      */
-    default void registerRunThread(String runId, String threadId) {}
+    void registerRunThread(String runId, String threadId);
 
     /**
      * Returns the {@code threadId} associated with {@code runId}, if known.
      */
-    default Optional<String> threadIdForRun(String runId) {
-        return Optional.empty();
-    }
+    Optional<String> threadIdForRun(String runId);
 
     /**
      * Returns the latest non-terminal {@code runId} registered for {@code threadId}, if known.
      */
-    default Optional<String> activeRunIdForThread(String threadId) {
-        return Optional.empty();
-    }
+    Optional<String> activeRunIdForThread(String threadId);
 }

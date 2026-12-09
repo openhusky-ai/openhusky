@@ -36,51 +36,6 @@ public record RunResult(
         durationMs = Math.max(0L, durationMs);
     }
 
-    public RunResult(
-            String sessionId,
-            String runId,
-            Message.AssistantMessage finalMessage,
-            StopReason stopReason,
-            RunTerminationReason terminationReason,
-            TokenUsage totalUsage,
-            int turnsExecuted,
-            int stepsExecuted,
-            long durationMs,
-            PendingApprovalInfo pendingApprovalInfo
-    ) {
-        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
-                turnsExecuted, stepsExecuted, durationMs, pendingApprovalInfo, null);
-    }
-
-    public RunResult(
-            String sessionId,
-            String runId,
-            Message.AssistantMessage finalMessage,
-            StopReason stopReason,
-            RunTerminationReason terminationReason,
-            TokenUsage totalUsage,
-            int turnsExecuted,
-            int stepsExecuted,
-            long durationMs
-    ) {
-        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
-                turnsExecuted, stepsExecuted, durationMs, null, null);
-    }
-
-    public RunResult(
-            String sessionId,
-            String runId,
-            Message.AssistantMessage finalMessage,
-            StopReason stopReason,
-            RunTerminationReason terminationReason,
-            TokenUsage totalUsage,
-            int turnsExecuted,
-            int stepsExecuted
-    ) {
-        this(sessionId, runId, finalMessage, stopReason, terminationReason, totalUsage,
-                turnsExecuted, stepsExecuted, 0L, null, null);
-    }
-
     /**
      * Returns the final assistant message if at least one assistant step completed.
      */

@@ -117,15 +117,19 @@ class OpenHuskyA2aMvcControllerTest {
                             .andExpect(jsonPath("$.name").value("support-agent"))
                             .andExpect(jsonPath("$.url").value("http://localhost/a2a"));
 
-                    // 2. message/send
+                    // 2. message/send (async DeferredResult releasing Servlet thread)
                     String sendReq = A2aJsonRpcCodec.writeRequest(
                             "req-1",
                             A2aJsonRpcCodec.METHOD_MESSAGE_SEND,
                             A2aSendParams.of(A2aMessage.userText("hello world", "ctx-1", null))
                     );
-                    MvcResult sendResult = mockMvc.perform(post("/a2a")
+                    MvcResult sendAsync = mockMvc.perform(post("/a2a")
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(sendReq))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    sendAsync.getAsyncResult(5000);
+                    MvcResult sendResult = mockMvc.perform(asyncDispatch(sendAsync))
                             .andExpect(status().isOk())
                             .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                             .andExpect(jsonPath("$.jsonrpc").value("2.0"))
@@ -310,9 +314,13 @@ class OpenHuskyA2aMvcControllerTest {
                             A2aJsonRpcCodec.METHOD_MESSAGE_SEND,
                             A2aSendParams.of(A2aMessage.userText("Refund order ORD-9 for $150", "ctx-hitl", null))
                     );
-                    MvcResult startRes = mockMvc.perform(post("/a2a")
+                    MvcResult startAsync = mockMvc.perform(post("/a2a")
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(startReq))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    startAsync.getAsyncResult(5000);
+                    MvcResult startRes = mockMvc.perform(asyncDispatch(startAsync))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.result.status.state").value("input-required"))
                             .andReturn();
@@ -342,9 +350,13 @@ class OpenHuskyA2aMvcControllerTest {
                             A2aJsonRpcCodec.METHOD_MESSAGE_SEND,
                             A2aSendParams.of(resumeMsg)
                     );
-                    MvcResult resumeRes = mockMvc.perform(post("/a2a")
+                    MvcResult resumeAsync = mockMvc.perform(post("/a2a")
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(resumeReq))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    resumeAsync.getAsyncResult(5000);
+                    MvcResult resumeRes = mockMvc.perform(asyncDispatch(resumeAsync))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.result.id").value(taskId))
                             .andExpect(jsonPath("$.result.status.state").value("completed"))
@@ -445,11 +457,15 @@ class OpenHuskyA2aMvcControllerTest {
                             .andExpect(status().isForbidden())
                             .andExpect(jsonPath("$.error").value("Suspended account"));
 
-                    // Authorized acme-alice -> 200 + RunOptions applied
-                    MvcResult aliceRes = mockMvc.perform(post("/custom-a2a")
+                    // Authorized acme-alice -> 200 + RunOptions applied (async DeferredResult)
+                    MvcResult aliceAsync = mockMvc.perform(post("/custom-a2a")
                                     .header("Authorization", "Bearer acme-alice")
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(sendReq))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    aliceAsync.getAsyncResult(5000);
+                    MvcResult aliceRes = mockMvc.perform(asyncDispatch(aliceAsync))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.result.status.state").value("completed"))
                             .andReturn();

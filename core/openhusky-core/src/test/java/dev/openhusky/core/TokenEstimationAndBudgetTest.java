@@ -24,6 +24,7 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.JsonlSessionStore;
 import dev.openhusky.session.SessionEntry;
@@ -167,7 +168,7 @@ class TokenEstimationAndBudgetTest {
         List<SessionEntry> postCompaction = List.of(
                 msgEntry("e1", null, Message.UserMessage.of("old turn")),
                 msgEntry("e2", "e1", oldAssistant),
-                new SessionEntry.CompactionEntry("c1", "e2", Instant.now(), "concise summary", "e3", 50_500, Map.of()),
+                new SessionEntry.CompactionEntry("c1", "e2", Instant.now(), "concise summary", "e3", 50_500, Map.of(), BranchSnapshot.EMPTY),
                 msgEntry("e3", "c1", Message.UserMessage.of("fresh prompt"))
         );
         int postCompactTokens = ContextPipeline.estimateBranchContextTokens(postCompaction);

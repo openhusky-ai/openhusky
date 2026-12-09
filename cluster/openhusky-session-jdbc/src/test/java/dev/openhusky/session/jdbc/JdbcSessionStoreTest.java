@@ -3,6 +3,7 @@ package dev.openhusky.session.jdbc;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
 import dev.openhusky.session.SessionHeader;
@@ -203,7 +204,8 @@ class JdbcSessionStoreTest {
             store.appendToLeaf("s-all", p -> new SessionEntry.StatePatchEntry("e4", p, t0.plusMillis(40), "cart", patchWithNull));
             store.appendToLeaf("s-all", p -> new SessionEntry.ModelChangeEntry("e5", p, t0.plusMillis(50), "openai", "gpt-4o", "high"));
             store.appendToLeaf("s-all", p -> new SessionEntry.CustomEntry("e6", p, t0.plusMillis(60), "audit", Map.of("ok", true), false));
-            store.appendToLeaf("s-all", p -> new SessionEntry.CompactionEntry("e7", p, t0.plusMillis(70), "Summary", "e2", 100, Map.of()));
+            BranchSnapshot compBase = SessionProjector.computeBaseSnapshot(store.getActiveBranch("s-all"), "e2");
+            store.appendToLeaf("s-all", p -> new SessionEntry.CompactionEntry("e7", p, t0.plusMillis(70), "Summary", "e2", 100, Map.of(), compBase));
             store.appendToLeaf("s-all", p -> new SessionEntry.ApprovalGrantEntry("e8", p, t0.plusMillis(80), "refund_order", "fp-abc", false));
             store.appendToLeaf("s-all", p -> new SessionEntry.PendingApprovalEntry(
                     "e9", p, t0.plusMillis(250), "appr-99", "run-99", 1, 2,

@@ -289,14 +289,6 @@ public final class AgUiRunner {
     }
 
     /**
-     * Sends a mid-run steering instruction to an active {@code threadId} after verifying
-     * {@code principal} is permitted by {@link AgentRuntime#sessionAccessPolicy()}.
-     */
-    public boolean steer(String threadId, String instruction, Principal principal) {
-        return steerInternal(threadId, instruction, principal, true);
-    }
-
-    /**
      * Sends a mid-run steering instruction to an active {@code threadId} across pods,
      * verifying {@code principal} against {@link AgentRuntime#sessionAccessPolicy()}.
      */
@@ -406,14 +398,6 @@ public final class AgUiRunner {
      */
     public boolean abort(String threadId, String reason) {
         return abortInternal(threadId, null, null, reason, false);
-    }
-
-    /**
-     * Cooperatively aborts an active {@code threadId} after verifying {@code principal}
-     * is permitted by {@link AgentRuntime#sessionAccessPolicy()}.
-     */
-    public boolean abort(String threadId, String reason, Principal principal) {
-        return abortInternal(threadId, null, principal, reason, true);
     }
 
     /**
@@ -673,7 +657,7 @@ public final class AgUiRunner {
             }
         })) {
             return executor.execute(agentEvent -> dispatchMappedEvents(
-                    threadId, runId, session, runEntry, runStarted, mapper, agentEvent, sink));
+                    threadId, runId, runEntry, runStarted, mapper, agentEvent, sink));
         } catch (SessionBusyException ex) {
             throw new ConcurrentRunException(ex.getMessage(), ex);
         } catch (RuntimeException ex) {
@@ -714,7 +698,6 @@ public final class AgUiRunner {
     private void dispatchMappedEvents(
             String threadId,
             String runId,
-            AgentSession session,
             ActiveRunEntry runEntry,
             AtomicBoolean runStarted,
             AgUiEventMapper mapper,
@@ -730,10 +713,8 @@ public final class AgUiRunner {
             long seq = eventStreamLog.append(runId, agUiEvent);
             sink.accept(new EventStreamLog.SequencedEvent(seq, agUiEvent));
             if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
-                Map<String, Map<String, Object>> projected = agentEvent instanceof AgentEvent.RunStarted rs
-                        ? rs.initialState()
-                        : session.projectedState();
-                if (projected != null && !projected.isEmpty()) {
+                Map<String, Map<String, Object>> projected = ((AgentEvent.RunStarted) agentEvent).initialState();
+                if (!projected.isEmpty()) {
                     Map<String, Object> snapshot = new LinkedHashMap<>(projected);
                     AgUiEvent.StateSnapshot snapEvent = new AgUiEvent.StateSnapshot(
                             snapshot, agUiEvent.timestamp(), Map.of());

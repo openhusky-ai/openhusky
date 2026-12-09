@@ -42,6 +42,7 @@ import java.util.function.Function;
 public final class JdbcSessionStore implements SessionStore {
 
     private static final int MAX_AUTO_CREATE_RETRIES = 5;
+    private static final String EMPTY_SNAPSHOT_JSON = SessionJsonCodec.encodeBranchSnapshot(BranchSnapshot.EMPTY);
 
     private final DataSource dataSource;
     private final JdbcDialect dialect;
@@ -88,7 +89,7 @@ public final class JdbcSessionStore implements SessionStore {
 
         return inTransaction(conn -> {
             try {
-                insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, null, 0, 0L);
+                insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, 0L);
                 return header;
             } catch (SQLException e) {
                 if (JdbcDialect.isDuplicateKey(e)) {
@@ -123,13 +124,13 @@ public final class JdbcSessionStore implements SessionStore {
                     SessionLockState state = lockSessionRow(conn, sessionId);
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0L, null, 0L, null, 0, 0L);
+                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, 0L);
                     }
                     long insertedSeq = insertEntry(conn, sessionId, entry);
                     if (state.exists() && !Objects.equals(entry.parentId(), state.activeLeafId())) {
                         recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, state.fencingEpoch());
                     } else {
-                        updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, state.exists(), state.fencingEpoch(), false);
+                        updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, state, state.fencingEpoch(), false);
                     }
                     return entry;
                 },
@@ -137,11 +138,6 @@ public final class JdbcSessionStore implements SessionStore {
                 JdbcSessionStore::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during append: " + sessionId));
-    }
-
-    @Override
-    public SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory) {
-        return appendToLeafAtomic(sessionId, false, null, 0L, entryFactory);
     }
 
     @Override
@@ -200,13 +196,13 @@ public final class JdbcSessionStore implements SessionStore {
 
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0L, null, 0L, null, 0, Math.max(0L, expectedEpoch));
+                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, Math.max(0L, expectedEpoch));
                     }
 
                     long insertedSeq = insertEntry(conn, sessionId, entry);
                     long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
                     int updated = updateSessionAfterAppend(
-                            conn, sessionId, entry, insertedSeq, state.exists(), targetEpoch, expectedEpoch > 0L);
+                            conn, sessionId, entry, insertedSeq, state, targetEpoch, expectedEpoch > 0L);
                     if (updated == 0 && expectedEpoch > 0L) {
                         throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
                                 "Fencing epoch advanced concurrently for session '" + sessionId + "'");
@@ -373,7 +369,7 @@ public final class JdbcSessionStore implements SessionStore {
             BranchSnapshot snapshot = BranchSnapshot.fromProjection(projection);
             String title = projection.title();
             String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
-            String snapshotJson = branch.isEmpty() ? null : SessionJsonCodec.encodeBranchSnapshot(snapshot);
+            String snapshotJson = branch.isEmpty() ? EMPTY_SNAPSHOT_JSON : SessionJsonCodec.encodeBranchSnapshot(snapshot);
             try {
                 insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
                         leafId, 0L, windowStartId, 0L, snapshotJson, branch.size(), 0L);
@@ -429,14 +425,15 @@ public final class JdbcSessionStore implements SessionStore {
     }
 
     private SessionLockState lockSessionRow(Connection conn, String sessionId) throws SQLException {
-        String sql = "SELECT active_leaf_id, fencing_epoch FROM " + sessionsTable + " WHERE session_id = ? FOR UPDATE";
+        String sql = "SELECT active_leaf_id, fencing_epoch, head_snapshot_json FROM "
+                + sessionsTable + " WHERE session_id = ? FOR UPDATE";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
-                    return new SessionLockState(false, null, 0L);
+                    return new SessionLockState(false, null, 0L, null);
                 }
-                return new SessionLockState(true, rs.getString(1), rs.getLong(2));
+                return new SessionLockState(true, rs.getString(1), rs.getLong(2), rs.getString(3));
             }
         }
     }
@@ -522,7 +519,7 @@ public final class JdbcSessionStore implements SessionStore {
             String sessionId,
             SessionEntry entry,
             long insertedSeq,
-            boolean sessionExistedBeforeAppend,
+            SessionLockState prevState,
             long targetEpoch,
             boolean checkEpochInWhere
     ) throws SQLException {
@@ -530,7 +527,7 @@ public final class JdbcSessionStore implements SessionStore {
         boolean updateWindow = false;
         String newWindowStartId = null;
         long newWindowStartSeq = 0L;
-        if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+        if (entry instanceof SessionEntry.CompactionEntry ce) {
             updateWindow = true;
             long firstKeptSeq = queryExecutor.findEntrySeq(conn, sessionId, ce.firstKeptEntryId());
             if (firstKeptSeq > 0L && firstKeptSeq <= insertedSeq) {
@@ -545,8 +542,8 @@ public final class JdbcSessionStore implements SessionStore {
         boolean updateSnapshot = BranchSnapshot.isSnapshotMutating(entry);
         String newSnapshotJson = null;
         if (updateSnapshot) {
-            BranchSnapshot current = sessionExistedBeforeAppend
-                    ? SessionJsonCodec.decodeBranchSnapshot(queryExecutor.readHeadSnapshotJson(conn, sessionId))
+            BranchSnapshot current = prevState.exists()
+                    ? SessionJsonCodec.decodeBranchSnapshot(prevState.headSnapshotJson())
                     : BranchSnapshot.EMPTY;
             newSnapshotJson = SessionJsonCodec.encodeBranchSnapshot(current.apply(entry));
         }
@@ -681,7 +678,12 @@ public final class JdbcSessionStore implements SessionStore {
         return new SessionException(message, cause);
     }
 
-    private record SessionLockState(boolean exists, String activeLeafId, long fencingEpoch) {}
+    private record SessionLockState(
+            boolean exists,
+            String activeLeafId,
+            long fencingEpoch,
+            String headSnapshotJson
+    ) {}
 
     public static final class Builder {
         private final DataSource dataSource;

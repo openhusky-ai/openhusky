@@ -23,9 +23,11 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.StaleSessionWriteException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,6 +35,8 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +45,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Stateless collaborator executing a single LLM step: proactive context compaction,
@@ -51,6 +57,7 @@ import java.util.function.Consumer;
 final class ModelStepExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(ModelStepExecutor.class);
+    private static final int MAX_COMPACTION_CAS_RETRIES = 8;
 
     private final AgentRuntime runtime;
     private final String sessionId;
@@ -352,7 +359,11 @@ final class ModelStepExecutor {
                                        List<SessionEntry> branch,
                                        ContextPipeline.PreparedContext prepared) {
         CompactionPayload payload = buildCompactionPayload(sessionId, branch, prepared);
-        store.appendToLeafFenced(sessionId, fencingToken, parentId -> payload.toEntry(parentId));
+        persistCompactionPayload(
+                sessionId,
+                payload,
+                factory -> store.appendToLeafFenced(sessionId, fencingToken, factory),
+                () -> store.loadHead(sessionId));
     }
 
     static void persistCompactionEntry(RunWindowState windowState,
@@ -361,18 +372,61 @@ final class ModelStepExecutor {
                                        List<SessionEntry> branch,
                                        ContextPipeline.PreparedContext prepared) {
         CompactionPayload payload = buildCompactionPayload(sessionId, branch, prepared);
-        windowState.appendFenced(fencingToken, parentId -> payload.toEntry(parentId));
+        persistCompactionPayload(
+                sessionId,
+                payload,
+                factory -> windowState.appendFenced(fencingToken, factory),
+                windowState::loadHead);
+    }
+
+    private static void persistCompactionPayload(
+            String sessionId,
+            CompactionPayload initialPayload,
+            Function<Function<String, SessionEntry>, SessionEntry> fencedAppender,
+            Supplier<Optional<SessionHead>> headLoader
+    ) {
+        if (initialPayload.firstKeptEntryId() != null) {
+            fencedAppender.apply(parentId -> initialPayload.toEntry(parentId, initialPayload.baseSnapshot()));
+            return;
+        }
+        String expectedLeafId = initialPayload.expectedLeafId();
+        BranchSnapshot baseSnapshot = initialPayload.baseSnapshot();
+        for (int attempt = 0; ; attempt++) {
+            final String attemptExpectedLeaf = expectedLeafId;
+            final BranchSnapshot attemptBaseSnapshot = baseSnapshot;
+            try {
+                fencedAppender.apply(parentId -> {
+                    if (!Objects.equals(parentId, attemptExpectedLeaf)) {
+                        throw new StaleSessionWriteException(
+                                sessionId,
+                                attemptExpectedLeaf,
+                                null,
+                                "Active leaf advanced concurrently during full compaction");
+                    }
+                    return initialPayload.toEntry(parentId, attemptBaseSnapshot);
+                });
+                return;
+            } catch (StaleSessionWriteException ex) {
+                if (ex.expectedEpoch() != null || attempt >= MAX_COMPACTION_CAS_RETRIES) {
+                    throw ex;
+                }
+                Optional<SessionHead> headOpt = headLoader.get();
+                expectedLeafId = headOpt.map(SessionHead::activeLeafId).orElse(null);
+                baseSnapshot = headOpt.map(SessionHead::snapshot).orElse(BranchSnapshot.EMPTY);
+            }
+        }
     }
 
     private static CompactionPayload buildCompactionPayload(String sessionId,
                                                             List<SessionEntry> branch,
                                                             ContextPipeline.PreparedContext prepared) {
         String firstKeptEntryId = prepared.firstKeptEntryId();
-        if (firstKeptEntryId != null && !firstKeptEntryId.isBlank()) {
+        String effectiveFirstKeptId = (firstKeptEntryId == null || firstKeptEntryId.isBlank()) ? null : firstKeptEntryId;
+        if (effectiveFirstKeptId != null) {
             boolean found = false;
             if (branch != null) {
                 for (SessionEntry entry : branch) {
-                    if (firstKeptEntryId.equals(entry.id())) {
+                    if (effectiveFirstKeptId.equals(entry.id())) {
                         found = true;
                         break;
                     }
@@ -380,11 +434,13 @@ final class ModelStepExecutor {
             }
             if (!found) {
                 LOG.warn("Compaction firstKeptEntryId '{}' was not found in active branch of session '{}' ({} entries); "
-                                + "persisting CompactionEntry anyway, check custom ContextStrategy / CutPointSelector configuration.",
-                        firstKeptEntryId, sessionId, branch == null ? 0 : branch.size());
+                                + "normalizing to full compaction, check custom ContextStrategy / CutPointSelector configuration.",
+                        effectiveFirstKeptId, sessionId, branch == null ? 0 : branch.size());
+                effectiveFirstKeptId = null;
             }
         }
-        BranchSnapshot baseSnapshot = SessionProjector.computeBaseSnapshot(branch, firstKeptEntryId);
+        String expectedLeafId = (branch == null || branch.isEmpty()) ? null : branch.get(branch.size() - 1).id();
+        BranchSnapshot baseSnapshot = SessionProjector.computeBaseSnapshot(branch, effectiveFirstKeptId);
         Map<String, Object> metadata = new LinkedHashMap<>();
         if (prepared.compactionMetadata() != null && !prepared.compactionMetadata().isEmpty()) {
             metadata.putAll(prepared.compactionMetadata());
@@ -393,7 +449,8 @@ final class ModelStepExecutor {
         metadata.put("messagesAfter", prepared.messagesAfter());
         return new CompactionPayload(
                 prepared.compactionSummary() != null ? prepared.compactionSummary() : "",
-                firstKeptEntryId,
+                effectiveFirstKeptId,
+                expectedLeafId,
                 prepared.tokensBefore(),
                 metadata,
                 baseSnapshot
@@ -403,11 +460,12 @@ final class ModelStepExecutor {
     private record CompactionPayload(
             String summary,
             String firstKeptEntryId,
+            String expectedLeafId,
             int tokensBefore,
             Map<String, Object> metadata,
             BranchSnapshot baseSnapshot
     ) {
-        SessionEntry.CompactionEntry toEntry(String parentId) {
+        SessionEntry.CompactionEntry toEntry(String parentId, BranchSnapshot effectiveBaseSnapshot) {
             return new SessionEntry.CompactionEntry(
                     UUID.randomUUID().toString(),
                     parentId,
@@ -416,7 +474,7 @@ final class ModelStepExecutor {
                     firstKeptEntryId,
                     tokensBefore,
                     metadata,
-                    baseSnapshot
+                    effectiveBaseSnapshot
             );
         }
     }

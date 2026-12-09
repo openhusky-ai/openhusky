@@ -163,10 +163,10 @@ class JdbcA2aTaskStoreTest {
         assertEquals(alice, store.getOwner("task-1").orElseThrow(),
                 "Subsequent save() on an existing task must preserve original owner");
 
-        // Default save(task) records Principal.anonymous()
+        // Explicit Principal.anonymous() owner
         A2aTask anonTask = new A2aTask("task-anon", "ctx-anon", A2aTaskStatus.of(A2aTaskState.SUBMITTED),
                 List.of(), List.of(), Map.of());
-        store.save(anonTask);
+        store.save(anonTask, Principal.anonymous());
         assertEquals(Principal.anonymous(), store.getOwner("task-anon").orElseThrow());
     }
 

@@ -53,13 +53,13 @@ public final class GoogleGeminiProvider implements LlmProvider {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         Consumer<StreamEvent> sink = onEvent == null ? ignored -> {} : onEvent;
 
-        ObjectNode payload = GeminiRequestEncoder.buildPayload(request);
         String endpointUrl = resolveGeminiEndpoint(request.model(), true);
         Map<String, String> protocolHeaders = buildAuthHeaders();
 
         StreamState state = new StreamState(request.model().id());
 
-        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal,
+        TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> GeminiRequestEncoder.buildPayload(request), effectiveSignal,
                 sse -> handleSseEvent(sse, state, sink));
 
         effectiveSignal.throwIfAborted();
@@ -91,12 +91,12 @@ public final class GoogleGeminiProvider implements LlmProvider {
         Objects.requireNonNull(request, "request");
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
-        ObjectNode payload = GeminiRequestEncoder.buildPayload(request);
         String endpointUrl = resolveGeminiEndpoint(request.model(), false);
         Map<String, String> protocolHeaders = buildAuthHeaders();
 
         JsonNode root = TransportSupport.executeJson(
-                config, endpointUrl, protocolHeaders, request.extraHeaders(), payload, effectiveSignal);
+                config, endpointUrl, protocolHeaders, request.extraHeaders(),
+                () -> GeminiRequestEncoder.buildPayload(request), effectiveSignal);
         if (root.has("error") && !root.get("error").isNull()) {
             JsonNode err = root.get("error");
             throw TransportSupport.classifyStreamError(

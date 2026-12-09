@@ -13,10 +13,14 @@ public interface McpAuthProvider {
     Map<String, String> authorizationHeaders();
 
     /**
-     * Invoked when the server responds with HTTP 401 Unauthorized.
-     * Implementations may refresh credentials and return {@code true} to retry the request once.
+     * Invoked when the server responds with HTTP 401 Unauthorized for a request sent with
+     * {@code failedAuthHeader} (the exact {@code Authorization} header value sent, or {@code null}
+     * if none was sent).
+     *
+     * <p>Implementations should use {@code failedAuthHeader} together with locking/generation
+     * checks so concurrent 401s for the same stale token trigger at most one credential refresh.</p>
      */
-    default boolean onUnauthorized(int statusCode, String wwwAuthenticateHeader) {
+    default boolean onUnauthorized(int statusCode, String wwwAuthenticateHeader, String failedAuthHeader) {
         return false;
     }
 }

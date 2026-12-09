@@ -25,7 +25,7 @@ class SessionProjectorTest {
         cartRemoveCoupon.put("coupon", null);
         cartRemoveCoupon.put("qty", 2);
 
-        List<SessionEntry> branch = List.of(
+        List<SessionEntry> preCompaction = List.of(
                 new SessionEntry.SessionInfoEntry("i1", null, t0, "Initial Title", Map.of()),
                 new SessionEntry.ModelChangeEntry("m1", "i1", t0.plusSeconds(1), "openai", "gpt-4o", "medium"),
                 new SessionEntry.StatePatchEntry("s1", "m1", t0.plusSeconds(2), "cart", cartAdd),
@@ -33,14 +33,19 @@ class SessionProjectorTest {
                 new SessionEntry.MessageEntry("e1", "s2", t0.plusSeconds(4), Message.UserMessage.of("old question")),
                 new SessionEntry.MessageEntry("e2", "e1", t0.plusSeconds(5), Message.AssistantMessage.text("old answer")),
                 new SessionEntry.MessageEntry("e3", "e2", t0.plusSeconds(6), Message.UserMessage.of("kept question")),
-                new SessionEntry.CustomEntry("c-hidden", "e3", t0.plusSeconds(7), "telemetry", Map.of("ms", 12), false),
-                new SessionEntry.CompactionEntry("comp1", "c-hidden", t0.plusSeconds(8), "Compact summary", "e3", 1200, Map.of()),
+                new SessionEntry.CustomEntry("c-hidden", "e3", t0.plusSeconds(7), "telemetry", Map.of("ms", 12), false)
+        );
+        BranchSnapshot compBase = SessionProjector.computeBaseSnapshot(preCompaction, "e3");
+
+        List<SessionEntry> branch = new java.util.ArrayList<>(preCompaction);
+        branch.addAll(List.of(
+                new SessionEntry.CompactionEntry("comp1", "c-hidden", t0.plusSeconds(8), "Compact summary", "e3", 1200, Map.of(), compBase),
                 new SessionEntry.StatePatchEntry("s3", "comp1", t0.plusSeconds(9), "cart", cartRemoveCoupon),
                 new SessionEntry.SessionInfoEntry("i2", "s3", t0.plusSeconds(10), "Updated Title", Map.of()),
                 new SessionEntry.ModelChangeEntry("m2", "i2", t0.plusSeconds(11), "anthropic", "claude-sonnet-4-5", "high"),
                 new SessionEntry.CustomEntry("c-visible", "m2", t0.plusSeconds(12), "branch_summary", Map.of("summary", "Branch B checked stock"), true),
                 new SessionEntry.MessageEntry("e4", "c-visible", t0.plusSeconds(13), Message.UserMessage.of("latest question"))
-        );
+        ));
 
         SessionProjection projection = SessionProjector.project(branch);
 
@@ -118,9 +123,8 @@ class SessionProjectorTest {
         assertFalse(proj2.approvedToolsByPolicy().containsKey("fp-B"));
         assertEquals(java.util.Set.of("deploy"), proj2.approvedToolsByPolicy().get("fp-C"));
 
-        // Backward-compatible 4-arg SessionProjection constructor works
-        SessionProjection legacy = new SessionProjection(List.of(), Map.of(), "legacy", null);
-        assertTrue(legacy.approvedToolsByPolicy().isEmpty());
-        assertTrue(legacy.activePendingApproval().isEmpty());
+        // Canonical SessionProjection.EMPTY constant has empty grants and no pending approval
+        assertTrue(SessionProjection.EMPTY.approvedToolsByPolicy().isEmpty());
+        assertTrue(SessionProjection.EMPTY.activePendingApproval().isEmpty());
     }
 }

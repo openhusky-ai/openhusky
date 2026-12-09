@@ -2,6 +2,7 @@ package dev.openhusky.core.runtime;
 
 import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
@@ -90,7 +91,7 @@ final class RunWindowState {
                 entries.add(persisted);
                 trackedLeafId = persisted.id();
                 cachedProjection = null;
-                if (persisted instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+                if (persisted instanceof SessionEntry.CompactionEntry ce) {
                     trimToCompactionAnchorLocked(ce);
                 }
             } else {
@@ -137,6 +138,10 @@ final class RunWindowState {
                 lock.unlock();
             }
         }
+    }
+
+    Optional<SessionHead> loadHead() {
+        return store.loadHead(sessionId);
     }
 
     SessionProjection projection() {

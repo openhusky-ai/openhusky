@@ -68,7 +68,7 @@ class SessionJsonCodecTest {
         // 2. CompactionEntry
         SessionEntry.CompactionEntry e3 = new SessionEntry.CompactionEntry(
                 "e3", "e2", t0.plusSeconds(3),
-                "Summary of earlier turns", "e2", 4500, Map.of("strategy", "sliding"));
+                "Summary of earlier turns", "e2", 4500, Map.of("strategy", "sliding"), BranchSnapshot.EMPTY);
 
         // 3. StatePatchEntry with null value representing key deletion
         Map<String, Object> patch = new LinkedHashMap<>();
@@ -171,14 +171,12 @@ class SessionJsonCodecTest {
         assertEquals(selfContained, decodedComp);
         assertEquals(snapshot, ((SessionEntry.CompactionEntry) decodedComp).baseSnapshot());
 
-        // Legacy CompactionEntry JSON without baseSnapshot field decodes cleanly with baseSnapshot == null
-        String legacyJson = "{\"entryType\":\"compaction\",\"id\":\"comp-legacy\",\"parentId\":\"e1\","
+        // CompactionEntry JSON without baseSnapshot is rejected as corrupted
+        String missingBaseSnapshotJson = "{\"entryType\":\"compaction\",\"id\":\"comp-legacy\",\"parentId\":\"e1\","
                 + "\"timestamp\":\"2026-12-08T09:00:00Z\",\"summary\":\"old\",\"firstKeptEntryId\":\"e2\","
                 + "\"tokensBefore\":100,\"metadata\":{}}";
-        SessionEntry.CompactionEntry decodedLegacy =
-                (SessionEntry.CompactionEntry) SessionJsonCodec.decodeEntry(legacyJson);
-        assertNull(decodedLegacy.baseSnapshot());
-        assertEquals("old", decodedLegacy.summary());
+        assertThrows(SessionCorruptionException.class,
+                () -> SessionJsonCodec.decodeEntry(missingBaseSnapshotJson));
     }
 
     @Test

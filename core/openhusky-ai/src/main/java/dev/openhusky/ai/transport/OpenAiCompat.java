@@ -44,23 +44,6 @@ public record OpenAiCompat(
         structuredOutputMode = structuredOutputMode == null ? StructuredOutputMode.JSON_SCHEMA : structuredOutputMode;
     }
 
-    /**
-     * 7-argument auxiliary constructor retained for binary and source compatibility with {@code 0.1.0}.
-     */
-    public OpenAiCompat(
-            MaxTokensField maxTokensField,
-            ThinkingFormat thinkingFormat,
-            boolean supportsDeveloperRole,
-            boolean supportsStreamUsage,
-            boolean supportsPromptCacheKey,
-            boolean requiresToolResultName,
-            boolean requiresThinkingReplayOnToolTurn
-    ) {
-        this(maxTokensField, thinkingFormat, supportsDeveloperRole, supportsStreamUsage,
-                supportsPromptCacheKey, requiresToolResultName, requiresThinkingReplayOnToolTurn,
-                StructuredOutputMode.JSON_SCHEMA);
-    }
-
     public static OpenAiCompat openai() {
         return new OpenAiCompat(
                 MaxTokensField.MAX_COMPLETION_TOKENS,

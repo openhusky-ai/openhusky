@@ -3,13 +3,15 @@ package dev.openhusky.ai.transport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import dev.openhusky.ai.util.HuskyExecutors;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 /**
@@ -17,6 +19,15 @@ import java.util.regex.Pattern;
  *
  * <p>Reuses a process-wide static {@link ObjectMapper} and a lazy shared {@link HttpClient} pool
  * so hot-path LLM calls never allocate new clients or mappers per request.</p>
+ *
+ * <p>Three-tier timeout model:</p>
+ * <ul>
+ *   <li>{@code readTimeout} — time to first response headers (TTFB), default 5 minutes.</li>
+ *   <li>{@code streamIdleTimeout} — maximum gap between incoming response chunks after HTTP 200,
+ *       default 120 seconds ({@link Duration#ZERO} disables).</li>
+ *   <li>{@code streamTotalTimeout} — maximum total wall-clock duration for reading a response stream,
+ *       default 30 minutes ({@link Duration#ZERO} disables).</li>
+ * </ul>
  */
 public record ProviderConfig(
         String providerId,
@@ -25,6 +36,8 @@ public record ProviderConfig(
         String endpointPath,
         Duration connectTimeout,
         Duration readTimeout,
+        Duration streamIdleTimeout,
+        Duration streamTotalTimeout,
         Map<String, String> defaultHeaders,
         boolean includeStreamUsage,
         HttpClient httpClient,
@@ -32,6 +45,10 @@ public record ProviderConfig(
 ) {
     public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
     public static final Duration DEFAULT_READ_TIMEOUT = Duration.ofMinutes(5);
+    public static final Duration DEFAULT_STREAM_IDLE_TIMEOUT = Duration.ofSeconds(120);
+    public static final Duration DEFAULT_STREAM_TOTAL_TIMEOUT = Duration.ofMinutes(30);
+
+    static final int MAX_CUSTOM_TIMEOUT_CLIENTS = 16;
 
     private static final Pattern HTTP_SCHEME_PATTERN =
             Pattern.compile("^https?://", Pattern.CASE_INSENSITIVE);
@@ -41,13 +58,23 @@ public record ProviderConfig(
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
     private static final class DefaultHttpClientHolder {
+        static final ExecutorService EXECUTOR =
+                HuskyExecutors.newVirtualOrCachedExecutor("openhusky-llm-http-");
         static final HttpClient INSTANCE = HttpClient.newBuilder()
                 .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
                 .proxy(EnvProxySelector.systemDefault())
+                .executor(EXECUTOR)
                 .build();
     }
 
-    private static final ConcurrentMap<Duration, HttpClient> CUSTOM_TIMEOUT_CLIENTS = new ConcurrentHashMap<>();
+    private static final ReentrantLock CUSTOM_CLIENTS_LOCK = new ReentrantLock();
+    private static final Map<Duration, HttpClient> CUSTOM_TIMEOUT_CLIENTS =
+            new LinkedHashMap<>(MAX_CUSTOM_TIMEOUT_CLIENTS + 1, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Duration, HttpClient> eldest) {
+                    return size() > MAX_CUSTOM_TIMEOUT_CLIENTS;
+                }
+            };
 
     public ProviderConfig {
         providerId = Objects.requireNonNull(providerId, "providerId");
@@ -60,26 +87,34 @@ public record ProviderConfig(
         endpointPath = endpointPath == null ? "" : endpointPath.trim();
         connectTimeout = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;
         readTimeout = readTimeout == null ? DEFAULT_READ_TIMEOUT : readTimeout;
+        streamIdleTimeout = streamIdleTimeout == null ? DEFAULT_STREAM_IDLE_TIMEOUT : streamIdleTimeout;
+        streamTotalTimeout = streamTotalTimeout == null ? DEFAULT_STREAM_TOTAL_TIMEOUT : streamTotalTimeout;
+        if (connectTimeout.isNegative() || connectTimeout.isZero()) {
+            throw new IllegalArgumentException("connectTimeout must be positive: " + connectTimeout);
+        }
+        if (readTimeout.isNegative() || readTimeout.isZero()) {
+            throw new IllegalArgumentException("readTimeout must be positive: " + readTimeout);
+        }
+        if (streamIdleTimeout.isNegative()) {
+            throw new IllegalArgumentException("streamIdleTimeout must be non-negative: " + streamIdleTimeout);
+        }
+        if (streamTotalTimeout.isNegative()) {
+            throw new IllegalArgumentException("streamTotalTimeout must be non-negative: " + streamTotalTimeout);
+        }
         defaultHeaders = defaultHeaders == null ? Map.of() : Map.copyOf(defaultHeaders);
-    }
-
-    public ProviderConfig(
-            String providerId,
-            String baseUrl,
-            String apiKey,
-            String endpointPath,
-            Duration connectTimeout,
-            Duration readTimeout,
-            Map<String, String> defaultHeaders,
-            boolean includeStreamUsage,
-            HttpClient httpClient
-    ) {
-        this(providerId, baseUrl, apiKey, endpointPath, connectTimeout, readTimeout,
-                defaultHeaders, includeStreamUsage, httpClient, null);
     }
 
     public static ObjectMapper sharedObjectMapper() {
         return SHARED_OBJECT_MAPPER;
+    }
+
+    static int customTimeoutClientCacheSize() {
+        CUSTOM_CLIENTS_LOCK.lock();
+        try {
+            return CUSTOM_TIMEOUT_CLIENTS.size();
+        } finally {
+            CUSTOM_CLIENTS_LOCK.unlock();
+        }
     }
 
     public HttpClient effectiveHttpClient() {
@@ -89,11 +124,22 @@ public record ProviderConfig(
         if (DEFAULT_CONNECT_TIMEOUT.equals(connectTimeout)) {
             return DefaultHttpClientHolder.INSTANCE;
         }
-        return CUSTOM_TIMEOUT_CLIENTS.computeIfAbsent(connectTimeout,
-                timeout -> HttpClient.newBuilder()
-                        .connectTimeout(timeout)
-                        .proxy(EnvProxySelector.systemDefault())
-                        .build());
+        CUSTOM_CLIENTS_LOCK.lock();
+        try {
+            HttpClient cached = CUSTOM_TIMEOUT_CLIENTS.get(connectTimeout);
+            if (cached != null) {
+                return cached;
+            }
+            HttpClient created = HttpClient.newBuilder()
+                    .connectTimeout(connectTimeout)
+                    .proxy(EnvProxySelector.systemDefault())
+                    .executor(DefaultHttpClientHolder.EXECUTOR)
+                    .build();
+            CUSTOM_TIMEOUT_CLIENTS.put(connectTimeout, created);
+            return created;
+        } finally {
+            CUSTOM_CLIENTS_LOCK.unlock();
+        }
     }
 
     public OpenAiCompat effectiveOpenAiCompat() {
@@ -119,6 +165,8 @@ public record ProviderConfig(
         private String endpointPath = "";
         private Duration connectTimeout = DEFAULT_CONNECT_TIMEOUT;
         private Duration readTimeout = DEFAULT_READ_TIMEOUT;
+        private Duration streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT;
+        private Duration streamTotalTimeout = DEFAULT_STREAM_TOTAL_TIMEOUT;
         private Map<String, String> defaultHeaders = Map.of();
         private boolean includeStreamUsage = true;
         private HttpClient httpClient;
@@ -133,6 +181,8 @@ public record ProviderConfig(
         public Builder endpointPath(String endpointPath) { this.endpointPath = endpointPath; return this; }
         public Builder connectTimeout(Duration connectTimeout) { this.connectTimeout = connectTimeout; return this; }
         public Builder readTimeout(Duration readTimeout) { this.readTimeout = readTimeout; return this; }
+        public Builder streamIdleTimeout(Duration streamIdleTimeout) { this.streamIdleTimeout = streamIdleTimeout; return this; }
+        public Builder streamTotalTimeout(Duration streamTotalTimeout) { this.streamTotalTimeout = streamTotalTimeout; return this; }
         public Builder defaultHeaders(Map<String, String> defaultHeaders) { this.defaultHeaders = defaultHeaders; return this; }
         public Builder includeStreamUsage(boolean includeStreamUsage) { this.includeStreamUsage = includeStreamUsage; return this; }
         public Builder httpClient(HttpClient httpClient) { this.httpClient = httpClient; return this; }
@@ -140,7 +190,8 @@ public record ProviderConfig(
 
         public ProviderConfig build() {
             return new ProviderConfig(providerId, baseUrl, apiKey, endpointPath,
-                    connectTimeout, readTimeout, defaultHeaders, includeStreamUsage, httpClient, openAiCompat);
+                    connectTimeout, readTimeout, streamIdleTimeout, streamTotalTimeout,
+                    defaultHeaders, includeStreamUsage, httpClient, openAiCompat);
         }
     }
 }

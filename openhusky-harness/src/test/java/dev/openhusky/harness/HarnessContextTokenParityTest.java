@@ -5,6 +5,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.core.context.ContextPipeline;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import org.junit.jupiter.api.Test;
 
@@ -47,7 +48,7 @@ class HarnessContextTokenParityTest {
         List<SessionEntry> postCompaction = List.of(
                 activeBranch.get(0),
                 activeBranch.get(1),
-                new SessionEntry.CompactionEntry("c1", "e2", Instant.now(), "summary", "e3", coreEstimate, Map.of()),
+                new SessionEntry.CompactionEntry("c1", "e2", Instant.now(), "summary", "e3", coreEstimate, Map.of(), BranchSnapshot.EMPTY),
                 activeBranch.get(2)
         );
         assertEquals(

@@ -26,25 +26,18 @@ public final class SessionProjector {
 
     public static SessionProjection project(List<SessionEntry> branch) {
         if (branch == null || branch.isEmpty()) {
-            return new SessionProjection(List.of(), Map.of(), null, null);
+            return SessionProjection.EMPTY;
         }
 
         int lastCompactionIdx = -1;
-        int lastSnapshotCompactionIdx = -1;
         for (int i = branch.size() - 1; i >= 0; i--) {
-            SessionEntry entry = branch.get(i);
-            if (entry instanceof SessionEntry.CompactionEntry ce) {
-                if (lastCompactionIdx < 0) {
-                    lastCompactionIdx = i;
-                }
-                if (ce.baseSnapshot() != null) {
-                    lastSnapshotCompactionIdx = i;
-                    break;
-                }
+            if (branch.get(i) instanceof SessionEntry.CompactionEntry) {
+                lastCompactionIdx = i;
+                break;
             }
         }
 
-        BranchSnapshot folded = foldNonMessageEntries(branch, lastSnapshotCompactionIdx, branch.size());
+        BranchSnapshot folded = foldNonMessageEntries(branch, lastCompactionIdx, branch.size());
 
         List<Message> messages = new ArrayList<>();
         int startIdx = 0;
@@ -95,22 +88,25 @@ public final class SessionProjector {
 
         int priorSnapshotCompIdx = -1;
         for (int i = limitExclusive - 1; i >= 0; i--) {
-            SessionEntry entry = branchOrWindow.get(i);
-            if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+            if (branchOrWindow.get(i) instanceof SessionEntry.CompactionEntry) {
                 priorSnapshotCompIdx = i;
                 break;
             }
         }
         if (priorSnapshotCompIdx < 0) {
-            // If branchOrWindow is already an active window anchored at a self-contained compaction
+            // If branchOrWindow is already an active window anchored at a compaction
             // whose firstKeptEntryId sits at or before limitExclusive, seed from that compaction's baseSnapshot.
             for (int i = limitExclusive; i < branchOrWindow.size(); i++) {
                 SessionEntry entry = branchOrWindow.get(i);
-                if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+                if (entry instanceof SessionEntry.CompactionEntry ce) {
                     int fkIdx = findEntryIndex(branchOrWindow, ce.firstKeptEntryId(), i);
                     if (fkIdx >= 0 && fkIdx <= limitExclusive) {
                         priorSnapshotCompIdx = i;
                         break;
+                    }
+                    if (i == limitExclusive && fkIdx < 0) {
+                        // Cut point is this full compaction itself on an already-sliced window.
+                        return ce.baseSnapshot();
                     }
                 }
             }
@@ -131,7 +127,7 @@ public final class SessionProjector {
         }
         for (int i = branch.size() - 1; i >= 0; i--) {
             SessionEntry entry = branch.get(i);
-            if (entry instanceof SessionEntry.CompactionEntry ce && ce.baseSnapshot() != null) {
+            if (entry instanceof SessionEntry.CompactionEntry ce) {
                 int firstKeptIdx = findEntryIndex(branch, ce.firstKeptEntryId(), i);
                 return firstKeptIdx >= 0 ? ce.firstKeptEntryId() : ce.id();
             }
@@ -168,27 +164,23 @@ public final class SessionProjector {
         String title = null;
         SessionEntry.ModelChangeEntry activeModel = null;
         Map<String, Set<String>> approvedToolsByPolicy = new LinkedHashMap<>();
-        Map<String, SessionEntry.PendingApprovalEntry> pendingByApprovalId = new LinkedHashMap<>();
+        SessionEntry.PendingApprovalEntry activePending = null;
 
         int foldStart = 0;
         if (seedCompactionIdx >= 0) {
             SessionEntry.CompactionEntry compaction = (SessionEntry.CompactionEntry) entries.get(seedCompactionIdx);
             BranchSnapshot seed = compaction.baseSnapshot();
-            if (seed != null) {
-                for (Map.Entry<String, Map<String, Object>> nsEntry : seed.state().entrySet()) {
-                    state.put(nsEntry.getKey(), new LinkedHashMap<>(nsEntry.getValue()));
-                }
-                title = seed.title();
-                activeModel = seed.activeModel();
-                for (Map.Entry<String, Set<String>> grantEntry : seed.approvedToolsByPolicy().entrySet()) {
-                    approvedToolsByPolicy.put(grantEntry.getKey(), new LinkedHashSet<>(grantEntry.getValue()));
-                }
-                if (seed.pendingApproval() != null) {
-                    pendingByApprovalId.put(seed.pendingApproval().approvalId(), seed.pendingApproval());
-                }
-                int firstKeptIdx = findEntryIndex(entries, compaction.firstKeptEntryId(), seedCompactionIdx);
-                foldStart = firstKeptIdx >= 0 ? firstKeptIdx : seedCompactionIdx + 1;
+            for (Map.Entry<String, Map<String, Object>> nsEntry : seed.state().entrySet()) {
+                state.put(nsEntry.getKey(), new LinkedHashMap<>(nsEntry.getValue()));
             }
+            title = seed.title();
+            activeModel = seed.activeModel();
+            for (Map.Entry<String, Set<String>> grantEntry : seed.approvedToolsByPolicy().entrySet()) {
+                approvedToolsByPolicy.put(grantEntry.getKey(), new LinkedHashSet<>(grantEntry.getValue()));
+            }
+            activePending = seed.pendingApproval();
+            int firstKeptIdx = findEntryIndex(entries, compaction.firstKeptEntryId(), seedCompactionIdx);
+            foldStart = firstKeptIdx >= 0 ? firstKeptIdx : seedCompactionIdx + 1;
         }
 
         for (int i = foldStart; i < limitExclusive; i++) {
@@ -217,9 +209,9 @@ public final class SessionProjector {
                 }
             } else if (entry instanceof SessionEntry.PendingApprovalEntry pa) {
                 if (SessionEntry.PendingApprovalEntry.STATUS_PENDING.equals(pa.status())) {
-                    pendingByApprovalId.put(pa.approvalId(), pa);
-                } else {
-                    pendingByApprovalId.remove(pa.approvalId());
+                    activePending = pa;
+                } else if (activePending != null && activePending.approvalId().equals(pa.approvalId())) {
+                    activePending = null;
                 }
             } else if (entry instanceof SessionEntry.MessageEntry || entry instanceof SessionEntry.CustomEntry) {
                 // Handled in message projection.
@@ -228,10 +220,6 @@ public final class SessionProjector {
             }
         }
 
-        SessionEntry.PendingApprovalEntry activePending = null;
-        for (SessionEntry.PendingApprovalEntry pa : pendingByApprovalId.values()) {
-            activePending = pa;
-        }
         return new BranchSnapshot(state, title, activeModel, approvedToolsByPolicy, activePending);
     }
 

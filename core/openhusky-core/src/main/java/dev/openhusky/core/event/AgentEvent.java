@@ -66,10 +66,6 @@ public sealed interface AgentEvent permits
                 initialState = copy.isEmpty() ? Map.of() : Collections.unmodifiableMap(copy);
             }
         }
-
-        public RunStarted(String sessionId, String runId, Instant timestamp) {
-            this(sessionId, runId, timestamp, Map.of());
-        }
     }
 
     record TurnStarted(String sessionId, String runId, int turnIndex, String userPrompt, Instant timestamp) implements AgentEvent {}
@@ -95,10 +91,6 @@ public sealed interface AgentEvent permits
             ttftMs = Math.max(0L, ttftMs);
             generationMs = Math.max(0L, generationMs);
             totalMs = Math.max(0L, totalMs);
-        }
-
-        public StepFinished(String sessionId, String runId, int stepIndex, TokenUsage usage, Instant timestamp) {
-            this(sessionId, runId, stepIndex, usage, 0L, 0L, 0L, timestamp);
         }
     }
 
@@ -134,35 +126,6 @@ public sealed interface AgentEvent permits
                     ? Map.of()
                     : Collections.unmodifiableMap(new LinkedHashMap<>(details));
         }
-
-        public ToolCallFinished(
-                String sessionId,
-                String runId,
-                String toolCallId,
-                String toolName,
-                String outputPreview,
-                boolean isError,
-                long durationMs,
-                Map<String, Object> details,
-                Instant timestamp
-        ) {
-            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, details,
-                    0L, Math.max(0L, durationMs), false, timestamp);
-        }
-
-        public ToolCallFinished(
-                String sessionId,
-                String runId,
-                String toolCallId,
-                String toolName,
-                String outputPreview,
-                boolean isError,
-                long durationMs,
-                Instant timestamp
-        ) {
-            this(sessionId, runId, toolCallId, toolName, outputPreview, isError, durationMs, Map.of(),
-                    0L, Math.max(0L, durationMs), false, timestamp);
-        }
     }
 
     record ApprovalRequested(String sessionId, String runId, String approvalId, String toolCallId, String toolName, String argumentsJson, String reason, Instant timestamp) implements AgentEvent {}
@@ -177,19 +140,7 @@ public sealed interface AgentEvent permits
             boolean modified,
             String effectiveArgumentsJson,
             Instant timestamp
-    ) implements AgentEvent {
-        public ApprovalResolved(
-                String sessionId,
-                String runId,
-                String approvalId,
-                String toolName,
-                boolean approved,
-                String reason,
-                Instant timestamp
-        ) {
-            this(sessionId, runId, approvalId, toolName, approved, reason, false, null, timestamp);
-        }
-    }
+    ) implements AgentEvent {}
 
     record StateDelta(String sessionId, String runId, String namespace, Map<String, Object> patch, Instant timestamp) implements AgentEvent {}
 
@@ -235,29 +186,6 @@ public sealed interface AgentEvent permits
     ) implements AgentEvent {
         public RunFinished {
             durationMs = Math.max(0L, durationMs);
-        }
-
-        public RunFinished(
-                String sessionId,
-                String runId,
-                StopReason stopReason,
-                RunTerminationReason terminationReason,
-                TokenUsage totalUsage,
-                long durationMs,
-                Instant timestamp
-        ) {
-            this(sessionId, runId, stopReason, terminationReason, totalUsage, durationMs, null, timestamp);
-        }
-
-        public RunFinished(
-                String sessionId,
-                String runId,
-                StopReason stopReason,
-                RunTerminationReason terminationReason,
-                TokenUsage totalUsage,
-                Instant timestamp
-        ) {
-            this(sessionId, runId, stopReason, terminationReason, totalUsage, 0L, null, timestamp);
         }
     }
 

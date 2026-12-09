@@ -27,8 +27,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -37,19 +37,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 
 /**
  * Thin Spring MVC {@link RestController} exposing the A2A AgentCard discovery endpoints
  * ({@code GET /.well-known/agent-card.json}, {@code GET /.well-known/agent.json}) and
  * JSON-RPC 2.0 + SSE endpoint ({@code POST ${openhusky.a2a.rpc-path:/a2a}}) backed by
  * {@link A2aTaskRunner}, {@link A2aRpcProtocol}, {@link SpringMvcSseBridge},
- * virtual-thread dispatch via {@link HuskyExecutors}, and fail-closed authentication
- * via {@link SpringA2aPrincipalResolver}.
+ * virtual-thread dispatch via {@link HuskyExecutors}, bounded request body protection (HTTP 413),
+ * async Servlet thread release ({@link DeferredResult} for {@code message/send}), and
+ * fail-closed authentication via {@link SpringA2aPrincipalResolver}.
  */
 @RestController
 public class OpenHuskyA2aMvcController {
 
     private static final Logger log = LoggerFactory.getLogger(OpenHuskyA2aMvcController.class);
+    private static final ExecutorService ASYNC_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mvc-a2a-async-");
 
     private final A2aTaskRunner runner;
     private final SpringA2aPrincipalResolver principalResolver;
@@ -58,15 +62,9 @@ public class OpenHuskyA2aMvcController {
     private final boolean publicAgentCard;
     private final boolean allowAnonymous;
     private final Duration heartbeatInterval;
+    private final Duration startupTimeout;
     private final long sseTimeoutMillis;
-
-    public OpenHuskyA2aMvcController(
-            A2aTaskRunner runner,
-            SpringA2aPrincipalResolver principalResolver,
-            OpenHuskyProperties properties
-    ) {
-        this(runner, principalResolver, properties, null);
-    }
+    private final int maxRequestBodyBytes;
 
     public OpenHuskyA2aMvcController(
             A2aTaskRunner runner,
@@ -82,8 +80,9 @@ public class OpenHuskyA2aMvcController {
         this.publicAgentCard = a2a.isPublicAgentCard();
         this.allowAnonymous = a2a.isAllowAnonymous();
         this.heartbeatInterval = a2a.getHeartbeatInterval();
-        Duration timeout = a2a.getSseTimeout();
-        this.sseTimeoutMillis = (timeout != null && timeout.toMillis() > 0L) ? timeout.toMillis() : 0L;
+        this.startupTimeout = a2a.getStartupTimeout();
+        this.sseTimeoutMillis = SpringMvcSseBridge.resolveSseTimeoutMillis(a2a.getSseTimeout());
+        this.maxRequestBodyBytes = a2a.getMaxRequestBodyBytes();
     }
 
     @GetMapping(
@@ -111,67 +110,95 @@ public class OpenHuskyA2aMvcController {
     }
 
     @PostMapping("${openhusky.a2a.rpc-path:/a2a}")
-    public SseEmitter rpc(
+    public Object rpc(
             HttpServletRequest request,
-            HttpServletResponse response,
-            @RequestBody(required = false) String rawBody
+            HttpServletResponse response
     ) throws IOException {
         final Principal principal;
         try {
             principal = authenticate(request);
         } catch (A2aAuthException ex) {
-            SpringMvcSseBridge.writeRawJson(response, HttpStatus.valueOf(ex.statusCode()),
+            return jsonResponse(HttpStatus.valueOf(ex.statusCode()),
                     A2aJsonRpcCodec.toJson(Map.of("error", A2aRpcProtocol.messageOrDefault(ex, "Unauthorized"))));
-            return null;
+        }
+
+        final String rawBody;
+        try {
+            rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return jsonResponse(HttpStatus.PAYLOAD_TOO_LARGE,
+                    A2aJsonRpcCodec.toJson(Map.of("error", ex.getMessage())));
         }
 
         final A2aJsonRpcRequest rpcRequest;
         try {
             rpcRequest = A2aRpcProtocol.parseRequest(rawBody);
         } catch (A2aException ex) {
-            SpringMvcSseBridge.writeRawJson(response, HttpStatus.OK,
+            return jsonResponse(HttpStatus.OK,
                     A2aJsonRpcCodec.writeErrorResponse(NullNode.getInstance(), ex.toJsonRpcError()));
-            return null;
         }
 
         String rpcMethod = rpcRequest.method();
         if (A2aJsonRpcCodec.METHOD_MESSAGE_SEND.equals(rpcMethod)) {
-            handleMessageSend(request, response, rpcRequest, principal);
-            return null;
+            return handleMessageSend(request, rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_MESSAGE_STREAM.equals(rpcMethod)) {
             return handleMessageStream(request, response, rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_TASKS_GET.equals(rpcMethod)) {
-            handleTasksGet(response, rpcRequest, principal);
-            return null;
+            return handleTasksGet(rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_TASKS_CANCEL.equals(rpcMethod)) {
-            handleTasksCancel(response, rpcRequest, principal);
-            return null;
+            return handleTasksCancel(rpcRequest, principal);
         }
 
-        SpringMvcSseBridge.writeRawJson(response, HttpStatus.OK,
+        return jsonResponse(HttpStatus.OK,
                 A2aJsonRpcCodec.writeErrorResponse(rpcRequest.id(), A2aJsonRpcError.methodNotFound(rpcMethod)));
-        return null;
     }
 
-    private void handleMessageSend(
+    private Object handleMessageSend(
             HttpServletRequest request,
-            HttpServletResponse response,
             A2aJsonRpcRequest rpcRequest,
             Principal principal
-    ) throws IOException {
+    ) {
+        final A2aSendParams params;
+        final RunOptions runOptions;
         try {
-            A2aSendParams params = A2aRpcProtocol.parseSendParams(rpcRequest.params());
-            RunOptions runOptions = resolveRunOptions(request, params, principal);
-            A2aTask task = runner.sendMessage(params, principal, runOptions, AbortSignal.none());
-            SpringMvcSseBridge.writeRawJson(
-                    response, HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task));
+            params = A2aRpcProtocol.parseSendParams(rpcRequest.params());
+            runOptions = resolveRunOptions(request, params, principal);
         } catch (Exception ex) {
             logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_MESSAGE_SEND, ex);
-            writeMappedRpcError(response, rpcRequest.id(), ex);
+            return mappedRpcErrorResponse(rpcRequest.id(), ex);
         }
+
+        DeferredResult<ResponseEntity<String>> deferred = new DeferredResult<>(sseTimeoutMillis);
+        AbortSignal.Controller controller = AbortSignal.create();
+
+        deferred.onTimeout(() -> {
+            try {
+                deferred.setResult(jsonResponse(
+                        HttpStatus.GATEWAY_TIMEOUT,
+                        A2aJsonRpcCodec.writeErrorResponse(
+                                rpcRequest.id(), A2aJsonRpcError.internalError("Request timed out"))));
+            } finally {
+                controller.abort("A2A message/send request timed out");
+            }
+        });
+        deferred.onError(ex -> controller.abort("A2A message/send client disconnected"));
+
+        ASYNC_EXECUTOR.execute(() -> {
+            try (AbortSignal.Controller ctrl = controller) {
+                A2aTask task = runner.sendMessage(params, principal, runOptions, ctrl.signal());
+                deferred.setResult(jsonResponse(
+                        HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task)));
+            } catch (Exception ex) {
+                logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_MESSAGE_SEND, ex);
+                deferred.setResult(mappedRpcErrorResponse(rpcRequest.id(), ex));
+            } catch (Throwable t) {
+                deferred.setErrorResult(t);
+            }
+        });
+        return deferred;
     }
 
     private SseEmitter handleMessageStream(
@@ -223,43 +250,47 @@ public class OpenHuskyA2aMvcController {
             }
         });
 
-        return bridge.awaitStartupOutcome(response, true, prefix ->
-                SpringMvcSseBridge.EarlyJsonResponse.fromJson(
+        return bridge.awaitStartupOutcome(
+                response,
+                true,
+                startupTimeout,
+                prefix -> SpringMvcSseBridge.EarlyJsonResponse.fromJson(
                         HttpStatus.INTERNAL_SERVER_ERROR,
                         A2aJsonRpcCodec.writeErrorResponse(
                                 rpcRequest.id(),
-                                A2aJsonRpcError.internalError(prefix + " A2A stream"))));
+                                A2aJsonRpcError.internalError(prefix + " A2A stream"))),
+                timeoutMsg -> SpringMvcSseBridge.EarlyJsonResponse.fromJson(
+                        HttpStatus.GATEWAY_TIMEOUT,
+                        A2aJsonRpcCodec.writeErrorResponse(
+                                rpcRequest.id(),
+                                A2aJsonRpcError.internalError(timeoutMsg))));
     }
 
-    private void handleTasksGet(
-            HttpServletResponse response,
+    private ResponseEntity<String> handleTasksGet(
             A2aJsonRpcRequest rpcRequest,
             Principal principal
-    ) throws IOException {
+    ) {
         try {
             A2aRpcProtocol.TasksGetParams params = A2aRpcProtocol.parseTasksGetParams(rpcRequest.params());
             A2aTask task = runner.getTask(params.taskId(), params.historyLength(), principal);
-            SpringMvcSseBridge.writeRawJson(
-                    response, HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task));
+            return jsonResponse(HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task));
         } catch (Exception ex) {
             logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_TASKS_GET, ex);
-            writeMappedRpcError(response, rpcRequest.id(), ex);
+            return mappedRpcErrorResponse(rpcRequest.id(), ex);
         }
     }
 
-    private void handleTasksCancel(
-            HttpServletResponse response,
+    private ResponseEntity<String> handleTasksCancel(
             A2aJsonRpcRequest rpcRequest,
             Principal principal
-    ) throws IOException {
+    ) {
         try {
             A2aRpcProtocol.TasksCancelParams params = A2aRpcProtocol.parseTasksCancelParams(rpcRequest.params());
             A2aTask task = runner.cancelTask(params.taskId(), principal, params.reason());
-            SpringMvcSseBridge.writeRawJson(
-                    response, HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task));
+            return jsonResponse(HttpStatus.OK, A2aJsonRpcCodec.writeSuccessResponse(rpcRequest.id(), task));
         } catch (Exception ex) {
             logUnexpectedRpcFailure(A2aJsonRpcCodec.METHOD_TASKS_CANCEL, ex);
-            writeMappedRpcError(response, rpcRequest.id(), ex);
+            return mappedRpcErrorResponse(rpcRequest.id(), ex);
         }
     }
 
@@ -324,6 +355,17 @@ public class OpenHuskyA2aMvcController {
                 card.provider(),
                 card.metadata()
         );
+    }
+
+    private static ResponseEntity<String> jsonResponse(HttpStatus status, String json) {
+        return ResponseEntity.status(status)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(json);
+    }
+
+    private static ResponseEntity<String> mappedRpcErrorResponse(JsonNode id, Throwable ex) {
+        A2aRpcProtocol.RpcErrorResponse mapped = A2aRpcProtocol.mapException(ex);
+        return jsonResponse(HttpStatus.valueOf(mapped.httpStatus()), mapped.toJson(id));
     }
 
     private static void writeMappedRpcError(

@@ -143,6 +143,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         HttpRequest httpRequest = newPostBuilder(requestTimeout)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
+        String sentAuthHeader = httpRequest.headers().firstValue("Authorization").orElse(null);
         try {
             HttpResponse<InputStream> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
             try (InputStream body = response.body()) {
@@ -150,7 +151,8 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                 int status = response.statusCode();
                 if (status == 401) {
                     String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
-                    if (allowAuthRetry && authProvider != null && authProvider.onUnauthorized(401, wwwAuth)) {
+                    if (allowAuthRetry && authProvider != null
+                            && authProvider.onUnauthorized(401, wwwAuth, sentAuthHeader)) {
                         body.close();
                         sendNotificationInternal(method, payload, false);
                         return;
@@ -215,6 +217,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         HttpRequest httpRequest = newPostBuilder(effectiveTimeout)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
+        String sentAuthHeader = httpRequest.headers().firstValue("Authorization").orElse(null);
 
         CompletableFuture<HttpResponse<InputStream>> responseFuture =
                 httpClient.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
@@ -244,7 +247,8 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
                 if (status == 401) {
                     String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
-                    if (allowAuthRetry && authProvider != null && authProvider.onUnauthorized(401, wwwAuth)) {
+                    if (allowAuthRetry && authProvider != null
+                            && authProvider.onUnauthorized(401, wwwAuth, sentAuthHeader)) {
                         bodyStream.close();
                         return sendRequestInternal(
                                 requestId, method, payload, timeout, effectiveSignal, onNotification,

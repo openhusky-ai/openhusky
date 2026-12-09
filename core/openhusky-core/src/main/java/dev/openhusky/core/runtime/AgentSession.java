@@ -35,7 +35,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -267,12 +266,16 @@ public final class AgentSession {
         if (headOpt.isPresent() && !headOpt.get().snapshot().approvedToolsByPolicy().isEmpty()) {
             store.appendToLeaf(sessionId, parentId -> new SessionEntry.ApprovalGrantEntry(
                     UUID.randomUUID().toString(), parentId, Instant.now(), null, "", true));
+            // Must bump externalMutationVersion BEFORE advancing policyState so any concurrent step
+            // observing the new policyGeneration is guaranteed by happens-before to reload RunWindowState.
+            externalMutationVersion.incrementAndGet();
             // 落盘后再无条件推高一次代际（保留最新 policy），避免并发 setPermissionPolicy 时 CAS 失败导致旧快照漏失效
             policyState.updateAndGet(prev -> new PolicyState(
                     policyGenerationSeq.incrementAndGet(), prev.policy(), prev.perRunOverride()));
             this.loop.clearSessionApprovedTools();
+        } else {
+            externalMutationVersion.incrementAndGet();
         }
-        externalMutationVersion.incrementAndGet();
         AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
                 sessionId, null, effectiveModeName, Instant.now());
         broadcastToSubscribers(event);
@@ -593,9 +596,8 @@ public final class AgentSession {
         }
         verifyAccessIfExists();
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("compact");
-        ScheduledFuture<?> heartbeat = null;
-        try (AbortSignal.Controller compactCtrl = AbortSignal.createLinked(effectiveSignal)) {
-            heartbeat = leaseRunner.startLeaseHeartbeat(lease, compactCtrl);
+        try (AbortSignal.Controller compactCtrl = AbortSignal.createLinked(effectiveSignal);
+             SessionLeaseRunner.LeaseHeartbeat heartbeat = leaseRunner.startLeaseHeartbeat(lease, compactCtrl)) {
             verifyAccessIfExists();
             ModelBinding binding = bindingState.get().binding();
             if (binding.model() == null || binding.client() == null) {
@@ -649,9 +651,6 @@ public final class AgentSession {
             broadcastToSubscribers(event);
             return true;
         } finally {
-            if (heartbeat != null) {
-                heartbeat.cancel(false);
-            }
             lease.close();
         }
     }

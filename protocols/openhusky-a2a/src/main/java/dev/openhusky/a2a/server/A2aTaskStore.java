@@ -21,13 +21,6 @@ public interface A2aTaskStore {
     void save(A2aTask task, Principal owner);
 
     /**
-     * Persists or replaces a task owned by {@link Principal#anonymous()}.
-     */
-    default void save(A2aTask task) {
-        save(task, Principal.anonymous());
-    }
-
-    /**
      * Looks up a task by its unique {@code taskId}.
      */
     Optional<A2aTask> get(String taskId);

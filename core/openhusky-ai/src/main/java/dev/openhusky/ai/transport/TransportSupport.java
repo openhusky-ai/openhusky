@@ -19,7 +19,9 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
+import dev.openhusky.ai.util.HuskyExecutors;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -28,14 +30,22 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -51,6 +61,61 @@ final class TransportSupport {
             Pattern.compile("^/v\\d+(?:beta\\d*|alpha\\d*)?(?=/|$)", Pattern.CASE_INSENSITIVE);
     private static final Pattern TERMINAL_ENDPOINT_PATTERN =
             Pattern.compile("(?:(?:/chat/completions)|(?:/responses)|(?:/messages)|(?::streamGenerateContent)|(?::generateContent))(?:\\?.*)?$");
+
+    private static final ScheduledThreadPoolExecutor STREAM_WATCHDOG_SCHEDULER = createWatchdogScheduler();
+    private static final ExecutorService STREAM_CLOSE_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-llm-stream-close-");
+
+    private static ScheduledThreadPoolExecutor createWatchdogScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "openhusky-llm-stream-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    static int pendingStreamWatchdogCount() {
+        return STREAM_WATCHDOG_SCHEDULER.getQueue().size();
+    }
+
+    private enum StreamTimeoutReason {
+        IDLE,
+        TOTAL
+    }
+
+    /**
+     * Lock-free activity tracker wrapping an HTTP response stream. Updates {@code lastActivityNanos}
+     * via {@link AtomicLong#lazySet(long)} whenever bytes arrive — zero per-chunk timer scheduling
+     * and zero per-chunk allocations.
+     */
+    private static final class ActivityTrackingInputStream extends FilterInputStream {
+        private final AtomicLong lastActivityNanos;
+
+        ActivityTrackingInputStream(InputStream in, AtomicLong lastActivityNanos) {
+            super(in);
+            this.lastActivityNanos = lastActivityNanos;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = in.read();
+            if (b >= 0) {
+                lastActivityNanos.lazySet(System.nanoTime());
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                lastActivityNanos.lazySet(System.nanoTime());
+            }
+            return n;
+        }
+    }
 
     private TransportSupport() {}
 
@@ -250,11 +315,11 @@ final class TransportSupport {
             String endpointUrl,
             Map<String, String> protocolHeaders,
             Map<String, String> extraHeaders,
-            ObjectNode payload,
+            Supplier<ObjectNode> payloadSupplier,
             AbortSignal signal,
             Consumer<SseReader.SseEvent> eventConsumer
     ) {
-        executeRequest(config, endpointUrl, "text/event-stream", protocolHeaders, extraHeaders, payload, signal,
+        executeRequest(config, endpointUrl, "text/event-stream", protocolHeaders, extraHeaders, payloadSupplier, signal,
                 body -> SseReader.read(body, signal, eventConsumer));
     }
 
@@ -263,11 +328,11 @@ final class TransportSupport {
             String endpointUrl,
             Map<String, String> protocolHeaders,
             Map<String, String> extraHeaders,
-            ObjectNode payload,
+            Supplier<ObjectNode> payloadSupplier,
             AbortSignal signal
     ) {
         final JsonNode[] holder = new JsonNode[1];
-        executeRequest(config, endpointUrl, "application/json", protocolHeaders, extraHeaders, payload, signal,
+        executeRequest(config, endpointUrl, "application/json", protocolHeaders, extraHeaders, payloadSupplier, signal,
                 body -> {
                     byte[] raw = body.readAllBytes();
                     signal.throwIfAborted();
@@ -281,19 +346,20 @@ final class TransportSupport {
         void accept(InputStream body) throws IOException;
     }
 
-    private static void executeRequest(
+    /**
+     * Isolates JSON AST construction, UTF-8 serialization, and request dispatch inside a short
+     * stack frame so multi-MB {@link ObjectNode} and {@code byte[]} payloads become eligible for
+     * Young GC as soon as the HTTP request has been dispatched, before response streaming runs.
+     */
+    private static CompletableFuture<HttpResponse<InputStream>> dispatchRequest(
             ProviderConfig config,
             String endpointUrl,
             String acceptHeader,
             Map<String, String> protocolHeaders,
             Map<String, String> extraHeaders,
-            ObjectNode payload,
-            AbortSignal signal,
-            BodyConsumer bodyConsumer
+            Supplier<ObjectNode> payloadSupplier
     ) {
-        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-        effectiveSignal.throwIfAborted();
-
+        ObjectNode payload = payloadSupplier.get();
         byte[] requestBytes;
         try {
             requestBytes = mapper().writeValueAsBytes(payload);
@@ -313,19 +379,43 @@ final class TransportSupport {
         }
 
         HttpClient client = config.effectiveHttpClient();
+        return client.sendAsync(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+    }
+
+    private static void executeRequest(
+            ProviderConfig config,
+            String endpointUrl,
+            String acceptHeader,
+            Map<String, String> protocolHeaders,
+            Map<String, String> extraHeaders,
+            Supplier<ObjectNode> payloadSupplier,
+            AbortSignal signal,
+            BodyConsumer bodyConsumer
+    ) {
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+
         AtomicReference<InputStream> streamRef = new AtomicReference<>();
-        CompletableFuture<HttpResponse<InputStream>> future =
-                client.sendAsync(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+        AtomicReference<CompletableFuture<HttpResponse<InputStream>>> futureRef = new AtomicReference<>(
+                dispatchRequest(config, endpointUrl, acceptHeader, protocolHeaders, extraHeaders, payloadSupplier));
+        // Drop reference to payloadSupplier (and any captured request data) before awaiting/streaming.
+        payloadSupplier = null;
 
         AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
-            future.cancel(true);
+            CompletableFuture<HttpResponse<InputStream>> pending = futureRef.get();
+            if (pending != null) {
+                pending.cancel(true);
+            }
             closeQuietly(streamRef.get());
         });
+
+        AtomicBoolean streamFinished = new AtomicBoolean(false);
+        AtomicReference<ScheduledFuture<?>> watchdogFuture = new AtomicReference<>();
 
         try {
             HttpResponse<InputStream> response;
             try {
-                response = future.get();
+                response = futureRef.get().get();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 if (effectiveSignal.isAborted()) {
@@ -355,6 +445,10 @@ final class TransportSupport {
                 }
                 throw new TransientLlmException("HTTP request failed: " + cause.getMessage(),
                         config.providerId(), 0, null, cause);
+            } finally {
+                // Release CompletableFuture -> HttpResponseImpl -> HttpRequestImpl -> byte[] requestBytes
+                // before SSE reading begins so multi-MB serialized payloads are eligible for Young GC.
+                futureRef.set(null);
             }
 
             InputStream body = response.body();
@@ -376,25 +470,143 @@ final class TransportSupport {
                 }
                 throw HttpErrorClassifier.classifyHeaders(config.providerId(), status, errorBody, response.headers());
             }
+            // Drop HttpResponseImpl reference before streaming so its initialRequest/ByteArrayPublisher can be GC'd.
+            response = null;
 
             if (body == null) {
                 throw new TransientLlmException("Empty response body", config.providerId(), status, null, null);
             }
 
-            try (InputStream in = body) {
+            long idleTimeoutNanos = toPositiveNanos(config.streamIdleTimeout());
+            long totalTimeoutNanos = toPositiveNanos(config.streamTotalTimeout());
+            AtomicReference<StreamTimeoutReason> timeoutReason = new AtomicReference<>();
+            InputStream effectiveBody = body;
+
+            if (idleTimeoutNanos > 0L || totalTimeoutNanos > 0L) {
+                long streamStartNanos = System.nanoTime();
+                AtomicLong lastActivityNanos = new AtomicLong(streamStartNanos);
+                effectiveBody = new ActivityTrackingInputStream(body, lastActivityNanos);
+                scheduleStreamWatchdog(
+                        body,
+                        streamStartNanos,
+                        lastActivityNanos,
+                        idleTimeoutNanos,
+                        totalTimeoutNanos,
+                        effectiveSignal,
+                        streamFinished,
+                        timeoutReason,
+                        watchdogFuture);
+            }
+
+            try (InputStream in = effectiveBody) {
                 bodyConsumer.accept(in);
+                if (effectiveSignal.isAborted()) {
+                    throw new AbortSignal.AbortedException(effectiveSignal.reason());
+                }
+                StreamTimeoutReason timedOut = timeoutReason.get();
+                if (timedOut != null) {
+                    throw buildStreamTimeoutException(config, timedOut, null);
+                }
             } catch (AbortSignal.AbortedException aborted) {
                 throw aborted;
             } catch (IOException ioEx) {
                 if (effectiveSignal.isAborted()) {
                     throw new AbortSignal.AbortedException(effectiveSignal.reason());
                 }
+                StreamTimeoutReason timedOut = timeoutReason.get();
+                if (timedOut != null) {
+                    throw buildStreamTimeoutException(config, timedOut, ioEx);
+                }
                 throw new TransientLlmException("Stream read failed: " + ioEx.getMessage(),
                         config.providerId(), status, null, ioEx);
             }
         } finally {
+            streamFinished.set(true);
+            cancelWatchdog(watchdogFuture);
             closeQuietly(abortReg);
         }
+    }
+
+    private static long toPositiveNanos(Duration duration) {
+        if (duration == null || duration.isZero() || duration.isNegative()) {
+            return 0L;
+        }
+        return duration.toNanos();
+    }
+
+    private static void scheduleStreamWatchdog(
+            InputStream rawBody,
+            long streamStartNanos,
+            AtomicLong lastActivityNanos,
+            long idleTimeoutNanos,
+            long totalTimeoutNanos,
+            AbortSignal effectiveSignal,
+            AtomicBoolean streamFinished,
+            AtomicReference<StreamTimeoutReason> timeoutReason,
+            AtomicReference<ScheduledFuture<?>> watchdogFuture
+    ) {
+        Runnable[] taskHolder = new Runnable[1];
+        taskHolder[0] = () -> {
+            if (streamFinished.get() || effectiveSignal.isAborted()) {
+                return;
+            }
+            long now = System.nanoTime();
+            long remainingTotal = totalTimeoutNanos > 0L
+                    ? (streamStartNanos + totalTimeoutNanos) - now
+                    : Long.MAX_VALUE;
+            long remainingIdle = idleTimeoutNanos > 0L
+                    ? (lastActivityNanos.get() + idleTimeoutNanos) - now
+                    : Long.MAX_VALUE;
+
+            if (remainingTotal <= 0L) {
+                if (timeoutReason.compareAndSet(null, StreamTimeoutReason.TOTAL)) {
+                    STREAM_CLOSE_EXECUTOR.execute(() -> closeQuietly(rawBody));
+                }
+                return;
+            }
+            if (remainingIdle <= 0L) {
+                if (timeoutReason.compareAndSet(null, StreamTimeoutReason.IDLE)) {
+                    STREAM_CLOSE_EXECUTOR.execute(() -> closeQuietly(rawBody));
+                }
+                return;
+            }
+
+            long nextDelayNanos = Math.max(1L, Math.min(remainingIdle, remainingTotal));
+            ScheduledFuture<?> next = STREAM_WATCHDOG_SCHEDULER.schedule(
+                    taskHolder[0], nextDelayNanos, TimeUnit.NANOSECONDS);
+            watchdogFuture.set(next);
+            if (streamFinished.get() || effectiveSignal.isAborted()) {
+                cancelWatchdog(watchdogFuture);
+            }
+        };
+
+        long initialDelayNanos = Math.min(
+                idleTimeoutNanos > 0L ? idleTimeoutNanos : Long.MAX_VALUE,
+                totalTimeoutNanos > 0L ? totalTimeoutNanos : Long.MAX_VALUE);
+        ScheduledFuture<?> initial = STREAM_WATCHDOG_SCHEDULER.schedule(
+                taskHolder[0], Math.max(1L, initialDelayNanos), TimeUnit.NANOSECONDS);
+        watchdogFuture.set(initial);
+        if (streamFinished.get() || effectiveSignal.isAborted()) {
+            cancelWatchdog(watchdogFuture);
+        }
+    }
+
+    private static void cancelWatchdog(AtomicReference<ScheduledFuture<?>> watchdogFuture) {
+        ScheduledFuture<?> sf = watchdogFuture.getAndSet(null);
+        if (sf != null) {
+            sf.cancel(false);
+        }
+    }
+
+    private static TransientLlmException buildStreamTimeoutException(
+            ProviderConfig config,
+            StreamTimeoutReason reason,
+            Throwable cause
+    ) {
+        String message = reason == StreamTimeoutReason.TOTAL
+                ? "LLM stream total duration timeout exceeded (" + config.streamTotalTimeout() + ")"
+                : "LLM stream idle timeout exceeded (" + config.streamIdleTimeout() + " without data)";
+        return new TransientLlmException(message, config.providerId(), 408, null, cause);
     }
 
     static LlmException classifyStreamError(String providerId, String code, String type, String message, String rawJson) {
