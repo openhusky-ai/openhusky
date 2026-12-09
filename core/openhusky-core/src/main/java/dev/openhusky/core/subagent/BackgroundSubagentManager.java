@@ -362,6 +362,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 now
         );
         if (marked) {
+            cancelMatchingTimers(record.parentSessionId(), taskId, now);
             emitTaskUpdated(
                     taskStore.get(taskId).orElse(record),
                     effectivePrincipal,
@@ -428,8 +429,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 reaped++;
                 Principal principal = reconstructPrincipal(record);
                 BackgroundTaskRecord updated = taskStore.get(record.taskId()).orElse(record);
-                emitTaskUpdated(updated, principal, errMsg, now);
                 cancelMatchingTimers(record.parentSessionId(), record.taskId(), now);
+                emitTaskUpdated(updated, principal, errMsg, now);
                 if (record.deliveryMode() == SubagentDeliveryMode.WAKEUP) {
                     enqueueNotification(
                             record.parentSessionId(),
@@ -603,8 +604,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         String summary = outcome.resultText != null
                 ? truncate(outcome.resultText, 240)
                 : (outcome.errorMessage != null ? truncate(outcome.errorMessage, 240) : outcome.status.name());
-        emitTaskUpdated(latest, exec.principal, summary, now);
         cancelMatchingTimers(record.parentSessionId(), record.taskId(), now);
+        emitTaskUpdated(latest, exec.principal, summary, now);
 
         // Complete future BEFORE checking asyncDeliveryEnabled so the 2-flag handshake is race-free
         exec.outcomeFuture.complete(outcome);

@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Agent-as-Tool primitive enabling hierarchical multi-agent delegation with linked {@link AbortSignal}
@@ -73,25 +74,25 @@ public final class SubagentTool implements AgentTool {
     private final int maxDelegationDepth;
     private final Duration timeout;
     private final boolean readOnly;
-    private final BackgroundSubagentManager backgroundManager;
+    private final Supplier<BackgroundSubagentManager> backgroundManagerSupplier;
     private final int defaultWaitSeconds;
     private final SubagentDeliveryMode defaultDeliveryMode;
     private final ParentClosePolicy defaultParentClosePolicy;
 
     private SubagentTool(Builder builder) {
-        this.backgroundManager = builder.backgroundManager;
+        this.backgroundManagerSupplier = builder.backgroundManagerSupplier;
         this.defaultWaitSeconds = builder.defaultWaitSeconds;
         this.defaultDeliveryMode = builder.defaultDeliveryMode;
         this.defaultParentClosePolicy = builder.defaultParentClosePolicy;
-        ObjectNode schema = this.backgroundManager != null ? ASYNC_INPUT_SCHEMA : SYNC_INPUT_SCHEMA;
+        ObjectNode schema = this.backgroundManagerSupplier != null ? ASYNC_INPUT_SCHEMA : SYNC_INPUT_SCHEMA;
         this.spec = new ToolSpec(builder.name, builder.description, schema);
         this.childRuntime = builder.childRuntime;
         this.inheritHistory = builder.inheritHistory;
         this.maxDelegationDepth = builder.maxDelegationDepth;
         this.timeout = builder.timeout;
         this.readOnly = resolveReadOnly(builder.childRuntime, builder.readOnly);
-        if (this.backgroundManager != null) {
-            this.backgroundManager.registerSubagent(builder.name, builder.childRuntime);
+        if (builder.eagerBackgroundManager != null) {
+            builder.eagerBackgroundManager.registerSubagent(builder.name, builder.childRuntime);
         }
     }
 
@@ -106,7 +107,7 @@ public final class SubagentTool implements AgentTool {
 
     @Override
     public ToolExecutionMode executionMode() {
-        return backgroundManager != null ? ToolExecutionMode.SEQUENTIAL : ToolExecutionMode.PARALLEL_SAFE;
+        return backgroundManagerSupplier != null ? ToolExecutionMode.SEQUENTIAL : ToolExecutionMode.PARALLEL_SAFE;
     }
 
     @Override
@@ -139,7 +140,12 @@ public final class SubagentTool implements AgentTool {
         Object sessionIdObj = arguments != null ? arguments.get("session_id") : null;
         String requestedSessionId = sessionIdObj instanceof String s && !s.isBlank() ? s.trim() : null;
 
-        if (backgroundManager != null) {
+        if (backgroundManagerSupplier != null) {
+            BackgroundSubagentManager backgroundManager = backgroundManagerSupplier.get();
+            if (backgroundManager == null) {
+                return ToolResult.error("BackgroundSubagentManager is not yet initialized for subagent '" + spec.name() + "'");
+            }
+            backgroundManager.registerSubagent(spec.name(), childRuntime);
             int waitSeconds = parseWaitSeconds(arguments != null ? arguments.get("wait_seconds") : null, defaultWaitSeconds);
             SubagentDeliveryMode deliveryMode;
             ParentClosePolicy parentClosePolicy;
@@ -325,7 +331,8 @@ public final class SubagentTool implements AgentTool {
         private int maxDelegationDepth = 3;
         private Duration timeout;
         private Boolean readOnly;
-        private BackgroundSubagentManager backgroundManager;
+        private BackgroundSubagentManager eagerBackgroundManager;
+        private Supplier<BackgroundSubagentManager> backgroundManagerSupplier;
         private int defaultWaitSeconds = 30;
         private SubagentDeliveryMode defaultDeliveryMode = SubagentDeliveryMode.WAKEUP;
         private ParentClosePolicy defaultParentClosePolicy = ParentClosePolicy.CANCEL_ON_PARENT_ABORT;
@@ -368,7 +375,19 @@ public final class SubagentTool implements AgentTool {
          * execution mode to {@link ToolExecutionMode#SEQUENTIAL}.
          */
         public Builder backgroundManager(BackgroundSubagentManager backgroundManager) {
-            this.backgroundManager = backgroundManager;
+            this.eagerBackgroundManager = backgroundManager;
+            this.backgroundManagerSupplier = backgroundManager != null ? () -> backgroundManager : null;
+            return this;
+        }
+
+        /**
+         * Enables unified AgentScope-style sync-or-async background execution via a lazy
+         * {@link BackgroundSubagentManager} supplier, breaking construction cycles when the parent
+         * {@link AgentRuntime} registers this tool before {@link BackgroundSubagentManager} is built.
+         */
+        public Builder backgroundManager(Supplier<BackgroundSubagentManager> backgroundManagerSupplier) {
+            this.eagerBackgroundManager = null;
+            this.backgroundManagerSupplier = backgroundManagerSupplier;
             return this;
         }
 
