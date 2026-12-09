@@ -26,6 +26,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.DeferredResult;
@@ -55,7 +56,7 @@ public class OpenHuskyA2aMvcController {
     private static final ExecutorService ASYNC_EXECUTOR =
             HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mvc-a2a-async-");
 
-    private final A2aTaskRunner runner;
+    private final OpenHuskyA2aRunnerRegistry runnerRegistry;
     private final SpringA2aPrincipalResolver principalResolver;
     private final SpringA2aRunOptionsResolver runOptionsResolver;
     private final String rpcPath;
@@ -72,7 +73,24 @@ public class OpenHuskyA2aMvcController {
             OpenHuskyProperties properties,
             SpringA2aRunOptionsResolver runOptionsResolver
     ) {
-        this.runner = Objects.requireNonNull(runner, "runner");
+        this(
+                OpenHuskyA2aRunnerRegistry.single(
+                        "default",
+                        Objects.requireNonNull(runner, "runner").agentCard(),
+                        runner),
+                principalResolver,
+                properties,
+                runOptionsResolver
+        );
+    }
+
+    public OpenHuskyA2aMvcController(
+            OpenHuskyA2aRunnerRegistry runnerRegistry,
+            SpringA2aPrincipalResolver principalResolver,
+            OpenHuskyProperties properties,
+            SpringA2aRunOptionsResolver runOptionsResolver
+    ) {
+        this.runnerRegistry = Objects.requireNonNull(runnerRegistry, "runnerRegistry");
         this.principalResolver = principalResolver;
         this.runOptionsResolver = runOptionsResolver;
         OpenHuskyProperties.A2a a2a = Objects.requireNonNull(properties, "properties").getA2a();
@@ -93,6 +111,24 @@ public class OpenHuskyA2aMvcController {
             produces = MediaType.APPLICATION_JSON_VALUE
     )
     public ResponseEntity<String> agentCard(HttpServletRequest request) {
+        return handleAgentCard(null, request);
+    }
+
+    @GetMapping(
+            path = {
+                    "${openhusky.a2a.rpc-path:/a2a}/{agentName}/.well-known/agent-card.json",
+                    "${openhusky.a2a.rpc-path:/a2a}/{agentName}/.well-known/agent.json"
+            },
+            produces = MediaType.APPLICATION_JSON_VALUE
+    )
+    public ResponseEntity<String> namedAgentCard(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request
+    ) {
+        return handleAgentCard(agentName, request);
+    }
+
+    private ResponseEntity<String> handleAgentCard(String agentName, HttpServletRequest request) {
         if (!publicAgentCard) {
             try {
                 authenticate(request);
@@ -103,7 +139,13 @@ public class OpenHuskyA2aMvcController {
                                 "error", A2aRpcProtocol.messageOrDefault(ex, "Unauthorized"))));
             }
         }
-        AgentCard effectiveCard = resolveAgentCardForRequest(request);
+        OpenHuskyA2aRunnerRegistry.RegisteredA2aAgent entry = (agentName != null
+                ? runnerRegistry.find(agentName)
+                : runnerRegistry.defaultAgent()).orElse(null);
+        if (entry == null) {
+            return unknownAgentResponse(agentName);
+        }
+        AgentCard effectiveCard = resolveAgentCardForRequest(request, entry);
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(A2aJsonRpcCodec.toJson(effectiveCard));
@@ -114,6 +156,23 @@ public class OpenHuskyA2aMvcController {
             HttpServletRequest request,
             HttpServletResponse response
     ) throws IOException {
+        return handleRpc(null, request, response);
+    }
+
+    @PostMapping("${openhusky.a2a.rpc-path:/a2a}/{agentName}")
+    public Object namedRpc(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        return handleRpc(agentName, request, response);
+    }
+
+    private Object handleRpc(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
         final Principal principal;
         try {
             principal = authenticate(request);
@@ -121,6 +180,14 @@ public class OpenHuskyA2aMvcController {
             return jsonResponse(HttpStatus.valueOf(ex.statusCode()),
                     A2aJsonRpcCodec.toJson(Map.of("error", A2aRpcProtocol.messageOrDefault(ex, "Unauthorized"))));
         }
+
+        OpenHuskyA2aRunnerRegistry.RegisteredA2aAgent entry = (agentName != null
+                ? runnerRegistry.find(agentName)
+                : runnerRegistry.defaultAgent()).orElse(null);
+        if (entry == null) {
+            return unknownAgentResponse(agentName);
+        }
+        A2aTaskRunner runner = entry.taskRunner();
 
         final String rawBody;
         try {
@@ -140,23 +207,31 @@ public class OpenHuskyA2aMvcController {
 
         String rpcMethod = rpcRequest.method();
         if (A2aJsonRpcCodec.METHOD_MESSAGE_SEND.equals(rpcMethod)) {
-            return handleMessageSend(request, rpcRequest, principal);
+            return handleMessageSend(runner, request, rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_MESSAGE_STREAM.equals(rpcMethod)) {
-            return handleMessageStream(request, response, rpcRequest, principal);
+            return handleMessageStream(runner, request, response, rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_TASKS_GET.equals(rpcMethod)) {
-            return handleTasksGet(rpcRequest, principal);
+            return handleTasksGet(runner, rpcRequest, principal);
         }
         if (A2aJsonRpcCodec.METHOD_TASKS_CANCEL.equals(rpcMethod)) {
-            return handleTasksCancel(rpcRequest, principal);
+            return handleTasksCancel(runner, rpcRequest, principal);
         }
 
         return jsonResponse(HttpStatus.OK,
                 A2aJsonRpcCodec.writeErrorResponse(rpcRequest.id(), A2aJsonRpcError.methodNotFound(rpcMethod)));
     }
 
+    private static ResponseEntity<String> unknownAgentResponse(String agentName) {
+        String message = (agentName == null || agentName.isBlank())
+                ? "No default A2A agent configured"
+                : "Unknown A2A agent '" + agentName + "'";
+        return jsonResponse(HttpStatus.NOT_FOUND, A2aJsonRpcCodec.toJson(Map.of("error", message)));
+    }
+
     private Object handleMessageSend(
+            A2aTaskRunner runner,
             HttpServletRequest request,
             A2aJsonRpcRequest rpcRequest,
             Principal principal
@@ -202,6 +277,7 @@ public class OpenHuskyA2aMvcController {
     }
 
     private SseEmitter handleMessageStream(
+            A2aTaskRunner runner,
             HttpServletRequest request,
             HttpServletResponse response,
             A2aJsonRpcRequest rpcRequest,
@@ -267,6 +343,7 @@ public class OpenHuskyA2aMvcController {
     }
 
     private ResponseEntity<String> handleTasksGet(
+            A2aTaskRunner runner,
             A2aJsonRpcRequest rpcRequest,
             Principal principal
     ) {
@@ -281,6 +358,7 @@ public class OpenHuskyA2aMvcController {
     }
 
     private ResponseEntity<String> handleTasksCancel(
+            A2aTaskRunner runner,
             A2aJsonRpcRequest rpcRequest,
             Principal principal
     ) {
@@ -316,15 +394,19 @@ public class OpenHuskyA2aMvcController {
         return resolved != null ? resolved : RunOptions.empty();
     }
 
-    private AgentCard resolveAgentCardForRequest(HttpServletRequest request) {
-        AgentCard card = runner.agentCard();
+    private AgentCard resolveAgentCardForRequest(
+            HttpServletRequest request,
+            OpenHuskyA2aRunnerRegistry.RegisteredA2aAgent entry
+    ) {
+        AgentCard card = entry.agentCard();
         String advertisedUrl = card.url();
         boolean isBlank = advertisedUrl == null || advertisedUrl.isBlank();
         boolean isRelative = !isBlank && advertisedUrl.startsWith("/");
         if (!isBlank && !isRelative) {
             return card;
         }
-        String path = isRelative ? advertisedUrl : rpcPath;
+        String defaultPath = runnerRegistry.isMultiAgent() ? rpcPath + "/" + entry.name() : rpcPath;
+        String path = isRelative ? advertisedUrl : defaultPath;
         String resolvedUrl = buildRequestBaseUrl(request) + path;
         List<AgentInterface> interfaces = new ArrayList<>();
         boolean updatedPrimary = false;

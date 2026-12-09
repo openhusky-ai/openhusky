@@ -12,8 +12,8 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
-import dev.openhusky.session.SessionStore;
-import dev.openhusky.session.jdbc.JdbcSessionStore;
+import dev.openhusky.session.jdbc.SqlDialect;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -24,6 +24,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 
 import javax.sql.DataSource;
 
@@ -35,6 +36,7 @@ import javax.sql.DataSource;
  */
 @AutoConfiguration(
         afterName = "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
+        after = OpenHuskyJdbcSessionAutoConfiguration.class,
         before = {
                 OpenHuskyAutoConfiguration.class,
                 OpenHuskyAgUiAutoConfiguration.class,
@@ -43,31 +45,11 @@ import javax.sql.DataSource;
                 OpenHuskyA2aMvcAutoConfiguration.class
         }
 )
+@Import(OpenHuskyJdbcSessionAutoConfiguration.class)
 @ConditionalOnClass(DataSource.class)
 @Conditional(OpenHuskyClusterAutoConfiguration.JdbcClusterEnabledCondition.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyClusterAutoConfiguration {
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(JdbcSessionStore.class)
-    static class JdbcSessionStoreConfiguration {
-
-        @Bean
-        @ConditionalOnMissingBean(SessionStore.class)
-        @ConditionalOnSingleCandidate(DataSource.class)
-        public JdbcSessionStore openHuskyJdbcSessionStore(
-                DataSource dataSource,
-                OpenHuskyProperties properties
-        ) {
-            OpenHuskyProperties.Cluster cluster = properties.getCluster();
-            JdbcSessionStore.Builder builder = JdbcSessionStore.builder(dataSource)
-                    .schemaAutoInit(cluster.isSchemaAutoInit());
-            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
-                builder.tablePrefix(cluster.getTablePrefix());
-            }
-            return builder.build();
-        }
-    }
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass({JdbcSessionLeaseManager.class, JdbcRunControlPlane.class})
@@ -78,13 +60,18 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcSessionLeaseManager openHuskyJdbcSessionLeaseManager(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcSessionLeaseManager.Builder builder = JdbcSessionLeaseManager.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }
@@ -94,7 +81,8 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcRunControlPlane openHuskyJdbcRunControlPlane(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcRunControlPlane.Builder builder = JdbcRunControlPlane.builder(dataSource)
@@ -104,6 +92,10 @@ public class OpenHuskyClusterAutoConfiguration {
             }
             if (cluster.getControlPollInterval() != null) {
                 builder.pollInterval(cluster.getControlPollInterval());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }
@@ -118,7 +110,8 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcEventStreamLog openHuskyJdbcEventStreamLog(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcEventStreamLog.Builder builder = JdbcEventStreamLog.builder(dataSource)
@@ -128,6 +121,10 @@ public class OpenHuskyClusterAutoConfiguration {
             }
             if (cluster.getEventStreamPollInterval() != null) {
                 builder.pollInterval(cluster.getEventStreamPollInterval());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }
@@ -142,13 +139,18 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcA2aTaskStore openHuskyJdbcA2aTaskStore(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcA2aTaskStore.Builder builder = JdbcA2aTaskStore.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }
@@ -163,13 +165,18 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcBackgroundTaskStore openHuskyJdbcBackgroundTaskStore(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcBackgroundTaskStore.Builder builder = JdbcBackgroundTaskStore.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }
@@ -179,13 +186,18 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnSingleCandidate(DataSource.class)
         public JdbcScheduleStore openHuskyJdbcScheduleStore(
                 DataSource dataSource,
-                OpenHuskyProperties properties
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcScheduleStore.Builder builder = JdbcScheduleStore.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            if (dialect != null) {
+                builder.dialect(dialect);
             }
             return builder.build();
         }

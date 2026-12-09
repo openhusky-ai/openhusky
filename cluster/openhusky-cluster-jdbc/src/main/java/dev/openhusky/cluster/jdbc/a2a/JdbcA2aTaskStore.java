@@ -12,6 +12,7 @@ import dev.openhusky.cluster.jdbc.JdbcClusterSchema;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
+import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -43,15 +44,15 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
     private static final ObjectMapper MAPPER = A2aJsonRpcCodec.objectMapper();
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String tasksTable;
     private final Clock clock;
 
     private JdbcA2aTaskStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.tasksTable = this.tablePrefix + "a2a_tasks";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
 
@@ -65,6 +66,10 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
     }
 
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -133,7 +138,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                     return null;
                 },
                 MAX_UPSERT_RETRIES,
-                JdbcA2aTaskStore::isDuplicateKeyException,
+                this::isDuplicateKeyException,
                 "Failed to save A2A task " + task.id(),
                 () -> new IllegalStateException("Exceeded retries saving A2A task " + task.id()));
     }
@@ -187,10 +192,11 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         if (contextId == null || contextId.isBlank()) {
             return Optional.empty();
         }
-        String sql = "SELECT task_json FROM " + tasksTable
-                + " WHERE context_id = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1";
+        StringBuilder sql = new StringBuilder("SELECT task_json FROM " + tasksTable
+                + " WHERE context_id = ? ORDER BY updated_at DESC, created_at DESC");
+        dialect.appendLimit(sql, 1);
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             ps.setString(1, contextId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -294,9 +300,12 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
             String errorMessage
     ) {
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT task_json FROM " + tasksTable + " WHERE task_id = ? FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT task_json FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(tasksTable, dialect))
+                    .append(" WHERE task_id = ?");
+            dialect.appendForUpdate(selectSql);
             String existingJson;
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, taskId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
@@ -329,8 +338,11 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
     }
 
     private LockedOwner lockExistingOwner(Connection conn, String taskId) throws SQLException {
-        String sql = "SELECT owner_principal_json FROM " + tasksTable + " WHERE task_id = ? FOR UPDATE";
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        StringBuilder sql = new StringBuilder("SELECT owner_principal_json FROM ")
+                .append(SqlDialect.formatTableWithLockHint(tasksTable, dialect))
+                .append(" WHERE task_id = ?");
+        dialect.appendForUpdate(sql);
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             ps.setString(1, taskId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -341,8 +353,8 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }
     }
 
-    private static boolean isDuplicateKeyException(Exception e) {
-        return e instanceof SQLException se && JdbcDialect.isDuplicateKey(se);
+    private boolean isDuplicateKeyException(Exception e) {
+        return e instanceof SQLException se && dialect.isDuplicateKeyException(se);
     }
 
     private static List<A2aMessage> appendMessageIfNew(List<A2aMessage> existing, A2aMessage message) {
@@ -399,7 +411,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock = Clock.systemUTC();
@@ -409,12 +421,16 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

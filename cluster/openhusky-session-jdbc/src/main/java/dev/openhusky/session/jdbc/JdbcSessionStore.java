@@ -45,7 +45,7 @@ public final class JdbcSessionStore implements SessionStore {
     private static final String EMPTY_SNAPSHOT_JSON = SessionJsonCodec.encodeBranchSnapshot(BranchSnapshot.EMPTY);
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String sessionsTable;
     private final String entriesTable;
@@ -53,11 +53,11 @@ public final class JdbcSessionStore implements SessionStore {
 
     private JdbcSessionStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.sessionsTable = this.tablePrefix + "sessions";
         this.entriesTable = this.tablePrefix + "session_entries";
-        this.queryExecutor = new JdbcSessionQueryExecutor(this.dataSource, this.sessionsTable, this.entriesTable);
+        this.queryExecutor = new JdbcSessionQueryExecutor(this.dataSource, this.dialect, this.sessionsTable, this.entriesTable);
         if (builder.schemaAutoInit) {
             initializeSchema();
         }
@@ -67,7 +67,15 @@ public final class JdbcSessionStore implements SessionStore {
         return new Builder(dataSource);
     }
 
+    /**
+     * Returns the built-in {@link JdbcDialect} when active, or {@code null} when a custom
+     * {@link SqlDialect} SPI implementation is in use (prefer {@link #sqlDialect()}).
+     */
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -92,7 +100,7 @@ public final class JdbcSessionStore implements SessionStore {
                 insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, 0L);
                 return header;
             } catch (SQLException e) {
-                if (JdbcDialect.isDuplicateKey(e)) {
+                if (dialect.isDuplicateKeyException(e)) {
                     throw new SessionException("Session already exists: " + header.id(), e);
                 }
                 throw e;
@@ -135,7 +143,7 @@ public final class JdbcSessionStore implements SessionStore {
                     return entry;
                 },
                 MAX_AUTO_CREATE_RETRIES,
-                JdbcSessionStore::isDuplicateKeyException,
+                this::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during append: " + sessionId));
     }
@@ -210,7 +218,7 @@ public final class JdbcSessionStore implements SessionStore {
                     return entry;
                 },
                 MAX_AUTO_CREATE_RETRIES,
-                JdbcSessionStore::isDuplicateKeyException,
+                this::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during appendToLeaf: " + sessionId));
     }
@@ -374,7 +382,7 @@ public final class JdbcSessionStore implements SessionStore {
                 insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
                         leafId, 0L, windowStartId, 0L, snapshotJson, branch.size(), 0L);
             } catch (SQLException e) {
-                if (JdbcDialect.isDuplicateKey(e)) {
+                if (dialect.isDuplicateKeyException(e)) {
                     throw new SessionException("Target session already exists: " + targetHeader.id(), e);
                 }
                 throw e;
@@ -425,9 +433,11 @@ public final class JdbcSessionStore implements SessionStore {
     }
 
     private SessionLockState lockSessionRow(Connection conn, String sessionId) throws SQLException {
-        String sql = "SELECT active_leaf_id, fencing_epoch, head_snapshot_json FROM "
-                + sessionsTable + " WHERE session_id = ? FOR UPDATE";
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        StringBuilder sql = new StringBuilder("SELECT active_leaf_id, fencing_epoch, head_snapshot_json FROM ")
+                .append(SqlDialect.formatTableWithLockHint(sessionsTable, dialect))
+                .append(" WHERE session_id = ?");
+        dialect.appendForUpdate(sql);
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -488,7 +498,7 @@ public final class JdbcSessionStore implements SessionStore {
         String sql = "INSERT INTO " + entriesTable + " ("
                 + "entry_id, session_id, parent_id, entry_type, approval_id, payload_json, searchable_text, created_at"
                 + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement ps = dialect == JdbcDialect.POSTGRESQL
+        try (PreparedStatement ps = dialect.usesColumnNameForGeneratedKey()
                 ? conn.prepareStatement(sql, new String[]{"seq_no"})
                 : conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, entry.id());
@@ -507,7 +517,7 @@ public final class JdbcSessionStore implements SessionStore {
             }
             return queryExecutor.findEntrySeq(conn, sessionId, entry.id());
         } catch (SQLException e) {
-            if (JdbcDialect.isDuplicateKey(e)) {
+            if (dialect.isDuplicateKeyException(e)) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId, e);
             }
             throw e;
@@ -638,8 +648,8 @@ public final class JdbcSessionStore implements SessionStore {
         return JdbcSupport.inTransaction(dataSource, work, e -> wrapException(errorMessage, e));
     }
 
-    private static boolean isDuplicateKeyException(Exception e) {
-        return e instanceof SQLException se && JdbcDialect.isDuplicateKey(se);
+    private boolean isDuplicateKeyException(Exception e) {
+        return e instanceof SQLException se && dialect.isDuplicateKeyException(se);
     }
 
     private static String entryTypeName(SessionEntry entry) {
@@ -687,7 +697,7 @@ public final class JdbcSessionStore implements SessionStore {
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private boolean schemaAutoInit = false;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
 
@@ -696,6 +706,10 @@ public final class JdbcSessionStore implements SessionStore {
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
@@ -706,7 +720,7 @@ public final class JdbcSessionStore implements SessionStore {
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

@@ -11,6 +11,7 @@ import dev.openhusky.core.subagent.ParentClosePolicy;
 import dev.openhusky.core.subagent.SubagentDeliveryMode;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
+import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -47,15 +48,15 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
                     + "delegation_depth";
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String tasksTable;
     private final Clock clock;
 
     private JdbcBackgroundTaskStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.tasksTable = this.tablePrefix + "background_tasks";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         if (builder.schemaAutoInit) {
@@ -68,6 +69,10 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -99,7 +104,7 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
             ps.setInt(19, record.delegationDepth());
             ps.executeUpdate();
         } catch (SQLException e) {
-            if (JdbcDialect.isDuplicateKey(e)) {
+            if (dialect.isDuplicateKeyException(e)) {
                 throw new IllegalStateException("Background task already exists: " + record.taskId(), e);
             }
             throw new IllegalStateException("JDBC error creating background task " + record.taskId(), e);
@@ -244,11 +249,13 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
         Instant effective = truncateMicros(completedAt != null ? completedAt : clock.instant());
 
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT status, details_json FROM " + tasksTable
-                    + " WHERE task_id = ? FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT status, details_json FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(tasksTable, dialect))
+                    .append(" WHERE task_id = ?");
+            dialect.appendForUpdate(selectSql);
             BackgroundTaskStatus currentStatus;
             Map<String, Object> currentDetails;
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, taskId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
@@ -293,11 +300,13 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
         Instant effective = truncateMicros(updatedAt != null ? updatedAt : clock.instant());
 
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT status, details_json FROM " + tasksTable
-                    + " WHERE task_id = ? FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT status, details_json FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(tasksTable, dialect))
+                    .append(" WHERE task_id = ?");
+            dialect.appendForUpdate(selectSql);
             BackgroundTaskStatus currentStatus;
             Map<String, Object> currentDetails;
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, taskId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
@@ -364,11 +373,12 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
         if (limit <= 0) {
             return List.of();
         }
-        String sql = "SELECT " + SELECT_COLUMNS + " FROM " + tasksTable
+        StringBuilder sql = new StringBuilder("SELECT " + SELECT_COLUMNS + " FROM " + tasksTable
                 + " WHERE status = ? AND heartbeat_at < ?"
-                + " ORDER BY heartbeat_at ASC, task_id ASC LIMIT ?";
+                + " ORDER BY heartbeat_at ASC, task_id ASC");
+        dialect.appendLimitOffset(sql, false);
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             ps.setString(1, BackgroundTaskStatus.RUNNING.name());
             JdbcSupport.setTimestampUtc(ps, 2, truncateMicros(heartbeatBefore));
             ps.setInt(3, limit);
@@ -451,7 +461,7 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock = Clock.systemUTC();
@@ -461,12 +471,16 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

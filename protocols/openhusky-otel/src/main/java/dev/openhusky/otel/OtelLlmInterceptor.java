@@ -59,6 +59,7 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
     static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
 
     private final Tracer tracer;
+    private final OtelMetrics metrics;
     private final OpenHuskyOtelConfig config;
 
     public OtelLlmInterceptor(OpenTelemetry openTelemetry) {
@@ -66,26 +67,43 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
     }
 
     public OtelLlmInterceptor(OpenTelemetry openTelemetry, OpenHuskyOtelConfig config) {
-        this(Objects.requireNonNull(openTelemetry, "openTelemetry").getTracer(OpenHuskyOtel.INSTRUMENTATION_NAME),
-                config != null ? config : OpenHuskyOtelConfig.defaults());
+        this(
+                Objects.requireNonNull(openTelemetry, "openTelemetry").getTracer(OpenHuskyOtel.INSTRUMENTATION_NAME),
+                (config != null ? config : OpenHuskyOtelConfig.defaults()).metricsEnabled()
+                        ? OtelMetrics.create(
+                                openTelemetry.getMeter(OpenHuskyOtel.INSTRUMENTATION_NAME),
+                                config != null ? config : OpenHuskyOtelConfig.defaults())
+                        : OtelMetrics.disabled(),
+                config != null ? config : OpenHuskyOtelConfig.defaults()
+        );
     }
 
     OtelLlmInterceptor(Tracer tracer, OpenHuskyOtelConfig config) {
+        this(tracer, OtelMetrics.disabled(), config);
+    }
+
+    OtelLlmInterceptor(Tracer tracer, OtelMetrics metrics, OpenHuskyOtelConfig config) {
         this.tracer = Objects.requireNonNull(tracer, "tracer");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.config = Objects.requireNonNull(config, "config");
     }
 
     @Override
     public ChatResponse intercept(ChatRequest request, AbortSignal signal, Consumer<StreamEvent> onEvent, Chain next) {
+        boolean recordMetrics = metrics.isEnabled()
+                && !Boolean.TRUE.equals(Context.current().get(OtelRunState.STEP_METRICS_RECORDED));
         Span span = startChatSpan(tracer, config, Context.current(), request);
         AtomicLong startNanos = new AtomicLong(System.nanoTime());
         AtomicLong firstTokenNanos = new AtomicLong(0L);
         AtomicBoolean firstTokenEmitted = new AtomicBoolean(false);
         Consumer<StreamEvent> wrappedOnEvent = event -> {
-            if (event instanceof StreamEvent.RetryScheduled) {
+            if (event instanceof StreamEvent.RetryScheduled rs) {
                 startNanos.set(System.nanoTime());
                 firstTokenNanos.set(0L);
                 firstTokenEmitted.set(false);
+                if (recordMetrics) {
+                    metrics.recordLlmRetry(request != null ? request.model() : null, rs.reason());
+                }
             } else if (isFirstTokenEvent(event)) {
                 if (firstTokenNanos.compareAndSet(0L, System.nanoTime())
                         && config.recordLifecycleSpanEvents()
@@ -97,16 +115,32 @@ public final class OtelLlmInterceptor implements LlmInterceptor {
                 onEvent.accept(event);
             }
         };
+        ChatResponse response = null;
+        Throwable failure = null;
         try (Scope ignored = span.makeCurrent()) {
-            ChatResponse response = next.proceed(request, signal, wrappedOnEvent);
+            response = next.proceed(request, signal, wrappedOnEvent);
             recordChatResponse(span, config, request, response);
             return response;
         } catch (Throwable t) {
+            failure = t;
             recordInferenceDetailsEventIfEnabled(span, config, request, null);
             recordFailure(span, t);
             throw t;
         } finally {
-            recordLlmTimingFromNanos(span, startNanos.get(), firstTokenNanos.get(), System.nanoTime());
+            long endNanos = System.nanoTime();
+            long attemptStart = startNanos.get();
+            long firstToken = firstTokenNanos.get();
+            recordLlmTimingFromNanos(span, attemptStart, firstToken, endNanos);
+            if (recordMetrics) {
+                metrics.recordLlmStep(
+                        request != null ? request.model() : null,
+                        response,
+                        failure,
+                        attemptStart,
+                        firstToken,
+                        endNanos
+                );
+            }
             span.end();
         }
     }

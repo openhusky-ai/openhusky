@@ -12,7 +12,8 @@ public record OpenHuskyOtelConfig(
         boolean emitLegacyGenAiSystem,
         ContentCaptureMode contentCaptureMode,
         int maxCapturedChars,
-        Function<String, String> trajectoryUriResolver
+        Function<String, String> trajectoryUriResolver,
+        boolean metricsEnabled
 ) {
     /** Default per-attribute character cap for bounded OTel content capture. */
     public static final int DEFAULT_MAX_CAPTURED_CHARS = 4096;
@@ -58,7 +59,32 @@ public record OpenHuskyOtelConfig(
                 emitLegacyGenAiSystem,
                 captureContent ? ContentCaptureMode.SPAN_ONLY : ContentCaptureMode.NO_CONTENT,
                 DEFAULT_MAX_CAPTURED_CHARS,
-                null
+                null,
+                true
+        );
+    }
+
+    /**
+     * Backward-compatible 7-argument constructor retained from {@code 0.5.0}.
+     */
+    public OpenHuskyOtelConfig(
+            String agentName,
+            boolean captureContent,
+            boolean recordLifecycleSpanEvents,
+            boolean emitLegacyGenAiSystem,
+            ContentCaptureMode contentCaptureMode,
+            int maxCapturedChars,
+            Function<String, String> trajectoryUriResolver
+    ) {
+        this(
+                agentName,
+                captureContent,
+                recordLifecycleSpanEvents,
+                emitLegacyGenAiSystem,
+                contentCaptureMode,
+                maxCapturedChars,
+                trajectoryUriResolver,
+                true
         );
     }
 
@@ -87,6 +113,7 @@ public record OpenHuskyOtelConfig(
         private boolean emitLegacyGenAiSystem = true;
         private int maxCapturedChars = DEFAULT_MAX_CAPTURED_CHARS;
         private Function<String, String> trajectoryUriResolver;
+        private boolean metricsEnabled = true;
 
         private Builder() {}
 
@@ -141,6 +168,11 @@ public record OpenHuskyOtelConfig(
             return this;
         }
 
+        public Builder metricsEnabled(boolean metricsEnabled) {
+            this.metricsEnabled = metricsEnabled;
+            return this;
+        }
+
         public OpenHuskyOtelConfig build() {
             return new OpenHuskyOtelConfig(
                     agentName,
@@ -149,7 +181,8 @@ public record OpenHuskyOtelConfig(
                     emitLegacyGenAiSystem,
                     contentCaptureMode,
                     maxCapturedChars,
-                    trajectoryUriResolver
+                    trajectoryUriResolver,
+                    metricsEnabled
             );
         }
     }

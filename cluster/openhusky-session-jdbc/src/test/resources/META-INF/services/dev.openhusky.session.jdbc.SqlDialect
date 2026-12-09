@@ -1,0 +1,2 @@
+dev.openhusky.session.jdbc.LowPrioritySpiSqlDialect
+dev.openhusky.session.jdbc.TestSpiSqlDialect

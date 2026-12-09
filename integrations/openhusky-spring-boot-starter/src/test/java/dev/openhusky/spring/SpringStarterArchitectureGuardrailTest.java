@@ -27,7 +27,9 @@ class SpringStarterArchitectureGuardrailTest {
                         "org.bsc.langgraph4j..",
                         "com.alibaba.ttl..",
                         "dev.openhusky.harness..",
-                        "dev.openhusky.examples..")
+                        "dev.openhusky.examples..",
+                        "dev.openhusky.sandbox..",
+                        "dev.openhusky.eval..")
                 .check(classes);
     }
 
@@ -60,6 +62,11 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.agui..",
                         "dev.openhusky.a2a..",
                         "dev.openhusky.otel..",
+                        "dev.openhusky.mcp..",
+                        "dev.openhusky.skills..",
+                        "dev.openhusky.sandbox..",
+                        "dev.openhusky.eval..",
+                        "io.micrometer..",
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.session.jdbc..",
                         "dev.openhusky.cluster.jdbc..",

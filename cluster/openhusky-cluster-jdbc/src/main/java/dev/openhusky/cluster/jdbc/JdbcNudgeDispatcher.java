@@ -1,7 +1,7 @@
 package dev.openhusky.cluster.jdbc;
 
 import dev.openhusky.ai.util.HuskyExecutors;
-import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.SqlDialect;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,7 +35,7 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(JdbcRunControlPlane.class);
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String commandsTable;
     private final Duration pollInterval;
     private final String pgNotifyChannel;
@@ -49,7 +49,7 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
 
     JdbcNudgeDispatcher(
             DataSource dataSource,
-            JdbcDialect dialect,
+            SqlDialect dialect,
             String commandsTable,
             Duration pollInterval,
             String pgNotifyChannel,
@@ -77,7 +77,7 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
     }
 
     void emitPgNotifyBestEffort(Connection conn, String payload) {
-        if (pgNotifyChannel == null || dialect != JdbcDialect.POSTGRESQL) {
+        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
             return;
         }
         try (PreparedStatement ps = conn.prepareStatement("SELECT pg_notify(?, ?)")) {

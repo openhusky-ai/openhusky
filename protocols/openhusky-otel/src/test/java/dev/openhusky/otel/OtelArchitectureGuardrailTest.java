@@ -23,6 +23,7 @@ class OtelArchitectureGuardrailTest {
                 .that().resideInAPackage("dev.openhusky.otel..")
                 .should().dependOnClassesThat().resideInAnyPackage(
                         "io.opentelemetry.sdk..",
+                        "io.micrometer..",
                         "org.springframework..",
                         "reactor..",
                         "io.netty..",

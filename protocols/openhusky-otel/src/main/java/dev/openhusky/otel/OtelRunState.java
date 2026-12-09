@@ -20,9 +20,11 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.context.Scope;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,6 +38,8 @@ import java.util.function.Function;
 final class OtelRunState {
 
     static final int MAX_CAPTURED_CHARS = OpenHuskyOtelConfig.DEFAULT_MAX_CAPTURED_CHARS;
+    static final ContextKey<Boolean> STEP_METRICS_RECORDED =
+            ContextKey.named("openhusky.otel.step_metrics_recorded");
 
     private static final AttributeKey<String> GEN_AI_AGENT_NAME = AttributeKey.stringKey("gen_ai.agent.name");
     private static final AttributeKey<String> GEN_AI_CONVERSATION_ID = AttributeKey.stringKey("gen_ai.conversation.id");
@@ -64,15 +68,27 @@ final class OtelRunState {
 
     private record ActiveRun(Span span, Context context, EventContext eventContext) {}
 
+    private record PendingApproval(
+            String approvalId,
+            String runId,
+            String toolCallId,
+            String toolName,
+            long requestedNanos,
+            Attributes gaugeAttrs,
+            AtomicBoolean released
+    ) {}
+
     private static final class ActiveStep {
         final Span span;
+        final ModelSpec model;
         final boolean recordFirstTokenEvent;
         final AtomicLong startNanos = new AtomicLong(System.nanoTime());
         final AtomicLong firstTokenNanos = new AtomicLong(0L);
         final AtomicBoolean firstTokenEmitted = new AtomicBoolean(false);
 
-        ActiveStep(Span span, boolean recordFirstTokenEvent) {
+        ActiveStep(Span span, ModelSpec model, boolean recordFirstTokenEvent) {
             this.span = span;
+            this.model = model;
             this.recordFirstTokenEvent = recordFirstTokenEvent;
         }
 
@@ -92,12 +108,22 @@ final class OtelRunState {
     }
 
     private final Tracer tracer;
+    private final OtelMetrics metrics;
     private final OpenHuskyOtelConfig config;
     private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ActiveStep> activeSteps = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingApproval> pendingApprovals = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Set<String>> pendingApprovalsByRun = new ConcurrentHashMap<>();
+    private final Set<String> locallyTimedToolCalls = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Set<String>> locallyTimedByRun = new ConcurrentHashMap<>();
 
     OtelRunState(Tracer tracer, OpenHuskyOtelConfig config) {
+        this(tracer, OtelMetrics.disabled(), config);
+    }
+
+    OtelRunState(Tracer tracer, OtelMetrics metrics, OpenHuskyOtelConfig config) {
         this.tracer = Objects.requireNonNull(tracer, "tracer");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.config = Objects.requireNonNull(config, "config");
     }
 
@@ -132,6 +158,7 @@ final class OtelRunState {
             }
             recordLifecycleEvent(e.runId(), "openhusky.steering_applied", attrs.build());
         } else if (event instanceof AgentEvent.ApprovalRequested e) {
+            trackApprovalRequested(e);
             recordLifecycleEvent(e.runId(), "openhusky.approval_requested",
                     Attributes.builder()
                             .put("approval_id", nonNull(e.approvalId()))
@@ -139,6 +166,7 @@ final class OtelRunState {
                             .put("tool_name", nonNull(e.toolName()))
                             .build());
         } else if (event instanceof AgentEvent.ApprovalResolved e) {
+            trackApprovalResolved(e);
             recordLifecycleEvent(e.runId(), "openhusky.approval_resolved",
                     Attributes.builder()
                             .put("approval_id", nonNull(e.approvalId()))
@@ -147,6 +175,7 @@ final class OtelRunState {
                             .put("modified", e.modified())
                             .build());
         } else if (event instanceof AgentEvent.DoomLoopDetected e) {
+            metrics.recordDoomLoop(e.toolName(), e.action());
             recordLifecycleEvent(e.runId(), "openhusky.doom_loop_detected",
                     Attributes.builder()
                             .put("tool_name", nonNull(e.toolName()))
@@ -166,6 +195,7 @@ final class OtelRunState {
                     step.onRetryScheduled();
                 }
             }
+            metrics.recordLlmRetry(resolveModelForRun(e.runId()), e.reason());
             recordLifecycleEvent(e.runId(), "openhusky.model_retry_scheduled",
                     Attributes.builder()
                             .put("attempt", (long) e.attempt())
@@ -174,6 +204,8 @@ final class OtelRunState {
                             .put("reason", nonNull(e.reason()))
                             .build());
         } else if (event instanceof AgentEvent.GuardrailTriggered gt) {
+            metrics.recordGuardrailTriggered(
+                    gt.direction().name(), gt.action().name(), gt.guardrailName(), gt.code());
             // Low-cardinality metadata ONLY — never record raw user/output text or sensitive payloads.
             recordLifecycleEvent(gt.runId(), "openhusky.guardrail_triggered",
                     Attributes.builder()
@@ -184,6 +216,7 @@ final class OtelRunState {
                             .put("retract_previous", gt.retractPrevious())
                             .build());
         } else if (event instanceof AgentEvent.QuotaExceeded qe) {
+            metrics.recordQuotaExceeded(qe.quotaType());
             AttributesBuilder attrs = Attributes.builder()
                     .put("quota_type", nonNull(qe.quotaType()));
             if (qe.retryAfter() != null) {
@@ -208,19 +241,24 @@ final class OtelRunState {
         return (ctx, next) -> {
             Context parentCtx = contextOrCurrent(ctx.runId());
             ChatRequest request = ctx.request();
+            ModelSpec model = request != null ? request.model() : null;
             Span span = OtelLlmInterceptor.startChatSpan(tracer, config, parentCtx, request)
                     .setAttribute(OPENHUSKY_SESSION_ID, ctx.sessionId())
                     .setAttribute(OPENHUSKY_RUN_ID, ctx.runId())
                     .setAttribute(OPENHUSKY_STEP_INDEX, (long) ctx.stepIndex());
-            ActiveStep activeStep = new ActiveStep(span, config.recordLifecycleSpanEvents());
+            ActiveStep activeStep = new ActiveStep(span, model, config.recordLifecycleSpanEvents());
             if (ctx.runId() != null) {
                 activeSteps.put(ctx.runId(), activeStep);
             }
-            try (Scope ignored = span.makeCurrent()) {
-                ChatResponse response = next.proceed(ctx);
+            ChatResponse response = null;
+            Throwable failure = null;
+            Context stepCtx = Context.current().with(span).with(STEP_METRICS_RECORDED, Boolean.TRUE);
+            try (Scope ignored = stepCtx.makeCurrent()) {
+                response = next.proceed(ctx);
                 OtelLlmInterceptor.recordChatResponse(span, config, request, response);
                 return response;
             } catch (Throwable t) {
+                failure = t;
                 OtelLlmInterceptor.recordInferenceDetailsEventIfEnabled(span, config, request, null);
                 OtelLlmInterceptor.recordFailure(span, t);
                 throw t;
@@ -228,8 +266,11 @@ final class OtelRunState {
                 if (ctx.runId() != null) {
                     activeSteps.remove(ctx.runId(), activeStep);
                 }
-                OtelLlmInterceptor.recordLlmTimingFromNanos(
-                        span, activeStep.startNanos.get(), activeStep.firstTokenNanos.get(), System.nanoTime());
+                long endNanos = System.nanoTime();
+                long attemptStart = activeStep.startNanos.get();
+                long firstToken = activeStep.firstTokenNanos.get();
+                OtelLlmInterceptor.recordLlmTimingFromNanos(span, attemptStart, firstToken, endNanos);
+                metrics.recordLlmStep(model, response, failure, attemptStart, firstToken, endNanos);
                 span.end();
             }
         };
@@ -267,8 +308,10 @@ final class OtelRunState {
             }
             Span span = sb.startSpan();
             long execStartNanos = System.nanoTime();
+            ToolResult result = null;
+            Throwable failure = null;
             try (Scope ignored = span.makeCurrent()) {
-                ToolResult result = next.proceed(invocation);
+                result = next.proceed(invocation);
                 if (result != null) {
                     String plain = result.plainText();
                     if (config.captureContentOnSpans()) {
@@ -287,11 +330,21 @@ final class OtelRunState {
                 }
                 return result;
             } catch (Throwable t) {
+                failure = t;
                 OtelLlmInterceptor.recordFailure(span, t);
                 throw t;
             } finally {
-                long executionMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - execStartNanos));
+                long execNanos = Math.max(0L, System.nanoTime() - execStartNanos);
+                long executionMs = TimeUnit.NANOSECONDS.toMillis(execNanos);
                 span.setAttribute(OPENHUSKY_TOOL_EXECUTION_MS, executionMs);
+                String outcome = failure != null
+                        ? "exception"
+                        : (result != null && result.isError() ? "tool_error" : "ok");
+                metrics.recordToolExecution(toolName, outcome, eager, execNanos / 1_000_000_000.0);
+                boolean locallyTimed = tc.toolCallId() != null && locallyTimedToolCalls.remove(tc.toolCallId());
+                if (!locallyTimed && approvalWaitMs > 0L) {
+                    metrics.recordApprovalWait(toolName, true, approvalWaitMs / 1000.0);
+                }
                 span.end();
             }
         };
@@ -359,6 +412,11 @@ final class OtelRunState {
         if (rf.runId() == null) {
             return;
         }
+        drainPendingApprovals(rf.runId());
+        drainLocallyTimedToolCalls(rf.runId());
+        String reasonName = rf.terminationReason() != null ? rf.terminationReason().name() : "UNKNOWN";
+        metrics.recordRunCompleted(reasonName);
+
         ActiveRun active = activeRuns.remove(rf.runId());
         if (active == null) {
             return;
@@ -368,7 +426,6 @@ final class OtelRunState {
         OtelLlmInterceptor.recordUsage(runSpan, rf.totalUsage());
         runSpan.setAttribute(OPENHUSKY_RUN_DURATION_MS, rf.durationMs());
         if (rf.terminationReason() != null) {
-            String reasonName = rf.terminationReason().name();
             runSpan.setAttribute(OPENHUSKY_TERMINATION_REASON, reasonName);
             runSpan.setAttribute(OPENHUSKY_RUN_TERMINATION_REASON, reasonName);
             runSpan.setAttribute(OPENHUSKY_RUN_SUSPENDED,
@@ -425,6 +482,92 @@ final class OtelRunState {
 
     static OtelGenAiContentMapper.BoundedValue truncateContent(String value, int maxChars) {
         return OtelGenAiContentMapper.truncate(value, maxChars);
+    }
+
+    private void trackApprovalRequested(AgentEvent.ApprovalRequested e) {
+        if (!metrics.isEnabled() || e.approvalId() == null) {
+            return;
+        }
+        Attributes gaugeAttrs = metrics.pendingApprovalAttributes(e.toolName());
+        PendingApproval pending = new PendingApproval(
+                e.approvalId(),
+                e.runId(),
+                e.toolCallId(),
+                e.toolName(),
+                System.nanoTime(),
+                gaugeAttrs,
+                new AtomicBoolean(false)
+        );
+        if (pendingApprovals.putIfAbsent(e.approvalId(), pending) == null) {
+            if (e.runId() != null) {
+                pendingApprovalsByRun.computeIfAbsent(e.runId(), ignored -> ConcurrentHashMap.newKeySet())
+                        .add(e.approvalId());
+            }
+            metrics.incrementPendingApprovals(gaugeAttrs);
+        }
+    }
+
+    private void trackApprovalResolved(AgentEvent.ApprovalResolved e) {
+        if (!metrics.isEnabled() || e.approvalId() == null) {
+            return;
+        }
+        PendingApproval pending = pendingApprovals.remove(e.approvalId());
+        if (pending != null && pending.released().compareAndSet(false, true)) {
+            if (pending.runId() != null) {
+                Set<String> byRun = pendingApprovalsByRun.get(pending.runId());
+                if (byRun != null) {
+                    byRun.remove(e.approvalId());
+                }
+            }
+            metrics.decrementPendingApprovals(pending.gaugeAttrs());
+            double waitSeconds = Math.max(0.0, (System.nanoTime() - pending.requestedNanos()) / 1_000_000_000.0);
+            metrics.recordApprovalWait(pending.toolName(), e.approved(), waitSeconds);
+            if (e.approved() && pending.toolCallId() != null) {
+                locallyTimedToolCalls.add(pending.toolCallId());
+                if (pending.runId() != null) {
+                    locallyTimedByRun.computeIfAbsent(pending.runId(), ignored -> ConcurrentHashMap.newKeySet())
+                            .add(pending.toolCallId());
+                }
+            }
+        }
+    }
+
+    private void drainPendingApprovals(String runId) {
+        if (runId == null) {
+            return;
+        }
+        Set<String> orphaned = pendingApprovalsByRun.remove(runId);
+        if (orphaned == null || orphaned.isEmpty()) {
+            return;
+        }
+        for (String approvalId : orphaned) {
+            PendingApproval pending = pendingApprovals.remove(approvalId);
+            if (pending != null && pending.released().compareAndSet(false, true)) {
+                metrics.decrementPendingApprovals(pending.gaugeAttrs());
+            }
+        }
+    }
+
+    private void drainLocallyTimedToolCalls(String runId) {
+        if (runId == null) {
+            return;
+        }
+        Set<String> ids = locallyTimedByRun.remove(runId);
+        if (ids != null && !ids.isEmpty()) {
+            locallyTimedToolCalls.removeAll(ids);
+        }
+    }
+
+    private ModelSpec resolveModelForRun(String runId) {
+        if (runId == null) {
+            return null;
+        }
+        ActiveStep step = activeSteps.get(runId);
+        if (step != null && step.model != null) {
+            return step.model;
+        }
+        ActiveRun run = activeRuns.get(runId);
+        return run != null && run.eventContext() != null ? run.eventContext().model() : null;
     }
 
     private static String nonNull(String value) {

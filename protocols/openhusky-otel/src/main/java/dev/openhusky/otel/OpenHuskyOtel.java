@@ -36,7 +36,10 @@ public final class OpenHuskyOtel {
         Objects.requireNonNull(openTelemetry, "openTelemetry");
         OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
         Tracer tracer = openTelemetry.getTracer(INSTRUMENTATION_NAME);
-        OtelRunState runState = new OtelRunState(tracer, effective);
+        OtelMetrics metrics = effective.metricsEnabled()
+                ? OtelMetrics.create(openTelemetry.getMeter(INSTRUMENTATION_NAME), effective)
+                : OtelMetrics.disabled();
+        OtelRunState runState = new OtelRunState(tracer, metrics, effective);
         builder.eventListener(runState::onEvent);
         builder.stepInterceptor(runState.stepInterceptor());
         builder.toolInterceptor(runState.toolInterceptor());
@@ -56,6 +59,9 @@ public final class OpenHuskyOtel {
     public static LlmInterceptor llmInterceptor(OpenTelemetry openTelemetry, OpenHuskyOtelConfig config) {
         Objects.requireNonNull(openTelemetry, "openTelemetry");
         OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
-        return new OtelLlmInterceptor(openTelemetry.getTracer(INSTRUMENTATION_NAME), effective);
+        OtelMetrics metrics = effective.metricsEnabled()
+                ? OtelMetrics.create(openTelemetry.getMeter(INSTRUMENTATION_NAME), effective)
+                : OtelMetrics.disabled();
+        return new OtelLlmInterceptor(openTelemetry.getTracer(INSTRUMENTATION_NAME), metrics, effective);
     }
 }

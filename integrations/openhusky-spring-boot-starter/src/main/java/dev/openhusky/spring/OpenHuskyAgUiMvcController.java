@@ -59,7 +59,7 @@ public class OpenHuskyAgUiMvcController {
     private static final ExecutorService ASYNC_EXECUTOR =
             HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mvc-agui-async-");
 
-    private final AgUiRunner runner;
+    private final OpenHuskyAgUiRunnerRegistry runnerRegistry;
     private final SpringAgUiPrincipalResolver principalResolver;
     private final SpringAgUiRunOptionsResolver runOptionsResolver;
     private final boolean allowAnonymous;
@@ -75,7 +75,22 @@ public class OpenHuskyAgUiMvcController {
             OpenHuskyProperties properties,
             SpringAgUiRunOptionsResolver runOptionsResolver
     ) {
-        this.runner = Objects.requireNonNull(runner, "runner");
+        this(
+                OpenHuskyAgUiRunnerRegistry.single(
+                        "default", Objects.requireNonNull(runner, "runner"), false),
+                principalResolver,
+                properties,
+                runOptionsResolver
+        );
+    }
+
+    public OpenHuskyAgUiMvcController(
+            OpenHuskyAgUiRunnerRegistry runnerRegistry,
+            SpringAgUiPrincipalResolver principalResolver,
+            OpenHuskyProperties properties,
+            SpringAgUiRunOptionsResolver runOptionsResolver
+    ) {
+        this.runnerRegistry = Objects.requireNonNull(runnerRegistry, "runnerRegistry");
         this.principalResolver = principalResolver;
         this.runOptionsResolver = runOptionsResolver;
         OpenHuskyProperties.Agui.Mvc mvc = Objects.requireNonNull(properties, "properties").getAgui().getMvc();
@@ -92,11 +107,34 @@ public class OpenHuskyAgUiMvcController {
             HttpServletRequest request,
             HttpServletResponse response
     ) throws IOException {
+        return runInternal(null, request, response);
+    }
+
+    @PostMapping("/{agentName}/run")
+    public SseEmitter runForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        return runInternal(agentName, request, response);
+    }
+
+    private SseEmitter runInternal(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
         final Principal principal;
+        final AgUiRunner targetRunner;
         final AgUiRunInput input;
         final RunOptions runOptions;
         try {
             principal = authenticate(request);
+            targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, unknownAgentMessage(agentName));
+                return null;
+            }
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             input = AgUiRunInput.fromJson(rawBody);
             if (input.extractLatestUserMessage().isEmpty()) {
@@ -119,14 +157,14 @@ public class OpenHuskyAgUiMvcController {
 
         ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
-                RunResult result = runner.runSequenced(
+                RunResult result = targetRunner.runSequenced(
                         input, principal, runOptions, controller.signal(), sequencedSink(bridge));
                 if (result != null
                         && result.terminationReason() == RunTerminationReason.QUEUED
                         && !bridge.firstEventSeen()) {
                     ConcurrentRunPolicy effectivePolicy = runOptions.concurrentRunPolicy() != null
                             ? runOptions.concurrentRunPolicy()
-                            : runner.runtime().concurrentRunPolicy();
+                            : targetRunner.runtime().concurrentRunPolicy();
                     Map<String, Object> payload = AgUiHttpProtocol.buildQueuedRunPayload(
                             input.effectiveThreadId(), effectivePolicy);
                     bridge.completeEarlyIfNoEvent(
@@ -151,14 +189,33 @@ public class OpenHuskyAgUiMvcController {
 
     @PostMapping("/steer")
     public ResponseEntity<Map<String, Object>> steer(HttpServletRequest request) throws IOException {
+        return steerInternal(null, request);
+    }
+
+    @PostMapping("/{agentName}/steer")
+    public ResponseEntity<Map<String, Object>> steerForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request
+    ) throws IOException {
+        return steerInternal(agentName, request);
+    }
+
+    private ResponseEntity<Map<String, Object>> steerInternal(
+            String agentName,
+            HttpServletRequest request
+    ) throws IOException {
         try {
             Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return notFoundEntity(agentName);
+            }
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.SteerRequest req = AgUiHttpProtocol.parseSteerRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
             boolean accepted = principal != null
-                    ? runner.steer(req.threadId(), principal, req.instruction())
-                    : runner.steer(req.threadId(), req.instruction());
+                    ? targetRunner.steer(req.threadId(), principal, req.instruction())
+                    : targetRunner.steer(req.threadId(), req.instruction());
             return ResponseEntity.ok(Map.of("accepted", accepted));
         } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
             return payloadTooLargeEntity(ex);
@@ -173,8 +230,27 @@ public class OpenHuskyAgUiMvcController {
 
     @PostMapping("/follow-up")
     public ResponseEntity<Map<String, Object>> followUp(HttpServletRequest request) throws IOException {
+        return followUpInternal(null, request);
+    }
+
+    @PostMapping("/{agentName}/follow-up")
+    public ResponseEntity<Map<String, Object>> followUpForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request
+    ) throws IOException {
+        return followUpInternal(agentName, request);
+    }
+
+    private ResponseEntity<Map<String, Object>> followUpInternal(
+            String agentName,
+            HttpServletRequest request
+    ) throws IOException {
         try {
             Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return notFoundEntity(agentName);
+            }
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.FollowUpRequest req = AgUiHttpProtocol.parseFollowUpRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
@@ -183,7 +259,7 @@ public class OpenHuskyAgUiMvcController {
                     req.threadId(),
                     List.of(new AgUiRunInput.InputMessage(null, "user", req.message())),
                     principal);
-            boolean accepted = runner.followUp(req.threadId(), principal, req.message(), runOptions);
+            boolean accepted = targetRunner.followUp(req.threadId(), principal, req.message(), runOptions);
             return ResponseEntity.status(HttpStatus.ACCEPTED)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(AgUiHttpProtocol.buildFollowUpPayload(req.threadId(), accepted));
@@ -200,12 +276,31 @@ public class OpenHuskyAgUiMvcController {
 
     @PostMapping("/abort")
     public ResponseEntity<Map<String, Object>> abort(HttpServletRequest request) throws IOException {
+        return abortInternal(null, request);
+    }
+
+    @PostMapping("/{agentName}/abort")
+    public ResponseEntity<Map<String, Object>> abortForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request
+    ) throws IOException {
+        return abortInternal(agentName, request);
+    }
+
+    private ResponseEntity<Map<String, Object>> abortInternal(
+            String agentName,
+            HttpServletRequest request
+    ) throws IOException {
         try {
             Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return notFoundEntity(agentName);
+            }
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.AbortRequest req = AgUiHttpProtocol.parseAbortRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
-            boolean aborted = runner.abort(req.threadId(), req.runId(), principal, req.reason());
+            boolean aborted = targetRunner.abort(req.threadId(), req.runId(), principal, req.reason());
             return ResponseEntity.ok(Map.of("aborted", aborted));
         } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
             return payloadTooLargeEntity(ex);
@@ -223,10 +318,32 @@ public class OpenHuskyAgUiMvcController {
             HttpServletRequest request,
             HttpServletResponse response
     ) throws IOException {
+        return approveInternal(null, request, response);
+    }
+
+    @PostMapping("/{agentName}/approve")
+    public Object approveForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        return approveInternal(agentName, request, response);
+    }
+
+    private Object approveInternal(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
         final Principal principal;
+        final AgUiRunner targetRunner;
         final AgUiHttpProtocol.ApproveRequest req;
         try {
             principal = authenticate(request);
+            targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return notFoundEntity(agentName);
+            }
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             req = AgUiHttpProtocol.parseApproveRequest(AgUiHttpProtocol.parseJsonObject(rawBody));
         } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
@@ -240,11 +357,11 @@ public class OpenHuskyAgUiMvcController {
         }
 
         // 1. Active local blocking approval takes precedence when present.
-        if (runner.approvalBroker() != null && runner.approvalBroker().hasPending(req.approvalId())) {
+        if (targetRunner.approvalBroker() != null && targetRunner.approvalBroker().hasPending(req.approvalId())) {
             try {
                 boolean resolved = principal != null
-                        ? runner.approve(req.approvalId(), req.decision(), principal)
-                        : runner.approve(req.approvalId(), req.decision());
+                        ? targetRunner.approve(req.approvalId(), req.decision(), principal)
+                        : targetRunner.approve(req.approvalId(), req.decision());
                 return ResponseEntity.ok()
                         .contentType(MediaType.APPLICATION_JSON)
                         .body(Map.of("resolved", resolved));
@@ -258,9 +375,9 @@ public class OpenHuskyAgUiMvcController {
         }
 
         // 2. Archetype B Suspend/Resume HITL path.
-        boolean suspendMode = runner.runtime().approvalMode() == ApprovalMode.SUSPEND
+        boolean suspendMode = targetRunner.runtime().approvalMode() == ApprovalMode.SUSPEND
                 || (req.threadId() != null && !req.threadId().isBlank()
-                && AgUiHttpProtocol.hasSuspendedApprovalRecord(runner, req.threadId(), req.approvalId()));
+                && AgUiHttpProtocol.hasSuspendedApprovalRecord(targetRunner, req.threadId(), req.approvalId()));
         if (!suspendMode) {
             return ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_JSON)
@@ -269,7 +386,7 @@ public class OpenHuskyAgUiMvcController {
 
         String resolvedThreadId = req.threadId();
         if (resolvedThreadId == null || resolvedThreadId.isBlank()) {
-            Optional<String> found = AgUiHttpProtocol.findThreadIdForApproval(runner, req.approvalId());
+            Optional<String> found = AgUiHttpProtocol.findThreadIdForApproval(targetRunner, req.approvalId());
             if (found.isEmpty()) {
                 return ResponseEntity.status(HttpStatus.NOT_FOUND)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -290,9 +407,9 @@ public class OpenHuskyAgUiMvcController {
         }
 
         if (AgUiHttpProtocol.wantsJsonOnly(request.getHeader("Accept"))) {
-            return handleSuspendApproveJson(resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
+            return handleSuspendApproveJson(targetRunner, resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
         }
-        return handleSuspendApproveSse(response, resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
+        return handleSuspendApproveSse(targetRunner, response, resolvedThreadId, req.approvalId(), req.decision(), principal, runOptions);
     }
 
     @GetMapping("/runs/{runId}/stream")
@@ -304,13 +421,44 @@ public class OpenHuskyAgUiMvcController {
             @RequestParam(name = "afterSeq", required = false) String afterSeqParam,
             @RequestHeader(name = "Last-Event-ID", required = false) String lastEventIdHeader
     ) throws IOException {
+        return streamRunInternal(null, request, response, runId, threadIdParam, afterSeqParam, lastEventIdHeader);
+    }
+
+    @GetMapping("/{agentName}/runs/{runId}/stream")
+    public SseEmitter streamRunForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            @PathVariable("runId") String runId,
+            @RequestParam(name = "threadId", required = false) String threadIdParam,
+            @RequestParam(name = "afterSeq", required = false) String afterSeqParam,
+            @RequestHeader(name = "Last-Event-ID", required = false) String lastEventIdHeader
+    ) throws IOException {
+        return streamRunInternal(agentName, request, response, runId, threadIdParam, afterSeqParam, lastEventIdHeader);
+    }
+
+    private SseEmitter streamRunInternal(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            String runId,
+            String threadIdParam,
+            String afterSeqParam,
+            String lastEventIdHeader
+    ) throws IOException {
         final Principal principal;
+        final AgUiRunner targetRunner;
         final long afterSeq;
         final String resolvedThreadId;
         try {
             principal = authenticate(request);
+            targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, unknownAgentMessage(agentName));
+                return null;
+            }
             afterSeq = AgUiHttpProtocol.parseAfterSequenceId(lastEventIdHeader, afterSeqParam);
-            resolvedThreadId = AgUiHttpProtocol.verifyStreamAccess(runner, runId, threadIdParam, principal);
+            resolvedThreadId = AgUiHttpProtocol.verifyStreamAccess(targetRunner, runId, threadIdParam, principal);
         } catch (RuntimeException ex) {
             if (writeMappedError(response, ex)) {
                 return null;
@@ -318,8 +466,8 @@ public class OpenHuskyAgUiMvcController {
             throw ex;
         }
 
-        if (!runner.eventStreamLog().hasCursor(runId, afterSeq)
-                && !runner.eventStreamLog().isTerminal(runId)
+        if (!targetRunner.eventStreamLog().hasCursor(runId, afterSeq)
+                && !targetRunner.eventStreamLog().isTerminal(runId)
                 && resolvedThreadId == null) {
             writeJsonError(response, HttpStatus.NOT_FOUND, "Run stream not found: " + runId);
             return null;
@@ -336,7 +484,7 @@ public class OpenHuskyAgUiMvcController {
 
         ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
-                runner.streamRun(
+                targetRunner.streamRun(
                         runId, resolvedThreadId, principal, afterSeq, controller.signal(), sequencedSink(bridge));
             } catch (Exception ex) {
                 log.debug("AG-UI stream tail failed for runId={}", runId, ex);
@@ -354,11 +502,34 @@ public class OpenHuskyAgUiMvcController {
             HttpServletRequest request,
             @PathVariable("threadId") String threadId
     ) {
+        return threadStatusInternal(null, request, threadId);
+    }
+
+    @GetMapping("/{agentName}/threads/{threadId}/status")
+    public ResponseEntity<Object> threadStatusForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("threadId") String threadId
+    ) {
+        return threadStatusInternal(agentName, request, threadId);
+    }
+
+    private ResponseEntity<Object> threadStatusInternal(
+            String agentName,
+            HttpServletRequest request,
+            String threadId
+    ) {
         try {
             Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", unknownAgentMessage(agentName)));
+            }
             ThreadStatus status = principal != null
-                    ? runner.getThreadStatus(threadId, principal)
-                    : runner.getThreadStatus(threadId);
+                    ? targetRunner.getThreadStatus(threadId, principal)
+                    : targetRunner.getThreadStatus(threadId);
             return ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(status);
@@ -374,7 +545,28 @@ public class OpenHuskyAgUiMvcController {
         }
     }
 
+    private AgUiRunner resolveRunnerOrNull(String agentName) {
+        if (agentName == null) {
+            return runnerRegistry.defaultRunner().orElse(null);
+        }
+        if (!OpenHuskyAgentRegistry.isValidAgentNameFormat(agentName)) {
+            return null;
+        }
+        return runnerRegistry.find(agentName).orElse(null);
+    }
+
+    private static String unknownAgentMessage(String agentName) {
+        return agentName == null ? "No default agent configured" : "Unknown agent";
+    }
+
+    private static ResponseEntity<Map<String, Object>> notFoundEntity(String agentName) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("error", unknownAgentMessage(agentName)));
+    }
+
     private DeferredResult<ResponseEntity<?>> handleSuspendApproveJson(
+            AgUiRunner targetRunner,
             String threadId,
             String approvalId,
             ApprovalDecision decision,
@@ -402,7 +594,7 @@ public class OpenHuskyAgUiMvcController {
 
         ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller ctrl = controller) {
-                RunResult result = runner.resumeApprovalSequenced(
+                RunResult result = targetRunner.resumeApprovalSequenced(
                         threadId, approvalId, decision, principal, runOptions, ctrl.signal(), ignored -> {});
                 deferred.setResult(ResponseEntity.ok()
                         .contentType(MediaType.APPLICATION_JSON)
@@ -422,6 +614,7 @@ public class OpenHuskyAgUiMvcController {
     }
 
     private SseEmitter handleSuspendApproveSse(
+            AgUiRunner targetRunner,
             HttpServletResponse response,
             String threadId,
             String approvalId,
@@ -434,7 +627,7 @@ public class OpenHuskyAgUiMvcController {
 
         ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
-                runner.resumeApprovalSequenced(
+                targetRunner.resumeApprovalSequenced(
                         threadId, approvalId, decision, principal, runOptions, controller.signal(),
                         sequencedSink(bridge));
             } catch (Exception ex) {

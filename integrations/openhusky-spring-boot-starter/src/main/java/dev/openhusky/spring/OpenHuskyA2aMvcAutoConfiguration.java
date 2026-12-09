@@ -29,7 +29,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @AutoConfiguration(after = OpenHuskyA2aAutoConfiguration.class)
 @ConditionalOnClass({DispatcherServlet.class, A2aTaskRunner.class, SseEmitter.class, RestController.class, HttpServletRequest.class})
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-@ConditionalOnSingleCandidate(A2aTaskRunner.class)
 @Conditional(OpenHuskyA2aMvcAutoConfiguration.MvcEnabledCondition.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyA2aMvcAutoConfiguration {
@@ -37,17 +36,39 @@ public class OpenHuskyA2aMvcAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(OpenHuskyA2aMvcController.class)
     public OpenHuskyA2aMvcController openHuskyA2aMvcController(
-            A2aTaskRunner runner,
+            ObjectProvider<OpenHuskyA2aRunnerRegistry> runnerRegistryProvider,
+            ObjectProvider<A2aTaskRunner> runnerProvider,
             ObjectProvider<SpringA2aPrincipalResolver> principalResolverProvider,
             ObjectProvider<SpringA2aRunOptionsResolver> runOptionsResolverProvider,
             OpenHuskyProperties properties
     ) {
+        OpenHuskyA2aRunnerRegistry registry = runnerRegistryProvider.getIfUnique();
+        if (registry == null) {
+            A2aTaskRunner singleRunner = runnerProvider.getIfUnique();
+            if (singleRunner == null) {
+                throw new IllegalStateException("No A2aTaskRunner or OpenHuskyA2aRunnerRegistry bean available");
+            }
+            registry = OpenHuskyA2aRunnerRegistry.single("default", singleRunner.agentCard(), singleRunner);
+        }
         return new OpenHuskyA2aMvcController(
-                runner,
+                registry,
                 principalResolverProvider.getIfUnique(),
                 properties,
                 runOptionsResolverProvider.getIfUnique()
         );
+    }
+
+    static final class RunnerOrRegistryAvailableCondition extends AnyNestedCondition {
+
+        RunnerOrRegistryAvailableCondition() {
+            super(ConfigurationPhase.REGISTER_BEAN);
+        }
+
+        @ConditionalOnSingleCandidate(A2aTaskRunner.class)
+        static class HasSingleRunner {}
+
+        @ConditionalOnBean(OpenHuskyA2aRunnerRegistry.class)
+        static class HasRegistry {}
     }
 
     static final class MvcEnabledCondition extends AllNestedConditions {
@@ -67,6 +88,9 @@ public class OpenHuskyA2aMvcAutoConfiguration {
 
         @Conditional(PrincipalResolverOrAnonymousCondition.class)
         static class AuthConfigured {}
+
+        @Conditional(RunnerOrRegistryAvailableCondition.class)
+        static class RunnerOrRegistryAvailable {}
     }
 
     static final class PrincipalResolverOrAnonymousCondition extends AnyNestedCondition {

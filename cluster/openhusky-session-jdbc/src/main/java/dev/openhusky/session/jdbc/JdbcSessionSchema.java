@@ -16,18 +16,19 @@ final class JdbcSessionSchema {
 
     static void initialize(
             DataSource dataSource,
-            JdbcDialect dialect,
+            SqlDialect dialect,
             String tablePrefix,
             String sessionsTable,
             String entriesTable
     ) {
-        String textType = dialect.textTypeSql();
+        String textType = dialect.longTextTypeSql();
         String tsType = dialect.timestampTypeSql();
         String idPk = dialect.identityPrimaryKeySql();
+        String createPrefix = dialect.createTableIfNotExistsPrefix();
 
         try (Connection conn = dataSource.getConnection();
              Statement st = conn.createStatement()) {
-            st.execute("CREATE TABLE IF NOT EXISTS " + sessionsTable + " ("
+            st.execute(createPrefix + sessionsTable + " ("
                     + "session_id VARCHAR(128) PRIMARY KEY, "
                     + "version INT NOT NULL DEFAULT 1, "
                     + "tenant_id VARCHAR(128) NOT NULL DEFAULT 'default', "
@@ -49,20 +50,20 @@ final class JdbcSessionSchema {
                     + "updated_at " + tsType + " NOT NULL"
                     + ")");
 
-            JdbcDialect.createIndexIdempotent(st, dialect,
+            SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "sessions_tenant_updated",
                     sessionsTable,
                     "tenant_id, updated_at DESC");
-            JdbcDialect.createIndexIdempotent(st, dialect,
+            SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "sessions_key",
                     sessionsTable,
                     "session_key");
-            JdbcDialect.createIndexIdempotent(st, dialect,
+            SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "sessions_parent",
                     sessionsTable,
                     "parent_session_id");
 
-            st.execute("CREATE TABLE IF NOT EXISTS " + entriesTable + " ("
+            st.execute(createPrefix + entriesTable + " ("
                     + "seq_no " + idPk + ", "
                     + "entry_id VARCHAR(128) NOT NULL, "
                     + "session_id VARCHAR(128) NOT NULL, "
@@ -76,11 +77,11 @@ final class JdbcSessionSchema {
                     + "FOREIGN KEY (session_id) REFERENCES " + sessionsTable + " (session_id) ON DELETE CASCADE"
                     + ")");
 
-            JdbcDialect.createIndexIdempotent(st, dialect,
+            SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "entries_session_seq",
                     entriesTable,
                     "session_id, seq_no");
-            JdbcDialect.createIndexIdempotent(st, dialect,
+            SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "entries_approval",
                     entriesTable,
                     "approval_id");

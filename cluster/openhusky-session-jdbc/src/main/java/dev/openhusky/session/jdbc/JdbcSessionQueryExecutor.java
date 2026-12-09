@@ -31,11 +31,13 @@ import java.util.Set;
 final class JdbcSessionQueryExecutor {
 
     private final DataSource dataSource;
+    private final SqlDialect dialect;
     private final String sessionsTable;
     private final String entriesTable;
 
-    JdbcSessionQueryExecutor(DataSource dataSource, String sessionsTable, String entriesTable) {
+    JdbcSessionQueryExecutor(DataSource dataSource, SqlDialect dialect, String sessionsTable, String entriesTable) {
         this.dataSource = dataSource;
+        this.dialect = dialect;
         this.sessionsTable = sessionsTable;
         this.entriesTable = entriesTable;
     }
@@ -76,9 +78,15 @@ final class JdbcSessionQueryExecutor {
             params.add(likePattern);
             params.add(likePattern);
         }
-        sql.append(" ORDER BY s.updated_at DESC, s.created_at DESC, s.session_id ASC LIMIT ? OFFSET ?");
-        params.add(effective.limit());
-        params.add(effective.offset());
+        sql.append(" ORDER BY s.updated_at DESC, s.created_at DESC, s.session_id ASC");
+        dialect.appendLimitOffset(sql, true);
+        if (dialect.offsetBeforeLimit()) {
+            params.add(effective.offset());
+            params.add(effective.limit());
+        } else {
+            params.add(effective.limit());
+            params.add(effective.offset());
+        }
 
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql.toString())) {
@@ -293,10 +301,11 @@ final class JdbcSessionQueryExecutor {
         if (approvalId == null || approvalId.isBlank()) {
             return Optional.empty();
         }
-        String sql = "SELECT session_id FROM " + entriesTable
-                + " WHERE approval_id = ? ORDER BY seq_no ASC LIMIT 1";
+        StringBuilder sql = new StringBuilder("SELECT session_id FROM " + entriesTable
+                + " WHERE approval_id = ? ORDER BY seq_no ASC");
+        dialect.appendLimit(sql, 1);
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             ps.setString(1, approvalId);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.ofNullable(rs.getString(1)) : Optional.empty();

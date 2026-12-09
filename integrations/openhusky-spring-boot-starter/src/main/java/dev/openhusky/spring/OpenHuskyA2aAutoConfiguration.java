@@ -19,9 +19,12 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandi
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Primary;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Optional Spring Boot auto-configuration exposing {@link AgentCard}, {@link A2aTaskStore},
@@ -35,6 +38,7 @@ public class OpenHuskyA2aAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean(AgentCard.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
     public AgentCard openHuskyA2aAgentCard(
             OpenHuskyProperties properties,
             ObjectProvider<AgentRuntime> runtimeProvider
@@ -53,8 +57,124 @@ public class OpenHuskyA2aAutoConfiguration {
                 ? a2a.getPublicUrl().trim()
                 : normalizePath(a2a.getRpcPath());
 
-        List<AgentSkill> skills = new ArrayList<>();
         AgentRuntime runtime = runtimeProvider.getIfUnique();
+        return buildAgentCard(name, description, version, effectiveUrl, a2a.isStreamingEnabled(), runtime);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(A2aTaskStore.class)
+    public A2aTaskStore openHuskyA2aTaskStore() {
+        return new InMemoryA2aTaskStore();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(A2aTaskRunner.class)
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
+    public A2aTaskRunner openHuskyA2aTaskRunner(
+            AgentRuntime runtime,
+            AgentCard agentCard,
+            A2aTaskStore taskStore
+    ) {
+        return A2aTaskRunner.builder(runtime)
+                .agentCard(agentCard)
+                .taskStore(taskStore)
+                .build();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OpenHuskyA2aRunnerRegistry.class)
+    @ConditionalOnSingleCandidate(A2aTaskRunner.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
+    public OpenHuskyA2aRunnerRegistry openHuskyA2aSingleRunnerRegistry(
+            A2aTaskRunner taskRunner
+    ) {
+        return OpenHuskyA2aRunnerRegistry.single("default", taskRunner.agentCard(), taskRunner);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OpenHuskyA2aRunnerRegistry.class)
+    @Conditional(OpenHuskyAutoConfiguration.MultiAgentCondition.class)
+    public OpenHuskyA2aRunnerRegistry openHuskyA2aMultiRunnerRegistry(
+            OpenHuskyAgentRegistry agentRegistry,
+            A2aTaskStore taskStore,
+            OpenHuskyProperties properties
+    ) {
+        OpenHuskyProperties.A2a a2a = properties.getA2a();
+        String baseRpcPath = normalizePath(a2a.getRpcPath());
+        String defaultDesc = a2a.getAgentDescription() != null
+                ? a2a.getAgentDescription()
+                : "OpenHusky AI Agent";
+        String defaultVersion = (a2a.getAgentVersion() != null && !a2a.getAgentVersion().isBlank())
+                ? a2a.getAgentVersion().trim()
+                : "1.0.0";
+
+        Map<String, OpenHuskyA2aRunnerRegistry.RegisteredA2aAgent> entries = new LinkedHashMap<>();
+        for (Map.Entry<String, AgentRuntime> entry : agentRegistry.all().entrySet()) {
+            String agentName = entry.getKey();
+            AgentRuntime runtime = entry.getValue();
+            OpenHuskyProperties.AgentProperties agentProps = properties.getAgents().get(agentName);
+            OpenHuskyProperties.AgentProperties.AgentA2a agentA2a =
+                    agentProps != null ? agentProps.getA2a() : null;
+
+            String description = (agentA2a != null
+                    && agentA2a.getDescription() != null
+                    && !agentA2a.getDescription().isBlank())
+                    ? agentA2a.getDescription()
+                    : defaultDesc;
+            String version = (agentA2a != null
+                    && agentA2a.getVersion() != null
+                    && !agentA2a.getVersion().isBlank())
+                    ? agentA2a.getVersion().trim()
+                    : defaultVersion;
+            String effectiveUrl = (agentA2a != null
+                    && agentA2a.getPublicUrl() != null
+                    && !agentA2a.getPublicUrl().isBlank())
+                    ? agentA2a.getPublicUrl().trim()
+                    : baseRpcPath + "/" + agentName;
+
+            AgentCard card = buildAgentCard(
+                    agentName,
+                    description,
+                    version,
+                    effectiveUrl,
+                    a2a.isStreamingEnabled(),
+                    runtime
+            );
+            A2aTaskRunner runner = A2aTaskRunner.builder(runtime)
+                    .agentCard(card)
+                    .taskStore(taskStore)
+                    .build();
+            entries.put(agentName, new OpenHuskyA2aRunnerRegistry.RegisteredA2aAgent(agentName, card, runner));
+        }
+        return new OpenHuskyA2aRunnerRegistry(entries, agentRegistry.defaultAgentName(), true);
+    }
+
+    @Bean
+    @Primary
+    @ConditionalOnMissingBean(AgentCard.class)
+    @Conditional(OpenHuskyAutoConfiguration.HasDefaultAgentCondition.class)
+    public AgentCard openHuskyPrimaryA2aAgentCard(OpenHuskyA2aRunnerRegistry registry) {
+        return registry.defaultAgent().orElseThrow().agentCard();
+    }
+
+    @Bean
+    @Primary
+    @ConditionalOnMissingBean(A2aTaskRunner.class)
+    @Conditional(OpenHuskyAutoConfiguration.HasDefaultAgentCondition.class)
+    public A2aTaskRunner openHuskyPrimaryA2aTaskRunner(OpenHuskyA2aRunnerRegistry registry) {
+        return registry.defaultAgent().orElseThrow().taskRunner();
+    }
+
+    private static AgentCard buildAgentCard(
+            String name,
+            String description,
+            String version,
+            String effectiveUrl,
+            boolean streamingEnabled,
+            AgentRuntime runtime
+    ) {
+        List<AgentSkill> skills = new ArrayList<>();
         if (runtime != null && !runtime.tools().isEmpty()) {
             for (AgentTool tool : runtime.tools().values()) {
                 skills.add(AgentSkill.of(
@@ -69,28 +189,8 @@ public class OpenHuskyA2aAutoConfiguration {
                 .description(description)
                 .version(version)
                 .url(effectiveUrl)
-                .capabilities(AgentCapabilities.withStreaming(a2a.isStreamingEnabled()))
+                .capabilities(AgentCapabilities.withStreaming(streamingEnabled))
                 .skills(skills)
-                .build();
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(A2aTaskStore.class)
-    public A2aTaskStore openHuskyA2aTaskStore() {
-        return new InMemoryA2aTaskStore();
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(A2aTaskRunner.class)
-    @ConditionalOnSingleCandidate(AgentRuntime.class)
-    public A2aTaskRunner openHuskyA2aTaskRunner(
-            AgentRuntime runtime,
-            AgentCard agentCard,
-            A2aTaskStore taskStore
-    ) {
-        return A2aTaskRunner.builder(runtime)
-                .agentCard(agentCard)
-                .taskStore(taskStore)
                 .build();
     }
 

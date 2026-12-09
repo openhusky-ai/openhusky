@@ -3,6 +3,7 @@ package dev.openhusky.cluster.jdbc;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -35,15 +36,15 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
     private static final Instant SAFE_RELEASED_EPOCH = Instant.parse("1970-01-02T00:00:00Z");
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String leasesTable;
     private final Clock clock;
 
     private JdbcSessionLeaseManager(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.leasesTable = this.tablePrefix + "session_leases";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         if (builder.schemaAutoInit) {
@@ -56,6 +57,10 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
     }
 
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -84,9 +89,11 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                 long currentToken = 0L;
                 Instant currentExpiresAt = null;
 
-                String selectSql = "SELECT fencing_token, expires_at FROM " + leasesTable
-                        + " WHERE session_id = ? FOR UPDATE";
-                try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                StringBuilder selectSql = new StringBuilder("SELECT fencing_token, expires_at FROM ")
+                        .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
+                        .append(" WHERE session_id = ?");
+                dialect.appendForUpdate(selectSql);
+                try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                     ps.setString(1, sessionId);
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
@@ -137,7 +144,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                         setTimestampUtc(ps, 6, nowTs);
                         ps.executeUpdate();
                     } catch (SQLException e) {
-                        if (JdbcDialect.isDuplicateKey(e)) {
+                        if (dialect.isDuplicateKeyException(e)) {
                             rollbackQuietly(conn);
                             return Optional.empty();
                         }
@@ -375,7 +382,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock = Clock.systemUTC();
@@ -385,12 +392,16 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

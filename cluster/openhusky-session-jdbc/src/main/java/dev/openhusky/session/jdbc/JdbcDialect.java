@@ -7,20 +7,23 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
  * Supported SQL dialects for OpenHusky's pure-JDBC storage and cluster modules.
  */
-public enum JdbcDialect {
+public enum JdbcDialect implements SqlDialect {
 
     POSTGRESQL,
     MYSQL,
     H2;
 
     public static final String DEFAULT_TABLE_PREFIX = "openhusky_";
+    private static final Instant MYSQL_MAX_TIMESTAMP = Instant.parse("2038-01-19T00:00:00Z");
 
     private static final Pattern SAFE_TABLE_PREFIX = Pattern.compile("^([a-zA-Z_][a-zA-Z0-9_]*)?$");
 
@@ -102,9 +105,30 @@ public enum JdbcDialect {
         return POSTGRESQL;
     }
 
+    @Override
+    public boolean matches(String databaseProductName, String jdbcUrl) {
+        String normalizedProduct = databaseProductName == null ? "" : databaseProductName.toLowerCase(Locale.ROOT);
+        String normalizedUrl = jdbcUrl == null ? "" : jdbcUrl.toLowerCase(Locale.ROOT);
+        if (this == POSTGRESQL) {
+            return normalizedProduct.contains("postgres")
+                    || (normalizedProduct.contains("h2") && normalizedUrl.contains("mode=postgresql"));
+        }
+        if (this == MYSQL) {
+            return normalizedProduct.contains("mysql")
+                    || normalizedProduct.contains("mariadb")
+                    || (normalizedProduct.contains("h2")
+                    && (normalizedUrl.contains("mode=mysql") || normalizedUrl.contains("mode=mariadb")));
+        }
+        return normalizedProduct.contains("h2")
+                && !normalizedUrl.contains("mode=postgresql")
+                && !normalizedUrl.contains("mode=mysql")
+                && !normalizedUrl.contains("mode=mariadb");
+    }
+
     /**
      * Returns the dialect-appropriate auto-incrementing 64-bit primary key column definition.
      */
+    @Override
     public String identityPrimaryKeySql() {
         if (this == MYSQL) {
             return "BIGINT AUTO_INCREMENT PRIMARY KEY";
@@ -115,6 +139,7 @@ public enum JdbcDialect {
     /**
      * Returns the dialect-appropriate unbounded text column type ({@code LONGTEXT} on MySQL to avoid the 64 KB limit).
      */
+    @Override
     public String textTypeSql() {
         return this == MYSQL ? "LONGTEXT" : "TEXT";
     }
@@ -122,6 +147,7 @@ public enum JdbcDialect {
     /**
      * Returns the dialect-appropriate timestamp column type preserving sub-second precision.
      */
+    @Override
     public String timestampTypeSql() {
         return this == MYSQL ? "TIMESTAMP(6)" : "TIMESTAMP";
     }
@@ -129,8 +155,24 @@ public enum JdbcDialect {
     /**
      * Returns {@code true} when the dialect supports {@code CREATE INDEX IF NOT EXISTS}.
      */
+    @Override
     public boolean supportsCreateIndexIfNotExists() {
         return this != MYSQL;
+    }
+
+    @Override
+    public boolean usesColumnNameForGeneratedKey() {
+        return this == POSTGRESQL;
+    }
+
+    @Override
+    public boolean supportsPgNotify() {
+        return this == POSTGRESQL;
+    }
+
+    @Override
+    public Optional<Instant> maxTimestamp() {
+        return this == MYSQL ? Optional.of(MYSQL_MAX_TIMESTAMP) : Optional.empty();
     }
 
     /**
@@ -157,19 +199,7 @@ public enum JdbcDialect {
             String tableName,
             String columnsSql
     ) throws SQLException {
-        Objects.requireNonNull(statement, "statement");
-        Objects.requireNonNull(dialect, "dialect");
-        if (dialect.supportsCreateIndexIfNotExists()) {
-            statement.execute("CREATE INDEX IF NOT EXISTS " + indexName + " ON " + tableName + " (" + columnsSql + ")");
-            return;
-        }
-        try {
-            statement.execute("CREATE INDEX " + indexName + " ON " + tableName + " (" + columnsSql + ")");
-        } catch (SQLException e) {
-            if (!isIndexAlreadyExists(e)) {
-                throw e;
-            }
-        }
+        SqlDialect.createIndexIdempotent(statement, dialect, indexName, tableName, columnsSql);
     }
 
     /**

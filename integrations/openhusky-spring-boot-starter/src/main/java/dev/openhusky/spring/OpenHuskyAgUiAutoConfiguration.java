@@ -15,10 +15,15 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandi
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Primary;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Optional Spring Boot auto-configuration exposing {@link AgUiApprovalBroker},
- * {@link AgUiRunner}, and graceful shutdown cancellation when {@code openhusky-agui} is on the classpath.
+ * {@link AgUiRunner}, {@link OpenHuskyAgUiRunnerRegistry}, and graceful shutdown cancellation
+ * when {@code openhusky-agui} is on the classpath.
  */
 @AutoConfiguration(after = OpenHuskyAutoConfiguration.class)
 @ConditionalOnClass(AgUiRunner.class)
@@ -35,7 +40,82 @@ public class OpenHuskyAgUiAutoConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AgUiRunner.class)
     @ConditionalOnSingleCandidate(AgentRuntime.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
     public AgUiRunner openHuskyAgUiRunner(
+            AgentRuntime runtime,
+            ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
+            ObjectProvider<EventStreamLog> eventStreamLogProvider,
+            OpenHuskyProperties properties
+    ) {
+        return buildRunner(runtime, approvalBrokerProvider, eventStreamLogProvider, properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OpenHuskyAgUiRunnerRegistry.class)
+    @ConditionalOnSingleCandidate(AgUiRunner.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
+    public OpenHuskyAgUiRunnerRegistry openHuskyAgUiSingleRunnerRegistry(AgUiRunner runner) {
+        return OpenHuskyAgUiRunnerRegistry.single("default", runner, false);
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(OpenHuskyAgUiRunnerRegistry.class)
+    @Conditional(OpenHuskyAutoConfiguration.MultiAgentCondition.class)
+    public OpenHuskyAgUiRunnerRegistry openHuskyAgUiMultiRunnerRegistry(
+            OpenHuskyAgentRegistry agentRegistry,
+            ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
+            ObjectProvider<EventStreamLog> eventStreamLogProvider,
+            OpenHuskyProperties properties
+    ) {
+        Map<String, AgUiRunner> runners = new LinkedHashMap<>();
+        try {
+            for (Map.Entry<String, AgentRuntime> entry : agentRegistry.all().entrySet()) {
+                runners.put(entry.getKey(), buildRunner(
+                        entry.getValue(), approvalBrokerProvider, eventStreamLogProvider, properties));
+            }
+            return new OpenHuskyAgUiRunnerRegistry(
+                    runners, agentRegistry.defaultAgentName(), true, true);
+        } catch (RuntimeException ex) {
+            for (AgUiRunner created : runners.values()) {
+                try {
+                    created.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup
+                }
+            }
+            throw ex;
+        }
+    }
+
+    @Bean(destroyMethod = "")
+    @Primary
+    @ConditionalOnMissingBean(AgUiRunner.class)
+    @Conditional(OpenHuskyAutoConfiguration.HasDefaultAgentCondition.class)
+    public AgUiRunner openHuskyPrimaryAgUiRunner(OpenHuskyAgUiRunnerRegistry registry) {
+        return registry.defaultRunner().orElseThrow();
+    }
+
+    @Bean
+    @ConditionalOnSingleCandidate(AgUiRunner.class)
+    @Conditional(OpenHuskyAutoConfiguration.SingleAgentCondition.class)
+    public DisposableBean openHuskyAgUiShutdownHook(AgUiRunner runner) {
+        return () -> runner.abortAll("Spring application shutting down");
+    }
+
+    @Bean
+    @Conditional(OpenHuskyAutoConfiguration.MultiAgentCondition.class)
+    public DisposableBean openHuskyAgUiRegistryShutdownHook(
+            ObjectProvider<OpenHuskyAgUiRunnerRegistry> registryProvider
+    ) {
+        return () -> {
+            OpenHuskyAgUiRunnerRegistry registry = registryProvider.getIfUnique();
+            if (registry != null) {
+                registry.abortAll("Spring application shutting down");
+            }
+        };
+    }
+
+    private static AgUiRunner buildRunner(
             AgentRuntime runtime,
             ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
             ObjectProvider<EventStreamLog> eventStreamLogProvider,
@@ -46,12 +126,6 @@ public class OpenHuskyAgUiAutoConfiguration {
         approvalBrokerProvider.ifAvailable(builder::approvalBroker);
         eventStreamLogProvider.ifUnique(builder::eventStreamLog);
         return builder.build();
-    }
-
-    @Bean
-    @ConditionalOnSingleCandidate(AgUiRunner.class)
-    public DisposableBean openHuskyAgUiShutdownHook(AgUiRunner runner) {
-        return () -> runner.abortAll("Spring application shutting down");
     }
 
     static final class AgUiEnabledCondition extends AllNestedConditions {

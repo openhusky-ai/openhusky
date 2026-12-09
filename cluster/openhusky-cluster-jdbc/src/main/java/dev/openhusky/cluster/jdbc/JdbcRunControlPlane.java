@@ -7,6 +7,7 @@ import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
+import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -52,7 +53,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private static final String TYPE_INJECT = "INJECT";
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String commandsTable;
     private final String claimsTable;
@@ -61,8 +62,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     private JdbcRunControlPlane(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.commandsTable = this.tablePrefix + "control_commands";
         this.claimsTable = this.tablePrefix + "approval_claims";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
@@ -92,6 +93,10 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     }
 
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -152,7 +157,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             }
             nudgeDispatcher.emitPgNotifyBestEffort(conn, command.sessionId());
         } catch (SQLException e) {
-            if (JdbcDialect.isDuplicateKey(e)) {
+            if (dialect.isDuplicateKeyException(e)) {
                 return false;
             }
             throw new IllegalStateException("JDBC error publishing control command " + command.commandId(), e);
@@ -168,12 +173,13 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return List.of();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
-                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                    + " ORDER BY seq_no ASC FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT seq_no, command_id, actor_id, payload_json, created_at FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
+                    .append(" WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL ORDER BY seq_no ASC");
+            dialect.appendForUpdate(selectSql);
             List<Long> seqNos = new ArrayList<>();
             List<Command.Steer> drained = new ArrayList<>();
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 ps.setString(2, TYPE_STEER);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -200,12 +206,13 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return List.of();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
-                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                    + " ORDER BY seq_no ASC FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT seq_no, command_id, actor_id, payload_json, created_at FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
+                    .append(" WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL ORDER BY seq_no ASC");
+            dialect.appendForUpdate(selectSql);
             List<Long> seqNos = new ArrayList<>();
             List<Command.Inject> drained = new ArrayList<>();
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 ps.setString(2, TYPE_INJECT);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -238,11 +245,12 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return;
         }
         JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT seq_no, payload_json FROM " + commandsTable
-                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                    + " ORDER BY seq_no ASC FOR UPDATE";
+            StringBuilder selectSql = new StringBuilder("SELECT seq_no, payload_json FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
+                    .append(" WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL ORDER BY seq_no ASC");
+            dialect.appendForUpdate(selectSql);
             List<Long> abortableSeqNos = new ArrayList<>();
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 ps.setString(2, TYPE_INJECT);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -267,10 +275,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return Optional.empty();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
-                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                    + " ORDER BY seq_no ASC LIMIT 1 FOR UPDATE";
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            StringBuilder selectSql = new StringBuilder("SELECT seq_no, command_id, actor_id, payload_json, created_at FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
+                    .append(" WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL ORDER BY seq_no ASC");
+            dialect.appendLimitForUpdate(selectSql, 1, false);
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 ps.setString(2, TYPE_FOLLOW_UP);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -296,16 +305,17 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return Optional.empty();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
-            String selectSql = runId != null
-                    ? "SELECT seq_no, command_id, run_id, actor_id, payload_json, created_at FROM " + commandsTable
-                            + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                            + " AND (run_id IS NULL OR run_id = ?)"
-                            + " ORDER BY seq_no ASC LIMIT 1 FOR UPDATE"
-                    : "SELECT seq_no, command_id, run_id, actor_id, payload_json, created_at FROM " + commandsTable
-                            + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
-                            + " AND run_id IS NULL"
-                            + " ORDER BY seq_no ASC LIMIT 1 FOR UPDATE";
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            StringBuilder selectSql = new StringBuilder("SELECT seq_no, command_id, run_id, actor_id, payload_json, created_at FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
+                    .append(" WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL");
+            if (runId != null) {
+                selectSql.append(" AND (run_id IS NULL OR run_id = ?)");
+            } else {
+                selectSql.append(" AND run_id IS NULL");
+            }
+            selectSql.append(" ORDER BY seq_no ASC");
+            dialect.appendLimitForUpdate(selectSql, 1, false);
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 ps.setString(2, TYPE_ABORT);
                 if (runId != null) {
@@ -345,7 +355,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             ps.executeUpdate();
             return true;
         } catch (SQLException e) {
-            if (JdbcDialect.isDuplicateKey(e)) {
+            if (dialect.isDuplicateKeyException(e)) {
                 return false;
             }
             throw new IllegalStateException("JDBC error claiming approval " + approvalId, e);
@@ -429,7 +439,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock = Clock.systemUTC();
@@ -442,12 +452,16 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

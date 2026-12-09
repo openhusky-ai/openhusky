@@ -25,15 +25,50 @@ import org.springframework.context.annotation.Conditional;
 public class OpenHuskyOtelAutoConfiguration {
 
     @Bean
-    public AgentRuntimeCustomizer openHuskyOtelCustomizer(
+    public NamedAgentRuntimeCustomizer openHuskyOtelCustomizer(
             OpenTelemetry openTelemetry,
             OpenHuskyProperties properties
     ) {
-        OpenHuskyOtelConfig config = OpenHuskyOtelConfig.builder()
-                .agentName(properties.getOtel().getAgentName())
-                .captureContent(properties.getOtel().isCaptureContent())
-                .build();
-        return builder -> OpenHuskyOtel.install(builder, openTelemetry, config);
+        return (agentName, builder) -> {
+            OpenHuskyProperties.Otel otel = properties.getOtel();
+            String effectiveAgentName = resolveOtelAgentName(agentName, properties);
+            OpenHuskyOtelConfig.ContentCaptureMode mode = resolveContentCaptureMode(otel);
+            OpenHuskyOtelConfig config = OpenHuskyOtelConfig.builder()
+                    .agentName(effectiveAgentName)
+                    .contentCaptureMode(mode)
+                    .maxCapturedChars(otel.getMaxCapturedChars())
+                    .recordLifecycleSpanEvents(otel.isRecordLifecycleSpanEvents())
+                    .emitLegacyGenAiSystem(otel.isEmitLegacyGenAiSystem())
+                    .metricsEnabled(otel.isMetricsEnabled())
+                    .build();
+            OpenHuskyOtel.install(builder, openTelemetry, config);
+        };
+    }
+
+    private static String resolveOtelAgentName(String agentName, OpenHuskyProperties properties) {
+        if (agentName != null && !properties.getAgents().isEmpty()) {
+            OpenHuskyProperties.AgentProperties agentProps = properties.getAgents().get(agentName);
+            if (agentProps != null && agentProps.getOtelAgentName() != null && !agentProps.getOtelAgentName().isBlank()) {
+                return agentProps.getOtelAgentName().trim();
+            }
+            return agentName;
+        }
+        return properties.getOtel().getAgentName();
+    }
+
+    private static OpenHuskyOtelConfig.ContentCaptureMode resolveContentCaptureMode(OpenHuskyProperties.Otel otel) {
+        OpenHuskyProperties.Otel.ContentCaptureMode propMode = otel.getContentCaptureMode();
+        if (propMode == null) {
+            return otel.isCaptureContent()
+                    ? OpenHuskyOtelConfig.ContentCaptureMode.SPAN_ONLY
+                    : OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT;
+        }
+        return switch (propMode) {
+            case NO_CONTENT -> OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT;
+            case SPAN_ONLY -> OpenHuskyOtelConfig.ContentCaptureMode.SPAN_ONLY;
+            case EVENT_ONLY -> OpenHuskyOtelConfig.ContentCaptureMode.EVENT_ONLY;
+            case SPAN_AND_EVENT -> OpenHuskyOtelConfig.ContentCaptureMode.SPAN_AND_EVENT;
+        };
     }
 
     static final class OtelEnabledCondition extends AllNestedConditions {

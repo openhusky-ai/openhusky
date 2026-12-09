@@ -24,4 +24,11 @@ public @interface OpenHuskyTools {
      */
     @AliasFor(annotation = Component.class)
     String value() default "";
+
+    /**
+     * Optional named-agent allowlist. Empty (default) exposes this bean's {@code @Tool}
+     * methods to all auto-configured agents (and single-agent default mode). Non-empty
+     * binds them exclusively to the named agents listed here.
+     */
+    String[] agents() default {};
 }

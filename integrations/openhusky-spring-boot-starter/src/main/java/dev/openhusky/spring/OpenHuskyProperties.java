@@ -11,7 +11,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Configuration properties for OpenHusky Spring Boot auto-configuration ({@code openhusky.*}).
@@ -24,12 +26,28 @@ public class OpenHuskyProperties {
      */
     private boolean enabled = true;
 
+    /**
+     * Default model alias in {@code openhusky.models.<alias>} when multiple models are configured.
+     */
+    private String defaultModel;
+
+    /**
+     * Default agent name in {@code openhusky.agents.<name>} when multiple agents are configured.
+     */
+    private String defaultAgent;
+
     private final Provider provider = new Provider();
+    private Map<String, Provider> providers = new LinkedHashMap<>();
+    private Map<String, ModelProperties> models = new LinkedHashMap<>();
+    private Map<String, AgentProperties> agents = new LinkedHashMap<>();
     private final Runtime runtime = new Runtime();
     private final Permissions permissions = new Permissions();
     private final Session session = new Session();
     private final Tools tools = new Tools();
     private final Otel otel = new Otel();
+    private final Metrics metrics = new Metrics();
+    private final Mcp mcp = new Mcp();
+    private final Skills skills = new Skills();
     private final Agui agui = new Agui();
     private final A2a a2a = new A2a();
     private final Cluster cluster = new Cluster();
@@ -43,8 +61,48 @@ public class OpenHuskyProperties {
         this.enabled = enabled;
     }
 
+    public String getDefaultModel() {
+        return defaultModel;
+    }
+
+    public void setDefaultModel(String defaultModel) {
+        this.defaultModel = defaultModel;
+    }
+
+    public String getDefaultAgent() {
+        return defaultAgent;
+    }
+
+    public void setDefaultAgent(String defaultAgent) {
+        this.defaultAgent = defaultAgent;
+    }
+
     public Provider getProvider() {
         return provider;
+    }
+
+    public Map<String, Provider> getProviders() {
+        return providers;
+    }
+
+    public void setProviders(Map<String, Provider> providers) {
+        this.providers = providers == null ? new LinkedHashMap<>() : providers;
+    }
+
+    public Map<String, ModelProperties> getModels() {
+        return models;
+    }
+
+    public void setModels(Map<String, ModelProperties> models) {
+        this.models = models == null ? new LinkedHashMap<>() : models;
+    }
+
+    public Map<String, AgentProperties> getAgents() {
+        return agents;
+    }
+
+    public void setAgents(Map<String, AgentProperties> agents) {
+        this.agents = agents == null ? new LinkedHashMap<>() : agents;
     }
 
     public Runtime getRuntime() {
@@ -67,6 +125,18 @@ public class OpenHuskyProperties {
         return otel;
     }
 
+    public Metrics getMetrics() {
+        return metrics;
+    }
+
+    public Mcp getMcp() {
+        return mcp;
+    }
+
+    public Skills getSkills() {
+        return skills;
+    }
+
     public Agui getAgui() {
         return agui;
     }
@@ -86,9 +156,40 @@ public class OpenHuskyProperties {
     public static class Provider {
         /**
          * Wire provider type: openai | openai-responses | anthropic | gemini | deepseek |
-         * qwen | zhipu | mistral | openrouter | ollama | litellm.
+         * qwen | zhipu | mistral | openrouter | ollama | litellm | volcengine-ark |
+         * azure-openai | azure-openai-responses | vertex-ai-express | vertex-ai.
          */
         private String type;
+
+        /**
+         * Optional Azure OpenAI legacy deployment name (requires apiVersion).
+         */
+        private String deployment;
+
+        /**
+         * Optional Azure OpenAI legacy api-version query parameter (requires deployment).
+         */
+        private String apiVersion;
+
+        /**
+         * GCP project identifier for type=vertex-ai.
+         */
+        private String project;
+
+        /**
+         * GCP region / location (or "global") for type=vertex-ai.
+         */
+        private String location;
+
+        /**
+         * Optional Spring bean name of a RequestAuth bean for dynamic IAM/OAuth auth (Azure Entra ID / GCP ADC).
+         */
+        private String authBean;
+
+        /**
+         * Optional custom default HTTP headers sent with every request to this provider.
+         */
+        private Map<String, String> headers = new LinkedHashMap<>();
 
         /**
          * API key for the configured LLM provider.
@@ -227,6 +328,54 @@ public class OpenHuskyProperties {
         public void setStreamTotalTimeout(Duration streamTotalTimeout) {
             this.streamTotalTimeout = streamTotalTimeout;
         }
+
+        public String getDeployment() {
+            return deployment;
+        }
+
+        public void setDeployment(String deployment) {
+            this.deployment = deployment;
+        }
+
+        public String getApiVersion() {
+            return apiVersion;
+        }
+
+        public void setApiVersion(String apiVersion) {
+            this.apiVersion = apiVersion;
+        }
+
+        public String getProject() {
+            return project;
+        }
+
+        public void setProject(String project) {
+            this.project = project;
+        }
+
+        public String getLocation() {
+            return location;
+        }
+
+        public void setLocation(String location) {
+            this.location = location;
+        }
+
+        public String getAuthBean() {
+            return authBean;
+        }
+
+        public void setAuthBean(String authBean) {
+            this.authBean = authBean;
+        }
+
+        public Map<String, String> getHeaders() {
+            return headers;
+        }
+
+        public void setHeaders(Map<String, String> headers) {
+            this.headers = headers == null ? new LinkedHashMap<>() : headers;
+        }
     }
 
     public static class Runtime {
@@ -299,6 +448,16 @@ public class OpenHuskyProperties {
          * Inline tool output character threshold for OutputOffloadToolInterceptor (<= 0 disables).
          */
         private int outputOffloadMaxBytes = 32_768;
+
+        /**
+         * Enables streaming eager execution of PARALLEL_SAFE allowed tools on ToolCallEnd.
+         */
+        private boolean eagerToolExecution = false;
+
+        /**
+         * Buffers outbound text/tool deltas until parallel OutputStreamGuardrails pass.
+         */
+        private boolean bufferOutputUntilParallelGuardrailsPass = true;
 
         public String getSystemPrompt() {
             return systemPrompt;
@@ -411,6 +570,22 @@ public class OpenHuskyProperties {
         public void setOutputOffloadMaxBytes(int outputOffloadMaxBytes) {
             this.outputOffloadMaxBytes = outputOffloadMaxBytes;
         }
+
+        public boolean isEagerToolExecution() {
+            return eagerToolExecution;
+        }
+
+        public void setEagerToolExecution(boolean eagerToolExecution) {
+            this.eagerToolExecution = eagerToolExecution;
+        }
+
+        public boolean isBufferOutputUntilParallelGuardrailsPass() {
+            return bufferOutputUntilParallelGuardrailsPass;
+        }
+
+        public void setBufferOutputUntilParallelGuardrailsPass(boolean bufferOutputUntilParallelGuardrailsPass) {
+            this.bufferOutputUntilParallelGuardrailsPass = bufferOutputUntilParallelGuardrailsPass;
+        }
     }
 
     public static class Permissions {
@@ -491,7 +666,8 @@ public class OpenHuskyProperties {
         public enum StoreType {
             IN_MEMORY,
             JSONL,
-            SQLITE
+            SQLITE,
+            JDBC
         }
 
         /**
@@ -503,6 +679,8 @@ public class OpenHuskyProperties {
          * Directory path (for JSONL) or database file path (for SQLITE).
          */
         private String path;
+
+        private final Jdbc jdbc = new Jdbc();
 
         public StoreType getStore() {
             return store;
@@ -518,6 +696,38 @@ public class OpenHuskyProperties {
 
         public void setPath(String path) {
             this.path = path;
+        }
+
+        public Jdbc getJdbc() {
+            return jdbc;
+        }
+
+        public static class Jdbc {
+            /**
+             * Optional override for JDBC session schema auto-init (null inherits cluster.schema-auto-init when cluster.mode=jdbc, else false).
+             */
+            private Boolean schemaAutoInit;
+
+            /**
+             * Optional table name prefix for JDBC session tables (null/blank inherits cluster.table-prefix, else openhusky_).
+             */
+            private String tablePrefix;
+
+            public Boolean getSchemaAutoInit() {
+                return schemaAutoInit;
+            }
+
+            public void setSchemaAutoInit(Boolean schemaAutoInit) {
+                this.schemaAutoInit = schemaAutoInit;
+            }
+
+            public String getTablePrefix() {
+                return tablePrefix;
+            }
+
+            public void setTablePrefix(String tablePrefix) {
+                this.tablePrefix = tablePrefix;
+            }
         }
     }
 
@@ -537,20 +747,52 @@ public class OpenHuskyProperties {
     }
 
     public static class Otel {
+        public enum ContentCaptureMode {
+            NO_CONTENT,
+            SPAN_ONLY,
+            EVENT_ONLY,
+            SPAN_AND_EVENT
+        }
+
         /**
          * Enables OpenTelemetry GenAI instrumentation when OpenTelemetry and openhusky-otel are present.
          */
         private boolean enabled = true;
 
         /**
-         * Reported gen_ai.agent.name attribute on root spans.
+         * Reported gen_ai.agent.name attribute on root spans and metrics.
          */
         private String agentName = "openhusky-agent";
 
         /**
-         * Whether to capture prompt/tool argument/result text in span attributes.
+         * Backward-compatible toggle: true selects SPAN_ONLY when contentCaptureMode is unset.
          */
         private boolean captureContent = false;
+
+        /**
+         * Explicit OTel content capture mode (no-content | span-only | event-only | span-and-event).
+         */
+        private ContentCaptureMode contentCaptureMode;
+
+        /**
+         * Maximum character cap per captured OTel content attribute.
+         */
+        private int maxCapturedChars = 4096;
+
+        /**
+         * Whether to record lifecycle span events on invoke_agent / chat spans.
+         */
+        private boolean recordLifecycleSpanEvents = true;
+
+        /**
+         * Whether to emit legacy gen_ai.system alongside gen_ai.provider.name.
+         */
+        private boolean emitLegacyGenAiSystem = true;
+
+        /**
+         * Enables OpenTelemetry GenAI and OpenHusky Meter metrics.
+         */
+        private boolean metricsEnabled = true;
 
         public boolean isEnabled() {
             return enabled;
@@ -574,6 +816,46 @@ public class OpenHuskyProperties {
 
         public void setCaptureContent(boolean captureContent) {
             this.captureContent = captureContent;
+        }
+
+        public ContentCaptureMode getContentCaptureMode() {
+            return contentCaptureMode;
+        }
+
+        public void setContentCaptureMode(ContentCaptureMode contentCaptureMode) {
+            this.contentCaptureMode = contentCaptureMode;
+        }
+
+        public int getMaxCapturedChars() {
+            return maxCapturedChars;
+        }
+
+        public void setMaxCapturedChars(int maxCapturedChars) {
+            this.maxCapturedChars = maxCapturedChars;
+        }
+
+        public boolean isRecordLifecycleSpanEvents() {
+            return recordLifecycleSpanEvents;
+        }
+
+        public void setRecordLifecycleSpanEvents(boolean recordLifecycleSpanEvents) {
+            this.recordLifecycleSpanEvents = recordLifecycleSpanEvents;
+        }
+
+        public boolean isEmitLegacyGenAiSystem() {
+            return emitLegacyGenAiSystem;
+        }
+
+        public void setEmitLegacyGenAiSystem(boolean emitLegacyGenAiSystem) {
+            this.emitLegacyGenAiSystem = emitLegacyGenAiSystem;
+        }
+
+        public boolean isMetricsEnabled() {
+            return metricsEnabled;
+        }
+
+        public void setMetricsEnabled(boolean metricsEnabled) {
+            this.metricsEnabled = metricsEnabled;
         }
     }
 
@@ -1306,6 +1588,656 @@ public class OpenHuskyProperties {
 
         public void setRegisterSubagentControlTools(boolean registerSubagentControlTools) {
             this.registerSubagentControlTools = registerSubagentControlTools;
+        }
+    }
+
+    public static class ModelProperties {
+        private String provider;
+        private String model;
+        private Integer contextWindow;
+        private Integer maxOutputTokens;
+        private ReasoningEffort reasoningEffort;
+        private Boolean retryEnabled;
+        private boolean primary = false;
+        private final Fallback fallback = new Fallback();
+
+        public String getProvider() {
+            return provider;
+        }
+
+        public void setProvider(String provider) {
+            this.provider = provider;
+        }
+
+        public String getModel() {
+            return model;
+        }
+
+        public void setModel(String model) {
+            this.model = model;
+        }
+
+        public Integer getContextWindow() {
+            return contextWindow;
+        }
+
+        public void setContextWindow(Integer contextWindow) {
+            this.contextWindow = contextWindow;
+        }
+
+        public Integer getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        public void setMaxOutputTokens(Integer maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        public ReasoningEffort getReasoningEffort() {
+            return reasoningEffort;
+        }
+
+        public void setReasoningEffort(ReasoningEffort reasoningEffort) {
+            this.reasoningEffort = reasoningEffort;
+        }
+
+        public Boolean getRetryEnabled() {
+            return retryEnabled;
+        }
+
+        public void setRetryEnabled(Boolean retryEnabled) {
+            this.retryEnabled = retryEnabled;
+        }
+
+        public boolean isPrimary() {
+            return primary;
+        }
+
+        public void setPrimary(boolean primary) {
+            this.primary = primary;
+        }
+
+        public Fallback getFallback() {
+            return fallback;
+        }
+
+        public static class Fallback {
+            private Duration cooldown = Duration.ofSeconds(60);
+            private List<FallbackRoute> routes = new ArrayList<>();
+
+            public Duration getCooldown() {
+                return cooldown;
+            }
+
+            public void setCooldown(Duration cooldown) {
+                this.cooldown = cooldown;
+            }
+
+            public List<FallbackRoute> getRoutes() {
+                return routes;
+            }
+
+            public void setRoutes(List<FallbackRoute> routes) {
+                this.routes = routes == null ? new ArrayList<>() : routes;
+            }
+        }
+
+        public static class FallbackRoute {
+            private String provider;
+            private String model;
+            private Integer contextWindow;
+            private Integer maxOutputTokens;
+
+            public String getProvider() {
+                return provider;
+            }
+
+            public void setProvider(String provider) {
+                this.provider = provider;
+            }
+
+            public String getModel() {
+                return model;
+            }
+
+            public void setModel(String model) {
+                this.model = model;
+            }
+
+            public Integer getContextWindow() {
+                return contextWindow;
+            }
+
+            public void setContextWindow(Integer contextWindow) {
+                this.contextWindow = contextWindow;
+            }
+
+            public Integer getMaxOutputTokens() {
+                return maxOutputTokens;
+            }
+
+            public void setMaxOutputTokens(Integer maxOutputTokens) {
+                this.maxOutputTokens = maxOutputTokens;
+            }
+        }
+    }
+
+    public static class AgentProperties {
+        private String model;
+        private boolean primary = false;
+        private String systemPrompt;
+        private Double temperature;
+        private Integer maxOutputTokens;
+        private Integer maxStepsPerTurn;
+        private ReasoningEffort reasoningEffort;
+        private CacheRetention cacheRetention;
+        private String cacheKey;
+        private Duration toolTimeout;
+        private Duration approvalTimeout;
+        private Integer maxTotalTokensPerRun;
+        private Duration maxRunDuration;
+        private SessionAccessPolicy sessionAccessPolicy;
+        private Boolean eagerToolExecution;
+        private Boolean bufferOutputUntilParallelGuardrailsPass;
+        private Boolean doomLoopGuardEnabled;
+        private Integer outputOffloadMaxBytes;
+        private String otelAgentName;
+        private List<String> tools = new ArrayList<>();
+        private Permissions permissions;
+        private final AgentA2a a2a = new AgentA2a();
+
+        public String getModel() {
+            return model;
+        }
+
+        public void setModel(String model) {
+            this.model = model;
+        }
+
+        public boolean isPrimary() {
+            return primary;
+        }
+
+        public void setPrimary(boolean primary) {
+            this.primary = primary;
+        }
+
+        public String getSystemPrompt() {
+            return systemPrompt;
+        }
+
+        public void setSystemPrompt(String systemPrompt) {
+            this.systemPrompt = systemPrompt;
+        }
+
+        public Double getTemperature() {
+            return temperature;
+        }
+
+        public void setTemperature(Double temperature) {
+            this.temperature = temperature;
+        }
+
+        public Integer getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        public void setMaxOutputTokens(Integer maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        public Integer getMaxStepsPerTurn() {
+            return maxStepsPerTurn;
+        }
+
+        public void setMaxStepsPerTurn(Integer maxStepsPerTurn) {
+            this.maxStepsPerTurn = maxStepsPerTurn;
+        }
+
+        public ReasoningEffort getReasoningEffort() {
+            return reasoningEffort;
+        }
+
+        public void setReasoningEffort(ReasoningEffort reasoningEffort) {
+            this.reasoningEffort = reasoningEffort;
+        }
+
+        public CacheRetention getCacheRetention() {
+            return cacheRetention;
+        }
+
+        public void setCacheRetention(CacheRetention cacheRetention) {
+            this.cacheRetention = cacheRetention;
+        }
+
+        public String getCacheKey() {
+            return cacheKey;
+        }
+
+        public void setCacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+        }
+
+        public Duration getToolTimeout() {
+            return toolTimeout;
+        }
+
+        public void setToolTimeout(Duration toolTimeout) {
+            this.toolTimeout = toolTimeout;
+        }
+
+        public Duration getApprovalTimeout() {
+            return approvalTimeout;
+        }
+
+        public void setApprovalTimeout(Duration approvalTimeout) {
+            this.approvalTimeout = approvalTimeout;
+        }
+
+        public Integer getMaxTotalTokensPerRun() {
+            return maxTotalTokensPerRun;
+        }
+
+        public void setMaxTotalTokensPerRun(Integer maxTotalTokensPerRun) {
+            this.maxTotalTokensPerRun = maxTotalTokensPerRun;
+        }
+
+        public Duration getMaxRunDuration() {
+            return maxRunDuration;
+        }
+
+        public void setMaxRunDuration(Duration maxRunDuration) {
+            this.maxRunDuration = maxRunDuration;
+        }
+
+        public SessionAccessPolicy getSessionAccessPolicy() {
+            return sessionAccessPolicy;
+        }
+
+        public void setSessionAccessPolicy(SessionAccessPolicy sessionAccessPolicy) {
+            this.sessionAccessPolicy = sessionAccessPolicy;
+        }
+
+        public Boolean getEagerToolExecution() {
+            return eagerToolExecution;
+        }
+
+        public void setEagerToolExecution(Boolean eagerToolExecution) {
+            this.eagerToolExecution = eagerToolExecution;
+        }
+
+        public Boolean getBufferOutputUntilParallelGuardrailsPass() {
+            return bufferOutputUntilParallelGuardrailsPass;
+        }
+
+        public void setBufferOutputUntilParallelGuardrailsPass(Boolean bufferOutputUntilParallelGuardrailsPass) {
+            this.bufferOutputUntilParallelGuardrailsPass = bufferOutputUntilParallelGuardrailsPass;
+        }
+
+        public Boolean getDoomLoopGuardEnabled() {
+            return doomLoopGuardEnabled;
+        }
+
+        public void setDoomLoopGuardEnabled(Boolean doomLoopGuardEnabled) {
+            this.doomLoopGuardEnabled = doomLoopGuardEnabled;
+        }
+
+        public Integer getOutputOffloadMaxBytes() {
+            return outputOffloadMaxBytes;
+        }
+
+        public void setOutputOffloadMaxBytes(Integer outputOffloadMaxBytes) {
+            this.outputOffloadMaxBytes = outputOffloadMaxBytes;
+        }
+
+        public String getOtelAgentName() {
+            return otelAgentName;
+        }
+
+        public void setOtelAgentName(String otelAgentName) {
+            this.otelAgentName = otelAgentName;
+        }
+
+        public List<String> getTools() {
+            return tools;
+        }
+
+        public void setTools(List<String> tools) {
+            this.tools = tools == null ? new ArrayList<>() : tools;
+        }
+
+        public Permissions getPermissions() {
+            return permissions;
+        }
+
+        public void setPermissions(Permissions permissions) {
+            this.permissions = permissions;
+        }
+
+        public AgentA2a getA2a() {
+            return a2a;
+        }
+
+        public static class AgentA2a {
+            private String description;
+            private String version;
+            private String publicUrl;
+
+            public String getDescription() {
+                return description;
+            }
+
+            public void setDescription(String description) {
+                this.description = description;
+            }
+
+            public String getVersion() {
+                return version;
+            }
+
+            public void setVersion(String version) {
+                this.version = version;
+            }
+
+            public String getPublicUrl() {
+                return publicUrl;
+            }
+
+            public void setPublicUrl(String publicUrl) {
+                this.publicUrl = publicUrl;
+            }
+        }
+    }
+
+    public static class Metrics {
+        private final Micrometer micrometer = new Micrometer();
+
+        public Micrometer getMicrometer() {
+            return micrometer;
+        }
+
+        public static class Micrometer {
+            /**
+             * Enables Micrometer metrics bridge (null = auto: enabled iff MeterRegistry exists and OTel metrics are inactive).
+             */
+            private Boolean enabled;
+
+            public Boolean getEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(Boolean enabled) {
+                this.enabled = enabled;
+            }
+        }
+    }
+
+    public static class Mcp {
+        public enum ToolNaming {
+            MCP_PREFIXED,
+            SERVER_PREFIXED,
+            RAW
+        }
+
+        public enum SessionMode {
+            SHARED_STATEFUL,
+            STATELESS,
+            TENANT_SCOPED_STATEFUL
+        }
+
+        public enum TransportType {
+            HTTP,
+            STDIO
+        }
+
+        private boolean enabled = true;
+        private boolean resilientStartup = false;
+        private ToolNaming naming = ToolNaming.MCP_PREFIXED;
+        private SessionMode sessionMode = SessionMode.TENANT_SCOPED_STATEFUL;
+        private int maxScopedSessions = 1024;
+        private Duration sessionIdleTtl = Duration.ofMinutes(30);
+        private boolean autoRefresh = true;
+        private Duration refreshDebounce = Duration.ofMillis(200);
+        private Duration refreshTtl = Duration.ofMinutes(5);
+        private boolean autoRegisterTools = true;
+        private String configFile;
+        private Map<String, Server> servers = new LinkedHashMap<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isResilientStartup() {
+            return resilientStartup;
+        }
+
+        public void setResilientStartup(boolean resilientStartup) {
+            this.resilientStartup = resilientStartup;
+        }
+
+        public ToolNaming getNaming() {
+            return naming;
+        }
+
+        public void setNaming(ToolNaming naming) {
+            this.naming = naming != null ? naming : ToolNaming.MCP_PREFIXED;
+        }
+
+        public SessionMode getSessionMode() {
+            return sessionMode;
+        }
+
+        public void setSessionMode(SessionMode sessionMode) {
+            this.sessionMode = sessionMode != null ? sessionMode : SessionMode.TENANT_SCOPED_STATEFUL;
+        }
+
+        public int getMaxScopedSessions() {
+            return maxScopedSessions;
+        }
+
+        public void setMaxScopedSessions(int maxScopedSessions) {
+            this.maxScopedSessions = maxScopedSessions;
+        }
+
+        public Duration getSessionIdleTtl() {
+            return sessionIdleTtl;
+        }
+
+        public void setSessionIdleTtl(Duration sessionIdleTtl) {
+            this.sessionIdleTtl = sessionIdleTtl;
+        }
+
+        public boolean isAutoRefresh() {
+            return autoRefresh;
+        }
+
+        public void setAutoRefresh(boolean autoRefresh) {
+            this.autoRefresh = autoRefresh;
+        }
+
+        public Duration getRefreshDebounce() {
+            return refreshDebounce;
+        }
+
+        public void setRefreshDebounce(Duration refreshDebounce) {
+            this.refreshDebounce = refreshDebounce;
+        }
+
+        public Duration getRefreshTtl() {
+            return refreshTtl;
+        }
+
+        public void setRefreshTtl(Duration refreshTtl) {
+            this.refreshTtl = refreshTtl;
+        }
+
+        public boolean isAutoRegisterTools() {
+            return autoRegisterTools;
+        }
+
+        public void setAutoRegisterTools(boolean autoRegisterTools) {
+            this.autoRegisterTools = autoRegisterTools;
+        }
+
+        public String getConfigFile() {
+            return configFile;
+        }
+
+        public void setConfigFile(String configFile) {
+            this.configFile = configFile;
+        }
+
+        public Map<String, Server> getServers() {
+            return servers;
+        }
+
+        public void setServers(Map<String, Server> servers) {
+            this.servers = servers == null ? new LinkedHashMap<>() : servers;
+        }
+
+        public static class Server {
+            private boolean enabled = true;
+            private TransportType transport;
+            private String url;
+            private Map<String, String> headers = new LinkedHashMap<>();
+            private List<String> command = new ArrayList<>();
+            private Map<String, String> env = new LinkedHashMap<>();
+            private Duration timeout = Duration.ofSeconds(30);
+            private boolean trustReadOnlyHint = false;
+            private List<String> agents = new ArrayList<>();
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public TransportType getTransport() {
+                return transport;
+            }
+
+            public void setTransport(TransportType transport) {
+                this.transport = transport;
+            }
+
+            public String getUrl() {
+                return url;
+            }
+
+            public void setUrl(String url) {
+                this.url = url;
+            }
+
+            public Map<String, String> getHeaders() {
+                return headers;
+            }
+
+            public void setHeaders(Map<String, String> headers) {
+                this.headers = headers == null ? new LinkedHashMap<>() : headers;
+            }
+
+            public List<String> getCommand() {
+                return command;
+            }
+
+            public void setCommand(List<String> command) {
+                this.command = command == null ? new ArrayList<>() : command;
+            }
+
+            public Map<String, String> getEnv() {
+                return env;
+            }
+
+            public void setEnv(Map<String, String> env) {
+                this.env = env == null ? new LinkedHashMap<>() : env;
+            }
+
+            public Duration getTimeout() {
+                return timeout;
+            }
+
+            public void setTimeout(Duration timeout) {
+                this.timeout = timeout;
+            }
+
+            public boolean isTrustReadOnlyHint() {
+                return trustReadOnlyHint;
+            }
+
+            public void setTrustReadOnlyHint(boolean trustReadOnlyHint) {
+                this.trustReadOnlyHint = trustReadOnlyHint;
+            }
+
+            public List<String> getAgents() {
+                return agents;
+            }
+
+            public void setAgents(List<String> agents) {
+                this.agents = agents == null ? new ArrayList<>() : agents;
+            }
+        }
+    }
+
+    public static class Skills {
+        private boolean enabled = true;
+        private List<String> locations = new ArrayList<>();
+        private boolean strict = false;
+        private int maxResourceBytes = 65_536;
+        private boolean autoRegisterTools = true;
+        private boolean appendToSystemPrompt = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public List<String> getLocations() {
+            return locations;
+        }
+
+        public void setLocations(List<String> locations) {
+            this.locations = locations == null ? new ArrayList<>() : locations;
+        }
+
+        public boolean isStrict() {
+            return strict;
+        }
+
+        public void setStrict(boolean strict) {
+            this.strict = strict;
+        }
+
+        public int getMaxResourceBytes() {
+            return maxResourceBytes;
+        }
+
+        public void setMaxResourceBytes(int maxResourceBytes) {
+            this.maxResourceBytes = maxResourceBytes;
+        }
+
+        public boolean isAutoRegisterTools() {
+            return autoRegisterTools;
+        }
+
+        public void setAutoRegisterTools(boolean autoRegisterTools) {
+            this.autoRegisterTools = autoRegisterTools;
+        }
+
+        public boolean isAppendToSystemPrompt() {
+            return appendToSystemPrompt;
+        }
+
+        public void setAppendToSystemPrompt(boolean appendToSystemPrompt) {
+            this.appendToSystemPrompt = appendToSystemPrompt;
         }
     }
 }

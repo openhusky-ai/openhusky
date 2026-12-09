@@ -2,13 +2,12 @@ package dev.openhusky.spring;
 
 import dev.openhusky.ai.catalog.ModelCatalog;
 import dev.openhusky.ai.gateway.RetryInterceptor;
+import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmInterceptor;
 import dev.openhusky.ai.provider.LlmProvider;
-import dev.openhusky.ai.transport.OpenAiCompat;
-import dev.openhusky.ai.transport.ProviderConfig;
-import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextStrategy;
@@ -23,6 +22,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ModelBindingResolver;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.runtime.WakeupRunOptionsResolver;
 import dev.openhusky.core.schedule.InMemoryScheduleStore;
 import dev.openhusky.core.schedule.ScheduleDispatcher;
@@ -34,9 +34,11 @@ import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.core.subagent.InMemoryBackgroundTaskStore;
 import dev.openhusky.core.subagent.SubagentControlToolkit;
 import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.JsonlSessionStore;
 import dev.openhusky.session.SessionStore;
+import org.springframework.aop.framework.AopProxyUtils;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -46,18 +48,27 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Condition;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Primary;
+import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /**
  * Core Spring Boot auto-configuration exposing OpenHusky's native {@link LlmProvider},
@@ -73,93 +84,23 @@ public class OpenHuskyAutoConfiguration {
     private static final int DEFAULT_CUSTOM_CONTEXT_WINDOW = 128_000;
     private static final int DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS = 8_192;
     private static final String AGUI_BROKER_CLASS = "dev.openhusky.agui.AgUiApprovalBroker";
+    private static final String MCP_TOOLKIT_CLASS = "dev.openhusky.mcp.McpToolkit";
 
     @Bean
     @ConditionalOnMissingBean(LlmProvider.class)
     @ConditionalOnProperty(prefix = "openhusky.provider", name = "type")
-    public LlmProvider openHuskyLlmProvider(OpenHuskyProperties properties) {
-        OpenHuskyProperties.Provider p = properties.getProvider();
-        String type = p.getType().trim().toLowerCase(Locale.ROOT);
-        String apiKey = p.getApiKey() != null ? p.getApiKey() : "";
-        String baseUrl = p.getBaseUrl();
-        boolean hasBaseUrl = baseUrl != null && !baseUrl.isBlank();
-        String trimmedBaseUrl = hasBaseUrl ? baseUrl.trim() : null;
-
-        return switch (type) {
-            case "openai" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("openai",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENAI_BASE_URL).apiKey(apiKey), p).build());
-            case "openai-responses" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_RESPONSES,
-                    applyProviderTimeouts(ProviderConfig.builder("openai",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENAI_BASE_URL).apiKey(apiKey), p).build());
-            case "anthropic" -> Providers.forConfig(ModelSpec.Protocol.ANTHROPIC_MESSAGES,
-                    applyProviderTimeouts(ProviderConfig.builder("anthropic",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_ANTHROPIC_BASE_URL).apiKey(apiKey), p).build());
-            case "gemini" -> Providers.forConfig(ModelSpec.Protocol.GOOGLE_GEMINI,
-                    applyProviderTimeouts(ProviderConfig.builder("google",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_GEMINI_BASE_URL).apiKey(apiKey), p).build());
-            case "deepseek" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("deepseek",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_DEEPSEEK_BASE_URL).apiKey(apiKey), p).build());
-            case "qwen" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("qwen",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_QWEN_BASE_URL)
-                            .apiKey(apiKey).openAiCompat(OpenAiCompat.qwen()), p).build());
-            case "zhipu" -> {
-                ProviderConfig.Builder zhipu = ProviderConfig.builder("zhipu",
-                                hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_ZHIPU_BASE_URL)
-                        .apiKey(apiKey)
-                        .openAiCompat(OpenAiCompat.zhipu());
-                if (!hasBaseUrl) {
-                    zhipu.endpointPath("/chat/completions");
-                }
-                yield Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                        applyProviderTimeouts(zhipu, p).build());
-            }
-            case "mistral" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("mistral",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_MISTRAL_BASE_URL)
-                            .apiKey(apiKey).openAiCompat(OpenAiCompat.mistral()), p).build());
-            case "openrouter" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("openrouter",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OPENROUTER_BASE_URL).apiKey(apiKey), p).build());
-            case "ollama" -> Providers.forConfig(ModelSpec.Protocol.OPENAI_CHAT_COMPLETIONS,
-                    applyProviderTimeouts(ProviderConfig.builder("ollama",
-                            hasBaseUrl ? trimmedBaseUrl : Providers.DEFAULT_OLLAMA_BASE_URL).apiKey("ollama"), p).build());
-            case "litellm" -> {
-                if (!hasBaseUrl) {
-                    throw new IllegalStateException(
-                            "openhusky.provider.base-url is required when openhusky.provider.type=litellm");
-                }
-                yield Providers.forConfig(ModelSpec.Protocol.LITELLM_PROXY,
-                        applyProviderTimeouts(ProviderConfig.builder("litellm", trimmedBaseUrl).apiKey(apiKey), p).build());
-            }
-            default -> throw new IllegalArgumentException("Unsupported openhusky.provider.type: " + p.getType());
-        };
-    }
-
-    private static ProviderConfig.Builder applyProviderTimeouts(
-            ProviderConfig.Builder builder,
-            OpenHuskyProperties.Provider p
+    @Conditional(LegacySingleModelCondition.class)
+    public LlmProvider openHuskyLlmProvider(
+            OpenHuskyProperties properties,
+            ApplicationContext applicationContext
     ) {
-        if (p.getConnectTimeout() != null) {
-            builder.connectTimeout(p.getConnectTimeout());
-        }
-        if (p.getReadTimeout() != null) {
-            builder.readTimeout(p.getReadTimeout());
-        }
-        if (p.getStreamIdleTimeout() != null) {
-            builder.streamIdleTimeout(p.getStreamIdleTimeout());
-        }
-        if (p.getStreamTotalTimeout() != null) {
-            builder.streamTotalTimeout(p.getStreamTotalTimeout());
-        }
-        return builder;
+        return OpenHuskyProviderFactory.create("openhusky.provider", properties.getProvider(), applicationContext);
     }
 
     @Bean
     @ConditionalOnMissingBean(LlmClient.class)
     @ConditionalOnSingleCandidate(LlmProvider.class)
+    @Conditional(LegacySingleModelCondition.class)
     public LlmClient openHuskyLlmClient(
             LlmProvider provider,
             OpenHuskyProperties properties,
@@ -175,6 +116,7 @@ public class OpenHuskyAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean(ModelSpec.class)
+    @Conditional(LegacySingleModelCondition.class)
     public ModelSpec openHuskyModelSpec(OpenHuskyProperties properties) {
         OpenHuskyProperties.Provider p = properties.getProvider();
         String modelId = p.getModel();
@@ -210,6 +152,72 @@ public class OpenHuskyAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OpenHuskyModelRegistry.class)
+    @Conditional(MultiModelCondition.class)
+    public OpenHuskyModelRegistry openHuskyMultiModelRegistry(
+            OpenHuskyProperties properties,
+            ObjectProvider<LlmInterceptor> interceptors,
+            ApplicationContext applicationContext
+    ) {
+        return OpenHuskyModelRegistry.fromProperties(
+                properties, interceptors.orderedStream().toList(), applicationContext);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OpenHuskyModelRegistry.class)
+    @Conditional(LegacySingleModelCondition.class)
+    public OpenHuskyModelRegistry openHuskySingleModelRegistry(
+            ObjectProvider<LlmClient> clientProvider,
+            ObjectProvider<ModelSpec> modelSpecProvider,
+            ObjectProvider<LlmProvider> llmProviderProvider,
+            ObjectProvider<LlmInterceptor> interceptors,
+            OpenHuskyProperties properties
+    ) {
+        LlmClient client = clientProvider.getIfUnique();
+        ModelSpec spec = modelSpecProvider.getIfUnique();
+        if (client == null || spec == null) {
+            return OpenHuskyModelRegistry.fromProperties(
+                    properties, interceptors.orderedStream().toList(), null);
+        }
+        LlmProvider prov = llmProviderProvider.getIfUnique();
+        String providerId = prov != null && prov.id() != null && !prov.id().isBlank()
+                ? prov.id()
+                : spec.provider();
+        LlmProvider effectiveProv = prov != null ? prov : (req, sig, onEvent) -> client.stream(req, sig, onEvent);
+        return OpenHuskyModelRegistry.singleModel(
+                "default",
+                providerId,
+                spec,
+                effectiveProv,
+                client,
+                properties.getRuntime().getReasoningEffort(),
+                interceptors.orderedStream().toList()
+        );
+    }
+
+    @Bean
+    @Primary
+    @ConditionalOnMissingBean(LlmClient.class)
+    @Conditional(HasDefaultInMultiModelCondition.class)
+    public LlmClient openHuskyPrimaryLlmClient(OpenHuskyModelRegistry registry) {
+        return registry.defaultModel().client();
+    }
+
+    @Bean
+    @Primary
+    @ConditionalOnMissingBean(ModelSpec.class)
+    @Conditional(HasDefaultInMultiModelCondition.class)
+    public ModelSpec openHuskyPrimaryModelSpec(OpenHuskyModelRegistry registry) {
+        return registry.defaultModel().modelSpec();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ModelBindingResolver.class)
+    public ModelBindingResolver openHuskyModelBindingResolver(OpenHuskyModelRegistry registry) {
+        return registry.asModelBindingResolver();
+    }
+
+    @Bean
     @ConditionalOnMissingBean(SessionStore.class)
     public SessionStore openHuskySessionStore(OpenHuskyProperties properties) {
         OpenHuskyProperties.Session session = properties.getSession();
@@ -225,13 +233,18 @@ public class OpenHuskyAutoConfiguration {
             }
             case SQLITE -> throw new IllegalStateException(
                     "openhusky.session.store=sqlite requires dev.openhusky:openhusky-session-sqlite on the classpath");
+            case JDBC -> throw new IllegalStateException(
+                    "openhusky.session.store=jdbc requires dev.openhusky:openhusky-session-jdbc and a DataSource bean");
         };
     }
 
     @Bean
     @ConditionalOnMissingBean(PermissionPolicy.class)
     public PermissionPolicy openHuskyPermissionPolicy(OpenHuskyProperties properties) {
-        OpenHuskyProperties.Permissions perms = properties.getPermissions();
+        return buildPermissionPolicy(properties.getPermissions());
+    }
+
+    private static PermissionPolicy buildPermissionPolicy(OpenHuskyProperties.Permissions perms) {
         PermissionPolicy.Builder builder = PermissionPolicy.failClosed();
         switch (perms.getMode()) {
             case FAIL_CLOSED -> {
@@ -258,6 +271,7 @@ public class OpenHuskyAutoConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AgentRuntime.class)
     @ConditionalOnBean({LlmClient.class, ModelSpec.class})
+    @Conditional(SingleAgentCondition.class)
     public AgentRuntime openHuskyAgentRuntime(
             OpenHuskyProperties properties,
             LlmClient llmClient,
@@ -278,40 +292,274 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<OutputStreamGuardrail> outputStreamGuardrails,
             ObjectProvider<QuotaPolicy> quotaPolicyProvider,
             ObjectProvider<AgentTool> agentTools,
+            ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
+            ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
+            ApplicationContext applicationContext
+    ) {
+        return buildAgentRuntime(
+                "default",
+                null,
+                true,
+                properties,
+                llmClient,
+                modelSpec,
+                properties.getRuntime().getReasoningEffort(),
+                sessionStore,
+                permissionPolicy,
+                contextStrategyProvider,
+                approvalHandlerProvider,
+                leaseManagerProvider,
+                controlPlaneProvider,
+                modelBindingResolverProvider,
+                wakeupRunOptionsResolverProvider,
+                scheduleDispatcherProvider,
+                backgroundSubagentManagerProvider,
+                stepInterceptors,
+                toolInterceptors,
+                inputGuardrails,
+                outputStreamGuardrails,
+                quotaPolicyProvider,
+                agentTools,
+                toolProviders,
+                systemPromptDecorators,
+                customizers,
+                namedCustomizers,
+                applicationContext
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OpenHuskyAgentRegistry.class)
+    @Conditional(SingleAgentCondition.class)
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    public OpenHuskyAgentRegistry openHuskySingleAgentRegistry(AgentRuntime agentRuntime) {
+        return OpenHuskyAgentRegistry.single("default", agentRuntime);
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(OpenHuskyAgentRegistry.class)
+    @Conditional(MultiAgentCondition.class)
+    public OpenHuskyAgentRegistry openHuskyMultiAgentRegistry(
+            OpenHuskyProperties properties,
+            OpenHuskyModelRegistry modelRegistry,
+            SessionStore sessionStore,
+            PermissionPolicy defaultPermissionPolicy,
+            ObjectProvider<ContextStrategy> contextStrategyProvider,
+            ObjectProvider<ApprovalDecision.Handler> approvalHandlerProvider,
+            ObjectProvider<SessionLeaseManager> leaseManagerProvider,
+            ObjectProvider<RunControlPlane> controlPlaneProvider,
+            ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
+            ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
+            ObjectProvider<StepInterceptor> stepInterceptors,
+            ObjectProvider<ToolInterceptor> toolInterceptors,
+            ObjectProvider<InputGuardrail> inputGuardrails,
+            ObjectProvider<OutputStreamGuardrail> outputStreamGuardrails,
+            ObjectProvider<QuotaPolicy> quotaPolicyProvider,
+            ObjectProvider<AgentTool> agentTools,
+            ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
+            ObjectProvider<AgentRuntimeCustomizer> customizers,
+            ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
+            ApplicationContext applicationContext
+    ) {
+        for (String name : properties.getAgents().keySet()) {
+            OpenHuskyAgentRegistry.validateAgentName(name);
+        }
+        String defaultAgentName = OpenHuskyAgentRegistry.resolveDefaultAgentName(properties);
+
+        Map<String, AgentRuntime> runtimes = new LinkedHashMap<>();
+        try {
+            for (Map.Entry<String, OpenHuskyProperties.AgentProperties> entry : properties.getAgents().entrySet()) {
+                String agentName = entry.getKey();
+                OpenHuskyProperties.AgentProperties agentProps = entry.getValue() != null
+                        ? entry.getValue()
+                        : new OpenHuskyProperties.AgentProperties();
+                OpenHuskyModelRegistry.RegisteredModel resolvedModel = (agentProps.getModel() != null && !agentProps.getModel().isBlank())
+                        ? modelRegistry.require(agentProps.getModel().trim())
+                        : modelRegistry.defaultModel();
+                ReasoningEffort effectiveEffort = agentProps.getReasoningEffort() != null
+                        ? agentProps.getReasoningEffort()
+                        : resolvedModel.defaultReasoningEffort();
+                PermissionPolicy agentPolicy = agentProps.getPermissions() != null
+                        ? buildPermissionPolicy(agentProps.getPermissions())
+                        : defaultPermissionPolicy;
+                boolean isDefaultAgent = agentName.equals(defaultAgentName);
+
+                AgentRuntime runtime = buildAgentRuntime(
+                        agentName,
+                        agentProps,
+                        isDefaultAgent,
+                        properties,
+                        resolvedModel.client(),
+                        resolvedModel.modelSpec(),
+                        effectiveEffort,
+                        sessionStore,
+                        agentPolicy,
+                        contextStrategyProvider,
+                        approvalHandlerProvider,
+                        leaseManagerProvider,
+                        controlPlaneProvider,
+                        modelBindingResolverProvider,
+                        wakeupRunOptionsResolverProvider,
+                        scheduleDispatcherProvider,
+                        backgroundSubagentManagerProvider,
+                        stepInterceptors,
+                        toolInterceptors,
+                        inputGuardrails,
+                        outputStreamGuardrails,
+                        quotaPolicyProvider,
+                        agentTools,
+                        toolProviders,
+                        systemPromptDecorators,
+                        customizers,
+                        namedCustomizers,
+                        applicationContext
+                );
+                runtimes.put(agentName, runtime);
+            }
+            return new OpenHuskyAgentRegistry(runtimes, defaultAgentName, true, true);
+        } catch (RuntimeException ex) {
+            for (AgentRuntime created : runtimes.values()) {
+                try {
+                    created.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup on partial multi-agent startup failure
+                }
+            }
+            throw ex;
+        }
+    }
+
+    @Bean(destroyMethod = "")
+    @Primary
+    @ConditionalOnMissingBean(AgentRuntime.class)
+    @Conditional(HasDefaultAgentCondition.class)
+    public AgentRuntime openHuskyPrimaryAgentRuntime(OpenHuskyAgentRegistry agentRegistry) {
+        return agentRegistry.defaultAgent().orElseThrow();
+    }
+
+    private static AgentRuntime buildAgentRuntime(
+            String agentName,
+            OpenHuskyProperties.AgentProperties agentProps,
+            boolean includeWakeupTools,
+            OpenHuskyProperties properties,
+            LlmClient llmClient,
+            ModelSpec modelSpec,
+            ReasoningEffort reasoningEffort,
+            SessionStore sessionStore,
+            PermissionPolicy permissionPolicy,
+            ObjectProvider<ContextStrategy> contextStrategyProvider,
+            ObjectProvider<ApprovalDecision.Handler> approvalHandlerProvider,
+            ObjectProvider<SessionLeaseManager> leaseManagerProvider,
+            ObjectProvider<RunControlPlane> controlPlaneProvider,
+            ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
+            ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
+            ObjectProvider<StepInterceptor> stepInterceptors,
+            ObjectProvider<ToolInterceptor> toolInterceptors,
+            ObjectProvider<InputGuardrail> inputGuardrails,
+            ObjectProvider<OutputStreamGuardrail> outputStreamGuardrails,
+            ObjectProvider<QuotaPolicy> quotaPolicyProvider,
+            ObjectProvider<AgentTool> agentTools,
+            ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
+            ObjectProvider<AgentRuntimeCustomizer> customizers,
+            ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
             ApplicationContext applicationContext
     ) {
         OpenHuskyProperties.Runtime rt = properties.getRuntime();
         OpenHuskyProperties.Cluster cluster = properties.getCluster();
+
+        String systemPrompt = (agentProps != null && agentProps.getSystemPrompt() != null)
+                ? agentProps.getSystemPrompt()
+                : (rt.getSystemPrompt() != null ? rt.getSystemPrompt() : "");
+        Double temperature = (agentProps != null && agentProps.getTemperature() != null)
+                ? agentProps.getTemperature()
+                : rt.getTemperature();
+        Integer maxOutputTokens = (agentProps != null && agentProps.getMaxOutputTokens() != null)
+                ? agentProps.getMaxOutputTokens()
+                : rt.getMaxOutputTokens();
+        int maxStepsPerTurn = (agentProps != null && agentProps.getMaxStepsPerTurn() != null)
+                ? agentProps.getMaxStepsPerTurn()
+                : rt.getMaxStepsPerTurn();
+        CacheRetention cacheRetention = (agentProps != null && agentProps.getCacheRetention() != null)
+                ? agentProps.getCacheRetention()
+                : rt.getCacheRetention();
+        String cacheKey = (agentProps != null && agentProps.getCacheKey() != null)
+                ? agentProps.getCacheKey()
+                : rt.getCacheKey();
+        Duration toolTimeout = (agentProps != null && agentProps.getToolTimeout() != null)
+                ? agentProps.getToolTimeout()
+                : rt.getToolTimeout();
+        Duration approvalTimeout = (agentProps != null && agentProps.getApprovalTimeout() != null)
+                ? agentProps.getApprovalTimeout()
+                : rt.getApprovalTimeout();
+        int maxTotalTokensPerRun = (agentProps != null && agentProps.getMaxTotalTokensPerRun() != null)
+                ? agentProps.getMaxTotalTokensPerRun()
+                : rt.getMaxTotalTokensPerRun();
+        Duration maxRunDuration = (agentProps != null && agentProps.getMaxRunDuration() != null)
+                ? agentProps.getMaxRunDuration()
+                : rt.getMaxRunDuration();
+        SessionAccessPolicy sessionAccessPolicy = (agentProps != null && agentProps.getSessionAccessPolicy() != null)
+                ? agentProps.getSessionAccessPolicy()
+                : rt.getSessionAccessPolicy();
+        boolean eagerToolExecution = (agentProps != null && agentProps.getEagerToolExecution() != null)
+                ? agentProps.getEagerToolExecution()
+                : rt.isEagerToolExecution();
+        boolean bufferOutput = (agentProps != null && agentProps.getBufferOutputUntilParallelGuardrailsPass() != null)
+                ? agentProps.getBufferOutputUntilParallelGuardrailsPass()
+                : rt.isBufferOutputUntilParallelGuardrailsPass();
+        boolean doomLoopGuardEnabled = (agentProps != null && agentProps.getDoomLoopGuardEnabled() != null)
+                ? agentProps.getDoomLoopGuardEnabled()
+                : rt.isDoomLoopGuardEnabled();
+        int outputOffloadMaxBytes = (agentProps != null && agentProps.getOutputOffloadMaxBytes() != null)
+                ? agentProps.getOutputOffloadMaxBytes()
+                : rt.getOutputOffloadMaxBytes();
+
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .llmClient(llmClient)
                 .model(modelSpec)
                 .sessionStore(sessionStore)
                 .permissionPolicy(permissionPolicy)
-                .systemPrompt(rt.getSystemPrompt() != null ? rt.getSystemPrompt() : "")
-                .maxStepsPerTurn(rt.getMaxStepsPerTurn())
-                .reasoningEffort(rt.getReasoningEffort())
-                .cacheRetention(rt.getCacheRetention())
-                .maxTotalTokensPerRun(rt.getMaxTotalTokensPerRun())
-                .sessionAccessPolicy(rt.getSessionAccessPolicy());
+                .systemPrompt(systemPrompt)
+                .maxStepsPerTurn(maxStepsPerTurn)
+                .reasoningEffort(reasoningEffort != null ? reasoningEffort : ReasoningEffort.NONE)
+                .cacheRetention(cacheRetention)
+                .maxTotalTokensPerRun(maxTotalTokensPerRun)
+                .sessionAccessPolicy(sessionAccessPolicy)
+                .eagerToolExecution(eagerToolExecution)
+                .bufferOutputUntilParallelGuardrailsPass(bufferOutput);
 
-        if (rt.getTemperature() != null) {
-            builder.temperature(rt.getTemperature());
+        SystemPromptDecorator decorator = systemPromptDecorators.orderedStream().findFirst().orElse(null);
+        if (decorator != null) {
+            Function<AgentRuntime.SessionContext, String> supplier = decorator.decorate(agentName, systemPrompt);
+            if (supplier != null) {
+                builder.systemPromptSupplier(supplier);
+            }
         }
-        if (rt.getMaxOutputTokens() != null) {
-            builder.maxOutputTokens(rt.getMaxOutputTokens());
+
+        if (temperature != null) {
+            builder.temperature(temperature);
         }
-        if (rt.getCacheKey() != null && !rt.getCacheKey().isBlank()) {
-            builder.cacheKey(rt.getCacheKey());
+        if (maxOutputTokens != null) {
+            builder.maxOutputTokens(maxOutputTokens);
         }
-        if (rt.getToolTimeout() != null) {
-            builder.toolTimeout(rt.getToolTimeout());
+        if (cacheKey != null && !cacheKey.isBlank()) {
+            builder.cacheKey(cacheKey);
         }
-        if (rt.getApprovalTimeout() != null) {
-            builder.approvalTimeout(rt.getApprovalTimeout());
+        if (toolTimeout != null) {
+            builder.toolTimeout(toolTimeout);
         }
-        if (rt.getMaxRunDuration() != null) {
-            builder.maxRunDuration(rt.getMaxRunDuration());
+        if (approvalTimeout != null) {
+            builder.approvalTimeout(approvalTimeout);
+        }
+        if (maxRunDuration != null) {
+            builder.maxRunDuration(maxRunDuration);
         }
 
         if (cluster.getApprovalMode() != null) {
@@ -341,11 +589,11 @@ public class OpenHuskyAutoConfiguration {
             builder.approvalHandler(effectiveApprovalHandler);
         }
 
-        if (rt.isDoomLoopGuardEnabled()) {
+        if (doomLoopGuardEnabled) {
             builder.stepInterceptor(DoomLoopGuardInterceptor.defaults());
         }
-        if (rt.getOutputOffloadMaxBytes() > 0) {
-            builder.toolInterceptor(OutputOffloadToolInterceptor.inMemory(rt.getOutputOffloadMaxBytes()));
+        if (outputOffloadMaxBytes > 0) {
+            builder.toolInterceptor(OutputOffloadToolInterceptor.inMemory(outputOffloadMaxBytes));
         }
 
         stepInterceptors.orderedStream().forEach(builder::stepInterceptor);
@@ -355,7 +603,7 @@ public class OpenHuskyAutoConfiguration {
         quotaPolicyProvider.ifUnique(builder::quotaPolicy);
 
         OpenHuskyProperties.Wakeup wakeup = properties.getWakeup();
-        if (wakeup.isEnabled()) {
+        if (wakeup.isEnabled() && includeWakeupTools) {
             if (wakeup.isRegisterScheduleTools()) {
                 builder.tools(ScheduleToolkit.tools(scheduleDispatcherProvider::getObject));
             }
@@ -366,24 +614,93 @@ public class OpenHuskyAutoConfiguration {
 
         if (properties.getTools().isAutoScan()) {
             agentTools.orderedStream().forEach(builder::tool);
+            toolProviders.orderedStream().forEach(tp -> {
+                if (MCP_TOOLKIT_CLASS.equals(tp.getClass().getName())
+                        && (!properties.getMcp().isEnabled()
+                                || !properties.getMcp().isAutoRegisterTools()
+                                || applicationContext.containsBean("openHuskyMcpToolsCustomizer"))) {
+                    return;
+                }
+                builder.toolProvider(tp);
+            });
             Collection<Object> annotatedBeans = applicationContext.getBeansWithAnnotation(OpenHuskyTools.class).values();
             if (!annotatedBeans.isEmpty()) {
-                builder.tools(SpringAnnotatedToolScanner.scan(annotatedBeans.toArray()));
+                List<Object> scopedBeans = new ArrayList<>();
+                for (Object bean : annotatedBeans) {
+                    if (isToolBeanVisibleToAgent(bean, agentName)) {
+                        scopedBeans.add(bean);
+                    }
+                }
+                if (!scopedBeans.isEmpty()) {
+                    builder.tools(SpringAnnotatedToolScanner.scan(scopedBeans.toArray()));
+                }
             }
         }
 
         customizers.orderedStream().forEach(customizer -> customizer.customize(builder));
+        namedCustomizers.orderedStream().forEach(customizer -> customizer.customize(agentName, builder));
+
+        List<String> toolPatterns = agentProps != null ? agentProps.getTools() : List.of();
+        if (toolPatterns != null && !toolPatterns.isEmpty()) {
+            AgentRuntime probe = builder.build();
+            AgentRuntime.Builder filteredBuilder = probe.toBuilder()
+                    .clearTools()
+                    .clearToolProviders();
+            for (AgentTool tool : probe.tools().values()) {
+                if (OpenHuskyAgentRegistry.matchesAnyToolPattern(tool.spec().name(), toolPatterns)) {
+                    filteredBuilder.tool(tool);
+                }
+            }
+            for (ToolProvider tp : probe.toolProviders()) {
+                filteredBuilder.toolProvider(filterToolProvider(tp, toolPatterns));
+            }
+            probe.close();
+            return filteredBuilder.build();
+        }
         return builder.build();
     }
 
+    private static boolean isToolBeanVisibleToAgent(Object bean, String agentName) {
+        Class<?> targetClass = AopProxyUtils.ultimateTargetClass(bean);
+        OpenHuskyTools ann = AnnotationUtils.findAnnotation(targetClass, OpenHuskyTools.class);
+        if (ann == null) {
+            ann = AnnotationUtils.findAnnotation(bean.getClass(), OpenHuskyTools.class);
+        }
+        if (ann == null || ann.agents().length == 0) {
+            return true;
+        }
+        for (String allowed : ann.agents()) {
+            if (allowed != null && allowed.trim().equals(agentName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ToolProvider filterToolProvider(ToolProvider delegate, List<String> patterns) {
+        return ctx -> {
+            List<AgentTool> resolved = delegate.resolve(ctx);
+            if (resolved == null || resolved.isEmpty()) {
+                return List.of();
+            }
+            List<AgentTool> filtered = new ArrayList<>(resolved.size());
+            for (AgentTool tool : resolved) {
+                if (tool != null && OpenHuskyAgentRegistry.matchesAnyToolPattern(tool.spec().name(), patterns)) {
+                    filtered.add(tool);
+                }
+            }
+            return filtered.isEmpty() ? List.of() : List.copyOf(filtered);
+        };
+    }
+
     @Bean
-    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    @ConditionalOnBean(OpenHuskyAgentRegistry.class)
     public SmartLifecycle openHuskyRuntimeGracefulShutdownLifecycle(
-            AgentRuntime agentRuntime,
+            OpenHuskyAgentRegistry agentRegistry,
             OpenHuskyProperties properties
     ) {
         return new OpenHuskyRuntimeGracefulShutdownLifecycle(
-                agentRuntime,
+                agentRegistry,
                 properties.getCluster().getGracefulShutdownTimeout()
         );
     }
@@ -557,12 +874,15 @@ public class OpenHuskyAutoConfiguration {
 
         static final int PHASE = SmartLifecycle.DEFAULT_PHASE - 100;
 
-        private final AgentRuntime runtime;
+        private final OpenHuskyAgentRegistry agentRegistry;
         private final Duration gracefulShutdownTimeout;
         private final AtomicBoolean running = new AtomicBoolean(false);
 
-        OpenHuskyRuntimeGracefulShutdownLifecycle(AgentRuntime runtime, Duration gracefulShutdownTimeout) {
-            this.runtime = runtime;
+        OpenHuskyRuntimeGracefulShutdownLifecycle(
+                OpenHuskyAgentRegistry agentRegistry,
+                Duration gracefulShutdownTimeout
+        ) {
+            this.agentRegistry = agentRegistry;
             this.gracefulShutdownTimeout = gracefulShutdownTimeout != null
                     ? gracefulShutdownTimeout
                     : Duration.ofSeconds(15);
@@ -576,7 +896,7 @@ public class OpenHuskyAutoConfiguration {
         @Override
         public void stop() {
             if (running.compareAndSet(true, false)) {
-                runtime.shutdownGracefully(gracefulShutdownTimeout);
+                agentRegistry.shutdownGracefully(gracefulShutdownTimeout);
             }
         }
 
@@ -602,6 +922,70 @@ public class OpenHuskyAutoConfiguration {
         @Override
         public int getPhase() {
             return PHASE;
+        }
+    }
+
+    static final class SingleAgentCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props == null || props.getAgents().isEmpty();
+        }
+    }
+
+    static final class MultiAgentCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props != null && !props.getAgents().isEmpty();
+        }
+    }
+
+    static final class HasDefaultAgentCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            if (props == null || props.getAgents().isEmpty()) {
+                return false;
+            }
+            return OpenHuskyAgentRegistry.resolveDefaultAgentName(props) != null;
+        }
+    }
+
+    static final class LegacySingleModelCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props == null || props.getModels().isEmpty();
+        }
+    }
+
+    static final class MultiModelCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props != null && !props.getModels().isEmpty();
+        }
+    }
+
+    static final class HasDefaultInMultiModelCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            if (props == null || props.getModels().isEmpty()) {
+                return false;
+            }
+            return OpenHuskyModelRegistry.resolveDefaultAlias(props) != null;
+        }
+    }
+
+    static OpenHuskyProperties bindProperties(ConditionContext context) {
+        try {
+            return Binder.get(context.getEnvironment())
+                    .bind("openhusky", OpenHuskyProperties.class)
+                    .orElse(null);
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 }

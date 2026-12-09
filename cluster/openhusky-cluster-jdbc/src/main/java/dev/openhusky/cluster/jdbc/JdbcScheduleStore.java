@@ -14,6 +14,7 @@ import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.schedule.TimerCondition;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
+import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -74,7 +75,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
                     + "created_at, updated_at";
 
     private final DataSource dataSource;
-    private final JdbcDialect dialect;
+    private final SqlDialect dialect;
     private final String tablePrefix;
     private final String schedulesTable;
     private final String countersTable;
@@ -82,8 +83,8 @@ public final class JdbcScheduleStore implements ScheduleStore {
 
     private JdbcScheduleStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
-        this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
-        this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
+        this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.schedulesTable = this.tablePrefix + "schedules";
         this.countersTable = this.tablePrefix + "session_wakeup_counters";
         this.clock = builder.clock;
@@ -97,6 +98,10 @@ public final class JdbcScheduleStore implements ScheduleStore {
     }
 
     public JdbcDialect dialect() {
+        return dialect instanceof JdbcDialect jd ? jd : null;
+    }
+
+    public SqlDialect sqlDialect() {
         return dialect;
     }
 
@@ -333,7 +338,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
         String sql = "UPDATE " + schedulesTable
                 + " SET status = ?, next_run_at = NULL, claimed_by = NULL, claim_expires_at = NULL,"
                 + " active_dedup_key = NULL, updated_at = ?"
-                + " WHERE session_id = ? AND status = ? AND discard_on_abort = TRUE";
+                + " WHERE session_id = ? AND status = ? AND discard_on_abort = " + dialect.booleanTrueLiteral();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             Instant effectiveNow = resolveNow(conn, now);
@@ -397,13 +402,15 @@ public final class JdbcScheduleStore implements ScheduleStore {
             Instant claimUntil = truncateMicros(now.plus(claimLease));
             validateMysqlTimestamp("claimExpiresAt", claimUntil);
 
-            String selectSql = "SELECT " + SELECT_COLUMNS + " FROM " + schedulesTable
-                    + " WHERE status = ? AND next_run_at IS NOT NULL AND next_run_at <= ?"
-                    + " AND (claim_expires_at IS NULL OR claim_expires_at <= ?)"
-                    + " ORDER BY next_run_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
+            StringBuilder selectSql = new StringBuilder("SELECT " + SELECT_COLUMNS + " FROM ")
+                    .append(SqlDialect.formatTableWithLockHint(schedulesTable, dialect))
+                    .append(" WHERE status = ? AND next_run_at IS NOT NULL AND next_run_at <= ?")
+                    .append(" AND (claim_expires_at IS NULL OR claim_expires_at <= ?)")
+                    .append(" ORDER BY next_run_at ASC");
+            dialect.appendLimitForUpdate(selectSql, -1, true);
 
             List<ScheduleRecord> selected = new ArrayList<>();
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, ScheduleStatus.ACTIVE.name());
                 JdbcSupport.setTimestampUtc(ps, 2, now);
                 JdbcSupport.setTimestampUtc(ps, 3, now);
@@ -632,8 +639,11 @@ public final class JdbcScheduleStore implements ScheduleStore {
         if (sessionId == null || sessionId.isBlank()) {
             return false;
         }
-        String selectSql = "SELECT autonomous_count FROM " + countersTable
-                + " WHERE session_id = ? FOR UPDATE";
+        StringBuilder selectSqlBuilder = new StringBuilder("SELECT autonomous_count FROM ")
+                .append(SqlDialect.formatTableWithLockHint(countersTable, dialect))
+                .append(" WHERE session_id = ?");
+        dialect.appendForUpdate(selectSqlBuilder);
+        String selectSql = selectSqlBuilder.toString();
         String insertSql = "INSERT INTO " + countersTable
                 + " (session_id, autonomous_count, updated_at) VALUES (?, ?, ?)";
         String updateSql = "UPDATE " + countersTable
@@ -674,7 +684,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
                     return Boolean.TRUE;
                 },
                 8,
-                e -> e instanceof SQLException se && JdbcDialect.isDuplicateKey(se),
+                e -> e instanceof SQLException se && dialect.isDuplicateKeyException(se),
                 "JDBC error incrementing autonomous wakeup count for session " + sessionId,
                 () -> new IllegalStateException(
                         "Failed to increment autonomous wakeup count after retries for session " + sessionId)
@@ -767,7 +777,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
             JdbcSupport.setTimestampUtc(ps, 32, record.updatedAt());
             ps.executeUpdate();
         } catch (SQLException e) {
-            if (JdbcDialect.isDuplicateKey(e)) {
+            if (dialect.isDuplicateKeyException(e)) {
                 throw new DuplicateKeySignal(e);
             }
             throw e;
@@ -833,7 +843,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
     }
 
     private Instant queryDbCurrentTimestamp(Connection conn) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement("SELECT CURRENT_TIMESTAMP");
+        try (PreparedStatement ps = conn.prepareStatement(dialect.currentTimestampQuerySql());
              ResultSet rs = ps.executeQuery()) {
             if (rs.next()) {
                 Timestamp ts = rs.getTimestamp(1);
@@ -846,12 +856,13 @@ public final class JdbcScheduleStore implements ScheduleStore {
     }
 
     private void validateMysqlTimestamp(String fieldName, Instant value) {
-        if (dialect != JdbcDialect.MYSQL || value == null) {
+        if (value == null) {
             return;
         }
-        if (value.isAfter(MYSQL_MAX_TIMESTAMP)) {
+        Optional<Instant> maxTs = dialect.maxTimestamp();
+        if (maxTs.isPresent() && value.isAfter(maxTs.get())) {
             throw new IllegalArgumentException(
-                    fieldName + " exceeds MySQL TIMESTAMP(6) upper bound (" + MYSQL_MAX_TIMESTAMP + "): " + value);
+                    fieldName + " exceeds dialect TIMESTAMP upper bound (" + maxTs.get() + "): " + value);
         }
     }
 
@@ -928,7 +939,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
 
     public static final class Builder {
         private final DataSource dataSource;
-        private JdbcDialect dialect;
+        private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock;
@@ -938,12 +949,16 @@ public final class JdbcScheduleStore implements ScheduleStore {
         }
 
         public Builder dialect(JdbcDialect dialect) {
+            return dialect((SqlDialect) dialect);
+        }
+
+        public Builder dialect(SqlDialect dialect) {
             this.dialect = dialect;
             return this;
         }
 
         public Builder tablePrefix(String tablePrefix) {
-            this.tablePrefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+            this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
             return this;
         }
 

@@ -28,7 +28,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @AutoConfiguration(after = OpenHuskyAgUiAutoConfiguration.class)
 @ConditionalOnClass({AgUiRunner.class, SseEmitter.class, RestController.class, HttpServletRequest.class})
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-@ConditionalOnSingleCandidate(AgUiRunner.class)
 @Conditional(OpenHuskyAgUiMvcAutoConfiguration.MvcEnabledCondition.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyAgUiMvcAutoConfiguration {
@@ -36,13 +35,22 @@ public class OpenHuskyAgUiMvcAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(OpenHuskyAgUiMvcController.class)
     public OpenHuskyAgUiMvcController openHuskyAgUiMvcController(
-            AgUiRunner runner,
+            ObjectProvider<OpenHuskyAgUiRunnerRegistry> registryProvider,
+            ObjectProvider<AgUiRunner> runnerProvider,
             ObjectProvider<SpringAgUiPrincipalResolver> principalResolverProvider,
             ObjectProvider<SpringAgUiRunOptionsResolver> runOptionsResolverProvider,
             OpenHuskyProperties properties
     ) {
+        OpenHuskyAgUiRunnerRegistry registry = registryProvider.getIfUnique();
+        if (registry == null) {
+            AgUiRunner runner = runnerProvider.getIfUnique();
+            if (runner == null) {
+                throw new IllegalStateException("No OpenHuskyAgUiRunnerRegistry or unique AgUiRunner bean available");
+            }
+            registry = OpenHuskyAgUiRunnerRegistry.single("default", runner, false);
+        }
         return new OpenHuskyAgUiMvcController(
-                runner,
+                registry,
                 principalResolverProvider.getIfUnique(),
                 properties,
                 runOptionsResolverProvider.getIfUnique()
@@ -64,8 +72,24 @@ public class OpenHuskyAgUiMvcAutoConfiguration {
         @ConditionalOnProperty(prefix = "openhusky.agui.mvc", name = "enabled", havingValue = "true", matchIfMissing = true)
         static class MvcEnabled {}
 
+        @Conditional(RunnerOrRegistryAvailableCondition.class)
+        static class RunnerAvailable {}
+
         @Conditional(PrincipalResolverOrAnonymousCondition.class)
         static class AuthConfigured {}
+    }
+
+    static final class RunnerOrRegistryAvailableCondition extends AnyNestedCondition {
+
+        RunnerOrRegistryAvailableCondition() {
+            super(ConfigurationPhase.REGISTER_BEAN);
+        }
+
+        @ConditionalOnBean(OpenHuskyAgUiRunnerRegistry.class)
+        static class HasRegistry {}
+
+        @ConditionalOnSingleCandidate(AgUiRunner.class)
+        static class HasSingleRunner {}
     }
 
     static final class PrincipalResolverOrAnonymousCondition extends AnyNestedCondition {

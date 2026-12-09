@@ -35,7 +35,7 @@
 | **P0** | **RFC-020** | **动态工具集、`ToolContext.state()`、Schema DX 与多租户 MCP 闭环** | `openhusky-core`, `openhusky-mcp`, `openhusky-eval` | ✅ **已实现**（[RFC-020](rfc/020-dynamic-tooling-dx-and-multitenant-mcp.md)）：解除工具集构建期写死与 MCP 跨租户 Session 串号；一等暴露 `ToolContext.state()` 与 `ToolContextKey<T>`；修复 `Map.copyOf` 缓存漂移与 `@ToolParam` Target Bug；增强 Schema 注解与参数校验 |
 | **P0** | **RFC-021** | **企业云模型网关基座、多模态文档与 `ModelCatalog` 外置化** | `openhusky-ai` (+ 下游序列化/投影/OTel/A2A 联动) | ✅ **已实现**（[RFC-021](rfc/021-cloud-gateway-multimodal-and-catalog.md)）：`RequestAuth` 动态鉴权/签名 SPI；纯 JDK 零依赖支持 Azure OpenAI、Vertex AI Gemini、火山方舟 Ark；新增 `DocumentBlock`（PDF/文档）；`ChatRequest.serverTools` + `AgentRuntime`/`RunOptions` 透传；`ModelCatalog` JSON 外置化与前缀匹配 |
 | **P0** | **RFC-022** | **内容安全护栏（同步 / 并行 / 流式拦截）与跨 Run 租户配额** | `openhusky-core`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-022](rfc/022-guardrails-and-tenant-quotas.md)）：补齐内核级 `InputGuardrail`（`BLOCKING` + `PARALLEL_TRIPWIRE`）、`OutputStreamGuardrail`（流式滑窗实时掐断与一致落盘）、`QuotaPolicy`（跨 Run/子代理/唤醒统一账本 + HTTP 429）；防 BYOK 旁路 |
-| **P0** | **RFC-023** | **OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放** | `openhusky-otel`, `openhusky-spring-boot-starter`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc` | 补齐 OTel `Meter` 指标（TTFT/Token/Tool/HITL/DoomLoop）；Starter 打破单模型/单 Agent 假设并解耦单机 JDBC SessionStore；补齐 MySQL 独立迁移脚本与可扩展 `SqlDialect` SPI |
+| **P0** | **RFC-023** | **OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放** | `openhusky-otel`, `openhusky-spring-boot-starter`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc` | ✅ **已实现**（[RFC-023](rfc/023-otel-metrics-spring-multiagent-and-sql-dialect.md)）：补齐 OTel `Meter` 指标（TTFT/Token/Tool/HITL/DoomLoop/Guardrail/Quota/Run/Retry）；Starter 打破单模型/单 Agent 假设并解耦单机 JDBC SessionStore；补齐 MySQL/PG 独立迁移脚本与可扩展 `SqlDialect` SPI |
 | **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | 根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
 | **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | 补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
 | **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | `openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet） |
@@ -105,7 +105,7 @@
   4. **零依赖内置基础实现**（第三方审核服务留给接入方扩展）：
      - `RegexPiiGuardrail`、`KeywordBlocklistGuardrail`（纯 Java AC 自动机滑窗）、`SlidingWindowBatchOutputGuardrail`（通用分片滑窗骨架，10 行代码对接阿里云绿网/OpenAI Moderation/Model Armor）、`InMemoryTenantQuotaPolicy`。
 
-#### RFC-023 · OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放
+#### RFC-023 · OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放（✅ 已实现，详见 [RFC-023](rfc/023-otel-metrics-spring-multiagent-and-sql-dialect.md)）
 - **关键交付**：
   1. **`protocols/openhusky-otel` 补齐 OTel GenAI Metrics（0 新增依赖）**：
      - 复用已有 `opentelemetry-api` 的 `Meter`，严格控制低基数属性，暴露标准指标：`gen_ai.client.token.usage`、`gen_ai.client.operation.duration`、`gen_ai.client.operation.time_to_first_chunk`（TTFT），以及 OpenHusky 扩展指标：`openhusky.tool.execution.duration`、`openhusky.tool.calls`、`openhusky.hitl.approvals.pending`、`openhusky.hitl.approval.wait.duration`、`openhusky.guardrail.doom_loop.count`、`openhusky.run.completed`、`openhusky.llm.retries`。
@@ -207,7 +207,7 @@ Wave 1 (P0 · 企业准入与内核补盲 — 建议 0.7.0)
   ├── ✅ RFC-020：动态 ToolProvider + ToolContext.state() + Schema DX + 多租户 MCP 热刷新
   ├── ✅ RFC-021：RequestAuth SPI + Azure/Vertex/Ark + DocumentBlock + ServerTools + ModelCatalog JSON
   ├── ✅ RFC-022：Input/OutputStream Guardrails + 跨 Run QuotaPolicy + AG-UI 429
-  └── RFC-023：OTel GenAI Metrics + Spring Boot 多模型/多 Agent/单机 JDBC + SqlDialect SPI
+  └── ✅ RFC-023：OTel GenAI Metrics + Spring Boot 多模型/多 Agent/单机 JDBC + SqlDialect SPI
 
 Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
   ├── RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
