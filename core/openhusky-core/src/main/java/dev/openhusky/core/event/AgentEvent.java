@@ -31,6 +31,9 @@ public sealed interface AgentEvent permits
         AgentEvent.ApprovalResolved,
         AgentEvent.StateDelta,
         AgentEvent.SteeringApplied,
+        AgentEvent.ContextInjected,
+        AgentEvent.BackgroundTaskUpdated,
+        AgentEvent.ScheduleUpdated,
         AgentEvent.CompactionApplied,
         AgentEvent.ModelChanged,
         AgentEvent.PermissionPolicyChanged,
@@ -145,6 +148,34 @@ public sealed interface AgentEvent permits
     record StateDelta(String sessionId, String runId, String namespace, Map<String, Object> patch, Instant timestamp) implements AgentEvent {}
 
     record SteeringApplied(String sessionId, String runId, String steeringText, int skippedToolsCount, Instant timestamp) implements AgentEvent {}
+
+    record ContextInjected(
+            String sessionId,
+            String runId,
+            String source,
+            String textPreview,
+            int injectedCount,
+            Instant timestamp
+    ) implements AgentEvent {}
+
+    record BackgroundTaskUpdated(
+            String sessionId,
+            String taskId,
+            String childSessionId,
+            String subagentName,
+            String status,
+            String summary,
+            Instant timestamp
+    ) implements AgentEvent {}
+
+    record ScheduleUpdated(
+            String sessionId,
+            String scheduleId,
+            String kind,
+            String status,
+            Instant nextRunAt,
+            Instant timestamp
+    ) implements AgentEvent {}
 
     record CompactionApplied(String sessionId, String runId, int messagesBefore, int messagesAfter, Instant timestamp) implements AgentEvent {}
 

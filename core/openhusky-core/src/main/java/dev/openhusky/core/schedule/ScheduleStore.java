@@ -1,0 +1,116 @@
+package dev.openhusky.core.schedule;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Persistence SPI for durable scheduled wakeups (RFC-019 §4.3).
+ *
+ * <p>Built-in {@link InMemoryScheduleStore} ships in {@code openhusky-core}; multi-pod durable
+ * JDBC persistence ({@code FOR UPDATE SKIP LOCKED}) lives in {@code openhusky-cluster-jdbc}.</p>
+ */
+public interface ScheduleStore {
+
+    /**
+     * Convenience overload persisting a schedule with unlimited quotas.
+     */
+    default ScheduleRecord create(ScheduleRecord record) {
+        return create(record, ScheduleQuotas.unlimited());
+    }
+
+    /**
+     * Atomically enforces {@code quotas} and active-only {@code (sessionId, dedupKey)} idempotency
+     * before persisting {@code record}. If an {@link ScheduleStatus#ACTIVE} record with the same
+     * {@code (sessionId, dedupKey)} already exists, returns that existing record idempotently.
+     */
+    ScheduleRecord create(ScheduleRecord record, ScheduleQuotas quotas);
+
+    Optional<ScheduleRecord> get(String scheduleId);
+
+    List<ScheduleRecord> listBySession(String sessionId, boolean activeOnly);
+
+    int countActiveBySession(String sessionId);
+
+    int countActiveByTenant(String tenantId);
+
+    /**
+     * Cancels an active schedule owned by {@code sessionId}. Returns {@code true} if transitioned
+     * from {@link ScheduleStatus#ACTIVE} to {@link ScheduleStatus#CANCELLED}.
+     */
+    boolean cancel(String scheduleId, String sessionId, Instant now);
+
+    /**
+     * Cancels all {@link ScheduleStatus#ACTIVE} schedules owned by {@code sessionId} (for example,
+     * when the owning session is explicitly deleted).
+     *
+     * @return number of schedules cancelled
+     */
+    int cancelAllBySession(String sessionId, Instant now);
+
+    /**
+     * Cancels only {@link ScheduleStatus#ACTIVE} schedules owned by {@code sessionId} where
+     * {@link ScheduleRecord#discardOnAbort()} is {@code true}, preserving durable future reminders.
+     *
+     * @return number of schedules cancelled
+     */
+    int cancelAbortableBySession(String sessionId, Instant now);
+
+    /**
+     * Cancels all {@link ScheduleStatus#ACTIVE} schedules for {@code sessionId} whose
+     * {@link TimerCondition} matches an incoming notification:
+     * <ul>
+     *   <li>{@link TimerCondition#TYPE_ON_ANY_INJECT}; or</li>
+     *   <li>{@link TimerCondition#TYPE_ON_TASK_COMPLETED} when {@code completedTaskId} is non-null
+     *       and equals {@code cancelConditionTarget}.</li>
+     * </ul>
+     *
+     * @return number of schedules cancelled
+     */
+    int cancelMatchingCondition(String sessionId, String completedTaskId, Instant now);
+
+    /**
+     * Atomically claims up to {@code limit} due {@link ScheduleStatus#ACTIVE} schedules
+     * ({@code nextRunAt <= now} and unclaimed or {@code claimExpiresAt <= now}) for
+     * {@code ownerInstanceId} with lease duration {@code claimLease}.
+     *
+     * <p>When {@code nowOverride} is {@code null}, implementations default to their authoritative
+     * clock (e.g., {@code clock.instant()} in memory or database {@code CURRENT_TIMESTAMP} in JDBC).</p>
+     */
+    List<ScheduleRecord> claimDue(Instant nowOverride, String ownerInstanceId, Duration claimLease, int limit);
+
+    /**
+     * Completes a claimed fire execution, releasing the claim and updating status/nextRunAt/fireCount.
+     */
+    boolean completeFire(String scheduleId,
+                         String ownerInstanceId,
+                         ScheduleStatus nextStatus,
+                         Instant lastRunAt,
+                         Instant nextRunAt,
+                         int newFireCount,
+                         Instant updatedAt);
+
+    /**
+     * Records a delivery failure (or permanent cancellation/DLQ) for a claimed schedule,
+     * releasing the claim and storing {@code lastError}.
+     */
+    boolean recordFailure(String scheduleId,
+                          String ownerInstanceId,
+                          ScheduleStatus nextStatus,
+                          int consecutiveFailures,
+                          Instant nextRunAt,
+                          String lastError,
+                          Instant updatedAt);
+
+    /**
+     * Releases an active claim without modifying schedule status or fire count (used during
+     * graceful shutdown so another pod can claim immediately without waiting for lease expiry).
+     */
+    boolean unclaim(String scheduleId, String ownerInstanceId, Instant updatedAt);
+
+    /**
+     * Returns the earliest {@code nextRunAt} among all {@link ScheduleStatus#ACTIVE} schedules.
+     */
+    Optional<Instant> nextDueAt();
+}

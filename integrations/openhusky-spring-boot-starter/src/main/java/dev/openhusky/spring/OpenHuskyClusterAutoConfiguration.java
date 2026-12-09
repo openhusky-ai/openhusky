@@ -2,12 +2,16 @@ package dev.openhusky.spring;
 
 import dev.openhusky.a2a.server.A2aTaskStore;
 import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.cluster.jdbc.JdbcBackgroundTaskStore;
 import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
+import dev.openhusky.cluster.jdbc.JdbcScheduleStore;
 import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
 import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
+import dev.openhusky.core.schedule.ScheduleStore;
+import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -142,6 +146,43 @@ public class OpenHuskyClusterAutoConfiguration {
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcA2aTaskStore.Builder builder = JdbcA2aTaskStore.builder(dataSource)
+                    .schemaAutoInit(cluster.isSchemaAutoInit());
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
+            }
+            return builder.build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({JdbcBackgroundTaskStore.class, JdbcScheduleStore.class})
+    static class JdbcWakeupStoreConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(BackgroundTaskStore.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcBackgroundTaskStore openHuskyJdbcBackgroundTaskStore(
+                DataSource dataSource,
+                OpenHuskyProperties properties
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcBackgroundTaskStore.Builder builder = JdbcBackgroundTaskStore.builder(dataSource)
+                    .schemaAutoInit(cluster.isSchemaAutoInit());
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
+            }
+            return builder.build();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ScheduleStore.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcScheduleStore openHuskyJdbcScheduleStore(
+                DataSource dataSource,
+                OpenHuskyProperties properties
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcScheduleStore.Builder builder = JdbcScheduleStore.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());

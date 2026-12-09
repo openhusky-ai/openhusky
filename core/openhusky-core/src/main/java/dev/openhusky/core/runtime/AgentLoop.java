@@ -174,7 +174,7 @@ final class AgentLoop {
                     signal, ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
 
             BatchCommitDecision commitDecision = commitToolBatchOutcome(
-                    state, resumed.allOriginalCalls(), remainingOutcome, ctx);
+                    state, resumed.allOriginalCalls(), remainingOutcome, 0, ctx);
             if (commitDecision == BatchCommitDecision.STOP_OUTER_LOOP) {
                 return;
             }
@@ -184,7 +184,7 @@ final class AgentLoop {
                         sessionId, state.runId, turnIndex, state.lastAssistant, TokenUsage.ZERO, Instant.now()));
                 Message.UserMessage nextTurnMessage = ctx.drainRequested().getAsBoolean()
                         ? null
-                        : controlPlane.pollNextFollowUp(ctx.nudgedSinceLastFollowUpPoll());
+                        : pollNextFollowUpOrInject(state, ctx);
                 drainFollowUpTurns(state, nextTurnMessage, ctx);
                 return;
             }
@@ -198,7 +198,7 @@ final class AgentLoop {
             Message.UserMessage nextTurnMessage =
                     (resumedTurnOutcome.stopOuterLoop || ctx.drainRequested().getAsBoolean())
                             ? null
-                            : controlPlane.pollNextFollowUp(ctx.nudgedSinceLastFollowUpPoll());
+                            : pollNextFollowUpOrInject(state, ctx);
             drainFollowUpTurns(state, nextTurnMessage, ctx);
         }).runResult();
     }
@@ -284,8 +284,12 @@ final class AgentLoop {
             }
             state.turnsExecuted++;
             int turnIndex = state.turnsExecuted;
+            if (isGenuineHumanUserTurn(nextTurnMessage)) {
+                runtime.recordHumanUserTurn(sessionId);
+            }
             emit(ctx.emitter(), new AgentEvent.TurnStarted(
                     sessionId, state.runId, turnIndex, nextTurnMessage.plainText(), Instant.now()));
+            emitContextInjectedIfApplicable(state, nextTurnMessage, ctx);
             appendMessage(nextTurnMessage, ctx);
 
             TurnOutcome turnOutcome = executeStepsForTurn(state, turnIndex, ctx);
@@ -298,7 +302,7 @@ final class AgentLoop {
             } else if (turnOutcome.prefetchedFollowUp != null) {
                 nextTurnMessage = Message.UserMessage.of(turnOutcome.prefetchedFollowUp);
             } else {
-                nextTurnMessage = controlPlane.pollNextFollowUp(ctx.nudgedSinceLastFollowUpPoll());
+                nextTurnMessage = pollNextFollowUpOrInject(state, ctx);
             }
         }
     }
@@ -340,7 +344,7 @@ final class AgentLoop {
 
                 List<ContentBlock.ToolCallBlock> toolCalls = state.lastAssistant.toolCalls();
                 if (toolCalls.isEmpty()) {
-                    NoToolCallsDecision decision = handleNoToolCallsBranch(state, eagerDispatcher, ctx);
+                    NoToolCallsDecision decision = handleNoToolCallsBranch(state, eagerDispatcher, stepInTurn, ctx);
                     eagerDispatcher = null;
                     if (decision.continueLoop()) {
                         forceFinalizationNoTools |= decision.forceFinalizationNoTools();
@@ -355,7 +359,7 @@ final class AgentLoop {
                         stepResult.projectionSnapshot(), ctx.runConfig(), binding, controlPlane::drainSteeringMerged,
                         ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
                 eagerDispatcher = null;
-                BatchCommitDecision commitDecision = commitToolBatchOutcome(state, toolCalls, batchOutcome, ctx);
+                BatchCommitDecision commitDecision = commitToolBatchOutcome(state, toolCalls, batchOutcome, stepInTurn, ctx);
                 if (commitDecision == BatchCommitDecision.STOP_OUTER_LOOP) {
                     stopOuterLoop = true;
                     break;
@@ -425,6 +429,7 @@ final class AgentLoop {
 
     private <T> NoToolCallsDecision handleNoToolCallsBranch(RunLoopState<T> state,
                                                             EagerToolDispatcher eagerDispatcher,
+                                                            int stepInTurn,
                                                             RunExecutionContext ctx) {
         if (eagerDispatcher != null) {
             eagerDispatcher.cancelAndDiscard();
@@ -440,6 +445,15 @@ final class AgentLoop {
         }
         if (state.structuredTask != null) {
             return tryDecodeOrRetryStructuredOutput(state, ctx);
+        }
+        if (canDrainMidTurnInject(state, stepInTurn, ctx)) {
+            ControlPlaneBridge.InjectedBatch batch = controlPlane.drainInjectMerged();
+            if (batch != null) {
+                emit(ctx.emitter(), new AgentEvent.ContextInjected(
+                        sessionId, state.runId, batch.primarySource(), batch.preview(), batch.count(), Instant.now()));
+                appendMessage(batch.toUserMessage(), ctx);
+                return NoToolCallsDecision.CONTINUE;
+            }
         }
         return NoToolCallsDecision.BREAK;
     }
@@ -472,6 +486,7 @@ final class AgentLoop {
     private BatchCommitDecision commitToolBatchOutcome(RunLoopState<?> state,
                                                        List<ContentBlock.ToolCallBlock> allCalls,
                                                        ToolBatchExecutor.ToolBatchOutcome batchOutcome,
+                                                       int stepInTurn,
                                                        RunExecutionContext ctx) {
         if (batchOutcome.suspendedApproval() != null) {
             state.finalStopReason = StopReason.TOOL_USE;
@@ -499,7 +514,73 @@ final class AgentLoop {
             state.terminationReason = RunTerminationReason.COMPLETED;
             return BatchCommitDecision.END_TURN;
         }
+        if (canDrainMidTurnInject(state, stepInTurn, ctx)) {
+            ControlPlaneBridge.InjectedBatch batch = controlPlane.drainInjectMerged();
+            if (batch != null) {
+                emit(ctx.emitter(), new AgentEvent.ContextInjected(
+                        sessionId, state.runId, batch.primarySource(), batch.preview(), batch.count(), Instant.now()));
+                appendMessage(batch.toUserMessage(), ctx);
+                return BatchCommitDecision.CONTINUE;
+            }
+        }
         return BatchCommitDecision.CONTINUE;
+    }
+
+    private boolean canDrainMidTurnInject(RunLoopState<?> state, int stepInTurn, RunExecutionContext ctx) {
+        if (state.structuredTask != null || ctx.drainRequested().getAsBoolean()) {
+            return false;
+        }
+        if (checkBudgetExhausted(state.totalUsage, state.runStartedAt, ctx.runConfig()) != null) {
+            return false;
+        }
+        return stepInTurn < ctx.runConfig().maxStepsPerTurn();
+    }
+
+    private Message.UserMessage pollNextFollowUpOrInject(RunLoopState<?> state, RunExecutionContext ctx) {
+        Message.UserMessage followUp = controlPlane.pollNextFollowUp(ctx.nudgedSinceLastFollowUpPoll());
+        if (followUp != null) {
+            return followUp;
+        }
+        if (state.structuredTask == null) {
+            ControlPlaneBridge.InjectedBatch batch = controlPlane.drainInjectMerged();
+            if (batch != null) {
+                return batch.toUserMessage();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isGenuineHumanUserTurn(Message.UserMessage userMessage) {
+        if (userMessage == null) {
+            return false;
+        }
+        Map<String, Object> meta = userMessage.metadata();
+        if (meta == null || meta.isEmpty()) {
+            return true;
+        }
+        return !Boolean.TRUE.equals(meta.get(ControlPlaneBridge.META_INJECTED))
+                && !Boolean.TRUE.equals(meta.get("steering"))
+                && !Boolean.TRUE.equals(meta.get("structuredOutputRetry"));
+    }
+
+    private void emitContextInjectedIfApplicable(RunLoopState<?> state,
+                                                 Message.UserMessage userMessage,
+                                                 RunExecutionContext ctx) {
+        if (userMessage == null || userMessage.metadata().isEmpty()) {
+            return;
+        }
+        if (!Boolean.TRUE.equals(userMessage.metadata().get(ControlPlaneBridge.META_INJECTED))) {
+            return;
+        }
+        Object srcObj = userMessage.metadata().get(ControlPlaneBridge.META_INJECT_SOURCE);
+        String source = srcObj != null ? String.valueOf(srcObj) : "EXTERNAL";
+        int count = 1;
+        Object countObj = userMessage.metadata().get(ControlPlaneBridge.META_INJECT_COUNT);
+        if (countObj instanceof Number num) {
+            count = Math.max(1, num.intValue());
+        }
+        emit(ctx.emitter(), new AgentEvent.ContextInjected(
+                sessionId, state.runId, source, ControlPlaneBridge.textPreview(userMessage.plainText()), count, Instant.now()));
     }
 
     private boolean shouldEndTurnAfterBatch(RunLoopState<?> state,

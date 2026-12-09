@@ -32,7 +32,7 @@ public class OpenHuskyAgUiAutoConfiguration {
         return new AgUiApprovalBroker(properties.getAgui().getApprovalTimeout());
     }
 
-    @Bean
+    @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AgUiRunner.class)
     @ConditionalOnSingleCandidate(AgentRuntime.class)
     public AgUiRunner openHuskyAgUiRunner(

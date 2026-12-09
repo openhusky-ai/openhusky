@@ -9,9 +9,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -20,17 +22,31 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class InMemoryRunControlPlane implements RunControlPlane {
 
     private static final Logger LOG = LoggerFactory.getLogger(InMemoryRunControlPlane.class);
+    private static final int MAX_SEEN_COMMAND_IDS = 100_000;
 
+    private final Set<String> seenCommandIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentLinkedQueue<String> seenCommandOrder = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger seenCommandCount = new AtomicInteger();
     private final ConcurrentHashMap<String, Queue<Command.Steer>> steerQueues = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Queue<Command.FollowUp>> followUpQueues = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<Command.Abort>> abortLists = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ReentrantLock> abortLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<Command.Inject>> injectLists = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ReentrantLock> injectLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> claimedApprovals = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<Runnable>> nudgeListeners = new ConcurrentHashMap<>();
 
     @Override
     public void publish(Command command) {
+        publishIdempotent(command);
+    }
+
+    @Override
+    public boolean publishIdempotent(Command command) {
         Objects.requireNonNull(command, "command");
+        if (!recordCommandIdIfAbsent(command.commandId())) {
+            return false;
+        }
         String sessionId = command.sessionId();
         if (command instanceof Command.Steer steer) {
             steerQueues.computeIfAbsent(sessionId, ignored -> new ConcurrentLinkedQueue<>()).offer(steer);
@@ -44,10 +60,34 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             } finally {
                 lock.unlock();
             }
+        } else if (command instanceof Command.Inject inject) {
+            ReentrantLock lock = injectLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
+            lock.lock();
+            try {
+                injectLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>()).add(inject);
+            } finally {
+                lock.unlock();
+            }
         } else {
             throw new IllegalStateException("Unhandled RunControlPlane.Command: " + command);
         }
         fireNudges(sessionId);
+        return true;
+    }
+
+    private boolean recordCommandIdIfAbsent(String commandId) {
+        if (!seenCommandIds.add(commandId)) {
+            return false;
+        }
+        seenCommandOrder.offer(commandId);
+        if (seenCommandCount.incrementAndGet() > MAX_SEEN_COMMAND_IDS) {
+            String evicted = seenCommandOrder.poll();
+            if (evicted != null) {
+                seenCommandIds.remove(evicted);
+                seenCommandCount.decrementAndGet();
+            }
+        }
+        return true;
     }
 
     @Override
@@ -65,6 +105,50 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             drained.add(next);
         }
         return drained.isEmpty() ? List.of() : List.copyOf(drained);
+    }
+
+    @Override
+    public List<Command.Inject> drainInject(String sessionId) {
+        if (sessionId == null) {
+            return List.of();
+        }
+        ReentrantLock lock = injectLocks.get(sessionId);
+        if (lock == null) {
+            return List.of();
+        }
+        lock.lock();
+        try {
+            List<Command.Inject> list = injectLists.get(sessionId);
+            if (list == null || list.isEmpty()) {
+                return List.of();
+            }
+            List<Command.Inject> drained = List.copyOf(list);
+            list.clear();
+            return drained;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void discardAbortableInjects(String sessionId) {
+        if (sessionId == null) {
+            return;
+        }
+        ReentrantLock lock = injectLocks.get(sessionId);
+        if (lock == null) {
+            return;
+        }
+        lock.lock();
+        try {
+            List<Command.Inject> list = injectLists.get(sessionId);
+            if (list == null || list.isEmpty()) {
+                return;
+            }
+            list.removeIf(Command.Inject::discardOnAbort);
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override

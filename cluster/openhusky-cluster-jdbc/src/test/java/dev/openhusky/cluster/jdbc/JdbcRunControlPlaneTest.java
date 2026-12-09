@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -113,5 +114,76 @@ class JdbcRunControlPlaneTest {
         }
 
         assertEquals(1, winners.get(), "Exactly one pod must win tryClaimApproval across the cluster");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void publishIdempotentIgnoresDuplicateCommandIdAcrossPods(JdbcDialect mode) {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_idem");
+        try (JdbcRunControlPlane podA = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
+             JdbcRunControlPlane podB = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build()) {
+
+            Instant t0 = Instant.parse("2026-12-09T10:00:00Z");
+            RunControlPlane.Command.Inject first = new RunControlPlane.Command.Inject(
+                    "sched:s1:1", "s-idem", "First delivery", "SCHEDULE",
+                    Map.of("scheduleId", "s1"), false, "u1", t0);
+            RunControlPlane.Command.Inject dup = new RunControlPlane.Command.Inject(
+                    "sched:s1:1", "s-idem", "Duplicate retry", "SCHEDULE",
+                    Map.of("scheduleId", "s1"), false, "u1", t0.plusSeconds(1));
+
+            assertTrue(podA.publishIdempotent(first));
+            assertFalse(podB.publishIdempotent(dup), "Duplicate commandId across pods must return false");
+            podB.publish(dup); // void publish must also be a silent no-op
+
+            List<RunControlPlane.Command.Inject> drained = podA.drainInject("s-idem");
+            assertEquals(1, drained.size());
+            assertEquals("First delivery", drained.get(0).text());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void injectFifoMetadataAndDiscardAbortablePreservesDurableInjects(JdbcDialect mode) {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_inject");
+        try (JdbcRunControlPlane podA = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
+             JdbcRunControlPlane podB = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build()) {
+
+            Instant t0 = Instant.parse("2026-12-09T14:00:00Z");
+
+            // Publish mixed abortable & durable injects from Pod B
+            podB.publish(new RunControlPlane.Command.Inject(
+                    "inj-1", "s-inj", "subagent finished", "SUBAGENT",
+                    Map.of("taskId", "t-1", "step", 1), false, "subagent-mgr", t0));
+            podB.publish(new RunControlPlane.Command.Inject(
+                    "inj-2", "s-inj", "ephemeral reminder", "SCHEDULE",
+                    Map.of("scheduleId", "sc-1"), true, "scheduler", t0.plusSeconds(1)));
+            podB.publish(new RunControlPlane.Command.Inject(
+                    "inj-3", "s-inj", "durable alert", "SCHEDULE",
+                    Map.of("scheduleId", "sc-2"), false, "scheduler", t0.plusSeconds(2)));
+            podB.publish(new RunControlPlane.Command.Inject(
+                    "inj-4", "s-inj", "another abortable", "TIMER",
+                    Map.of(), true, "scheduler", t0.plusSeconds(3)));
+
+            // discardAbortableInjects must remove ONLY discardOnAbort == true items
+            podA.discardAbortableInjects("s-inj");
+
+            List<RunControlPlane.Command.Inject> remaining = podA.drainInject("s-inj");
+            assertEquals(2, remaining.size());
+            assertEquals("inj-1", remaining.get(0).commandId());
+            assertEquals("subagent finished", remaining.get(0).text());
+            assertEquals("SUBAGENT", remaining.get(0).source());
+            assertFalse(remaining.get(0).discardOnAbort());
+            assertEquals("t-1", remaining.get(0).metadata().get("taskId"));
+            assertEquals(1, ((Number) remaining.get(0).metadata().get("step")).intValue());
+
+            assertEquals("inj-3", remaining.get(1).commandId());
+            assertEquals("durable alert", remaining.get(1).text());
+            assertEquals("SCHEDULE", remaining.get(1).source());
+            assertFalse(remaining.get(1).discardOnAbort());
+            assertEquals("sc-2", remaining.get(1).metadata().get("scheduleId"));
+
+            // Already drained injects must not be returned again
+            assertTrue(podB.drainInject("s-inj").isEmpty());
+        }
     }
 }

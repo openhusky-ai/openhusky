@@ -520,13 +520,10 @@ final class SessionLeaseRunner {
             for (Consumer<AgentEvent> subscriber : subscribers) {
                 notifyListener(subscriber, event);
             }
-            List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
-            if (!runtimeListeners.isEmpty()) {
+            if (runtime.hasEventListeners()) {
                 EventContext runEventContext = new EventContext(
                         sessionId, principal, runConfig.modelBindingSupplier().get().model());
-                for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
-                    notifyRuntimeListener(runtimeListeners.get(i), runEventContext, event);
-                }
+                runtime.notifyEventListeners(runEventContext, event);
             }
         };
     }
@@ -535,11 +532,8 @@ final class SessionLeaseRunner {
         for (Consumer<AgentEvent> subscriber : subscribers) {
             notifyListener(subscriber, event);
         }
-        List<BiConsumer<EventContext, AgentEvent>> runtimeListeners = runtime.eventListeners();
-        if (!runtimeListeners.isEmpty()) {
-            for (int i = 0, n = runtimeListeners.size(); i < n; i++) {
-                notifyRuntimeListener(runtimeListeners.get(i), context, event);
-            }
+        if (runtime.hasEventListeners()) {
+            runtime.notifyEventListeners(context, event);
         }
     }
 
@@ -548,17 +542,6 @@ final class SessionLeaseRunner {
             listener.accept(event);
         } catch (RuntimeException ex) {
             LOG.warn("Event listener threw exception while handling {} for session '{}': {}",
-                    event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
-        }
-    }
-
-    private void notifyRuntimeListener(BiConsumer<EventContext, AgentEvent> listener,
-                                       EventContext context,
-                                       AgentEvent event) {
-        try {
-            listener.accept(context, event);
-        } catch (RuntimeException ex) {
-            LOG.warn("Runtime event listener threw exception while handling {} for session '{}': {}",
                     event.getClass().getSimpleName(), sessionId, ex.getMessage(), ex);
         }
     }

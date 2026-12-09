@@ -102,22 +102,31 @@ final class ConcurrentRunAdmission {
             if (reacquired.isEmpty()) {
                 return result;
             }
-            Optional<RunControlPlane.Command.FollowUp> lateFollowUp;
+            Message.UserMessage handoffMessage = null;
             try {
-                lateFollowUp = runtime.controlPlane().pollFollowUp(sessionId);
+                Optional<RunControlPlane.Command.FollowUp> lateFollowUp = runtime.controlPlane().pollFollowUp(sessionId);
+                if (lateFollowUp.isPresent() && lateFollowUp.get().text() != null && !lateFollowUp.get().text().isBlank()) {
+                    handoffMessage = Message.UserMessage.of(lateFollowUp.get().text());
+                } else {
+                    ControlPlaneBridge.InjectedBatch lateInject =
+                            ControlPlaneBridge.mergeInjects(runtime.controlPlane().drainInject(sessionId));
+                    if (lateInject != null) {
+                        handoffMessage = lateInject.toUserMessage();
+                    }
+                }
             } catch (Throwable ex) {
                 reacquired.get().close();
                 throw ex;
             }
-            if (lateFollowUp.isEmpty()) {
+            if (handoffMessage == null) {
                 reacquired.get().close();
                 return result;
             }
-            Message.UserMessage followUpMessage = Message.UserMessage.of(lateFollowUp.get().text());
+            final Message.UserMessage nextMessage = handoffMessage;
             currentLease = reacquired.get();
             currentInvocation = (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) ->
                     loop.run(
-                            followUpMessage,
+                            nextMessage,
                             runConfig,
                             controller,
                             activeRunId,
@@ -211,12 +220,12 @@ final class ConcurrentRunAdmission {
                 "Timed out waiting for active run on session '" + sessionId + "' to abort under INTERRUPT policy");
     }
 
-    private RunResult executePromptUnderLease(SessionLease lease,
-                                              Message.UserMessage userMessage,
-                                              EffectiveRunConfig runConfig,
-                                              AbortSignal parentSignal,
-                                              Map<String, Object> inheritedAttributes,
-                                              Consumer<AgentEvent> perRunListener) {
+    RunResult executePromptUnderLease(SessionLease lease,
+                                      Message.UserMessage userMessage,
+                                      EffectiveRunConfig runConfig,
+                                      AbortSignal parentSignal,
+                                      Map<String, Object> inheritedAttributes,
+                                      Consumer<AgentEvent> perRunListener) {
         return runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
                 (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> loop.run(
                         userMessage,

@@ -198,6 +198,77 @@ class AgUiEventMapperTest {
                 "openhusky:doom_loop_detected");
     }
 
+    @Test
+    void mapsWakeupAndBackgroundMetadataEventsWithoutDisruptingBracketing() {
+        AgUiEventMapper mapper = new AgUiEventMapper("t1", "r1");
+        mapper.map(new AgentEvent.RunStarted("t1", "r1", T0, Map.of()));
+        mapper.map(new AgentEvent.StepStarted("t1", "r1", 1, T0));
+
+        List<AgUiEvent> textStart = mapper.map(new AgentEvent.TextDelta("t1", "r1", "Hello ", T0));
+        assertEquals(List.of(AgUiEventType.TEXT_MESSAGE_START, AgUiEventType.TEXT_MESSAGE_CONTENT), types(textStart));
+        String messageId = ((AgUiEvent.TextMessageStart) textStart.get(0)).messageId();
+
+        // ContextInjected while step and text are open MUST NOT close text or step
+        List<AgUiEvent> injected = mapper.map(new AgentEvent.ContextInjected(
+                "t1", "internal-run", "SUBAGENT", "worker completed", 2, T0));
+        assertCustom(injected, "openhusky:context_injected");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> injVal = (Map<String, Object>) ((AgUiEvent.Custom) injected.get(0)).value();
+        assertEquals("SUBAGENT", injVal.get("source"));
+        assertEquals("worker completed", injVal.get("textPreview"));
+        assertEquals(2, injVal.get("injectedCount"));
+        assertEquals("r1", injVal.get("runId"));
+
+        // BackgroundTaskUpdated while step and text are open MUST NOT close text or step
+        List<AgUiEvent> bgTask = mapper.map(new AgentEvent.BackgroundTaskUpdated(
+                "t1", "task-1", "child-sess-1", "researcher", "COMPLETED", "found 3 papers", T0));
+        assertCustom(bgTask, "openhusky:background_task_updated");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> bgVal = (Map<String, Object>) ((AgUiEvent.Custom) bgTask.get(0)).value();
+        assertEquals("task-1", bgVal.get("taskId"));
+        assertEquals("child-sess-1", bgVal.get("childSessionId"));
+        assertEquals("researcher", bgVal.get("subagentName"));
+        assertEquals("COMPLETED", bgVal.get("status"));
+        assertEquals("found 3 papers", bgVal.get("summary"));
+
+        // ScheduleUpdated with non-null nextRunAt
+        Instant nextRun = Instant.parse("2026-01-01T01:00:00Z");
+        List<AgUiEvent> schedActive = mapper.map(new AgentEvent.ScheduleUpdated(
+                "t1", "sched-1", "CRON", "ACTIVE", nextRun, T0));
+        assertCustom(schedActive, "openhusky:schedule_updated");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> schedActiveVal = (Map<String, Object>) ((AgUiEvent.Custom) schedActive.get(0)).value();
+        assertEquals("sched-1", schedActiveVal.get("scheduleId"));
+        assertEquals("CRON", schedActiveVal.get("kind"));
+        assertEquals("ACTIVE", schedActiveVal.get("status"));
+        assertEquals(nextRun.toString(), schedActiveVal.get("nextRunAt"));
+
+        // ScheduleUpdated with null nextRunAt omits nextRunAt key
+        List<AgUiEvent> schedDone = mapper.map(new AgentEvent.ScheduleUpdated(
+                "t1", "sched-1", "ONCE_DELAY", "COMPLETED", null, T0));
+        assertCustom(schedDone, "openhusky:schedule_updated");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> schedDoneVal = (Map<String, Object>) ((AgUiEvent.Custom) schedDone.get(0)).value();
+        assertEquals("sched-1", schedDoneVal.get("scheduleId"));
+        assertEquals("ONCE_DELAY", schedDoneVal.get("kind"));
+        assertEquals("COMPLETED", schedDoneVal.get("status"));
+        assertFalse(schedDoneVal.containsKey("nextRunAt"));
+
+        // Subsequent text delta continues the SAME open message without reopening TEXT_MESSAGE_START
+        List<AgUiEvent> textCont = mapper.map(new AgentEvent.TextDelta("t1", "r1", "world", T0));
+        assertEquals(List.of(AgUiEventType.TEXT_MESSAGE_CONTENT), types(textCont));
+        assertEquals(messageId, ((AgUiEvent.TextMessageContent) textCont.get(0)).messageId());
+
+        // RunFinished cleanly closes the still-open text and step
+        List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
+                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 5L, null, T0));
+        assertEquals(List.of(
+                AgUiEventType.TEXT_MESSAGE_END,
+                AgUiEventType.STEP_FINISHED,
+                AgUiEventType.RUN_FINISHED
+        ), types(finished));
+    }
+
     private static void assertCustom(List<AgUiEvent> events, String expectedName) {
         assertEquals(1, events.size());
         AgUiEvent.Custom custom = assertInstanceOf(AgUiEvent.Custom.class, events.get(0));

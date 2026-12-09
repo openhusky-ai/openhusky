@@ -573,6 +573,25 @@ public final class AgentSession {
                 userMessage, runConfig, effectiveParent, inheritedAttributes, perRunListener);
     }
 
+    RunResult executeUnderAcquiredLease(SessionLease lease,
+                                        Message.UserMessage userMessage,
+                                        RunOptions runOptions,
+                                        Consumer<AgentEvent> perRunListener) {
+        Objects.requireNonNull(lease, "lease");
+        Objects.requireNonNull(userMessage, "userMessage");
+        EffectiveRunConfig runConfig;
+        try {
+            leaseRunner.ensureRuntimeAcceptingWork();
+            runConfig = resolveEffectiveRunConfig(runOptions);
+            ensureSessionAuthorizedAndCreated();
+        } catch (Throwable t) {
+            lease.close();
+            throw t;
+        }
+        return runAdmission.executePromptUnderLease(
+                lease, userMessage, runConfig, AbortSignal.none(), Map.of(), perRunListener);
+    }
+
     /**
      * Manually triggers context compaction on the active branch, persisting a non-destructive
      * {@link SessionEntry.CompactionEntry} with its exact {@code firstKeptEntryId}.
@@ -676,6 +695,43 @@ public final class AgentSession {
             runtime.controlPlane().publish(new RunControlPlane.Command.FollowUp(
                     UUID.randomUUID().toString(), sessionId, nextPrompt, principal.id(), Instant.now()));
         }
+    }
+
+    /**
+     * Non-destructive step-boundary context injection (RFC-018): delivers {@code text} after
+     * the active tool batch commits (if busy) or wakes the session (if idle and not suspended).
+     */
+    public boolean inject(String text) {
+        return inject(text, "EXTERNAL", Map.of(), false, true);
+    }
+
+    /**
+     * Non-destructive step-boundary context injection with full control over {@code source},
+     * {@code metadata}, {@code discardOnAbort}, and {@code wakeOnIdle}.
+     */
+    public boolean inject(String text,
+                          String source,
+                          Map<String, Object> metadata,
+                          boolean discardOnAbort,
+                          boolean wakeOnIdle) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        return runtime.deliverInject(
+                sessionId,
+                principal,
+                new RunControlPlane.Command.Inject(
+                        UUID.randomUUID().toString(),
+                        sessionId,
+                        text,
+                        source,
+                        metadata,
+                        discardOnAbort,
+                        principal.id(),
+                        Instant.now()
+                ),
+                wakeOnIdle
+        );
     }
 
     /**

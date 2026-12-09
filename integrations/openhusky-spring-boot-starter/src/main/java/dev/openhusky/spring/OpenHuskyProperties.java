@@ -33,6 +33,7 @@ public class OpenHuskyProperties {
     private final Agui agui = new Agui();
     private final A2a a2a = new A2a();
     private final Cluster cluster = new Cluster();
+    private final Wakeup wakeup = new Wakeup();
 
     public boolean isEnabled() {
         return enabled;
@@ -76,6 +77,10 @@ public class OpenHuskyProperties {
 
     public Cluster getCluster() {
         return cluster;
+    }
+
+    public Wakeup getWakeup() {
+        return wakeup;
     }
 
     public static class Provider {
@@ -1052,6 +1057,255 @@ public class OpenHuskyProperties {
 
         public void setMaxRequestBodyBytes(int maxRequestBodyBytes) {
             this.maxRequestBodyBytes = maxRequestBodyBytes;
+        }
+    }
+
+    public static class Wakeup {
+        /**
+         * Explicit opt-in switch to enable durable scheduled wakeup and background subagent beans.
+         */
+        private boolean enabled = false;
+
+        /**
+         * Polling interval for ScheduleDispatcher due-schedule scans.
+         */
+        private Duration schedulePollInterval = Duration.ofMillis(500);
+
+        /**
+         * Claim lease duration for distributed ScheduleDispatcher firing.
+         */
+        private Duration scheduleClaimLease = Duration.ofSeconds(30);
+
+        /**
+         * Minimum allowed interval or delay for LLM-created schedules (safe production default: 60s).
+         */
+        private Duration minInterval = Duration.ofSeconds(60);
+
+        /**
+         * Default expiration TTL for schedules and maximum future horizon for one-shot wakeups.
+         */
+        private Duration defaultTtl = Duration.ofDays(7);
+
+        /**
+         * Default maximum number of firings for recurring schedules.
+         */
+        private int defaultMaxFires = 100;
+
+        /**
+         * Maximum random jitter in milliseconds added to recurring schedule next-run timestamps.
+         */
+        private long defaultJitterMaxMs = 5_000L;
+
+        /**
+         * Maximum consecutive transient delivery failures before transitioning a schedule to DEAD_LETTER.
+         */
+        private int maxFailures = 5;
+
+        /**
+         * Maximum number of active schedules allowed per session.
+         */
+        private int maxActivePerSession = 10;
+
+        /**
+         * Maximum number of active schedules allowed per tenant.
+         */
+        private int maxActivePerTenant = 200;
+
+        /**
+         * Maximum autonomous scheduled wakeups allowed per session without intervening human input.
+         */
+        private int maxAutonomousWakeupsWithoutHumanInput = 50;
+
+        /**
+         * Whether to auto-register ScheduleToolkit tools into the auto-configured AgentRuntime when wakeup is enabled.
+         */
+        private boolean registerScheduleTools = true;
+
+        /**
+         * Maximum concurrent running background subagents per parent session.
+         */
+        private int maxConcurrentSubagentsPerSession = 5;
+
+        /**
+         * Maximum total background subagents launched per parent session.
+         */
+        private int maxSubagentsPerSession = 20;
+
+        /**
+         * Global maximum concurrent running background subagents across all sessions.
+         */
+        private int globalMaxConcurrentSubagents = 32;
+
+        /**
+         * Maximum execution duration for an individual background subagent run.
+         */
+        private Duration subagentTimeout = Duration.ofMinutes(15);
+
+        /**
+         * Debounce window coalescing parallel sibling subagent completions into a single Command.Inject.
+         */
+        private Duration subagentCollectWindow = Duration.ofMillis(200);
+
+        /**
+         * Whether completed background subagents may wake an idle parent session.
+         */
+        private boolean allowCompletionWakeups = true;
+
+        /**
+         * Whether to auto-register SubagentControlToolkit tools into the auto-configured AgentRuntime when wakeup is enabled.
+         */
+        private boolean registerSubagentControlTools = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Duration getSchedulePollInterval() {
+            return schedulePollInterval;
+        }
+
+        public void setSchedulePollInterval(Duration schedulePollInterval) {
+            this.schedulePollInterval = schedulePollInterval;
+        }
+
+        public Duration getScheduleClaimLease() {
+            return scheduleClaimLease;
+        }
+
+        public void setScheduleClaimLease(Duration scheduleClaimLease) {
+            this.scheduleClaimLease = scheduleClaimLease;
+        }
+
+        public Duration getMinInterval() {
+            return minInterval;
+        }
+
+        public void setMinInterval(Duration minInterval) {
+            this.minInterval = minInterval;
+        }
+
+        public Duration getDefaultTtl() {
+            return defaultTtl;
+        }
+
+        public void setDefaultTtl(Duration defaultTtl) {
+            this.defaultTtl = defaultTtl;
+        }
+
+        public int getDefaultMaxFires() {
+            return defaultMaxFires;
+        }
+
+        public void setDefaultMaxFires(int defaultMaxFires) {
+            this.defaultMaxFires = defaultMaxFires;
+        }
+
+        public long getDefaultJitterMaxMs() {
+            return defaultJitterMaxMs;
+        }
+
+        public void setDefaultJitterMaxMs(long defaultJitterMaxMs) {
+            this.defaultJitterMaxMs = defaultJitterMaxMs;
+        }
+
+        public int getMaxFailures() {
+            return maxFailures;
+        }
+
+        public void setMaxFailures(int maxFailures) {
+            this.maxFailures = maxFailures;
+        }
+
+        public int getMaxActivePerSession() {
+            return maxActivePerSession;
+        }
+
+        public void setMaxActivePerSession(int maxActivePerSession) {
+            this.maxActivePerSession = maxActivePerSession;
+        }
+
+        public int getMaxActivePerTenant() {
+            return maxActivePerTenant;
+        }
+
+        public void setMaxActivePerTenant(int maxActivePerTenant) {
+            this.maxActivePerTenant = maxActivePerTenant;
+        }
+
+        public int getMaxAutonomousWakeupsWithoutHumanInput() {
+            return maxAutonomousWakeupsWithoutHumanInput;
+        }
+
+        public void setMaxAutonomousWakeupsWithoutHumanInput(int maxAutonomousWakeupsWithoutHumanInput) {
+            this.maxAutonomousWakeupsWithoutHumanInput = maxAutonomousWakeupsWithoutHumanInput;
+        }
+
+        public boolean isRegisterScheduleTools() {
+            return registerScheduleTools;
+        }
+
+        public void setRegisterScheduleTools(boolean registerScheduleTools) {
+            this.registerScheduleTools = registerScheduleTools;
+        }
+
+        public int getMaxConcurrentSubagentsPerSession() {
+            return maxConcurrentSubagentsPerSession;
+        }
+
+        public void setMaxConcurrentSubagentsPerSession(int maxConcurrentSubagentsPerSession) {
+            this.maxConcurrentSubagentsPerSession = maxConcurrentSubagentsPerSession;
+        }
+
+        public int getMaxSubagentsPerSession() {
+            return maxSubagentsPerSession;
+        }
+
+        public void setMaxSubagentsPerSession(int maxSubagentsPerSession) {
+            this.maxSubagentsPerSession = maxSubagentsPerSession;
+        }
+
+        public int getGlobalMaxConcurrentSubagents() {
+            return globalMaxConcurrentSubagents;
+        }
+
+        public void setGlobalMaxConcurrentSubagents(int globalMaxConcurrentSubagents) {
+            this.globalMaxConcurrentSubagents = globalMaxConcurrentSubagents;
+        }
+
+        public Duration getSubagentTimeout() {
+            return subagentTimeout;
+        }
+
+        public void setSubagentTimeout(Duration subagentTimeout) {
+            this.subagentTimeout = subagentTimeout;
+        }
+
+        public Duration getSubagentCollectWindow() {
+            return subagentCollectWindow;
+        }
+
+        public void setSubagentCollectWindow(Duration subagentCollectWindow) {
+            this.subagentCollectWindow = subagentCollectWindow;
+        }
+
+        public boolean isAllowCompletionWakeups() {
+            return allowCompletionWakeups;
+        }
+
+        public void setAllowCompletionWakeups(boolean allowCompletionWakeups) {
+            this.allowCompletionWakeups = allowCompletionWakeups;
+        }
+
+        public boolean isRegisterSubagentControlTools() {
+            return registerSubagentControlTools;
+        }
+
+        public void setRegisterSubagentControlTools(boolean registerSubagentControlTools) {
+            this.registerSubagentControlTools = registerSubagentControlTools;
         }
     }
 }

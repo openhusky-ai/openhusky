@@ -5,17 +5,41 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Package-private bridge between {@link AgentLoop} and {@link RunControlPlane} that owns the
- * per-run {@code pendingSteeringBuffer} and coordinates abort polling, follow-up polling, and
- * mid-turn steering draining.
+ * per-run {@code pendingSteeringBuffer} and coordinates abort polling, follow-up polling,
+ * mid-turn steering draining, and non-destructive step-boundary {@code Command.Inject} draining.
  */
 final class ControlPlaneBridge {
+
+    static final String META_INJECTED = "openhusky.injected";
+    static final String META_INJECT_SOURCE = "openhusky.injectSource";
+    static final String META_INJECT_COUNT = "openhusky.injectCount";
+
+    private static final int PREVIEW_MAX_CHARS = 240;
+
+    record InjectedBatch(
+            String mergedText,
+            String primarySource,
+            int count,
+            Map<String, Object> metadata
+    ) {
+        Message.UserMessage toUserMessage() {
+            return Message.UserMessage.of(mergedText, metadata);
+        }
+
+        String preview() {
+            return textPreview(mergedText);
+        }
+    }
 
     private final AgentRuntime runtime;
     private final String sessionId;
@@ -47,6 +71,8 @@ final class ControlPlaneBridge {
         while (runtime.controlPlane().pollFollowUp(sessionId).isPresent()) {
             // Discard stale follow-ups queued before abort so they never leak into the next run
         }
+        // Discard only abortable injects; preserve durable notifications (e.g. SUBAGENT reports with discardOnAbort=false)
+        runtime.controlPlane().discardAbortableInjects(sessionId);
         drainTrailingAborts(runId);
     }
 
@@ -64,6 +90,61 @@ final class ControlPlaneBridge {
         return (text == null || text.isBlank())
                 ? pollNextFollowUp(nudgedSinceLastFollowUpPoll)
                 : Message.UserMessage.of(text);
+    }
+
+    InjectedBatch drainInjectMerged() {
+        return mergeInjects(runtime.controlPlane().drainInject(sessionId));
+    }
+
+    static InjectedBatch mergeInjects(List<RunControlPlane.Command.Inject> drained) {
+        if (drained == null || drained.isEmpty()) {
+            return null;
+        }
+        List<String> texts = new ArrayList<>(drained.size());
+        String primarySource = null;
+        Map<String, Object> mergedMeta = new LinkedHashMap<>();
+        int count = 0;
+        for (RunControlPlane.Command.Inject cmd : drained) {
+            if (cmd == null || cmd.text() == null || cmd.text().isBlank()) {
+                continue;
+            }
+            texts.add(cmd.text());
+            count++;
+            if (primarySource == null) {
+                primarySource = cmd.source();
+            }
+            if (cmd.metadata() != null && !cmd.metadata().isEmpty()) {
+                for (Map.Entry<String, Object> entry : cmd.metadata().entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        mergedMeta.put(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        }
+        if (texts.isEmpty()) {
+            return null;
+        }
+        String effectiveSource = (primarySource == null || primarySource.isBlank()) ? "EXTERNAL" : primarySource;
+        mergedMeta.put(META_INJECTED, Boolean.TRUE);
+        mergedMeta.put(META_INJECT_SOURCE, effectiveSource);
+        mergedMeta.put(META_INJECT_COUNT, count);
+        return new InjectedBatch(
+                String.join("\n\n", texts),
+                effectiveSource,
+                count,
+                Collections.unmodifiableMap(mergedMeta)
+        );
+    }
+
+    static String textPreview(String text) {
+        if (text == null) {
+            return "";
+        }
+        String normalized = text.replace('\r', ' ').replace('\n', ' ').trim();
+        if (normalized.length() <= PREVIEW_MAX_CHARS) {
+            return normalized;
+        }
+        return normalized.substring(0, PREVIEW_MAX_CHARS) + "...";
     }
 
     boolean hasPendingSteering() {

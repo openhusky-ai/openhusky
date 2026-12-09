@@ -221,6 +221,30 @@ public final class AgUiEventMapper {
                 v.put("steeringText", sa.steeringText());
                 v.put("skippedToolsCount", sa.skippedToolsCount());
                 out.add(new AgUiEvent.Custom("openhusky:steering_applied", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ContextInjected ci) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("source", ci.source());
+                v.put("textPreview", ci.textPreview());
+                v.put("injectedCount", ci.injectedCount());
+                v.put("runId", this.runId != null ? this.runId : ci.runId());
+                out.add(new AgUiEvent.Custom("openhusky:context_injected", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.BackgroundTaskUpdated btu) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("taskId", btu.taskId());
+                v.put("childSessionId", btu.childSessionId());
+                v.put("subagentName", btu.subagentName());
+                v.put("status", btu.status());
+                v.put("summary", btu.summary());
+                out.add(new AgUiEvent.Custom("openhusky:background_task_updated", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.ScheduleUpdated su) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("scheduleId", su.scheduleId());
+                v.put("kind", su.kind());
+                v.put("status", su.status());
+                if (su.nextRunAt() != null) {
+                    v.put("nextRunAt", su.nextRunAt().toString());
+                }
+                out.add(new AgUiEvent.Custom("openhusky:schedule_updated", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.CompactionApplied ca) {
                 Map<String, Object> v = new LinkedHashMap<>();
                 v.put("messagesBefore", ca.messagesBefore());

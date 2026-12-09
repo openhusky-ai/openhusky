@@ -40,7 +40,8 @@ public final class SubagentTool implements AgentTool {
     public static final String META_SUBAGENT_TOOL = "subagentTool";
 
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
-    private static final ObjectNode INPUT_SCHEMA = buildInputSchema();
+    private static final ObjectNode SYNC_INPUT_SCHEMA = buildSyncInputSchema();
+    private static final ObjectNode ASYNC_INPUT_SCHEMA = buildAsyncInputSchema();
 
     /**
      * Returns {@code true} if {@code header} represents an internal child session spawned by {@link SubagentTool}
@@ -72,14 +73,26 @@ public final class SubagentTool implements AgentTool {
     private final int maxDelegationDepth;
     private final Duration timeout;
     private final boolean readOnly;
+    private final BackgroundSubagentManager backgroundManager;
+    private final int defaultWaitSeconds;
+    private final SubagentDeliveryMode defaultDeliveryMode;
+    private final ParentClosePolicy defaultParentClosePolicy;
 
     private SubagentTool(Builder builder) {
-        this.spec = new ToolSpec(builder.name, builder.description, INPUT_SCHEMA);
+        this.backgroundManager = builder.backgroundManager;
+        this.defaultWaitSeconds = builder.defaultWaitSeconds;
+        this.defaultDeliveryMode = builder.defaultDeliveryMode;
+        this.defaultParentClosePolicy = builder.defaultParentClosePolicy;
+        ObjectNode schema = this.backgroundManager != null ? ASYNC_INPUT_SCHEMA : SYNC_INPUT_SCHEMA;
+        this.spec = new ToolSpec(builder.name, builder.description, schema);
         this.childRuntime = builder.childRuntime;
         this.inheritHistory = builder.inheritHistory;
         this.maxDelegationDepth = builder.maxDelegationDepth;
         this.timeout = builder.timeout;
         this.readOnly = resolveReadOnly(builder.childRuntime, builder.readOnly);
+        if (this.backgroundManager != null) {
+            this.backgroundManager.registerSubagent(builder.name, builder.childRuntime);
+        }
     }
 
     public static Builder builder(String name, String description, AgentRuntime childRuntime) {
@@ -93,7 +106,7 @@ public final class SubagentTool implements AgentTool {
 
     @Override
     public ToolExecutionMode executionMode() {
-        return ToolExecutionMode.PARALLEL_SAFE;
+        return backgroundManager != null ? ToolExecutionMode.SEQUENTIAL : ToolExecutionMode.PARALLEL_SAFE;
     }
 
     @Override
@@ -125,6 +138,34 @@ public final class SubagentTool implements AgentTool {
 
         Object sessionIdObj = arguments != null ? arguments.get("session_id") : null;
         String requestedSessionId = sessionIdObj instanceof String s && !s.isBlank() ? s.trim() : null;
+
+        if (backgroundManager != null) {
+            int waitSeconds = parseWaitSeconds(arguments != null ? arguments.get("wait_seconds") : null, defaultWaitSeconds);
+            SubagentDeliveryMode deliveryMode;
+            ParentClosePolicy parentClosePolicy;
+            try {
+                Object deliveryObj = arguments != null ? arguments.get("report_delivery") : null;
+                deliveryMode = SubagentDeliveryMode.parse(
+                        deliveryObj instanceof String s ? s : null, defaultDeliveryMode);
+                Object policyObj = arguments != null ? arguments.get("parent_close_policy") : null;
+                parentClosePolicy = ParentClosePolicy.parse(
+                        policyObj instanceof String s ? s : null, defaultParentClosePolicy);
+            } catch (IllegalArgumentException ex) {
+                return ToolResult.error(ex.getMessage());
+            }
+            return backgroundManager.launchOrWait(
+                    context,
+                    spec.name(),
+                    childRuntime,
+                    task,
+                    requestedSessionId,
+                    inheritHistory,
+                    maxDelegationDepth,
+                    waitSeconds,
+                    deliveryMode,
+                    parentClosePolicy
+            );
+        }
 
         SessionStore store = childRuntime.sessionStore();
         final String childSessionId;
@@ -227,7 +268,24 @@ public final class SubagentTool implements AgentTool {
         return true;
     }
 
-    private static ObjectNode buildInputSchema() {
+    private static int parseWaitSeconds(Object raw, int defaultWait) {
+        if (raw == null) {
+            return defaultWait;
+        }
+        if (raw instanceof Number n) {
+            return Math.max(0, n.intValue());
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            try {
+                return Math.max(0, Integer.parseInt(s.trim()));
+            } catch (NumberFormatException ignored) {
+                return defaultWait;
+            }
+        }
+        return defaultWait;
+    }
+
+    private static ObjectNode buildSyncInputSchema() {
         ObjectNode root = MAPPER.createObjectNode();
         root.put("type", "object");
         ObjectNode props = root.putObject("properties");
@@ -241,6 +299,24 @@ public final class SubagentTool implements AgentTool {
         return root;
     }
 
+    private static ObjectNode buildAsyncInputSchema() {
+        ObjectNode root = buildSyncInputSchema();
+        ObjectNode props = (ObjectNode) root.get("properties");
+        props.putObject("wait_seconds")
+                .put("type", "integer")
+                .put("minimum", 0)
+                .put("description", "Seconds to wait synchronously (0 = immediate background async; >0 = wait up to N seconds and seamlessly transition to background if still running).");
+        ObjectNode delivery = props.putObject("report_delivery");
+        delivery.put("type", "string");
+        delivery.putArray("enum").add("wakeup").add("quiet");
+        delivery.put("description", "How background completions are delivered: 'wakeup' (inject and wake parent, default) or 'quiet' (store only for get_subagent_result).");
+        ObjectNode policy = props.putObject("parent_close_policy");
+        policy.put("type", "string");
+        policy.putArray("enum").add("cancel_on_parent_abort").add("detach");
+        policy.put("description", "What happens to a running background subagent if the parent aborts: 'cancel_on_parent_abort' (default) or 'detach'.");
+        return root;
+    }
+
     public static final class Builder {
         private final String name;
         private final String description;
@@ -249,6 +325,10 @@ public final class SubagentTool implements AgentTool {
         private int maxDelegationDepth = 3;
         private Duration timeout;
         private Boolean readOnly;
+        private BackgroundSubagentManager backgroundManager;
+        private int defaultWaitSeconds = 30;
+        private SubagentDeliveryMode defaultDeliveryMode = SubagentDeliveryMode.WAKEUP;
+        private ParentClosePolicy defaultParentClosePolicy = ParentClosePolicy.CANCEL_ON_PARENT_ABORT;
 
         private Builder(String name, String description, AgentRuntime childRuntime) {
             if (name == null || name.isBlank()) {
@@ -279,6 +359,40 @@ public final class SubagentTool implements AgentTool {
 
         public Builder readOnly(boolean readOnly) {
             this.readOnly = readOnly;
+            return this;
+        }
+
+        /**
+         * Enables unified AgentScope-style sync-or-async background execution via {@code manager}.
+         * Automatically registers {@code childRuntime} under this tool's name and switches tool
+         * execution mode to {@link ToolExecutionMode#SEQUENTIAL}.
+         */
+        public Builder backgroundManager(BackgroundSubagentManager backgroundManager) {
+            this.backgroundManager = backgroundManager;
+            return this;
+        }
+
+        /**
+         * Default {@code wait_seconds} used when {@link #backgroundManager} is configured and the
+         * caller omits {@code wait_seconds} (default {@code 30}; {@code 0} = immediate async).
+         */
+        public Builder defaultWaitSeconds(int defaultWaitSeconds) {
+            if (defaultWaitSeconds < 0) {
+                throw new IllegalArgumentException("defaultWaitSeconds must be >= 0");
+            }
+            this.defaultWaitSeconds = defaultWaitSeconds;
+            return this;
+        }
+
+        public Builder defaultDeliveryMode(SubagentDeliveryMode defaultDeliveryMode) {
+            this.defaultDeliveryMode = defaultDeliveryMode != null ? defaultDeliveryMode : SubagentDeliveryMode.WAKEUP;
+            return this;
+        }
+
+        public Builder defaultParentClosePolicy(ParentClosePolicy defaultParentClosePolicy) {
+            this.defaultParentClosePolicy = defaultParentClosePolicy != null
+                    ? defaultParentClosePolicy
+                    : ParentClosePolicy.CANCEL_ON_PARENT_ABORT;
             return this;
         }
 

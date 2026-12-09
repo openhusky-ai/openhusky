@@ -1,18 +1,22 @@
 package dev.openhusky.core.cluster;
 
 import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
 /**
  * Durable control-plane SPI with optional low-latency nudges for cross-pod
- * {@code /abort}, {@code /steer}, {@code /follow-up}, and exactly-once approval claims.
+ * {@code /abort}, {@code /steer}, {@code /follow-up}, non-destructive {@code inject},
+ * and exactly-once approval claims.
  */
 public interface RunControlPlane {
 
-    sealed interface Command permits Command.Abort, Command.Steer, Command.FollowUp {
+    sealed interface Command permits Command.Abort, Command.Steer, Command.FollowUp, Command.Inject {
         String commandId();
 
         String sessionId();
@@ -65,17 +69,74 @@ public interface RunControlPlane {
                 createdAt = createdAt == null ? Instant.now() : createdAt;
             }
         }
+
+        /**
+         * Non-destructive step-boundary context injection (RFC-018): delivered after the active
+         * tool batch commits without interrupting or skipping any in-flight or queued tools,
+         * or used to wake an idle session.
+         */
+        record Inject(
+                String commandId,
+                String sessionId,
+                String text,
+                String source,
+                Map<String, Object> metadata,
+                boolean discardOnAbort,
+                String actorId,
+                Instant createdAt
+        ) implements Command {
+            public Inject {
+                commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
+                sessionId = Objects.requireNonNull(sessionId, "sessionId");
+                text = Objects.requireNonNull(text, "text");
+                source = (source == null || source.isBlank()) ? "EXTERNAL" : source.trim();
+                metadata = (metadata == null || metadata.isEmpty())
+                        ? Map.of()
+                        : Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
+                createdAt = createdAt == null ? Instant.now() : createdAt;
+            }
+        }
     }
 
     /**
      * Durably records a control command and emits a best-effort fast nudge to any listening pod.
+     * Implementations MUST be idempotent on {@link Command#commandId()}: re-publishing an already
+     * recorded {@code commandId} MUST be a silent no-op without duplicating delivery or nudges.
      */
     void publish(Command command);
+
+    /**
+     * Durably records a control command idempotently on {@link Command#commandId()} (RFC-019 §4.4).
+     *
+     * @return {@code true} if the command was newly recorded, {@code false} if a command with the
+     *         same {@code commandId} was already published.
+     */
+    default boolean publishIdempotent(Command command) {
+        publish(command);
+        return true;
+    }
 
     /**
      * Atomically claims and removes all pending {@link Command.Steer} commands for {@code sessionId}.
      */
     List<Command.Steer> drainSteer(String sessionId);
+
+    /**
+     * Atomically claims and removes all pending {@link Command.Inject} commands for {@code sessionId}
+     * in FIFO order.
+     */
+    default List<Command.Inject> drainInject(String sessionId) {
+        return List.of();
+    }
+
+    /**
+     * Atomically claims and discards only pending {@link Command.Inject} commands for {@code sessionId}
+     * where {@link Command.Inject#discardOnAbort()} is {@code true}, preserving durable notifications
+     * (such as completed background subagent reports).
+     */
+    default void discardAbortableInjects(String sessionId) {
+        // Default no-op for custom implementations that do not support Command.Inject
+    }
 
     /**
      * Atomically claims and removes the oldest pending {@link Command.FollowUp} command for {@code sessionId}.

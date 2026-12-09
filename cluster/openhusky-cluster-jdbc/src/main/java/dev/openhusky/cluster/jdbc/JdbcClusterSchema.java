@@ -12,7 +12,8 @@ import java.util.Objects;
  * Idempotent DDL helper for optional {@code schemaAutoInit} across PostgreSQL, MySQL, and H2.
  *
  * <p>Production deployments using Flyway or Liquibase can apply the packaged
- * {@code META-INF/openhusky/sql/V1__openhusky_cluster.sql} migration and leave
+ * {@code META-INF/openhusky/sql/V1__openhusky_cluster.sql} and
+ * {@code META-INF/openhusky/sql/V2__openhusky_wakeup.sql} migrations and leave
  * {@code schemaAutoInit(false)}.</p>
  */
 public final class JdbcClusterSchema {
@@ -28,6 +29,7 @@ public final class JdbcClusterSchema {
         initControlPlaneTables(dataSource, dialect, tablePrefix);
         initEventStreamTables(dataSource, dialect, tablePrefix);
         initA2aTaskTable(dataSource, dialect, tablePrefix);
+        initWakeupTables(dataSource, dialect, tablePrefix);
     }
 
     public static void initLeaseTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
@@ -168,6 +170,117 @@ public final class JdbcClusterSchema {
                     "context_id, updated_at DESC");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC A2A task schema", e);
+        }
+    }
+
+    public static void initWakeupTables(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initBackgroundTaskTable(dataSource, dialect, tablePrefix);
+        initScheduleTable(dataSource, dialect, tablePrefix);
+    }
+
+    public static void initBackgroundTaskTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        JdbcDialect effectiveDialect = dialect != null ? dialect : JdbcDialect.detect(dataSource);
+        String prefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+        String textType = effectiveDialect.textTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String tasksTable = prefix + "background_tasks";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS " + tasksTable + " ("
+                    + "task_id VARCHAR(128) PRIMARY KEY, "
+                    + "parent_session_id VARCHAR(128) NOT NULL, "
+                    + "child_session_id VARCHAR(128) NOT NULL, "
+                    + "subagent_name VARCHAR(128) NOT NULL, "
+                    + "tenant_id VARCHAR(128), "
+                    + "principal_id VARCHAR(128), "
+                    + "prompt " + textType + " NOT NULL, "
+                    + "status VARCHAR(32) NOT NULL, "
+                    + "delivery_mode VARCHAR(32) NOT NULL, "
+                    + "parent_close_policy VARCHAR(32) NOT NULL, "
+                    + "result_text " + textType + ", "
+                    + "error_message " + textType + ", "
+                    + "details_json " + textType + ", "
+                    + "owner_instance_id VARCHAR(128), "
+                    + "heartbeat_at " + tsType + " NOT NULL, "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "completed_at " + tsType + ", "
+                    + "delegation_depth INT NOT NULL DEFAULT 0"
+                    + ")");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "bg_tasks_parent",
+                    tasksTable,
+                    "parent_session_id, created_at");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "bg_tasks_status_hb",
+                    tasksTable,
+                    "status, heartbeat_at");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC background task schema", e);
+        }
+    }
+
+    public static void initScheduleTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        JdbcDialect effectiveDialect = dialect != null ? dialect : JdbcDialect.detect(dataSource);
+        String prefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+        String textType = effectiveDialect.textTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String schedulesTable = prefix + "schedules";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS " + schedulesTable + " ("
+                    + "schedule_id VARCHAR(128) PRIMARY KEY, "
+                    + "session_id VARCHAR(128) NOT NULL, "
+                    + "tenant_id VARCHAR(128), "
+                    + "principal_id VARCHAR(128), "
+                    + "kind VARCHAR(32) NOT NULL, "
+                    + "cron_expression VARCHAR(128), "
+                    + "interval_seconds BIGINT, "
+                    + "timezone VARCHAR(64) NOT NULL DEFAULT 'UTC', "
+                    + "prompt " + textType + " NOT NULL, "
+                    + "delivery_mode VARCHAR(32) NOT NULL, "
+                    + "overlap_policy VARCHAR(32) NOT NULL, "
+                    + "quiet_on_no_action BOOLEAN NOT NULL DEFAULT FALSE, "
+                    + "discard_on_abort BOOLEAN NOT NULL DEFAULT FALSE, "
+                    + "cancel_condition_type VARCHAR(32) NOT NULL DEFAULT 'NONE', "
+                    + "cancel_condition_target VARCHAR(128), "
+                    + "status VARCHAR(32) NOT NULL, "
+                    + "next_run_at " + tsType + ", "
+                    + "last_run_at " + tsType + ", "
+                    + "fire_count INT NOT NULL DEFAULT 0, "
+                    + "max_fires INT NOT NULL DEFAULT 0, "
+                    + "expires_at " + tsType + ", "
+                    + "jitter_max_ms BIGINT NOT NULL DEFAULT 0, "
+                    + "consecutive_failures INT NOT NULL DEFAULT 0, "
+                    + "max_failures INT NOT NULL DEFAULT 5, "
+                    + "last_error " + textType + ", "
+                    + "claimed_by VARCHAR(128), "
+                    + "claim_expires_at " + tsType + ", "
+                    + "dedup_key VARCHAR(128), "
+                    + "active_dedup_key VARCHAR(128), "
+                    + "metadata_json " + textType + ", "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "CONSTRAINT uq_" + prefix + "schedules_active_dedup UNIQUE (session_id, active_dedup_key)"
+                    + ")");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "schedules_due",
+                    schedulesTable,
+                    "status, next_run_at");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "schedules_session",
+                    schedulesTable,
+                    "session_id, status, created_at");
+            JdbcDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "schedules_tenant",
+                    schedulesTable,
+                    "tenant_id, status");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC schedule schema", e);
         }
     }
 }

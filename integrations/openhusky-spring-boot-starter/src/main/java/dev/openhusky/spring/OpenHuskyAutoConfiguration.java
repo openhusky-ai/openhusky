@@ -20,10 +20,21 @@ import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ModelBindingResolver;
+import dev.openhusky.core.runtime.WakeupRunOptionsResolver;
+import dev.openhusky.core.schedule.InMemoryScheduleStore;
+import dev.openhusky.core.schedule.ScheduleDispatcher;
+import dev.openhusky.core.schedule.ScheduleQuotas;
+import dev.openhusky.core.schedule.ScheduleStore;
+import dev.openhusky.core.schedule.ScheduleToolkit;
+import dev.openhusky.core.subagent.BackgroundSubagentManager;
+import dev.openhusky.core.subagent.BackgroundTaskStore;
+import dev.openhusky.core.subagent.InMemoryBackgroundTaskStore;
+import dev.openhusky.core.subagent.SubagentControlToolkit;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.JsonlSessionStore;
 import dev.openhusky.session.SessionStore;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -37,6 +48,7 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -253,6 +265,9 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<SessionLeaseManager> leaseManagerProvider,
             ObjectProvider<RunControlPlane> controlPlaneProvider,
             ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
+            ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
             ObjectProvider<ToolInterceptor> toolInterceptors,
             ObjectProvider<AgentTool> agentTools,
@@ -307,6 +322,7 @@ public class OpenHuskyAutoConfiguration {
         leaseManagerProvider.ifUnique(builder::leaseManager);
         controlPlaneProvider.ifUnique(builder::controlPlane);
         modelBindingResolverProvider.ifUnique(builder::modelBindingResolver);
+        wakeupRunOptionsResolverProvider.ifAvailable(builder::wakeupRunOptionsResolver);
         contextStrategyProvider.ifUnique(builder::contextStrategy);
 
         ApprovalDecision.Handler effectiveApprovalHandler = approvalHandlerProvider.orderedStream()
@@ -327,6 +343,16 @@ public class OpenHuskyAutoConfiguration {
 
         stepInterceptors.orderedStream().forEach(builder::stepInterceptor);
         toolInterceptors.orderedStream().forEach(builder::toolInterceptor);
+
+        OpenHuskyProperties.Wakeup wakeup = properties.getWakeup();
+        if (wakeup.isEnabled()) {
+            if (wakeup.isRegisterScheduleTools()) {
+                builder.tools(ScheduleToolkit.tools(scheduleDispatcherProvider::getObject));
+            }
+            if (wakeup.isRegisterSubagentControlTools()) {
+                builder.tools(SubagentControlToolkit.tools(backgroundSubagentManagerProvider::getObject));
+            }
+        }
 
         if (properties.getTools().isAutoScan()) {
             agentTools.orderedStream().forEach(builder::tool);
@@ -352,7 +378,174 @@ public class OpenHuskyAutoConfiguration {
         );
     }
 
+    @Bean
+    @ConditionalOnProperty(prefix = "openhusky.wakeup", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(BackgroundTaskStore.class)
+    public BackgroundTaskStore openHuskyBackgroundTaskStore() {
+        return new InMemoryBackgroundTaskStore();
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "openhusky.wakeup", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(ScheduleStore.class)
+    public ScheduleStore openHuskyScheduleStore() {
+        return new InMemoryScheduleStore();
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(prefix = "openhusky.wakeup", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(BackgroundSubagentManager.class)
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    public BackgroundSubagentManager openHuskyBackgroundSubagentManager(
+            AgentRuntime agentRuntime,
+            BackgroundTaskStore backgroundTaskStore,
+            ObjectProvider<ScheduleStore> scheduleStoreProvider,
+            OpenHuskyProperties properties
+    ) {
+        OpenHuskyProperties.Wakeup w = properties.getWakeup();
+        BackgroundSubagentManager.Builder builder = BackgroundSubagentManager.builder(agentRuntime)
+                .taskStore(backgroundTaskStore)
+                .maxConcurrentPerSession(w.getMaxConcurrentSubagentsPerSession())
+                .maxChildrenPerSession(w.getMaxSubagentsPerSession())
+                .globalMaxConcurrent(w.getGlobalMaxConcurrentSubagents())
+                .allowCompletionWakeups(w.isAllowCompletionWakeups());
+        if (w.getSubagentTimeout() != null) {
+            builder.childTimeout(w.getSubagentTimeout());
+        }
+        if (w.getSubagentCollectWindow() != null) {
+            builder.collectWindow(w.getSubagentCollectWindow());
+        }
+        scheduleStoreProvider.ifUnique(builder::scheduleStore);
+        return builder.build();
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(prefix = "openhusky.wakeup", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(ScheduleDispatcher.class)
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    public ScheduleDispatcher openHuskyScheduleDispatcher(
+            AgentRuntime agentRuntime,
+            ScheduleStore scheduleStore,
+            ObjectProvider<BackgroundTaskStore> backgroundTaskStoreProvider,
+            OpenHuskyProperties properties
+    ) {
+        OpenHuskyProperties.Wakeup w = properties.getWakeup();
+        ScheduleDispatcher.Builder builder = ScheduleDispatcher.builder(agentRuntime)
+                .scheduleStore(scheduleStore)
+                .quotas(new ScheduleQuotas(w.getMaxActivePerSession(), w.getMaxActivePerTenant()))
+                .defaultMaxFires(w.getDefaultMaxFires())
+                .defaultJitterMaxMs(w.getDefaultJitterMaxMs())
+                .maxFailures(w.getMaxFailures())
+                .maxAutonomousWakeupsWithoutHumanInput(w.getMaxAutonomousWakeupsWithoutHumanInput());
+        if (w.getSchedulePollInterval() != null) {
+            builder.pollInterval(w.getSchedulePollInterval());
+        }
+        if (w.getScheduleClaimLease() != null) {
+            builder.claimLease(w.getScheduleClaimLease());
+        }
+        if (w.getMinInterval() != null) {
+            builder.minInterval(w.getMinInterval());
+        }
+        if (w.getDefaultTtl() != null) {
+            builder.defaultTtl(w.getDefaultTtl());
+        }
+        backgroundTaskStoreProvider.ifUnique(builder::backgroundTaskStore);
+        return builder.build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "openhusky.wakeup", name = "enabled", havingValue = "true")
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    public SmartLifecycle openHuskyWakeupLifecycle(
+            ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
+            ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider
+    ) {
+        return new OpenHuskyWakeupLifecycle(
+                scheduleDispatcherProvider.getIfUnique(),
+                backgroundSubagentManagerProvider.getIfUnique()
+        );
+    }
+
+    @Bean
+    @ConditionalOnSingleCandidate(AgentRuntime.class)
+    @ConditionalOnBean(ScheduleStore.class)
+    @ConditionalOnMissingBean(ScheduleDispatcher.class)
+    public DisposableBean openHuskyScheduleConditionCancelHook(
+            AgentRuntime agentRuntime,
+            ObjectProvider<ScheduleStore> scheduleStoreProvider
+    ) {
+        ScheduleStore scheduleStore = scheduleStoreProvider.getIfUnique();
+        if (scheduleStore == null) {
+            return () -> {};
+        }
+        AutoCloseable subscription = ScheduleDispatcher.registerConditionCancelHook(
+                agentRuntime, scheduleStore, Clock.systemUTC());
+        return subscription::close;
+    }
+
+    static final class OpenHuskyWakeupLifecycle implements SmartLifecycle {
+
+        static final int PHASE = SmartLifecycle.DEFAULT_PHASE - 50;
+
+        private final ScheduleDispatcher scheduleDispatcher;
+        private final BackgroundSubagentManager backgroundSubagentManager;
+        private final AtomicBoolean running = new AtomicBoolean(false);
+
+        OpenHuskyWakeupLifecycle(
+                ScheduleDispatcher scheduleDispatcher,
+                BackgroundSubagentManager backgroundSubagentManager
+        ) {
+            this.scheduleDispatcher = scheduleDispatcher;
+            this.backgroundSubagentManager = backgroundSubagentManager;
+        }
+
+        @Override
+        public void start() {
+            if (running.compareAndSet(false, true) && scheduleDispatcher != null) {
+                scheduleDispatcher.start();
+            }
+        }
+
+        @Override
+        public void stop() {
+            if (running.compareAndSet(true, false)) {
+                if (scheduleDispatcher != null) {
+                    scheduleDispatcher.close();
+                }
+                if (backgroundSubagentManager != null) {
+                    backgroundSubagentManager.close();
+                }
+            }
+        }
+
+        @Override
+        public void stop(Runnable callback) {
+            try {
+                stop();
+            } finally {
+                callback.run();
+            }
+        }
+
+        @Override
+        public boolean isRunning() {
+            return running.get();
+        }
+
+        @Override
+        public boolean isAutoStartup() {
+            return true;
+        }
+
+        @Override
+        public int getPhase() {
+            return PHASE;
+        }
+    }
+
     static final class OpenHuskyRuntimeGracefulShutdownLifecycle implements SmartLifecycle {
+
+        static final int PHASE = SmartLifecycle.DEFAULT_PHASE - 100;
 
         private final AgentRuntime runtime;
         private final Duration gracefulShutdownTimeout;
@@ -398,7 +591,7 @@ public class OpenHuskyAutoConfiguration {
 
         @Override
         public int getPhase() {
-            return SmartLifecycle.DEFAULT_PHASE;
+            return PHASE;
         }
     }
 }

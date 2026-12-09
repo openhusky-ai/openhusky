@@ -1,5 +1,9 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.error.AuthException;
+import dev.openhusky.ai.error.LlmException;
+import dev.openhusky.ai.error.RateLimitException;
+import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
@@ -8,6 +12,7 @@ import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
@@ -21,9 +26,12 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.AnnotatedToolScanner;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.SessionSummary;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -32,9 +40,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -51,6 +62,8 @@ import java.util.function.Function;
  * and call {@link #close()} when disposing the runtime to reclaim any owned background tool executor.
  */
 public final class AgentRuntime implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AgentRuntime.class);
 
     private static final ScheduledThreadPoolExecutor HEARTBEAT_SCHEDULER = createHeartbeatScheduler();
 
@@ -119,9 +132,16 @@ public final class AgentRuntime implements AutoCloseable {
     private final ApprovalMode approvalMode;
     private final PendingApprovalPolicy pendingApprovalPolicy;
     private final ModelBindingResolver modelBindingResolver;
+    private final WakeupRunOptionsResolver wakeupRunOptionsResolver;
     private final boolean eagerToolExecution;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
+    private final CopyOnWriteArrayList<BiConsumer<EventContext, AgentEvent>> dynamicEventListeners =
+            new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Consumer<RunControlPlane.Command.Inject>> injectListeners =
+            new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Consumer<String>> humanTurnListeners =
+            new CopyOnWriteArrayList<>();
 
     private AgentRuntime(Builder builder) {
         this.instanceId = (builder.instanceId != null && !builder.instanceId.isBlank())
@@ -187,6 +207,7 @@ public final class AgentRuntime implements AutoCloseable {
                 ? builder.pendingApprovalPolicy
                 : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         this.modelBindingResolver = builder.modelBindingResolver;
+        this.wakeupRunOptionsResolver = builder.wakeupRunOptionsResolver;
         this.eagerToolExecution = builder.eagerToolExecution;
     }
 
@@ -221,6 +242,7 @@ public final class AgentRuntime implements AutoCloseable {
                 .approvalMode(approvalMode)
                 .pendingApprovalPolicy(pendingApprovalPolicy)
                 .modelBindingResolver(modelBindingResolver)
+                .wakeupRunOptionsResolver(wakeupRunOptionsResolver)
                 .eagerToolExecution(eagerToolExecution);
         if (explicitLeaseManager) {
             builder.leaseManager(leaseManager);
@@ -244,6 +266,320 @@ public final class AgentRuntime implements AutoCloseable {
 
     public AgentSession openSession(String sessionId, Principal principal) {
         return new AgentSession(this, sessionId, principal);
+    }
+
+    /**
+     * Publishes a non-destructive {@link RunControlPlane.Command.Inject} command for {@code sessionId}
+     * and optionally wakes an idle session on this pod if it is not currently leased and not suspended
+     * on an active HITL approval checkpoint (RFC-018 / RFC-019).
+     *
+     * @return {@code true} if an asynchronous idle wakeup task was submitted, {@code false} otherwise
+     *         (e.g., session deleted, duplicate {@code commandId}, {@code wakeOnIdle == false},
+     *         runtime shutting down, session currently leased, or session suspended waiting for HITL approval).
+     */
+    public boolean deliverInject(String sessionId,
+                                 Principal principal,
+                                 RunControlPlane.Command.Inject inject,
+                                 boolean wakeOnIdle) {
+        return submitInject(sessionId, principal, inject, wakeOnIdle).wakeupSubmitted();
+    }
+
+    /**
+     * Publishes a non-destructive {@link RunControlPlane.Command.Inject} command idempotently and
+     * returns a {@link CompletableFuture} resolving to a structured {@link WakeupOutcome} (RFC-019 §5.1).
+     *
+     * <p>Pre-flight checks prevent resurrecting deleted sessions ({@link WakeupOutcome.Status#SKIPPED_SESSION_DELETED}),
+     * skip duplicate {@code commandId}s ({@link WakeupOutcome.Status#DUPLICATE_IGNORED}), preserve HITL
+     * approval checkpoints ({@link WakeupOutcome.Status#DEFERRED_SUSPENDED_HITL}), and classify permanent
+     * vs transient idle-wakeup errors.</p>
+     */
+    public CompletableFuture<WakeupOutcome> deliverInjectAsync(String sessionId,
+                                                               Principal principal,
+                                                               RunControlPlane.Command.Inject inject,
+                                                               boolean wakeOnIdle) {
+        return submitInject(sessionId, principal, inject, wakeOnIdle).outcome();
+    }
+
+    private DeliverySubmission submitInject(String sessionId,
+                                            Principal principal,
+                                            RunControlPlane.Command.Inject inject,
+                                            boolean wakeOnIdle) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(inject, "inject");
+        if (!sessionId.equals(inject.sessionId())) {
+            throw new IllegalArgumentException(
+                    "Inject command sessionId '" + inject.sessionId() + "' does not match target '" + sessionId + "'");
+        }
+        // Pre-flight zombie-session protection: NEVER resurrect a deleted session.
+        if (sessionStore.getHeader(sessionId).isEmpty()) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.skippedSessionDeleted()));
+        }
+
+        Principal effectivePrincipal = principal != null ? principal : Principal.anonymous();
+        boolean inserted;
+        try {
+            inserted = controlPlane.publishIdempotent(inject);
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to publish inject command '{}' for session '{}': {}",
+                    inject.commandId(), sessionId, ex.getMessage(), ex);
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(
+                    classifyWakeupFailure(ex, false)));
+        }
+        if (!inserted) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.duplicateIgnored()));
+        }
+        notifyInjectListeners(inject);
+
+        if (!wakeOnIdle) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deliveredToActive()));
+        }
+        if (isShuttingDown()) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(
+                    WakeupOutcome.failedTransient("AgentRuntime is shutting down")));
+        }
+        if (leaseManager.isLeased(sessionId)) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deliveredToActive()));
+        }
+        // CRITICAL HITL GUARD: Never wake a session suspended on ApprovalMode.SUSPEND;
+        // leave the inject durably queued so resumeApproval() drains it cleanly.
+        Optional<SessionHead> headOpt = sessionStore.loadHead(sessionId);
+        if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deferredSuspendedHitl()));
+        }
+
+        CompletableFuture<WakeupOutcome> future = new CompletableFuture<>();
+        try {
+            toolExecutor.execute(() -> {
+                try {
+                    future.complete(executeIdleWakeup(sessionId, effectivePrincipal, inject));
+                } catch (Throwable t) {
+                    LOG.warn("Idle wakeup task threw unexpected error for session '{}': {}",
+                            sessionId, t.getMessage(), t);
+                    future.complete(classifyWakeupFailure(t, false));
+                }
+            });
+            return new DeliverySubmission(true, future);
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to submit idle wakeup task for session '{}': {}", sessionId, ex.getMessage(), ex);
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(
+                    WakeupOutcome.failedTransient(errorMessageOf(ex))));
+        }
+    }
+
+    private WakeupOutcome executeIdleWakeup(String sessionId,
+                                            Principal principal,
+                                            RunControlPlane.Command.Inject triggeringInject) {
+        if (isShuttingDown()) {
+            return WakeupOutcome.failedTransient("AgentRuntime is shutting down");
+        }
+        if (sessionStore.getHeader(sessionId).isEmpty()) {
+            return WakeupOutcome.skippedSessionDeleted();
+        }
+        Optional<SessionLease> leaseOpt = leaseManager.tryAcquire(sessionId, instanceId, "wakeup", leaseTtl);
+        if (leaseOpt.isEmpty()) {
+            return WakeupOutcome.deliveredToActive();
+        }
+        SessionLease lease = leaseOpt.get();
+        boolean leaseTransferred = false;
+        try {
+            if (sessionStore.getHeader(sessionId).isEmpty()) {
+                return WakeupOutcome.skippedSessionDeleted();
+            }
+            // Double-check HITL suspend guard under the acquired lease to close concurrent suspend races.
+            Optional<SessionHead> headOpt = sessionStore.loadHead(sessionId);
+            if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
+                return WakeupOutcome.deferredSuspendedHitl();
+            }
+            ControlPlaneBridge.InjectedBatch batch =
+                    ControlPlaneBridge.mergeInjects(controlPlane.drainInject(sessionId));
+            if (batch == null) {
+                return WakeupOutcome.deliveredToActive();
+            }
+            RunOptions runOptions = RunOptions.empty();
+            if (wakeupRunOptionsResolver != null) {
+                try {
+                    RunOptions resolved = wakeupRunOptionsResolver.resolve(new WakeupRunOptionsResolver.WakeupContext(
+                            sessionId, principal, batch.primarySource(), batch.metadata()));
+                    if (resolved != null) {
+                        runOptions = resolved;
+                    }
+                } catch (Throwable ex) {
+                    LOG.warn("WakeupRunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
+                    return classifyWakeupFailure(ex, true);
+                }
+            }
+            AgentSession session = openSession(sessionId, principal);
+            leaseTransferred = true;
+            RunResult result = session.executeUnderAcquiredLease(lease, batch.toUserMessage(), runOptions, null);
+            boolean quietOnNoAction = Boolean.TRUE.equals(batch.metadata().get("quietOnNoAction"))
+                    || Boolean.TRUE.equals(triggeringInject.metadata().get("quietOnNoAction"));
+            boolean suppressed = quietOnNoAction && isNoActionSentinel(result != null ? result.finalText() : null);
+            return WakeupOutcome.wokenAndCompleted(suppressed);
+        } catch (Throwable ex) {
+            LOG.warn("Idle wakeup execution failed for session '{}': {}", sessionId, ex.getMessage(), ex);
+            return classifyWakeupFailure(ex, false);
+        } finally {
+            if (!leaseTransferred) {
+                lease.close();
+            }
+        }
+    }
+
+    static WakeupOutcome classifyWakeupFailure(Throwable ex, boolean fromResolver) {
+        String msg = errorMessageOf(ex);
+        Throwable current = ex;
+        int depth = 0;
+        while (current != null && depth++ < 16) {
+            if (current instanceof TransientLlmException || current instanceof RateLimitException) {
+                return WakeupOutcome.failedTransient(msg);
+            }
+            if (current instanceof SessionAccessDeniedException || current instanceof AuthException) {
+                return WakeupOutcome.failedPermanent(msg);
+            }
+            if (current instanceof LlmException llmEx
+                    && (llmEx.statusCode() == 401 || llmEx.statusCode() == 403)) {
+                return WakeupOutcome.failedPermanent(msg);
+            }
+            current = current.getCause();
+        }
+        if (fromResolver) {
+            return WakeupOutcome.failedPermanent(msg);
+        }
+        return WakeupOutcome.failedTransient(msg);
+    }
+
+    public static boolean isNoActionSentinel(String text) {
+        if (text == null) {
+            return false;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        return endsWithSentinel(trimmed, "NO_ACTION") || endsWithSentinel(trimmed, "HEARTBEAT_OK");
+    }
+
+    private static boolean endsWithSentinel(String trimmed, String sentinel) {
+        if (trimmed.equals(sentinel)) {
+            return true;
+        }
+        if (trimmed.length() > sentinel.length() && trimmed.endsWith(sentinel)) {
+            char prev = trimmed.charAt(trimmed.length() - sentinel.length() - 1);
+            return Character.isWhitespace(prev) || prev == ':' || prev == '-' || prev == '.';
+        }
+        return false;
+    }
+
+    private static String errorMessageOf(Throwable ex) {
+        if (ex == null) {
+            return "Unknown wakeup error";
+        }
+        return (ex.getMessage() != null && !ex.getMessage().isBlank())
+                ? ex.getMessage()
+                : ex.getClass().getSimpleName();
+    }
+
+    private record DeliverySubmission(boolean wakeupSubmitted, CompletableFuture<WakeupOutcome> outcome) {}
+
+    /**
+     * Dynamically registers an event listener on this runtime (for example, background subagent
+     * abort-cascade monitoring). Close the returned handle to unregister.
+     */
+    public AutoCloseable addEventListener(BiConsumer<EventContext, AgentEvent> listener) {
+        Objects.requireNonNull(listener, "listener");
+        dynamicEventListeners.add(listener);
+        return () -> dynamicEventListeners.remove(listener);
+    }
+
+    /**
+     * Dynamically registers an observer notified synchronously right after a new
+     * {@link RunControlPlane.Command.Inject} is published via {@link #deliverInject} or
+     * {@link #deliverInjectAsync}.
+     */
+    public AutoCloseable addInjectListener(Consumer<RunControlPlane.Command.Inject> listener) {
+        Objects.requireNonNull(listener, "listener");
+        injectListeners.add(listener);
+        return () -> injectListeners.remove(listener);
+    }
+
+    /**
+     * Dynamically registers an observer notified whenever a genuine (non-injected) human user turn
+     * runs for a session (RFC-019 §5.2).
+     */
+    public AutoCloseable addHumanTurnListener(Consumer<String> listener) {
+        Objects.requireNonNull(listener, "listener");
+        humanTurnListeners.add(listener);
+        return () -> humanTurnListeners.remove(listener);
+    }
+
+    /**
+     * Records a genuine human user turn for {@code sessionId}, notifying registered listeners
+     * (such as {@code ScheduleDispatcher} to reset its autonomous wakeup counter).
+     */
+    public void recordHumanUserTurn(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        for (Consumer<String> listener : humanTurnListeners) {
+            try {
+                listener.accept(sessionId);
+            } catch (RuntimeException ex) {
+                LOG.warn("Human turn listener threw exception for session '{}': {}",
+                        sessionId, ex.getMessage(), ex);
+            }
+        }
+    }
+
+    /**
+     * Emits a runtime-level {@link AgentEvent} (such as {@link AgentEvent.BackgroundTaskUpdated}
+     * or {@link AgentEvent.ScheduleUpdated}) to all registered runtime event listeners.
+     */
+    public void emitRuntimeEvent(String sessionId, Principal principal, AgentEvent event) {
+        Objects.requireNonNull(event, "event");
+        if (!hasEventListeners()) {
+            return;
+        }
+        EventContext ctx = new EventContext(
+                sessionId != null ? sessionId : event.sessionId(),
+                principal != null ? principal : Principal.anonymous(),
+                modelSpec
+        );
+        notifyEventListeners(ctx, event);
+    }
+
+    boolean hasEventListeners() {
+        return !eventListeners.isEmpty() || !dynamicEventListeners.isEmpty();
+    }
+
+    void notifyEventListeners(EventContext context, AgentEvent event) {
+        for (int i = 0, n = eventListeners.size(); i < n; i++) {
+            notifySingleRuntimeListener(eventListeners.get(i), context, event);
+        }
+        for (BiConsumer<EventContext, AgentEvent> listener : dynamicEventListeners) {
+            notifySingleRuntimeListener(listener, context, event);
+        }
+    }
+
+    private void notifySingleRuntimeListener(BiConsumer<EventContext, AgentEvent> listener,
+                                             EventContext context,
+                                             AgentEvent event) {
+        try {
+            listener.accept(context, event);
+        } catch (RuntimeException ex) {
+            LOG.warn("Runtime event listener threw exception while handling {} for session '{}': {}",
+                    event.getClass().getSimpleName(), context.sessionId(), ex.getMessage(), ex);
+        }
+    }
+
+    private void notifyInjectListeners(RunControlPlane.Command.Inject inject) {
+        for (Consumer<RunControlPlane.Command.Inject> listener : injectListeners) {
+            try {
+                listener.accept(inject);
+            } catch (RuntimeException ex) {
+                LOG.warn("Inject listener threw exception for session '{}': {}",
+                        inject.sessionId(), ex.getMessage(), ex);
+            }
+        }
     }
 
     public List<SessionSummary> listSessions(Principal principal) {
@@ -426,6 +762,7 @@ public final class AgentRuntime implements AutoCloseable {
     public ApprovalMode approvalMode() { return approvalMode; }
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
+    public WakeupRunOptionsResolver wakeupRunOptionsResolver() { return wakeupRunOptionsResolver; }
     public boolean eagerToolExecution() { return eagerToolExecution; }
 
     public static final class Builder {
@@ -462,6 +799,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ApprovalMode approvalMode = ApprovalMode.BLOCKING;
         private PendingApprovalPolicy pendingApprovalPolicy = PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         private ModelBindingResolver modelBindingResolver;
+        private WakeupRunOptionsResolver wakeupRunOptionsResolver;
         private boolean eagerToolExecution = false;
 
         public Builder instanceId(String instanceId) {
@@ -707,6 +1045,11 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder modelBindingResolver(ModelBindingResolver modelBindingResolver) {
             this.modelBindingResolver = modelBindingResolver;
+            return this;
+        }
+
+        public Builder wakeupRunOptionsResolver(WakeupRunOptionsResolver wakeupRunOptionsResolver) {
+            this.wakeupRunOptionsResolver = wakeupRunOptionsResolver;
             return this;
         }
 

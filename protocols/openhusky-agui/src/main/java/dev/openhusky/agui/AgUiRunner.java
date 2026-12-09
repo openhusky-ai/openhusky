@@ -7,6 +7,7 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -28,9 +29,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -42,11 +45,25 @@ import java.util.function.Function;
  * <p>Supports stateless multi-pod deployments via {@link dev.openhusky.core.cluster.SessionLeaseManager},
  * {@link RunControlPlane}, {@link EventStreamLog}, and Archetype B suspended HITL approvals.</p>
  */
-public final class AgUiRunner {
+public final class AgUiRunner implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(AgUiRunner.class);
 
     private record ActiveRunEntry(String runId, AgentSession session) {}
+
+    private static final class WakeupStreamState {
+        final String threadId;
+        final String runId;
+        final AgUiEventMapper mapper;
+        final ReentrantLock lock = new ReentrantLock();
+        volatile boolean terminal;
+
+        WakeupStreamState(String threadId, String runId) {
+            this.threadId = threadId;
+            this.runId = runId;
+            this.mapper = new AgUiEventMapper(threadId, runId);
+        }
+    }
 
     @FunctionalInterface
     private interface TrackedRunExecutor {
@@ -61,7 +78,11 @@ public final class AgUiRunner {
     private final AgUiApprovalBroker approvalBroker;
     private final EventStreamLog eventStreamLog;
     private final ConcurrentHashMap<String, ActiveRunEntry> activeRuns = new ConcurrentHashMap<>();
+    private final Set<String> locallyTrackedRunIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, WakeupStreamState> wakeupStreams = new ConcurrentHashMap<>();
     private final AgUiRunStreamTailer streamTailer;
+    private final AutoCloseable runtimeEventSubscription;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private AgUiRunner(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
@@ -78,6 +99,7 @@ public final class AgUiRunner {
                 ? builder.eventStreamLog
                 : new InMemoryEventStreamLog();
         this.streamTailer = new AgUiRunStreamTailer(this);
+        this.runtimeEventSubscription = this.runtime.addEventListener(this::onRuntimeEvent);
     }
 
     public static Builder builder(AgentRuntime runtime) {
@@ -94,6 +116,21 @@ public final class AgUiRunner {
 
     public EventStreamLog eventStreamLog() {
         return eventStreamLog;
+    }
+
+    /**
+     * Unregisters this runner's runtime event bridge listener cleanly. Idempotent.
+     */
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            try {
+                runtimeEventSubscription.close();
+            } catch (Exception ex) {
+                log.warn("Failed to unregister AgUiRunner runtime event listener: {}", ex.getMessage(), ex);
+            }
+            wakeupStreams.clear();
+        }
     }
 
     /**
@@ -380,8 +417,13 @@ public final class AgUiRunner {
                         try {
                             runSequenced(followUpInput, principal, effectiveOpts, AbortSignal.none(), ignored -> {});
                         } catch (ConcurrentRunException busy) {
-                            // Another pod acquired the lease right after our probe closed; re-enqueue durably.
-                            runtime.controlPlane().publish(claimedCmd);
+                            // Another pod acquired the lease right after our probe closed; re-enqueue durably with a fresh commandId.
+                            runtime.controlPlane().publish(new RunControlPlane.Command.FollowUp(
+                                    UUID.randomUUID().toString(),
+                                    claimedCmd.sessionId(),
+                                    claimedCmd.text(),
+                                    claimedCmd.actorId(),
+                                    Instant.now()));
                         } catch (RuntimeException ex) {
                             log.warn("Background follow-up execution failed for threadId={}: {}",
                                     threadId, ex.getMessage(), ex);
@@ -649,6 +691,8 @@ public final class AgUiRunner {
         AgUiEventMapper mapper = new AgUiEventMapper(threadId, runId);
         ActiveRunEntry runEntry = new ActiveRunEntry(runId, session);
         AtomicBoolean runStarted = new AtomicBoolean(false);
+        Set<String> trackedInternalRunIds = ConcurrentHashMap.newKeySet();
+        locallyTrackedRunIds.add(runId);
 
         try (AutoCloseable abortRegistration = effectiveSignal.onAbort(() -> {
             session.abort(effectiveSignal.reason());
@@ -657,7 +701,7 @@ public final class AgUiRunner {
             }
         })) {
             return executor.execute(agentEvent -> dispatchMappedEvents(
-                    threadId, runId, runEntry, runStarted, mapper, agentEvent, sink));
+                    threadId, runId, runEntry, runStarted, trackedInternalRunIds, mapper, agentEvent, sink));
         } catch (SessionBusyException ex) {
             throw new ConcurrentRunException(ex.getMessage(), ex);
         } catch (RuntimeException ex) {
@@ -666,6 +710,8 @@ public final class AgUiRunner {
             throw new IllegalStateException(failureMessage, ex);
         } finally {
             activeRuns.remove(threadId, runEntry);
+            locallyTrackedRunIds.remove(runId);
+            locallyTrackedRunIds.removeAll(trackedInternalRunIds);
             if (runStarted.get()) {
                 eventStreamLog.markTerminal(runId);
             }
@@ -700,13 +746,20 @@ public final class AgUiRunner {
             String runId,
             ActiveRunEntry runEntry,
             AtomicBoolean runStarted,
+            Set<String> trackedInternalRunIds,
             AgUiEventMapper mapper,
             AgentEvent agentEvent,
             Consumer<EventStreamLog.SequencedEvent> sink
     ) {
-        if (agentEvent instanceof AgentEvent.RunStarted && runStarted.compareAndSet(false, true)) {
-            activeRuns.put(threadId, runEntry);
-            eventStreamLog.registerRunThread(runId, threadId);
+        if (agentEvent instanceof AgentEvent.RunStarted rs) {
+            if (rs.runId() != null && !rs.runId().isBlank()) {
+                locallyTrackedRunIds.add(rs.runId());
+                trackedInternalRunIds.add(rs.runId());
+            }
+            if (runStarted.compareAndSet(false, true)) {
+                activeRuns.put(threadId, runEntry);
+                eventStreamLog.registerRunThread(runId, threadId);
+            }
         }
         List<AgUiEvent> events = mapper.map(agentEvent);
         for (AgUiEvent agUiEvent : events) {
@@ -723,6 +776,160 @@ public final class AgUiRunner {
                 }
             }
         }
+    }
+
+    /**
+     * Bridges background / scheduled IDLE wakeup runs (started outside HTTP {@code /run} or {@code /approve})
+     * into {@link #eventStreamLog} so reconnecting clients polling thread status or tailing run streams
+     * observe wakeup execution cleanly (RFC-019 §6.1).
+     */
+    private void onRuntimeEvent(EventContext context, AgentEvent event) {
+        if (closed.get() || event == null) {
+            return;
+        }
+        if (event instanceof AgentEvent.RunStarted rs) {
+            String runId = rs.runId();
+            if (runId == null || runId.isBlank() || locallyTrackedRunIds.contains(runId)) {
+                return;
+            }
+            String threadId = (rs.sessionId() != null && !rs.sessionId().isBlank())
+                    ? rs.sessionId()
+                    : (context != null ? context.sessionId() : null);
+            if (threadId == null || threadId.isBlank()) {
+                return;
+            }
+            WakeupStreamState state = new WakeupStreamState(threadId, runId);
+            if (wakeupStreams.putIfAbsent(runId, state) != null) {
+                return;
+            }
+            state.lock.lock();
+            try {
+                if (state.terminal) {
+                    return;
+                }
+                eventStreamLog.registerRunThread(runId, threadId);
+                appendMappedWakeupEvents(state, rs);
+            } finally {
+                state.lock.unlock();
+            }
+            return;
+        }
+
+        String runId = extractRunId(event);
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        WakeupStreamState state = wakeupStreams.get(runId);
+        if (state == null) {
+            return;
+        }
+        boolean isTerminal = (event instanceof AgentEvent.RunFinished || event instanceof AgentEvent.RunError);
+        state.lock.lock();
+        try {
+            if (state.terminal) {
+                return;
+            }
+            try {
+                appendMappedWakeupEvents(state, event);
+            } finally {
+                if (isTerminal) {
+                    state.terminal = true;
+                    wakeupStreams.remove(runId, state);
+                    eventStreamLog.markTerminal(runId);
+                }
+            }
+        } finally {
+            state.lock.unlock();
+        }
+    }
+
+    private void appendMappedWakeupEvents(WakeupStreamState state, AgentEvent agentEvent) {
+        List<AgUiEvent> events = state.mapper.map(agentEvent);
+        for (AgUiEvent agUiEvent : events) {
+            eventStreamLog.append(state.runId, agUiEvent);
+            if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
+                Map<String, Map<String, Object>> projected = ((AgentEvent.RunStarted) agentEvent).initialState();
+                if (!projected.isEmpty()) {
+                    Map<String, Object> snapshot = new LinkedHashMap<>(projected);
+                    AgUiEvent.StateSnapshot snapEvent = new AgUiEvent.StateSnapshot(
+                            snapshot, agUiEvent.timestamp(), Map.of());
+                    eventStreamLog.append(state.runId, snapEvent);
+                }
+            }
+        }
+    }
+
+    private static String extractRunId(AgentEvent event) {
+        if (event instanceof AgentEvent.RunStarted e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.TurnStarted e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.StepStarted e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.StepFinished e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.TextDelta e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ThinkingDelta e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ToolCallDelta e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ToolCallStarted e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ToolCallProgress e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ToolCallFinished e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ApprovalRequested e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ApprovalResolved e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.StateDelta e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.SteeringApplied e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ContextInjected e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.CompactionApplied e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ModelChanged e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.PermissionPolicyChanged e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.DoomLoopDetected e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.ModelRetryScheduled e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.TurnFinished e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.RunFinished e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.RunError e) {
+            return e.runId();
+        }
+        return null;
     }
 
     private AgentSession openSessionForResume(String threadId, String runId, Principal principal) {

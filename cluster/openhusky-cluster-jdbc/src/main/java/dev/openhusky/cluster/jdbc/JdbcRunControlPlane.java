@@ -49,6 +49,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private static final String TYPE_ABORT = "ABORT";
     private static final String TYPE_STEER = "STEER";
     private static final String TYPE_FOLLOW_UP = "FOLLOW_UP";
+    private static final String TYPE_INJECT = "INJECT";
 
     private final DataSource dataSource;
     private final JdbcDialect dialect;
@@ -96,6 +97,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public void publish(Command command) {
+        publishIdempotent(command);
+    }
+
+    @Override
+    public boolean publishIdempotent(Command command) {
         Objects.requireNonNull(command, "command");
         String commandType;
         String runId = null;
@@ -115,6 +121,16 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         } else if (command instanceof Command.FollowUp followUp) {
             commandType = TYPE_FOLLOW_UP;
             payloadJson = encodeJson(Map.of("text", followUp.text()));
+        } else if (command instanceof Command.Inject inject) {
+            commandType = TYPE_INJECT;
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("text", inject.text());
+            payload.put("source", inject.source());
+            payload.put("discardOnAbort", inject.discardOnAbort());
+            if (!inject.metadata().isEmpty()) {
+                payload.put("metadata", inject.metadata());
+            }
+            payloadJson = encodeJson(payload);
         } else {
             throw new IllegalStateException("Unhandled RunControlPlane.Command: " + command);
         }
@@ -136,10 +152,14 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             }
             nudgeDispatcher.emitPgNotifyBestEffort(conn, command.sessionId());
         } catch (SQLException e) {
+            if (JdbcDialect.isDuplicateKey(e)) {
+                return false;
+            }
             throw new IllegalStateException("JDBC error publishing control command " + command.commandId(), e);
         }
 
         nudgeDispatcher.fireNudges(command.sessionId());
+        return true;
     }
 
     @Override
@@ -172,6 +192,73 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             }
             return drained.isEmpty() ? List.of() : List.copyOf(drained);
         }, "Failed to drain steer commands for session " + sessionId);
+    }
+
+    @Override
+    public List<Command.Inject> drainInject(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return List.of();
+        }
+        return JdbcSupport.inTransaction(dataSource, conn -> {
+            String selectSql = "SELECT seq_no, command_id, actor_id, payload_json, created_at FROM " + commandsTable
+                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
+                    + " ORDER BY seq_no ASC FOR UPDATE";
+            List<Long> seqNos = new ArrayList<>();
+            List<Command.Inject> drained = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                ps.setString(1, sessionId);
+                ps.setString(2, TYPE_INJECT);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        seqNos.add(rs.getLong(1));
+                        String cmdId = rs.getString(2);
+                        String actorId = rs.getString(3);
+                        JsonNode payload = parseJsonPayload(rs.getString(4));
+                        Instant createdAt = JdbcSupport.getInstantUtc(rs, 5);
+                        String text = readTextField(payload, "text");
+                        String source = readTextField(payload, "source");
+                        boolean discardOnAbort = payload != null && payload.path("discardOnAbort").asBoolean(false);
+                        Map<String, Object> metadata = readMetadataField(payload);
+                        drained.add(new Command.Inject(
+                                cmdId, sessionId, text == null ? "" : text, source, metadata,
+                                discardOnAbort, actorId, createdAt));
+                    }
+                }
+            }
+            if (!seqNos.isEmpty()) {
+                markClaimed(conn, seqNos, clock.instant());
+            }
+            return drained.isEmpty() ? List.of() : List.copyOf(drained);
+        }, "Failed to drain inject commands for session " + sessionId);
+    }
+
+    @Override
+    public void discardAbortableInjects(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        JdbcSupport.inTransaction(dataSource, conn -> {
+            String selectSql = "SELECT seq_no, payload_json FROM " + commandsTable
+                    + " WHERE session_id = ? AND command_type = ? AND claimed_at IS NULL"
+                    + " ORDER BY seq_no ASC FOR UPDATE";
+            List<Long> abortableSeqNos = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                ps.setString(1, sessionId);
+                ps.setString(2, TYPE_INJECT);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        JsonNode payload = parseJsonPayload(rs.getString(2));
+                        if (payload != null && payload.path("discardOnAbort").asBoolean(false)) {
+                            abortableSeqNos.add(rs.getLong(1));
+                        }
+                    }
+                }
+            }
+            if (!abortableSeqNos.isEmpty()) {
+                markClaimed(conn, abortableSeqNos, clock.instant());
+            }
+            return null;
+        }, "Failed to discard abortable inject commands for session " + sessionId);
     }
 
     @Override
@@ -305,16 +392,39 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     }
 
     private static String readJsonField(String payloadJson, String fieldName) {
+        return readTextField(parseJsonPayload(payloadJson), fieldName);
+    }
+
+    private static JsonNode parseJsonPayload(String payloadJson) {
         if (payloadJson == null || payloadJson.isBlank()) {
             return null;
         }
         try {
-            JsonNode node = MAPPER.readTree(payloadJson);
-            JsonNode field = node.get(fieldName);
-            return (field == null || field.isNull()) ? null : field.asText();
+            return MAPPER.readTree(payloadJson);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Corrupted control command payload JSON", e);
         }
+    }
+
+    private static String readTextField(JsonNode node, String fieldName) {
+        if (node == null) {
+            return null;
+        }
+        JsonNode field = node.get(fieldName);
+        return (field == null || field.isNull()) ? null : field.asText();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> readMetadataField(JsonNode node) {
+        if (node == null) {
+            return Map.of();
+        }
+        JsonNode metaNode = node.get("metadata");
+        if (metaNode == null || metaNode.isNull() || !metaNode.isObject()) {
+            return Map.of();
+        }
+        Map<String, Object> parsed = MAPPER.convertValue(metaNode, LinkedHashMap.class);
+        return parsed == null || parsed.isEmpty() ? Map.of() : parsed;
     }
 
     public static final class Builder {
