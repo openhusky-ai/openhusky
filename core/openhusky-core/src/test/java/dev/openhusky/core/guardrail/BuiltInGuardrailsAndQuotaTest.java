@@ -209,11 +209,19 @@ class BuiltInGuardrailsAndQuotaTest {
         }
         assertEquals("First sentence.", sentenceWindows.get(0));
 
-        // 3. OPTIMISTIC_STREAM emits immediately and surfaces Block(retractPrevious=true) on complete
+        // 3. OPTIMISTIC_STREAM emits immediately while async moderation is in-flight and surfaces Block(retractPrevious=true) on complete
+        CountDownLatch releaseOptEval = new CountDownLatch(1);
         SlidingWindowBatchOutputGuardrail optGuard = SlidingWindowBatchOutputGuardrail.builder("batch-opt",
-                        req -> req.text().contains("FLAG")
-                                ? SlidingWindowBatchOutputGuardrail.ModerationVerdict.block("OPT_BLK", "flagged", "Retracted")
-                                : SlidingWindowBatchOutputGuardrail.ModerationVerdict.allow())
+                        req -> {
+                            try {
+                                releaseOptEval.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return req.text().contains("FLAG")
+                                    ? SlidingWindowBatchOutputGuardrail.ModerationVerdict.block("OPT_BLK", "flagged", "Retracted")
+                                    : SlidingWindowBatchOutputGuardrail.ModerationVerdict.allow();
+                        })
                 .chunkSize(10)
                 .overlapChars(2)
                 .emitMode(SlidingWindowBatchOutputGuardrail.EmitMode.OPTIMISTIC_STREAM)
@@ -221,9 +229,12 @@ class BuiltInGuardrailsAndQuotaTest {
         try (OutputStreamGuardrail.Session session = optGuard.openSession(ctx)) {
             OutputStreamGuardrail.ChunkAction immediate = session.onChunk(OutputStreamGuardrail.Channel.TEXT, "hello FLAG!");
             assertInstanceOf(OutputStreamGuardrail.ChunkAction.Emit.class, immediate);
+            releaseOptEval.countDown();
             OutputStreamGuardrail.FinalAction fin = session.onComplete(OutputStreamGuardrail.Channel.TEXT);
             OutputStreamGuardrail.FinalAction.Block blk = assertInstanceOf(OutputStreamGuardrail.FinalAction.Block.class, fin);
             assertTrue(blk.retractPrevious(), "OPTIMISTIC_STREAM block must request retractPrevious=true");
+        } finally {
+            releaseOptEval.countDown();
         }
 
         // 4. failOpen(true) vs default fail-closed
