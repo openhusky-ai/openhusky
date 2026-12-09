@@ -33,9 +33,29 @@ public interface McpTransport extends AutoCloseable {
                          Consumer<JsonNode> onNotification);
 
     /**
+     * Context-aware overload carrying per-request {@link McpRequestContext} (principal and tool attributes).
+     */
+    default Response sendRequest(long requestId,
+                                 String method,
+                                 JsonNode params,
+                                 Duration timeout,
+                                 AbortSignal signal,
+                                 Consumer<JsonNode> onNotification,
+                                 McpRequestContext requestContext) {
+        return sendRequest(requestId, method, params, timeout, signal, onNotification);
+    }
+
+    /**
      * Sends a JSON-RPC 2.0 notification (no response expected).
      */
     void sendNotification(String method, JsonNode params);
+
+    /**
+     * Context-aware overload for sending a JSON-RPC 2.0 notification.
+     */
+    default void sendNotification(String method, JsonNode params, McpRequestContext requestContext) {
+        sendNotification(method, params);
+    }
 
     /**
      * Registers a handler for unsolicited server-to-client notifications (e.g. notifications/tools/list_changed).
@@ -52,6 +72,17 @@ public interface McpTransport extends AutoCloseable {
      * Allows McpClient to transparently re-run initialize() and retry once.
      */
     default void setSessionExpiredHandler(Runnable onSessionExpired) {}
+
+    /**
+     * Context-aware session expiry/cold-start hook carrying the triggering {@link McpRequestContext}.
+     */
+    default void setSessionExpiredHandler(Consumer<McpRequestContext> onSessionExpired) {
+        if (onSessionExpired == null) {
+            setSessionExpiredHandler((Runnable) null);
+        } else {
+            setSessionExpiredHandler(() -> onSessionExpired.accept(McpRequestContext.SYSTEM));
+        }
+    }
 
     @Override
     void close();

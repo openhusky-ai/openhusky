@@ -344,6 +344,29 @@ public final class TrajectoryRecorder {
                 }
                 active.addLifecycleEvent("ModelRetryScheduled", mrs.timestamp(), attrs);
             }
+        } else if (event instanceof AgentEvent.GuardrailTriggered gt) {
+            ActiveTrajectory active = activeRuns.get(gt.runId());
+            if (active != null) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                attrs.put("direction", gt.direction().name());
+                attrs.put("guardrailName", gt.guardrailName());
+                attrs.put("code", gt.code());
+                attrs.put("reason", gt.reason());
+                attrs.put("action", gt.action().name());
+                attrs.put("retractPrevious", gt.retractPrevious());
+                active.addLifecycleEvent("GuardrailTriggered", gt.timestamp(), attrs);
+            }
+        } else if (event instanceof AgentEvent.QuotaExceeded qe) {
+            ActiveTrajectory active = activeRuns.get(qe.runId());
+            if (active != null) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                attrs.put("quotaType", qe.quotaType());
+                attrs.put("reason", qe.reason());
+                if (qe.retryAfter() != null) {
+                    attrs.put("retryAfterMs", qe.retryAfter().toMillis());
+                }
+                active.addLifecycleEvent("QuotaExceeded", qe.timestamp(), attrs);
+            }
         } else if (event instanceof AgentEvent.RunError re) {
             ActiveTrajectory active = activeRuns.get(re.runId());
             if (active != null) {

@@ -12,6 +12,7 @@ public sealed interface ContentBlock permits
         ContentBlock.TextBlock,
         ContentBlock.ThinkingBlock,
         ContentBlock.ImageBlock,
+        ContentBlock.DocumentBlock,
         ContentBlock.ToolCallBlock,
         ContentBlock.ToolResultBlock {
 
@@ -46,6 +47,76 @@ public sealed interface ContentBlock permits
                     Objects.requireNonNull(base64Data, "base64Data"),
                     null
             );
+        }
+    }
+
+    /**
+     * Multimodal document attachment (PDF, plain text, markdown, CSV, HTML, etc.) sourced from
+     * exactly one of inline base64 bytes, a remote/data/GCS URL, or a provider-managed file ID.
+     */
+    record DocumentBlock(
+            String mediaType,
+            String filename,
+            String base64Data,
+            String url,
+            String fileId
+    ) implements ContentBlock {
+        public DocumentBlock {
+            mediaType = normalizeOptional(mediaType);
+            filename = normalizeOptional(filename);
+            base64Data = normalizeOptional(base64Data);
+            url = normalizeOptional(url);
+            fileId = normalizeOptional(fileId);
+
+            int sourceCount = (base64Data != null ? 1 : 0)
+                    + (url != null ? 1 : 0)
+                    + (fileId != null ? 1 : 0);
+            if (sourceCount != 1) {
+                throw new IllegalArgumentException(
+                        "DocumentBlock must specify exactly one source (base64Data, url, or fileId), got " + sourceCount);
+            }
+            if (base64Data != null && mediaType == null) {
+                throw new IllegalArgumentException(
+                        "DocumentBlock with base64Data requires non-blank mediaType (e.g. 'application/pdf')");
+            }
+        }
+
+        public static DocumentBlock fromBase64(String mediaType, String filename, String base64Data) {
+            return new DocumentBlock(
+                    Objects.requireNonNull(mediaType, "mediaType"),
+                    filename,
+                    Objects.requireNonNull(base64Data, "base64Data"),
+                    null,
+                    null
+            );
+        }
+
+        public static DocumentBlock fromBase64(String mediaType, String base64Data) {
+            return fromBase64(mediaType, null, base64Data);
+        }
+
+        public static DocumentBlock fromUrl(String mediaType, String filename, String url) {
+            return new DocumentBlock(mediaType, filename, null, Objects.requireNonNull(url, "url"), null);
+        }
+
+        public static DocumentBlock fromUrl(String url) {
+            return fromUrl(null, null, url);
+        }
+
+        public static DocumentBlock fromFileId(String fileId) {
+            return fromFileId(null, null, fileId);
+        }
+
+        public static DocumentBlock fromFileId(String mediaType, String filename, String fileId) {
+            return new DocumentBlock(mediaType, filename, null, null, Objects.requireNonNull(fileId, "fileId"));
+        }
+
+        private static String normalizeOptional(String s) {
+            if (s == null) {
+                return null;
+            }
+            String trimmed = s.trim();
+            return trimmed.isEmpty() ? null : trimmed;
         }
     }
 

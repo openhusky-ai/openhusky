@@ -43,6 +43,7 @@ final class EagerToolDispatcher {
     private final String runId;
     private final Principal principal;
     private final ToolInvocationRunner toolRunner;
+    private final ResolvedToolCatalog toolCatalog;
     private final EffectiveRunConfig runConfig;
     private final Map<String, Map<String, Object>> projectedState;
     private final AbortSignal runSignal;
@@ -58,6 +59,7 @@ final class EagerToolDispatcher {
                         String runId,
                         Principal principal,
                         ToolInvocationRunner toolRunner,
+                        ResolvedToolCatalog toolCatalog,
                         EffectiveRunConfig runConfig,
                         Map<String, Map<String, Object>> projectedState,
                         AbortSignal runSignal,
@@ -68,6 +70,7 @@ final class EagerToolDispatcher {
         this.runId = runId;
         this.principal = principal;
         this.toolRunner = toolRunner;
+        this.toolCatalog = toolCatalog;
         this.runConfig = runConfig;
         this.projectedState = projectedState;
         this.runSignal = runSignal;
@@ -84,7 +87,7 @@ final class EagerToolDispatcher {
             return;
         }
 
-        AgentTool tool = runtime.tools().get(call.name());
+        AgentTool tool = toolCatalog.get(call.name());
         if (tool == null || tool.executionMode() != ToolExecutionMode.PARALLEL_SAFE) {
             return;
         }
@@ -270,7 +273,8 @@ final class EagerToolDispatcher {
                     principal,
                     toolAbort.signal(),
                     this::onProgress,
-                    attrs
+                    attrs,
+                    projectedState
             );
 
             AbortableTaskExecutor.TimedTaskHandle<EagerOutcome> handle = AbortableTaskExecutor.submitTimedTask(

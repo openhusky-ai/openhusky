@@ -3,6 +3,7 @@ package dev.openhusky.ai.transport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
@@ -10,6 +11,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transform.MessageTransformer;
 import dev.openhusky.ai.util.UnicodeSanitizer;
@@ -46,7 +48,7 @@ final class OpenAiChatRequestEncoder {
                     : "max_completion_tokens";
             root.put(maxTokensField, request.maxOutputTokens());
         }
-        applyThinkingOptions(root, request.reasoningEffort(), compat);
+        applyThinkingOptions(root, request.reasoningEffort(), model, compat);
         if (compat.supportsPromptCacheKey() && request.cacheRetention() != CacheRetention.NONE) {
             String clampedKey = TransportSupport.clampPromptCacheKey(request.cacheKey());
             if (clampedKey != null) {
@@ -54,9 +56,12 @@ final class OpenAiChatRequestEncoder {
             }
         }
 
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        MessageTransformer.Target target = new MessageTransformer.Target(
+                model.protocol(), config.providerId(), model.id());
+        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
+        boolean hasTools = !request.tools().isEmpty() || !request.serverTools().isEmpty();
         ObjectNode responseFormatNode = resolveResponseFormat(
-                request.responseFormat(), compat, !request.tools().isEmpty());
+                request.responseFormat(), compat, hasTools);
         String effectiveSystemPrompt = resolveEffectiveSystemPrompt(
                 request.responseFormat(), compat, transformed, request.systemPrompt());
 
@@ -70,9 +75,9 @@ final class OpenAiChatRequestEncoder {
             sys.put("content", UnicodeSanitizer.sanitizeSurrogates(effectiveSystemPrompt));
         }
 
-        appendConvertedMessages(messagesArray, transformed, model, compat, instructionRole);
+        appendConvertedMessages(messagesArray, transformed, model, compat, instructionRole, config.providerId());
 
-        if (!request.tools().isEmpty()) {
+        if (hasTools) {
             ArrayNode toolsArray = root.putArray("tools");
             for (ToolSpec tool : request.tools()) {
                 ObjectNode toolObj = toolsArray.addObject();
@@ -81,6 +86,28 @@ final class OpenAiChatRequestEncoder {
                 fn.put("name", tool.name());
                 fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 fn.set("parameters", tool.inputSchema());
+            }
+            for (ServerTool serverTool : request.serverTools()) {
+                if (serverTool instanceof ServerTool.Raw raw) {
+                    toolsArray.add(raw.spec().deepCopy());
+                } else if (serverTool instanceof ServerTool.WebSearch) {
+                    throw new InvalidRequestException(
+                            "OpenAI Chat Completions does not support portable ServerTool.WebSearch; "
+                                    + "use OpenAI Responses API or ServerTool.raw(...)",
+                            config.providerId(), 400, null, null);
+                } else if (serverTool instanceof ServerTool.CodeExecution) {
+                    throw new InvalidRequestException(
+                            "OpenAI Chat Completions does not support portable ServerTool.CodeExecution; "
+                                    + "use OpenAI Responses API or ServerTool.raw(...)",
+                            config.providerId(), 400, null, null);
+                } else if (serverTool instanceof ServerTool.UrlContext) {
+                    throw new InvalidRequestException(
+                            "OpenAI Chat Completions does not support portable ServerTool.UrlContext; "
+                                    + "use Google Gemini or ServerTool.raw(...)",
+                            config.providerId(), 400, null, null);
+                } else {
+                    throw new IllegalStateException("Unhandled ServerTool: " + serverTool);
+                }
             }
         }
         if (responseFormatNode != null) {
@@ -171,7 +198,12 @@ final class OpenAiChatRequestEncoder {
         return false;
     }
 
-    private static void applyThinkingOptions(ObjectNode root, ReasoningEffort effort, OpenAiCompat compat) {
+    private static void applyThinkingOptions(
+            ObjectNode root,
+            ReasoningEffort effort,
+            ModelSpec model,
+            OpenAiCompat compat
+    ) {
         switch (compat.thinkingFormat()) {
             case OPENAI_REASONING_EFFORT, DEEPSEEK_REASONING -> {
                 if (effort != ReasoningEffort.NONE) {
@@ -186,6 +218,13 @@ final class OpenAiChatRequestEncoder {
             }
             case ZHIPU_THINKING -> root.putObject("thinking")
                     .put("type", effort != ReasoningEffort.NONE ? "enabled" : "disabled");
+            case VOLCENGINE_THINKING -> {
+                if (effort != ReasoningEffort.NONE) {
+                    root.putObject("thinking").put("type", "enabled");
+                } else if (model.capabilities().thinking()) {
+                    root.putObject("thinking").put("type", "disabled");
+                }
+            }
             case NONE -> {
                 // Provider does not accept thinking/reasoning parameters.
             }
@@ -208,7 +247,8 @@ final class OpenAiChatRequestEncoder {
             List<Message> messages,
             ModelSpec model,
             OpenAiCompat compat,
-            String instructionRole
+            String instructionRole,
+            String providerId
     ) {
         ObjectMapper mapper = TransportSupport.mapper();
         for (int i = 0; i < messages.size(); i++) {
@@ -216,11 +256,11 @@ final class OpenAiChatRequestEncoder {
             if (msg instanceof Message.SystemMessage sm) {
                 appendSystemMessage(out, sm, instructionRole);
             } else if (msg instanceof Message.UserMessage um) {
-                appendUserMessage(out, um);
+                appendUserMessage(out, um, providerId);
             } else if (msg instanceof Message.AssistantMessage am) {
                 appendAssistantMessage(out, am, model, compat);
             } else if (msg instanceof Message.ToolMessage) {
-                i = appendToolMessageRun(out, messages, i, model, compat, mapper);
+                i = appendToolMessageRun(out, messages, i, model, compat, providerId, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
@@ -236,9 +276,10 @@ final class OpenAiChatRequestEncoder {
         }
     }
 
-    private static void appendUserMessage(ArrayNode out, Message.UserMessage um) {
+    private static void appendUserMessage(ArrayNode out, Message.UserMessage um, String providerId) {
         boolean hasImages = um.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-        if (!hasImages) {
+        boolean hasDocuments = um.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
+        if (!hasImages && !hasDocuments) {
             ObjectNode node = out.addObject();
             node.put("role", "user");
             node.put("content", UnicodeSanitizer.sanitizeSurrogates(um.plainText()));
@@ -256,8 +297,29 @@ final class OpenAiChatRequestEncoder {
                 ObjectNode part = parts.addObject();
                 part.put("type", "image_url");
                 part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
+            } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                parts.add(buildFilePart(doc, providerId));
             }
         }
+    }
+
+    private static ObjectNode buildFilePart(ContentBlock.DocumentBlock doc, String providerId) {
+        if (doc.url() != null) {
+            throw new InvalidRequestException(
+                    "OpenAI Chat Completions 'file' content part does not support remote URLs; "
+                            + "provide base64Data, fileId, or use OpenAI Responses API",
+                    providerId, 400, null, null);
+        }
+        ObjectNode part = TransportSupport.mapper().createObjectNode();
+        part.put("type", "file");
+        ObjectNode file = part.putObject("file");
+        if (doc.base64Data() != null) {
+            file.put("filename", TransportSupport.effectiveDocumentFilename(doc));
+            file.put("file_data", "data:" + doc.mediaType() + ";base64," + doc.base64Data());
+        } else {
+            file.put("file_id", doc.fileId());
+        }
+        return part;
     }
 
     private static void appendAssistantMessage(
@@ -326,15 +388,29 @@ final class OpenAiChatRequestEncoder {
             int startIndex,
             ModelSpec model,
             OpenAiCompat compat,
+            String providerId,
             ObjectMapper mapper
     ) {
         List<ContentBlock.ImageBlock> deferredImages = new ArrayList<>();
+        List<ContentBlock.DocumentBlock> deferredDocuments = new ArrayList<>();
         int j = startIndex;
         while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
             for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
                 String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
                 boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-                String wireText = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
+                boolean hasDocs = tr.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
+                String wireText;
+                if (!text.isBlank()) {
+                    wireText = text;
+                } else if (hasImgs && hasDocs) {
+                    wireText = "(see attached image and document)";
+                } else if (hasImgs) {
+                    wireText = "(see attached image)";
+                } else if (hasDocs) {
+                    wireText = "(see attached document)";
+                } else {
+                    wireText = "(no tool output)";
+                }
 
                 ObjectNode toolNode = out.addObject();
                 toolNode.put("role", "tool");
@@ -351,20 +427,38 @@ final class OpenAiChatRequestEncoder {
                         }
                     }
                 }
+                if (hasDocs) {
+                    for (ContentBlock b : tr.content()) {
+                        if (b instanceof ContentBlock.DocumentBlock doc) {
+                            deferredDocuments.add(doc);
+                        }
+                    }
+                }
             }
             j++;
         }
-        if (!deferredImages.isEmpty()) {
-            ObjectNode imgUser = mapper.createObjectNode();
-            imgUser.put("role", "user");
-            ArrayNode parts = imgUser.putArray("content");
-            parts.addObject().put("type", "text").put("text", "Attached image(s) from tool result:");
+        if (!deferredImages.isEmpty() || !deferredDocuments.isEmpty()) {
+            ObjectNode attachUser = mapper.createObjectNode();
+            attachUser.put("role", "user");
+            ArrayNode parts = attachUser.putArray("content");
+            String label;
+            if (!deferredImages.isEmpty() && !deferredDocuments.isEmpty()) {
+                label = "Attached image(s) and document(s) from tool result:";
+            } else if (!deferredImages.isEmpty()) {
+                label = "Attached image(s) from tool result:";
+            } else {
+                label = "Attached document(s) from tool result:";
+            }
+            parts.addObject().put("type", "text").put("text", label);
             for (ContentBlock.ImageBlock ib : deferredImages) {
                 ObjectNode part = parts.addObject();
                 part.put("type", "image_url");
                 part.putObject("image_url").put("url", TransportSupport.imageUrl(ib));
             }
-            out.add(imgUser);
+            for (ContentBlock.DocumentBlock doc : deferredDocuments) {
+                parts.add(buildFilePart(doc, providerId));
+            }
+            out.add(attachUser);
         }
         return j - 1;
     }

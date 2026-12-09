@@ -4,6 +4,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.StateSnapshotFreezer;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -42,7 +43,7 @@ final class BatchResultLedger {
         this.sessionId = sessionId;
         this.messageAppender = messageAppender;
         this.statePatchAppender = statePatchAppender;
-        this.projectedState = initialProjectedState != null ? initialProjectedState : Map.of();
+        this.projectedState = StateSnapshotFreezer.freezeState(initialProjectedState);
     }
 
     Map<String, Map<String, Object>> snapshotProjectedState() {
@@ -340,15 +341,13 @@ final class BatchResultLedger {
             if (kv.getValue() == null) {
                 nextNs.remove(kv.getKey());
             } else {
-                nextNs.put(kv.getKey(), kv.getValue());
+                nextNs.put(kv.getKey(), StateSnapshotFreezer.deepFreeze(kv.getValue()));
             }
         }
-        Map<String, Object> immutableNs = nextNs.isEmpty()
-                ? Map.of()
-                : Collections.unmodifiableMap(nextNs);
+        Map<String, Object> immutableNs = StateSnapshotFreezer.freezeNamespace(nextNs);
         Map<String, Map<String, Object>> nextState = new LinkedHashMap<>(currentState);
         nextState.put(namespace, immutableNs);
-        return Collections.unmodifiableMap(nextState);
+        return StateSnapshotFreezer.freezeState(nextState);
     }
 
     private static String truncate(String s, int max) {

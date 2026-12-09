@@ -2,6 +2,7 @@ package dev.openhusky.agui;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
 import dev.openhusky.core.runtime.PendingApprovalConflictException;
 import dev.openhusky.core.runtime.PendingApprovalInfo;
@@ -12,6 +13,7 @@ import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionCorruptionException;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -36,7 +38,16 @@ public final class AgUiHttpProtocol {
 
     public record ApproveRequest(String approvalId, String threadId, ApprovalDecision decision) {}
 
-    public record HttpError(int statusCode, String message) {}
+    public record HttpError(int statusCode, String message, Map<String, String> headers) {
+        public HttpError {
+            headers = (headers == null || headers.isEmpty()) ? Map.of() : Map.copyOf(headers);
+        }
+
+        /** Backward-compatible 2-arg constructor. */
+        public HttpError(int statusCode, String message) {
+            this(statusCode, message, Map.of());
+        }
+    }
 
     /**
      * Parses a raw JSON request body into a top-level JSON object {@link JsonNode}.
@@ -284,6 +295,18 @@ public final class AgUiHttpProtocol {
     public static HttpError mapException(Throwable ex) {
         if (ex == null) {
             return null;
+        }
+        if (ex instanceof QuotaExceededException quotaEx) {
+            Map<String, String> headers = Map.of();
+            Duration retryAfter = quotaEx.retryAfter();
+            if (retryAfter != null && !retryAfter.isNegative()) {
+                long seconds = retryAfter.toSeconds();
+                if (seconds == 0L && retryAfter.toNanos() > 0L) {
+                    seconds = 1L;
+                }
+                headers = Map.of("Retry-After", Long.toString(seconds));
+            }
+            return new HttpError(429, messageOrDefault(quotaEx, "Too Many Requests"), headers);
         }
         if (ex instanceof RuntimeShuttingDownException) {
             return new HttpError(503, messageOrDefault(ex, "Service Unavailable"));

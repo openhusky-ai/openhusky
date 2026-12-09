@@ -1,12 +1,16 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.catalog.ModelCatalog;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
+import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
+import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
@@ -17,10 +21,14 @@ import dev.openhusky.core.context.HeuristicTokenEstimator;
 import dev.openhusky.core.context.TokenEstimator;
 import dev.openhusky.core.context.ToolPairSanitizer;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.guardrail.GuardrailAction;
+import dev.openhusky.core.guardrail.GuardrailDirection;
+import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
-import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolResolutionContext;
 import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHead;
@@ -32,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +50,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -51,8 +61,10 @@ import java.util.function.Supplier;
 /**
  * Stateless collaborator executing a single LLM step: proactive context compaction,
  * {@link ChatRequest} assembly, {@link StepInterceptor} waterfall execution with TTFT/generation
- * telemetry and {@link StreamEvent} translation, {@link EagerToolDispatcher} lifecycle cleanup on
- * failure, and single-retry emergency compaction on {@link ContextOverflowException}.
+ * telemetry and {@link StreamEvent} translation, {@link OutputGuardrailPipeline} streaming
+ * enforcement, {@link ParallelGuardrailGate} Staged Commit &amp; gating, {@link EagerToolDispatcher}
+ * lifecycle cleanup, {@link QuotaPolicy} step usage accounting, and single-retry emergency
+ * compaction on {@link ContextOverflowException}.
  */
 final class ModelStepExecutor {
 
@@ -74,17 +86,30 @@ final class ModelStepExecutor {
         this.toolRunner = toolRunner;
     }
 
+    @FunctionalInterface
+    interface StepUsageRecorder {
+        void record(QuotaPolicy.StepUsageReport report);
+    }
+
     record ModelStepResult(
             ChatResponse response,
             long ttftMs,
             long generationMs,
             long totalMs,
             boolean doomLoopBroken,
+            boolean outputGuardrailBlocked,
+            ParallelGuardrailGate.BlockOutcome parallelInputBlock,
             EagerToolDispatcher eagerDispatcher,
-            StepProjectionSnapshot projectionSnapshot
-    ) {}
+            StepProjectionSnapshot projectionSnapshot,
+            ResolvedToolCatalog toolCatalog
+    ) {
+        boolean isGuardrailBlocked() {
+            return outputGuardrailBlocked || parallelInputBlock != null;
+        }
+    }
 
     ModelStepResult executeModelStep(String runId,
+                                     int turnIndex,
                                      int stepIndex,
                                      RunWindowState windowState,
                                      AgentSession.ModelBinding binding,
@@ -95,7 +120,9 @@ final class ModelStepExecutor {
                                      BooleanSupplier steeringPending,
                                      Map<String, Object> inheritedAttributes,
                                      Consumer<AgentEvent> emitter,
-                                     long fencingToken) {
+                                     long fencingToken,
+                                     ParallelGuardrailGate parallelGate,
+                                     StepUsageRecorder stepUsageRecorder) {
         signal.throwIfAborted();
         long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
         RunWindowState.Snapshot windowSnapshot = windowState.snapshotBranchAndProjection();
@@ -111,7 +138,12 @@ final class ModelStepExecutor {
                 ? cp.tokenEstimator()
                 : HeuristicTokenEstimator.DEFAULT;
 
-        List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
+        Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
+                inheritedAttributes, runConfig.toolAttributes());
+        ToolResolutionContext resolutionContext = new ToolResolutionContext(
+                sessionId, principal, model, projection.state(), resolutionAttrs);
+        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(runtime, runConfig, resolutionContext);
+        List<ToolSpec> visibleTools = resolveVisibleTools(toolCatalog, runConfig, forceNoTools);
         String systemPrompt = resolveSystemPrompt(model, runConfig, projection.state());
 
         ContextStrategy.Request contextRequest = new ContextStrategy.Request(
@@ -127,21 +159,27 @@ final class ModelStepExecutor {
         signal.throwIfAborted();
         recordCompactionIfApplied(runId, windowState, branch, prepared, signal, emitter, fencingToken);
 
-        List<Message> safeMessages = ToolPairSanitizer.sanitize(prepared.messages());
+        List<Message> safeMessages = appendStagedMessageIfPresent(
+                ToolPairSanitizer.sanitize(prepared.messages()), parallelGate);
         ChatRequest request = assembleChatRequest(
-                model, effort, runConfig, systemPrompt, visibleTools, safeMessages, responseFormat);
-        EagerToolDispatcher eagerDispatcher = (runConfig.eagerToolExecution() && !forceNoTools)
-                ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
-                        projection.state(), signal, steeringPending, inheritedAttributes)
-                : null;
+                model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, safeMessages, responseFormat);
         try {
             return invokeStepChain(
-                    runId, stepIndex, llmClient, request, signal, emitter, eagerDispatcher, stepEstimator, stepSnapshot);
+                    runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, request,
+                    runConfig, forceNoTools, signal, steeringPending, inheritedAttributes, resolutionAttrs,
+                    projection.state(), emitter, stepEstimator, stepSnapshot, toolCatalog,
+                    parallelGate, stepUsageRecorder);
         } catch (ContextOverflowException overflow) {
-            if (eagerDispatcher != null) {
-                eagerDispatcher.cancelAndDiscard();
-            }
             signal.throwIfAborted();
+            if (parallelGate != null) {
+                if (parallelGate.isBlocked()) {
+                    return buildParallelBlockedResult(
+                            parallelGate.currentBlockOutcome(), model, stepSnapshot, toolCatalog);
+                }
+                if (parallelGate.isFailed()) {
+                    throw wrapFailure(parallelGate.currentFailure());
+                }
+            }
             final List<SessionEntry> emergencyBranch;
             final SessionProjection retryProjection;
             final StepProjectionSnapshot retrySnapshot;
@@ -171,7 +209,8 @@ final class ModelStepExecutor {
                                 + "' (mode=EMERGENCY, strategy=" + strategy.getClass().getName() + ")");
             }
             signal.throwIfAborted();
-            List<Message> emergencySafeMessages = ToolPairSanitizer.sanitize(emergency.messages());
+            List<Message> emergencySafeMessages = appendStagedMessageIfPresent(
+                    ToolPairSanitizer.sanitize(emergency.messages()), parallelGate);
             boolean reducedContext = !emergencySafeMessages.isEmpty()
                     && (emergencySafeMessages.size() < safeMessages.size()
                             || stepEstimator.estimateMessages(emergencySafeMessages)
@@ -181,25 +220,12 @@ final class ModelStepExecutor {
             }
             recordCompactionIfApplied(runId, windowState, emergencyBranch, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = assembleChatRequest(
-                    model, effort, runConfig, retrySystemPrompt, visibleTools, emergencySafeMessages, responseFormat);
-            EagerToolDispatcher retryEager = (runConfig.eagerToolExecution() && !forceNoTools)
-                    ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, runConfig,
-                            retryState, signal, steeringPending, inheritedAttributes)
-                    : null;
-            try {
-                return invokeStepChain(
-                        runId, stepIndex, llmClient, retriedRequest, signal, emitter, retryEager, stepEstimator, retrySnapshot);
-            } catch (Throwable t) {
-                if (retryEager != null) {
-                    retryEager.cancelAndDiscard();
-                }
-                throw t;
-            }
-        } catch (Throwable t) {
-            if (eagerDispatcher != null) {
-                eagerDispatcher.cancelAndDiscard();
-            }
-            throw t;
+                    model, effort, runConfig, retrySystemPrompt, visibleTools, forceNoTools, emergencySafeMessages, responseFormat);
+            return invokeStepChain(
+                    runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, retriedRequest,
+                    runConfig, forceNoTools, signal, steeringPending, inheritedAttributes, resolutionAttrs,
+                    retryState, emitter, stepEstimator, retrySnapshot, toolCatalog,
+                    parallelGate, stepUsageRecorder);
         }
     }
 
@@ -210,20 +236,23 @@ final class ModelStepExecutor {
                                  List<Message> messages,
                                  boolean forceNoTools,
                                  ResponseFormat responseFormat) {
-        List<ToolSpec> visibleTools = resolveVisibleTools(runConfig, forceNoTools);
+        Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
+                Map.of(), runConfig.toolAttributes());
+        ResolvedToolCatalog catalog = ResolvedToolCatalog.resolve(
+                runtime, runConfig, new ToolResolutionContext(sessionId, principal, model, state, resolutionAttrs));
+        List<ToolSpec> visibleTools = resolveVisibleTools(catalog, runConfig, forceNoTools);
         String systemPrompt = resolveSystemPrompt(model, runConfig, state);
-        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, messages, responseFormat);
+        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, messages, responseFormat);
     }
 
-    private List<ToolSpec> resolveVisibleTools(EffectiveRunConfig runConfig, boolean forceNoTools) {
+    private List<ToolSpec> resolveVisibleTools(ResolvedToolCatalog toolCatalog,
+                                               EffectiveRunConfig runConfig,
+                                               boolean forceNoTools) {
         if (forceNoTools) {
             return List.of();
         }
         PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
-        return runtime.tools().values().stream()
-                .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
-                .map(AgentTool::spec)
-                .toList();
+        return toolCatalog.visibleSpecs(policy);
     }
 
     private String resolveSystemPrompt(ModelSpec model,
@@ -239,12 +268,14 @@ final class ModelStepExecutor {
                                             EffectiveRunConfig runConfig,
                                             String systemPrompt,
                                             List<ToolSpec> visibleTools,
+                                            boolean forceNoTools,
                                             List<Message> messages,
                                             ResponseFormat responseFormat) {
         return ChatRequest.builder(model)
                 .systemPrompt(systemPrompt)
                 .messages(messages)
                 .tools(visibleTools)
+                .serverTools(forceNoTools ? List.of() : runConfig.serverTools())
                 .temperature(runConfig.temperature())
                 .maxOutputTokens(runConfig.maxOutputTokens())
                 .reasoningEffort(effort)
@@ -255,102 +286,638 @@ final class ModelStepExecutor {
     }
 
     ModelStepResult invokeStepChain(String runId,
+                                    int turnIndex,
                                     int stepIndex,
+                                    RunWindowState windowState,
+                                    long fencingToken,
                                     LlmClient llmClient,
+                                    ModelSpec model,
                                     ChatRequest request,
-                                    AbortSignal signal,
+                                    EffectiveRunConfig runConfig,
+                                    boolean forceNoTools,
+                                    AbortSignal runSignal,
+                                    BooleanSupplier steeringPending,
+                                    Map<String, Object> inheritedAttributes,
+                                    Map<String, Object> guardrailAttributes,
+                                    Map<String, Map<String, Object>> projectedState,
                                     Consumer<AgentEvent> emitter,
-                                    EagerToolDispatcher eagerDispatcher,
                                     TokenEstimator estimator,
-                                    StepProjectionSnapshot projectionSnapshot) {
+                                    StepProjectionSnapshot projectionSnapshot,
+                                    ResolvedToolCatalog toolCatalog,
+                                    ParallelGuardrailGate parallelGate,
+                                    StepUsageRecorder stepUsageRecorder) {
         TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
+        List<OutputStreamGuardrail> outputGuardrails = runConfig.outputStreamGuardrails();
+        boolean hasOutputGuardrails = !outputGuardrails.isEmpty();
+
         Map<String, String> activeToolNames = new ConcurrentHashMap<>();
         AtomicLong attemptStartNanos = new AtomicLong(System.nanoTime());
         AtomicLong firstOutputNanos = new AtomicLong(0L);
         AtomicBoolean doomLoopBroken = new AtomicBoolean(false);
         AtomicReference<ChatRequest> sentRequestRef = new AtomicReference<>();
-        StepInterceptor.Chain terminal = ctx -> {
-            if (eagerDispatcher != null) {
-                eagerDispatcher.resetForRetry();
-            }
-            firstOutputNanos.set(0L);
-            attemptStartNanos.set(System.nanoTime());
-            activeToolNames.clear();
-            sentRequestRef.set(ctx.request());
-            return llmClient.stream(ctx.request(), signal, streamEvent -> {
-                if (streamEvent instanceof StreamEvent.TextDelta td) {
-                    firstOutputNanos.compareAndSet(0L, System.nanoTime());
-                    AgentLoop.emit(emitter, new AgentEvent.TextDelta(sessionId, runId, td.delta(), Instant.now()));
-                } else if (streamEvent instanceof StreamEvent.ThinkingDelta th) {
-                    firstOutputNanos.compareAndSet(0L, System.nanoTime());
-                    AgentLoop.emit(emitter, new AgentEvent.ThinkingDelta(sessionId, runId, th.delta(), Instant.now()));
-                } else if (streamEvent instanceof StreamEvent.ToolCallStart tcs) {
-                    firstOutputNanos.compareAndSet(0L, System.nanoTime());
-                    activeToolNames.put(tcs.id(), tcs.name());
-                    AgentLoop.emit(emitter, new AgentEvent.ToolCallDelta(
-                            sessionId, runId, tcs.id(), tcs.name(), "", Instant.now()));
-                } else if (streamEvent instanceof StreamEvent.ToolCallDelta tcd) {
-                    firstOutputNanos.compareAndSet(0L, System.nanoTime());
-                    String toolName = activeToolNames.getOrDefault(tcd.id(), "");
-                    String delta = tcd.argumentsDelta() != null ? tcd.argumentsDelta() : "";
-                    AgentLoop.emit(emitter, new AgentEvent.ToolCallDelta(
-                            sessionId, runId, tcd.id(), toolName, delta, Instant.now()));
-                } else if (streamEvent instanceof StreamEvent.ToolCallEnd tce) {
-                    firstOutputNanos.compareAndSet(0L, System.nanoTime());
-                    if (eagerDispatcher != null && tce.toolCall() != null) {
-                        eagerDispatcher.onToolCallEnd(tce.toolCall());
-                    }
-                } else if (streamEvent instanceof StreamEvent.RetryScheduled rs) {
-                    if (eagerDispatcher != null) {
-                        eagerDispatcher.resetForRetry();
-                    }
-                    firstOutputNanos.set(0L);
-                    attemptStartNanos.set(System.nanoTime());
-                    activeToolNames.clear();
-                    AgentLoop.emit(emitter, new AgentEvent.ModelRetryScheduled(
-                            sessionId, runId, rs.attempt(), rs.maxRetries(), rs.delayMs(), rs.reason(), Instant.now()));
-                }
-            });
-        };
+        AtomicInteger attemptSeq = new AtomicInteger(0);
+        AtomicReference<OutputGuardrailPipeline> pipelineRef = new AtomicReference<>();
+        AtomicBoolean emittedDeltaDirectlyToClient = new AtomicBoolean(false);
+        StringBuilder rawTextFallback = stepUsageRecorder != null && !hasOutputGuardrails ? new StringBuilder() : null;
+        StringBuilder rawThinkingFallback = stepUsageRecorder != null && !hasOutputGuardrails ? new StringBuilder() : null;
 
-        List<StepInterceptor> interceptors = runtime.stepInterceptors();
-        StepInterceptor.Chain chain = terminal;
-        for (int i = interceptors.size() - 1; i >= 0; i--) {
-            StepInterceptor interceptor = interceptors.get(i);
-            StepInterceptor.Chain next = chain;
-            chain = ctx -> interceptor.intercept(ctx, next);
-        }
-        Consumer<AgentEvent> safeEmitter = event -> {
-            if (event instanceof AgentEvent.DoomLoopDetected dld && "BREAK".equals(dld.action())) {
-                doomLoopBroken.set(true);
+        try (AbortSignal.Controller stepAbortCtrl = AbortSignal.createLinked(runSignal)) {
+            AbortSignal stepSignal = stepAbortCtrl.signal();
+            EagerToolDispatcher eagerDispatcher = (runConfig.eagerToolExecution() && !forceNoTools)
+                    ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, toolCatalog, runConfig,
+                            projectedState, stepSignal, steeringPending, inheritedAttributes)
+                    : null;
+
+            if (parallelGate != null) {
+                parallelGate.attachStep(stepAbortCtrl, eagerDispatcher, emitter);
             }
-            AgentLoop.emit(emitter, event);
-        };
-        ChatResponse response = chain.proceed(new StepInterceptor.Context(sessionId, runId, stepIndex, request, safeEmitter));
+
+            Consumer<AgentEvent> streamSink = event -> {
+                if (parallelGate != null) {
+                    parallelGate.emitStreamEvent(event);
+                } else {
+                    if (event instanceof AgentEvent.TextDelta
+                            || event instanceof AgentEvent.ThinkingDelta
+                            || event instanceof AgentEvent.ToolCallDelta) {
+                        emittedDeltaDirectlyToClient.set(true);
+                    }
+                    AgentLoop.emit(emitter, event);
+                }
+            };
+
+            Supplier<OutputGuardrailPipeline> openFreshPipeline = () -> {
+                OutputGuardrailPipeline prev = pipelineRef.getAndSet(null);
+                if (prev != null) {
+                    prev.close();
+                }
+                if (!hasOutputGuardrails) {
+                    return null;
+                }
+                int attempt = attemptSeq.incrementAndGet();
+                OutputStreamGuardrail.Context gCtx = new OutputStreamGuardrail.Context(
+                        sessionId, runId, turnIndex, stepIndex, attempt,
+                        principal, model, projectedState, guardrailAttributes, stepSignal);
+                OutputGuardrailPipeline opened = OutputGuardrailPipeline.open(
+                        outputGuardrails,
+                        gCtx,
+                        textChunk -> {
+                            firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                            streamSink.accept(new AgentEvent.TextDelta(sessionId, runId, textChunk, Instant.now()));
+                        },
+                        thinkingChunk -> {
+                            firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                            streamSink.accept(new AgentEvent.ThinkingDelta(sessionId, runId, thinkingChunk, Instant.now()));
+                        },
+                        decision -> {
+                            stepAbortCtrl.abort("Output guardrail blocked: " + decision.code());
+                            if (eagerDispatcher != null) {
+                                eagerDispatcher.cancelAndDiscard();
+                            }
+                            if (parallelGate != null) {
+                                parallelGate.cancelBecauseOutputBlocked();
+                            }
+                        }
+                );
+                pipelineRef.set(opened);
+                return opened;
+            };
+
+            StepInterceptor.Chain terminal = ctx -> {
+                if (eagerDispatcher != null) {
+                    eagerDispatcher.resetForRetry();
+                }
+                if (parallelGate != null) {
+                    parallelGate.resetForRetry();
+                }
+                firstOutputNanos.set(0L);
+                attemptStartNanos.set(System.nanoTime());
+                activeToolNames.clear();
+                if (rawTextFallback != null) {
+                    rawTextFallback.setLength(0);
+                }
+                if (rawThinkingFallback != null) {
+                    rawThinkingFallback.setLength(0);
+                }
+                sentRequestRef.set(ctx.request());
+                openFreshPipeline.get();
+
+                return llmClient.stream(ctx.request(), stepSignal, streamEvent -> {
+                    OutputGuardrailPipeline activePipeline = pipelineRef.get();
+                    if (activePipeline != null && activePipeline.isBlocked()) {
+                        return;
+                    }
+                    if (streamEvent instanceof StreamEvent.TextDelta td) {
+                        if (activePipeline != null) {
+                            activePipeline.onStreamChunk(OutputStreamGuardrail.Channel.TEXT, td.delta());
+                        } else {
+                            if (rawTextFallback != null && td.delta() != null) {
+                                rawTextFallback.append(td.delta());
+                            }
+                            firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                            streamSink.accept(new AgentEvent.TextDelta(sessionId, runId, td.delta(), Instant.now()));
+                        }
+                    } else if (streamEvent instanceof StreamEvent.ThinkingDelta th) {
+                        if (activePipeline != null) {
+                            activePipeline.onStreamChunk(OutputStreamGuardrail.Channel.THINKING, th.delta());
+                        } else {
+                            if (rawThinkingFallback != null && th.delta() != null) {
+                                rawThinkingFallback.append(th.delta());
+                            }
+                            firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                            streamSink.accept(new AgentEvent.ThinkingDelta(sessionId, runId, th.delta(), Instant.now()));
+                        }
+                    } else if (streamEvent instanceof StreamEvent.ToolCallStart tcs) {
+                        firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                        activeToolNames.put(tcs.id(), tcs.name());
+                        streamSink.accept(new AgentEvent.ToolCallDelta(
+                                sessionId, runId, tcs.id(), tcs.name(), "", Instant.now()));
+                    } else if (streamEvent instanceof StreamEvent.ToolCallDelta tcd) {
+                        firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                        String toolName = activeToolNames.getOrDefault(tcd.id(), "");
+                        String delta = tcd.argumentsDelta() != null ? tcd.argumentsDelta() : "";
+                        streamSink.accept(new AgentEvent.ToolCallDelta(
+                                sessionId, runId, tcd.id(), toolName, delta, Instant.now()));
+                    } else if (streamEvent instanceof StreamEvent.ToolCallEnd tce) {
+                        firstOutputNanos.compareAndSet(0L, System.nanoTime());
+                        if (tce.toolCall() != null) {
+                            if (parallelGate != null) {
+                                parallelGate.onToolCallEnd(tce.toolCall());
+                            } else if (eagerDispatcher != null) {
+                                eagerDispatcher.onToolCallEnd(tce.toolCall());
+                            }
+                        }
+                    } else if (streamEvent instanceof StreamEvent.RetryScheduled rs) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.resetForRetry();
+                        }
+                        if (parallelGate != null) {
+                            parallelGate.resetForRetry();
+                        }
+                        firstOutputNanos.set(0L);
+                        attemptStartNanos.set(System.nanoTime());
+                        activeToolNames.clear();
+                        if (rawTextFallback != null) {
+                            rawTextFallback.setLength(0);
+                        }
+                        if (rawThinkingFallback != null) {
+                            rawThinkingFallback.setLength(0);
+                        }
+                        openFreshPipeline.get();
+                        AgentLoop.emit(emitter, new AgentEvent.ModelRetryScheduled(
+                                sessionId, runId, rs.attempt(), rs.maxRetries(), rs.delayMs(), rs.reason(), Instant.now()));
+                    }
+                });
+            };
+
+            List<StepInterceptor> interceptors = runtime.stepInterceptors();
+            StepInterceptor.Chain chain = terminal;
+            for (int i = interceptors.size() - 1; i >= 0; i--) {
+                StepInterceptor interceptor = interceptors.get(i);
+                StepInterceptor.Chain next = chain;
+                chain = ctx -> interceptor.intercept(ctx, next);
+            }
+            Consumer<AgentEvent> safeEmitter = event -> {
+                if (event instanceof AgentEvent.DoomLoopDetected dld && "BREAK".equals(dld.action())) {
+                    doomLoopBroken.set(true);
+                }
+                AgentLoop.emit(emitter, event);
+            };
+
+            ChatResponse rawResponse = null;
+            boolean stepAttemptRecorded = false;
+            try {
+                try {
+                    rawResponse = chain.proceed(new StepInterceptor.Context(
+                            sessionId, runId, stepIndex, request, safeEmitter,
+                            principal, stepSignal, turnIndex));
+                } catch (AbortSignal.AbortedException aborted) {
+                    if (runSignal.isAborted()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                                rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                        stepAttemptRecorded = true;
+                        throw new AbortSignal.AbortedException(runSignal.reason());
+                    }
+                    // Check if parallel input guardrail or output stream guardrail aborted stepSignal
+                    if (parallelGate != null && parallelGate.isBlocked()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        TokenUsage estUsage = recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                                rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                        stepAttemptRecorded = true;
+                        return buildParallelBlockedResult(
+                                parallelGate.currentBlockOutcome(), model, estUsage, stepSnapshotFrom(projectionSnapshot), toolCatalog);
+                    }
+                    if (parallelGate != null && parallelGate.isFailed()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                                rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                        stepAttemptRecorded = true;
+                        throw wrapFailure(parallelGate.currentFailure());
+                    }
+                    OutputGuardrailPipeline activePipeline = pipelineRef.get();
+                    if (activePipeline != null && activePipeline.isBlocked()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        TokenUsage estUsage = recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                activePipeline.rawGeneratedText(), activePipeline.rawGeneratedThinking(), true);
+                        stepAttemptRecorded = true;
+                        return finalizeOutputBlockedStep(
+                                runId, windowState, fencingToken, model, null, estUsage,
+                                activePipeline.blockDecision(),
+                                hasEmittedDeltaToClient(parallelGate, emittedDeltaDirectlyToClient),
+                                parallelGate, emitter, projectionSnapshot, toolCatalog,
+                                attemptStartNanos.get(), firstOutputNanos.get());
+                    }
+                    if (eagerDispatcher != null) {
+                        eagerDispatcher.cancelAndDiscard();
+                    }
+                    recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                            sentRequestRef.get(), effectiveEstimator,
+                            rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                            rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                    stepAttemptRecorded = true;
+                    throw aborted;
+                }
+
+                // Stream completed normally (or returned partial response). Check external abort first.
+                if (runSignal.isAborted()) {
+                    if (eagerDispatcher != null) {
+                        eagerDispatcher.cancelAndDiscard();
+                    }
+                    recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                            rawResponse != null ? rawResponse.modelId() : null,
+                            rawResponse != null ? rawResponse.usage() : null,
+                            sentRequestRef.get(), effectiveEstimator,
+                            rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                            rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                    stepAttemptRecorded = true;
+                    throw new AbortSignal.AbortedException(runSignal.reason());
+                }
+
+                // Finish output guardrail pipeline (non-streaming fallback + onComplete flush + reconstruction).
+                ChatResponse effectiveResponse = rawResponse;
+                OutputGuardrailPipeline activePipeline = pipelineRef.get();
+                if (activePipeline != null) {
+                    if (!activePipeline.isBlocked()) {
+                        effectiveResponse = activePipeline.finishAndReconstruct(rawResponse);
+                    }
+                    if (runSignal.isAborted()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                rawResponse != null ? rawResponse.usage() : null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                activePipeline.rawGeneratedText(), activePipeline.rawGeneratedThinking(), true);
+                        stepAttemptRecorded = true;
+                        throw new AbortSignal.AbortedException(runSignal.reason());
+                    }
+                    // If parallel input gate blocked first during finishAndReconstruct, let parallel block win.
+                    if (parallelGate != null && parallelGate.isBlocked()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        TokenUsage used = recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                rawResponse != null ? rawResponse.usage() : null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                activePipeline.rawGeneratedText(), activePipeline.rawGeneratedThinking(), true);
+                        stepAttemptRecorded = true;
+                        return buildParallelBlockedResult(
+                                parallelGate.currentBlockOutcome(), model, used, projectionSnapshot, toolCatalog);
+                    }
+                    if (activePipeline.isBlocked()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        TokenUsage used = recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                rawResponse != null ? rawResponse.usage() : null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                activePipeline.rawGeneratedText(), activePipeline.rawGeneratedThinking(), true);
+                        stepAttemptRecorded = true;
+                        return finalizeOutputBlockedStep(
+                                runId, windowState, fencingToken, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                used, activePipeline.blockDecision(),
+                                hasEmittedDeltaToClient(parallelGate, emittedDeltaDirectlyToClient),
+                                parallelGate, emitter, projectionSnapshot, toolCatalog,
+                                attemptStartNanos.get(), firstOutputNanos.get());
+                    }
+                }
+
+                // End-of-step settlement barrier for PARALLEL_TRIPWIRE input guardrails.
+                if (parallelGate != null) {
+                    ParallelGuardrailGate.Settlement settlement = parallelGate.awaitSettled(runSignal);
+                    if (settlement.blocked()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        TokenUsage used = recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                rawResponse != null ? rawResponse.usage() : null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                rawGeneratedText(activePipeline, rawTextFallback),
+                                rawGeneratedThinking(activePipeline, rawThinkingFallback), true);
+                        stepAttemptRecorded = true;
+                        return buildParallelBlockedResult(
+                                settlement.blockOutcome(), model, used, projectionSnapshot, toolCatalog);
+                    }
+                    if (settlement.failed()) {
+                        if (eagerDispatcher != null) {
+                            eagerDispatcher.cancelAndDiscard();
+                        }
+                        recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                                rawResponse != null ? rawResponse.modelId() : null,
+                                rawResponse != null ? rawResponse.usage() : null,
+                                sentRequestRef.get(), effectiveEstimator,
+                                rawGeneratedText(activePipeline, rawTextFallback),
+                                rawGeneratedThinking(activePipeline, rawThinkingFallback), true);
+                        stepAttemptRecorded = true;
+                        throw wrapFailure(settlement.failure());
+                    }
+                    if (settlement.passed()) {
+                        commitStagedUserMessageIfNeeded(parallelGate, windowState, fencingToken);
+                    }
+                }
+
+                // Emit GuardrailTriggered(OUTPUT, MODIFY) for any output guardrail that rewrote text.
+                if (activePipeline != null) {
+                    for (String modName : activePipeline.modifyingGuardrailNames()) {
+                        AgentLoop.emit(emitter, new AgentEvent.GuardrailTriggered(
+                                sessionId, runId, GuardrailDirection.OUTPUT, modName,
+                                "OUTPUT_MODIFIED", "Output modified by guardrail",
+                                GuardrailAction.MODIFY, false, Instant.now()));
+                    }
+                }
+
+                // Record normal step usage into QuotaPolicy.
+                recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model,
+                        effectiveResponse != null ? effectiveResponse.modelId() : null,
+                        effectiveResponse != null ? effectiveResponse.usage() : null,
+                        sentRequestRef.get(), effectiveEstimator,
+                        rawGeneratedText(activePipeline, rawTextFallback),
+                        rawGeneratedThinking(activePipeline, rawThinkingFallback), false);
+                stepAttemptRecorded = true;
+
+                long endNanos = System.nanoTime();
+                long firstNanos = firstOutputNanos.get();
+                long startNanos = attemptStartNanos.get();
+                long totalMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos));
+                long ttftMs = firstNanos > 0L
+                        ? Math.max(0L, Math.min(totalMs, TimeUnit.NANOSECONDS.toMillis(firstNanos - startNanos)))
+                        : totalMs;
+                long generationMs = Math.max(0L, totalMs - ttftMs);
+                ChatRequest sentRequest = sentRequestRef.get();
+                Integer sentRequestTokens = null;
+                String sentEstimatorId = null;
+                if (sentRequest != null
+                        && effectiveResponse != null
+                        && effectiveResponse.message() != null
+                        && effectiveResponse.message().usage() != null
+                        && effectiveResponse.message().usage().totalInputTokens() > 0) {
+                    sentRequestTokens = ContextPipeline.estimateRequestTokens(
+                            sentRequest.systemPrompt(), sentRequest.tools(), sentRequest.messages(), effectiveEstimator);
+                    sentEstimatorId = ContextPipeline.estimatorFingerprint(effectiveEstimator);
+                }
+                ChatResponse enriched = withStepMetadata(
+                        effectiveResponse, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
+                return new ModelStepResult(
+                        enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(),
+                        false, null, eagerDispatcher, projectionSnapshot, toolCatalog);
+            } catch (ContextOverflowException overflow) {
+                if (eagerDispatcher != null) {
+                    eagerDispatcher.cancelAndDiscard();
+                }
+                throw overflow;
+            } catch (Throwable t) {
+                if (eagerDispatcher != null) {
+                    eagerDispatcher.cancelAndDiscard();
+                }
+                if (!stepAttemptRecorded && sentRequestRef.get() != null) {
+                    recordUsageIfConfigured(stepUsageRecorder, turnIndex, stepIndex, model, null, null,
+                            sentRequestRef.get(), effectiveEstimator,
+                            rawGeneratedText(pipelineRef.get(), rawTextFallback),
+                            rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
+                }
+                throw t;
+            } finally {
+                OutputGuardrailPipeline remaining = pipelineRef.getAndSet(null);
+                if (remaining != null) {
+                    remaining.close();
+                }
+            }
+        }
+    }
+
+    private ModelStepResult finalizeOutputBlockedStep(String runId,
+                                                      RunWindowState windowState,
+                                                      long fencingToken,
+                                                      ModelSpec model,
+                                                      String responseModelId,
+                                                      TokenUsage effectiveUsage,
+                                                      OutputGuardrailPipeline.BlockDecision decision,
+                                                      boolean hasEmittedDeltaToClient,
+                                                      ParallelGuardrailGate parallelGate,
+                                                      Consumer<AgentEvent> emitter,
+                                                      StepProjectionSnapshot projectionSnapshot,
+                                                      ResolvedToolCatalog toolCatalog,
+                                                      long startNanos,
+                                                      long firstNanos) {
+        if (parallelGate != null) {
+            parallelGate.cancelBecauseOutputBlocked();
+            // If parallel input guardrail already PASSED before output tripped, commit staged user msg
+            // so a refusal AssistantMessage has its corresponding UserMessage in SessionStore.
+            commitStagedUserMessageIfNeeded(parallelGate, windowState, fencingToken);
+        }
+
+        boolean effectiveRetract = decision.retractPreviousRequested() && hasEmittedDeltaToClient;
+        AgentLoop.emit(emitter, new AgentEvent.GuardrailTriggered(
+                sessionId, runId, GuardrailDirection.OUTPUT, decision.guardrailName(),
+                decision.code(), decision.reason(), GuardrailAction.BLOCK, effectiveRetract, Instant.now()));
+
+        String replacement = decision.replacementText() != null ? decision.replacementText() : "";
+        List<ContentBlock> content;
+        if (!replacement.isEmpty()) {
+            // Always emit replacement on Channel.TEXT (even if blocked during Channel.THINKING).
+            AgentLoop.emit(emitter, new AgentEvent.TextDelta(sessionId, runId, replacement, Instant.now()));
+            content = List.of(new ContentBlock.TextBlock(replacement));
+        } else {
+            content = List.of();
+        }
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("guardrailBlocked", Boolean.TRUE);
+        meta.put("guardrailName", decision.guardrailName());
+        meta.put("guardrailCode", decision.code());
+        meta.put("guardrailReason", decision.reason());
+
+        TokenUsage safeUsage = effectiveUsage != null ? effectiveUsage : TokenUsage.ZERO;
+        Message.AssistantMessage refusal = new Message.AssistantMessage(content, StopReason.END_TURN, safeUsage, meta);
+        String effectiveModelId = responseModelId != null ? responseModelId : (model != null ? model.id() : null);
+        ChatResponse response = new ChatResponse(refusal, StopReason.END_TURN, safeUsage, effectiveModelId);
+
         long endNanos = System.nanoTime();
-        long firstNanos = firstOutputNanos.get();
-        long startNanos = attemptStartNanos.get();
         long totalMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos));
         long ttftMs = firstNanos > 0L
                 ? Math.max(0L, Math.min(totalMs, TimeUnit.NANOSECONDS.toMillis(firstNanos - startNanos)))
                 : totalMs;
         long generationMs = Math.max(0L, totalMs - ttftMs);
-        ChatRequest sentRequest = sentRequestRef.get();
-        Integer sentRequestTokens = null;
-        String sentEstimatorId = null;
-        if (sentRequest != null
-                && response != null
-                && response.message() != null
-                && response.message().usage() != null
-                && response.message().usage().totalInputTokens() > 0) {
-            sentRequestTokens = ContextPipeline.estimateRequestTokens(
-                    sentRequest.systemPrompt(), sentRequest.tools(), sentRequest.messages(), effectiveEstimator);
-            sentEstimatorId = ContextPipeline.estimatorFingerprint(effectiveEstimator);
-        }
-        ChatResponse enriched = withStepMetadata(
-                response, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
+
         return new ModelStepResult(
-                enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(), eagerDispatcher, projectionSnapshot);
+                response, ttftMs, generationMs, totalMs, false,
+                true, null, null, projectionSnapshot, toolCatalog);
+    }
+
+    private static ModelStepResult buildParallelBlockedResult(ParallelGuardrailGate.BlockOutcome blockOutcome,
+                                                              ModelSpec model,
+                                                              StepProjectionSnapshot projectionSnapshot,
+                                                              ResolvedToolCatalog toolCatalog) {
+        return buildParallelBlockedResult(blockOutcome, model, TokenUsage.ZERO, projectionSnapshot, toolCatalog);
+    }
+
+    private static ModelStepResult buildParallelBlockedResult(ParallelGuardrailGate.BlockOutcome blockOutcome,
+                                                              ModelSpec model,
+                                                              TokenUsage usage,
+                                                              StepProjectionSnapshot projectionSnapshot,
+                                                              ResolvedToolCatalog toolCatalog) {
+        TokenUsage safeUsage = usage != null ? usage : TokenUsage.ZERO;
+        Message.AssistantMessage empty = new Message.AssistantMessage(List.of(), StopReason.END_TURN, safeUsage, Map.of());
+        ChatResponse resp = new ChatResponse(empty, StopReason.END_TURN, safeUsage, model != null ? model.id() : null);
+        return new ModelStepResult(resp, 0L, 0L, 0L, false, false, blockOutcome, null, projectionSnapshot, toolCatalog);
+    }
+
+    private static StepProjectionSnapshot stepSnapshotFrom(StepProjectionSnapshot snap) {
+        return snap;
+    }
+
+    private static void commitStagedUserMessageIfNeeded(ParallelGuardrailGate parallelGate,
+                                                        RunWindowState windowState,
+                                                        long fencingToken) {
+        if (parallelGate != null && parallelGate.markCommittedAndRunSideEffect()) {
+            windowState.appendFenced(fencingToken, parentId ->
+                    new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(),
+                            parallelGate.stagedMessage()));
+        }
+    }
+
+    private static List<Message> appendStagedMessageIfPresent(List<Message> messages,
+                                                              ParallelGuardrailGate parallelGate) {
+        if (parallelGate == null) {
+            return messages;
+        }
+        List<Message> combined = new ArrayList<>(messages.size() + 1);
+        combined.addAll(messages);
+        combined.add(parallelGate.stagedMessage());
+        return List.copyOf(combined);
+    }
+
+    private static boolean hasEmittedDeltaToClient(ParallelGuardrailGate parallelGate,
+                                                   AtomicBoolean emittedDirectly) {
+        if (parallelGate != null) {
+            return parallelGate.hasEmittedAnyDeltaToClient();
+        }
+        return emittedDirectly.get();
+    }
+
+    private static String rawGeneratedText(OutputGuardrailPipeline pipeline, StringBuilder fallback) {
+        if (pipeline != null) {
+            return pipeline.rawGeneratedText();
+        }
+        return fallback != null ? fallback.toString() : "";
+    }
+
+    private static String rawGeneratedThinking(OutputGuardrailPipeline pipeline, StringBuilder fallback) {
+        if (pipeline != null) {
+            return pipeline.rawGeneratedThinking();
+        }
+        return fallback != null ? fallback.toString() : "";
+    }
+
+    private static TokenUsage recordUsageIfConfigured(StepUsageRecorder recorder,
+                                                      int turnIndex,
+                                                      int stepIndex,
+                                                      ModelSpec model,
+                                                      String responseModelId,
+                                                      TokenUsage providerUsage,
+                                                      ChatRequest sentRequest,
+                                                      TokenEstimator estimator,
+                                                      String rawText,
+                                                      String rawThinking,
+                                                      boolean abortedOrBlocked) {
+        TokenUsage effectiveUsage;
+        boolean estimated = false;
+        if (providerUsage != null && providerUsage.totalTokens() > 0) {
+            effectiveUsage = providerUsage;
+        } else if (abortedOrBlocked) {
+            int estIn = sentRequest != null
+                    ? ContextPipeline.estimateRequestTokens(
+                            sentRequest.systemPrompt(), sentRequest.tools(), sentRequest.messages(), estimator)
+                    : 0;
+            String combinedOut = (rawText != null ? rawText : "") + (rawThinking != null ? rawThinking : "");
+            int estOut = combinedOut.isEmpty() ? 0 : estimator.estimateText(combinedOut);
+            effectiveUsage = new TokenUsage(estIn, estOut, 0, 0);
+            estimated = true;
+        } else {
+            effectiveUsage = providerUsage != null ? providerUsage : TokenUsage.ZERO;
+        }
+
+        if (recorder != null) {
+            double costUsd = calculateStepCostUsd(model, responseModelId, effectiveUsage);
+            try {
+                recorder.record(new QuotaPolicy.StepUsageReport(
+                        turnIndex, stepIndex, model, responseModelId, effectiveUsage, costUsd, estimated, abortedOrBlocked));
+            } catch (Throwable t) {
+                LOG.warn("QuotaPolicy.recordStepUsage threw exception at step {}: {}", stepIndex, t.getMessage(), t);
+            }
+        }
+        return effectiveUsage;
+    }
+
+    static double calculateStepCostUsd(ModelSpec model, String responseModelId, TokenUsage usage) {
+        if (usage == null || usage.totalTokens() <= 0) {
+            return 0.0;
+        }
+        ModelCatalog catalog = ModelCatalog.defaults();
+        if (model != null && model.pricing() != null && !ModelSpec.Pricing.ZERO.equals(model.pricing())) {
+            return catalog.calculateCost(model, usage).totalCostUsd().doubleValue();
+        }
+        if (responseModelId != null && !responseModelId.isBlank()) {
+            double byResp = catalog.calculateCost(responseModelId, usage).totalCostUsd().doubleValue();
+            if (byResp > 0.0) {
+                return byResp;
+            }
+        }
+        if (model != null && model.id() != null && !model.id().isBlank()) {
+            return catalog.calculateCost(model.id(), usage).totalCostUsd().doubleValue();
+        }
+        return 0.0;
+    }
+
+    private static RuntimeException wrapFailure(Throwable failure) {
+        if (failure instanceof RuntimeException re) {
+            return re;
+        }
+        if (failure instanceof Error err) {
+            throw err;
+        }
+        return new IllegalStateException("Parallel input guardrail failed: "
+                + (failure != null ? failure.getMessage() : "unknown"), failure);
     }
 
     static void persistCompactionEntry(SessionStore store,

@@ -7,6 +7,7 @@ import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -14,10 +15,13 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmProvider;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -26,6 +30,13 @@ import java.util.function.Consumer;
 public final class OpenAiResponsesProvider implements LlmProvider {
 
     private static final String DEFAULT_PATH = "/v1/responses";
+    private static final Set<String> SERVER_TOOL_ITEM_TYPES = Set.of(
+            "web_search_call",
+            "code_interpreter_call",
+            "file_search_call",
+            "mcp_call",
+            "image_generation_call"
+    );
 
     private final ProviderConfig config;
 
@@ -50,7 +61,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         StreamState state = new StreamState(request.model().id());
 
         TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(),
-                () -> OpenAiResponsesRequestEncoder.buildPayload(request, true), effectiveSignal,
+                () -> OpenAiResponsesRequestEncoder.buildPayload(request, config, true), effectiveSignal,
                 sse -> handleSseEvent(sse, state, sink));
 
         effectiveSignal.throwIfAborted();
@@ -68,7 +79,8 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         }
 
         ChatResponse response = TransportSupport.finalizeChatResponse(
-                config.providerId(), request.model(), state.modelId, blocks, stopReason, usage, "");
+                config.providerId(), request.model(), state.modelId, blocks, stopReason, usage, "",
+                state.buildExtraMetadata());
         sink.accept(new StreamEvent.Done(response));
         return response;
     }
@@ -83,7 +95,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 
         JsonNode root = TransportSupport.executeJson(
                 config, endpointUrl, protocolHeaders, request.extraHeaders(),
-                () -> OpenAiResponsesRequestEncoder.buildPayload(request, false), effectiveSignal);
+                () -> OpenAiResponsesRequestEncoder.buildPayload(request, config, false), effectiveSignal);
         if (root.has("error") && !root.get("error").isNull()) {
             JsonNode err = root.get("error");
             throw TransportSupport.classifyStreamError(
@@ -111,6 +123,8 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 : TokenUsage.ZERO;
 
         List<ContentBlock> blocks = new ArrayList<>();
+        Set<Map<String, Object>> citations = new LinkedHashSet<>();
+        List<Map<String, Object>> serverToolResults = new ArrayList<>();
         JsonNode outputArray = root.path("output");
         if (outputArray.isArray()) {
             for (JsonNode item : outputArray) {
@@ -125,6 +139,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                         if (!text.isEmpty()) {
                             blocks.add(new ContentBlock.TextBlock(text));
                         }
+                        extractMessageAnnotations(item, citations);
                     }
                     case "function_call" -> {
                         String id = combineToolCallId(item.path("call_id").asText(""), item.path("id").asText(""));
@@ -133,6 +148,12 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                         blocks.add(new ContentBlock.ToolCallBlock(id, name, args));
                     }
                     default -> {
+                        if (SERVER_TOOL_ITEM_TYPES.contains(type)) {
+                            Map<String, Object> record = TransportSupport.jsonObjectToImmutableMap(item);
+                            if (!record.isEmpty()) {
+                                serverToolResults.add(record);
+                            }
+                        }
                     }
                 }
             }
@@ -141,7 +162,8 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         boolean hasToolCalls = blocks.stream().anyMatch(ContentBlock.ToolCallBlock.class::isInstance);
         StopReason stopReason = mapResponseStatus(status, incompleteReason, hasToolCalls);
         return TransportSupport.finalizeChatResponse(
-                config.providerId(), request.model(), modelId, blocks, stopReason, usage, root.toString());
+                config.providerId(), request.model(), modelId, blocks, stopReason, usage, root.toString(),
+                buildExtraMetadata(citations, serverToolResults));
     }
 
     private void handleSseEvent(SseReader.SseEvent sse, StreamState state, Consumer<StreamEvent> sink) {
@@ -190,6 +212,15 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                     sink.accept(new StreamEvent.TextDelta(delta));
                 }
             }
+            case "response.output_text.annotation.added" -> {
+                JsonNode annotation = event.get("annotation");
+                if (annotation != null && annotation.isObject()) {
+                    Map<String, Object> normalized = normalizeOpenAiAnnotation(annotation);
+                    if (!normalized.isEmpty()) {
+                        state.citations.add(normalized);
+                    }
+                }
+            }
             case "response.function_call_arguments.delta" -> {
                 int outputIndex = event.path("output_index").asInt(0);
                 Slot slot = state.slots.get(outputIndex);
@@ -213,6 +244,10 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 int outputIndex = event.path("output_index").asInt(0);
                 JsonNode item = event.path("item");
                 String itemType = item.path("type").asText("");
+                if (SERVER_TOOL_ITEM_TYPES.contains(itemType)) {
+                    state.recordServerToolResult(item);
+                    return;
+                }
                 Slot slot = state.slots.get(outputIndex);
                 if (slot == null) {
                     slot = state.createSlot(outputIndex, item, sink);
@@ -231,6 +266,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                             slot.buffer.setLength(0);
                             slot.buffer.append(text);
                         }
+                        extractMessageAnnotations(item, state.citations);
                     } else if ("function_call".equals(itemType)) {
                         if (item.hasNonNull("arguments") && !item.get("arguments").asText().isEmpty()) {
                             slot.buffer.setLength(0);
@@ -259,9 +295,9 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 if (resp.has("incomplete_details") && resp.get("incomplete_details").isObject()) {
                     state.incompleteReason = resp.get("incomplete_details").path("reason").asText(null);
                 }
-                // Backfill encrypted reasoning signatures from terminal output if omitted on output_item.done.
+                // Backfill encrypted reasoning signatures, annotations, and server tool results from terminal output.
                 if (resp.has("output") && resp.get("output").isArray()) {
-                    state.backfillReasoning(resp.get("output"));
+                    state.backfillFromOutput(resp.get("output"));
                 }
             }
             case "response.failed" -> {
@@ -338,6 +374,73 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         return sb.toString();
     }
 
+    private static void extractMessageAnnotations(JsonNode item, Set<Map<String, Object>> out) {
+        JsonNode content = item.path("content");
+        if (!content.isArray()) {
+            return;
+        }
+        for (JsonNode part : content) {
+            if (!"output_text".equals(part.path("type").asText(""))) {
+                continue;
+            }
+            JsonNode annotations = part.path("annotations");
+            if (annotations.isArray()) {
+                for (JsonNode ann : annotations) {
+                    if (ann.isObject()) {
+                        Map<String, Object> normalized = normalizeOpenAiAnnotation(ann);
+                        if (!normalized.isEmpty()) {
+                            out.add(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static Map<String, Object> normalizeOpenAiAnnotation(JsonNode ann) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        String type = ann.path("type").asText(null);
+        if (type != null && !type.isBlank()) {
+            map.put("type", type);
+        }
+        putIfNonBlank(map, "url", ann.path("url").asText(null));
+        putIfNonBlank(map, "title", ann.path("title").asText(null));
+        putIfNonBlank(map, "fileId", ann.path("file_id").asText(null));
+        putIfNonBlank(map, "filename", ann.path("filename").asText(null));
+        if (ann.hasNonNull("start_index") && ann.get("start_index").isIntegralNumber()) {
+            map.put("startIndex", ann.get("start_index").asInt());
+        } else if (ann.hasNonNull("index") && ann.get("index").isIntegralNumber()) {
+            map.put("startIndex", ann.get("index").asInt());
+        }
+        if (ann.hasNonNull("end_index") && ann.get("end_index").isIntegralNumber()) {
+            map.put("endIndex", ann.get("end_index").asInt());
+        }
+        return map.isEmpty() ? Map.of() : Collections.unmodifiableMap(map);
+    }
+
+    private static void putIfNonBlank(Map<String, Object> map, String key, String value) {
+        if (value != null && !value.isBlank()) {
+            map.put(key, value);
+        }
+    }
+
+    private static Map<String, Object> buildExtraMetadata(
+            Set<Map<String, Object>> citations,
+            List<Map<String, Object>> serverToolResults
+    ) {
+        if (citations.isEmpty() && serverToolResults.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (!citations.isEmpty()) {
+            extra.put(Message.AssistantMessage.META_CITATIONS, List.copyOf(citations));
+        }
+        if (!serverToolResults.isEmpty()) {
+            extra.put(Message.AssistantMessage.META_SERVER_TOOL_RESULTS, List.copyOf(serverToolResults));
+        }
+        return Collections.unmodifiableMap(extra);
+    }
+
     private static TokenUsage parseUsage(JsonNode usageNode) {
         int rawInput = usageNode.path("input_tokens").asInt(0);
         int outputTokens = usageNode.path("output_tokens").asInt(0);
@@ -369,6 +472,9 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 
     private static final class StreamState {
         final Map<Integer, Slot> slots = new LinkedHashMap<>();
+        final Set<Map<String, Object>> citations = new LinkedHashSet<>();
+        final Map<String, Map<String, Object>> serverToolResultsByKey = new LinkedHashMap<>();
+        int anonServerToolSeq = 0;
         String modelId;
         TokenUsage usage;
         String status = "completed";
@@ -378,6 +484,21 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 
         StreamState(String defaultModelId) {
             this.modelId = defaultModelId;
+        }
+
+        void recordServerToolResult(JsonNode item) {
+            Map<String, Object> record = TransportSupport.jsonObjectToImmutableMap(item);
+            if (record.isEmpty()) {
+                return;
+            }
+            String id = item.path("id").asText("");
+            String key = !id.isBlank() ? id : ("anon_" + (anonServerToolSeq++));
+            serverToolResultsByKey.put(key, record);
+        }
+
+        Map<String, Object> buildExtraMetadata() {
+            return OpenAiResponsesProvider.buildExtraMetadata(
+                    citations, new ArrayList<>(serverToolResultsByKey.values()));
         }
 
         int nextSlotIndex() {
@@ -422,18 +543,25 @@ public final class OpenAiResponsesProvider implements LlmProvider {
             return slots.computeIfAbsent(index, k -> new Slot(kind, null, null));
         }
 
-        void backfillReasoning(JsonNode outputArray) {
+        void backfillFromOutput(JsonNode outputArray) {
             for (JsonNode item : outputArray) {
-                if (!"reasoning".equals(item.path("type").asText(""))) {
-                    continue;
-                }
-                String itemId = item.path("id").asText(null);
-                if (itemId == null) {
-                    continue;
-                }
-                for (Slot slot : slots.values()) {
-                    if ("reasoning".equals(slot.kind) && itemId.equals(slot.itemId) && item.hasNonNull("encrypted_content")) {
-                        slot.signature = item.toString();
+                String type = item.path("type").asText("");
+                if ("reasoning".equals(type)) {
+                    String itemId = item.path("id").asText(null);
+                    if (itemId == null) {
+                        continue;
+                    }
+                    for (Slot slot : slots.values()) {
+                        if ("reasoning".equals(slot.kind) && itemId.equals(slot.itemId) && item.hasNonNull("encrypted_content")) {
+                            slot.signature = item.toString();
+                        }
+                    }
+                } else if ("message".equals(type)) {
+                    extractMessageAnnotations(item, citations);
+                } else if (SERVER_TOOL_ITEM_TYPES.contains(type)) {
+                    String id = item.path("id").asText("");
+                    if (id.isBlank() || !serverToolResultsByKey.containsKey(id)) {
+                        recordServerToolResult(item);
                     }
                 }
             }

@@ -7,6 +7,7 @@ import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
@@ -18,13 +19,20 @@ import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
+import dev.openhusky.core.guardrail.InputGuardrail;
+import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.quota.QuotaExceededException;
+import dev.openhusky.core.quota.QuotaPolicy;
+import dev.openhusky.core.schedule.ScheduleDispatcher;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.AnnotatedToolScanner;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolContext;
+import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionQuery;
@@ -36,6 +44,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -112,6 +121,9 @@ public final class AgentRuntime implements AutoCloseable {
     private final int maxTotalTokensPerRun;
     private final Duration maxRunDuration;
     private final Map<String, AgentTool> tools;
+    private final List<ToolProvider> toolProviders;
+    private final List<ServerTool> serverTools;
+    private final ResolvedToolCatalog staticToolCatalog;
     private final PermissionPolicy permissionPolicy;
     private final ApprovalDecision.Handler approvalHandler;
     private final SessionStore sessionStore;
@@ -134,6 +146,10 @@ public final class AgentRuntime implements AutoCloseable {
     private final ModelBindingResolver modelBindingResolver;
     private final WakeupRunOptionsResolver wakeupRunOptionsResolver;
     private final boolean eagerToolExecution;
+    private final List<InputGuardrail> inputGuardrails;
+    private final List<OutputStreamGuardrail> outputStreamGuardrails;
+    private final boolean bufferOutputUntilParallelGuardrailsPass;
+    private final QuotaPolicy quotaPolicy;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<BiConsumer<EventContext, AgentEvent>> dynamicEventListeners =
@@ -161,7 +177,12 @@ public final class AgentRuntime implements AutoCloseable {
         this.approvalTimeout = builder.approvalTimeout;
         this.maxTotalTokensPerRun = builder.maxTotalTokensPerRun;
         this.maxRunDuration = builder.maxRunDuration;
-        this.tools = Map.copyOf(builder.tools);
+        this.tools = builder.tools.isEmpty()
+                ? Map.of()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(builder.tools));
+        this.toolProviders = List.copyOf(builder.toolProviders);
+        this.serverTools = List.copyOf(builder.serverTools);
+        this.staticToolCatalog = ResolvedToolCatalog.staticOnly(this.tools);
         this.permissionPolicy = builder.permissionPolicy != null ? builder.permissionPolicy : PermissionPolicy.failClosed().build();
         this.approvalHandler = builder.approvalHandler;
         this.sessionStore = builder.sessionStore != null ? builder.sessionStore : new InMemorySessionStore();
@@ -209,6 +230,10 @@ public final class AgentRuntime implements AutoCloseable {
         this.modelBindingResolver = builder.modelBindingResolver;
         this.wakeupRunOptionsResolver = builder.wakeupRunOptionsResolver;
         this.eagerToolExecution = builder.eagerToolExecution;
+        this.inputGuardrails = List.copyOf(builder.inputGuardrails);
+        this.outputStreamGuardrails = List.copyOf(builder.outputStreamGuardrails);
+        this.bufferOutputUntilParallelGuardrailsPass = builder.bufferOutputUntilParallelGuardrailsPass;
+        this.quotaPolicy = builder.quotaPolicy;
     }
 
     public static Builder builder() {
@@ -243,7 +268,9 @@ public final class AgentRuntime implements AutoCloseable {
                 .pendingApprovalPolicy(pendingApprovalPolicy)
                 .modelBindingResolver(modelBindingResolver)
                 .wakeupRunOptionsResolver(wakeupRunOptionsResolver)
-                .eagerToolExecution(eagerToolExecution);
+                .eagerToolExecution(eagerToolExecution)
+                .bufferOutputUntilParallelGuardrailsPass(bufferOutputUntilParallelGuardrailsPass)
+                .quotaPolicy(quotaPolicy);
         if (explicitLeaseManager) {
             builder.leaseManager(leaseManager);
         }
@@ -254,9 +281,13 @@ public final class AgentRuntime implements AutoCloseable {
             builder.toolExecutor(toolExecutor);
         }
         tools.values().forEach(builder::tool);
+        toolProviders.forEach(builder::toolProvider);
+        serverTools.forEach(builder::serverTool);
         stepInterceptors.forEach(builder::stepInterceptor);
         toolInterceptors.forEach(builder::toolInterceptor);
         eventListeners.forEach(builder::eventListener);
+        inputGuardrails.forEach(builder::inputGuardrail);
+        outputStreamGuardrails.forEach(builder::outputStreamGuardrail);
         return builder;
     }
 
@@ -414,8 +445,16 @@ public final class AgentRuntime implements AutoCloseable {
                 }
             }
             AgentSession session = openSession(sessionId, principal);
+            String triggerSource = ScheduleDispatcher.SOURCE_SCHEDULE.equals(batch.primarySource())
+                    ? "SCHEDULE"
+                    : "INJECT_WAKEUP";
             leaseTransferred = true;
-            RunResult result = session.executeUnderAcquiredLease(lease, batch.toUserMessage(), runOptions, null);
+            RunResult result = session.executeUnderAcquiredLease(
+                    lease,
+                    batch.toUserMessage(),
+                    runOptions,
+                    Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, triggerSource),
+                    null);
             boolean quietOnNoAction = Boolean.TRUE.equals(batch.metadata().get("quietOnNoAction"))
                     || Boolean.TRUE.equals(triggeringInject.metadata().get("quietOnNoAction"));
             boolean suppressed = quietOnNoAction && isNoActionSentinel(result != null ? result.finalText() : null);
@@ -435,7 +474,9 @@ public final class AgentRuntime implements AutoCloseable {
         Throwable current = ex;
         int depth = 0;
         while (current != null && depth++ < 16) {
-            if (current instanceof TransientLlmException || current instanceof RateLimitException) {
+            if (current instanceof TransientLlmException
+                    || current instanceof RateLimitException
+                    || current instanceof QuotaExceededException) {
                 return WakeupOutcome.failedTransient(msg);
             }
             if (current instanceof SessionAccessDeniedException || current instanceof AuthException) {
@@ -747,6 +788,9 @@ public final class AgentRuntime implements AutoCloseable {
     public int maxTotalTokensPerRun() { return maxTotalTokensPerRun; }
     public Duration maxRunDuration() { return maxRunDuration; }
     public Map<String, AgentTool> tools() { return tools; }
+    public List<ToolProvider> toolProviders() { return toolProviders; }
+    public List<ServerTool> serverTools() { return serverTools; }
+    ResolvedToolCatalog staticToolCatalog() { return staticToolCatalog; }
     public PermissionPolicy permissionPolicy() { return permissionPolicy; }
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
     public SessionStore sessionStore() { return sessionStore; }
@@ -769,6 +813,10 @@ public final class AgentRuntime implements AutoCloseable {
     public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
     public WakeupRunOptionsResolver wakeupRunOptionsResolver() { return wakeupRunOptionsResolver; }
     public boolean eagerToolExecution() { return eagerToolExecution; }
+    public List<InputGuardrail> inputGuardrails() { return inputGuardrails; }
+    public List<OutputStreamGuardrail> outputStreamGuardrails() { return outputStreamGuardrails; }
+    public boolean bufferOutputUntilParallelGuardrailsPass() { return bufferOutputUntilParallelGuardrailsPass; }
+    public QuotaPolicy quotaPolicy() { return quotaPolicy; }
 
     public static final class Builder {
         private String instanceId;
@@ -787,6 +835,8 @@ public final class AgentRuntime implements AutoCloseable {
         private int maxTotalTokensPerRun = 0;
         private Duration maxRunDuration;
         private final Map<String, AgentTool> tools = new LinkedHashMap<>();
+        private final List<ToolProvider> toolProviders = new ArrayList<>();
+        private final List<ServerTool> serverTools = new ArrayList<>();
         private PermissionPolicy permissionPolicy;
         private ApprovalDecision.Handler approvalHandler;
         private SessionStore sessionStore;
@@ -806,6 +856,10 @@ public final class AgentRuntime implements AutoCloseable {
         private ModelBindingResolver modelBindingResolver;
         private WakeupRunOptionsResolver wakeupRunOptionsResolver;
         private boolean eagerToolExecution = false;
+        private final List<InputGuardrail> inputGuardrails = new ArrayList<>();
+        private final List<OutputStreamGuardrail> outputStreamGuardrails = new ArrayList<>();
+        private boolean bufferOutputUntilParallelGuardrailsPass = true;
+        private QuotaPolicy quotaPolicy;
 
         public Builder instanceId(String instanceId) {
             this.instanceId = instanceId;
@@ -942,6 +996,53 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        public Builder toolProvider(ToolProvider provider) {
+            this.toolProviders.add(Objects.requireNonNull(provider, "provider"));
+            return this;
+        }
+
+        public Builder toolProviders(Collection<? extends ToolProvider> providers) {
+            if (providers != null) {
+                for (ToolProvider provider : providers) {
+                    toolProvider(provider);
+                }
+            }
+            return this;
+        }
+
+        public Builder clearToolProviders() {
+            this.toolProviders.clear();
+            return this;
+        }
+
+        public Builder serverTool(ServerTool serverTool) {
+            this.serverTools.add(Objects.requireNonNull(serverTool, "serverTool"));
+            return this;
+        }
+
+        public Builder serverTools(ServerTool... serverTools) {
+            if (serverTools != null) {
+                for (ServerTool serverTool : serverTools) {
+                    serverTool(serverTool);
+                }
+            }
+            return this;
+        }
+
+        public Builder serverTools(Collection<? extends ServerTool> serverTools) {
+            if (serverTools != null) {
+                for (ServerTool serverTool : serverTools) {
+                    serverTool(serverTool);
+                }
+            }
+            return this;
+        }
+
+        public Builder clearServerTools() {
+            this.serverTools.clear();
+            return this;
+        }
+
         public Builder permissionPolicy(PermissionPolicy permissionPolicy) {
             this.permissionPolicy = permissionPolicy;
             return this;
@@ -1066,6 +1167,62 @@ public final class AgentRuntime implements AutoCloseable {
          */
         public Builder eagerToolExecution(boolean eagerToolExecution) {
             this.eagerToolExecution = eagerToolExecution;
+            return this;
+        }
+
+        public Builder inputGuardrail(InputGuardrail guardrail) {
+            this.inputGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            return this;
+        }
+
+        public Builder inputGuardrails(Collection<? extends InputGuardrail> guardrails) {
+            if (guardrails != null) {
+                for (InputGuardrail guardrail : guardrails) {
+                    inputGuardrail(guardrail);
+                }
+            }
+            return this;
+        }
+
+        public Builder clearInputGuardrails() {
+            this.inputGuardrails.clear();
+            return this;
+        }
+
+        public Builder outputStreamGuardrail(OutputStreamGuardrail guardrail) {
+            this.outputStreamGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            return this;
+        }
+
+        public Builder outputStreamGuardrails(Collection<? extends OutputStreamGuardrail> guardrails) {
+            if (guardrails != null) {
+                for (OutputStreamGuardrail guardrail : guardrails) {
+                    outputStreamGuardrail(guardrail);
+                }
+            }
+            return this;
+        }
+
+        public Builder clearOutputStreamGuardrails() {
+            this.outputStreamGuardrails.clear();
+            return this;
+        }
+
+        /**
+         * Controls whether streaming output deltas are buffered until all {@code PARALLEL_TRIPWIRE}
+         * input guardrails finish passing. Defaults to {@code true} (zero-leak default).
+         */
+        public Builder bufferOutputUntilParallelGuardrailsPass(boolean enabled) {
+            this.bufferOutputUntilParallelGuardrailsPass = enabled;
+            return this;
+        }
+
+        /**
+         * Configures a cross-run tenant {@link QuotaPolicy}. Defaults to {@code null} (unlimited,
+         * zero overhead).
+         */
+        public Builder quotaPolicy(QuotaPolicy quotaPolicy) {
+            this.quotaPolicy = quotaPolicy;
             return this;
         }
 

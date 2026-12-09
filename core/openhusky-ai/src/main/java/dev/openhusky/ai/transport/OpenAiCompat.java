@@ -29,6 +29,7 @@ public record OpenAiCompat(
         QWEN_ENABLE_THINKING,
         ZHIPU_THINKING,
         DEEPSEEK_REASONING,
+        VOLCENGINE_THINKING,
         NONE
     }
 
@@ -135,6 +136,19 @@ public record OpenAiCompat(
         );
     }
 
+    public static OpenAiCompat volcengineArk() {
+        return new OpenAiCompat(
+                MaxTokensField.MAX_TOKENS,
+                ThinkingFormat.VOLCENGINE_THINKING,
+                false,
+                true,
+                false,
+                false,
+                false,
+                StructuredOutputMode.JSON_SCHEMA
+        );
+    }
+
     public static OpenAiCompat litellm() {
         return new OpenAiCompat(
                 MaxTokensField.MAX_COMPLETION_TOKENS,
@@ -165,6 +179,11 @@ public record OpenAiCompat(
                 || "glm".equals(provider) || url.contains("open.bigmodel.cn") || url.contains("api.z.ai")) {
             return zhipu();
         }
+        if ("volcengine".equals(provider) || "volcengine-ark".equals(provider)
+                || "ark".equals(provider) || "doubao".equals(provider)
+                || url.contains("volces.com") || url.contains("bytepluses.com")) {
+            return volcengineArk();
+        }
         if ("mistral".equals(provider) || url.contains("mistral.ai")) {
             return mistral();
         }
@@ -176,6 +195,10 @@ public record OpenAiCompat(
         }
         if ("litellm".equals(provider) || url.contains("litellm")) {
             return litellm();
+        }
+        if ("azure-openai".equals(provider) || "azure".equals(provider)
+                || url.contains(".openai.azure.com") || url.contains(".services.ai.azure.com")) {
+            return openai();
         }
         if ("openai".equals(provider) || url.contains("api.openai.com")) {
             return openai();

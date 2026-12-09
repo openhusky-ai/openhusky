@@ -5,6 +5,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ToolSpec;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Zero-dependency, single-pass, script-aware heuristic {@link TokenEstimator}.
@@ -26,11 +27,13 @@ import java.util.List;
 public final class HeuristicTokenEstimator implements TokenEstimator {
 
     public static final int DEFAULT_IMAGE_TOKENS = 1_200;
+    public static final int DEFAULT_DOCUMENT_TOKENS = 2_000;
     public static final int MESSAGE_OVERHEAD_TOKENS = 4;
     public static final int REQUEST_PRIMING_TOKENS = 3;
     public static final int TOOL_SCHEMA_OVERHEAD_TOKENS = 24;
 
-    public static final HeuristicTokenEstimator DEFAULT = new HeuristicTokenEstimator(DEFAULT_IMAGE_TOKENS);
+    public static final HeuristicTokenEstimator DEFAULT =
+            new HeuristicTokenEstimator(DEFAULT_IMAGE_TOKENS, DEFAULT_DOCUMENT_TOKENS);
 
     private static final long ASCII_ALNUM_WS_UNITS = 25L;
     private static final long ASCII_SYMBOL_UNITS = 40L;
@@ -40,16 +43,29 @@ public final class HeuristicTokenEstimator implements TokenEstimator {
     private static final long LONE_SURROGATE_UNITS = 100L;
 
     private final int tokensPerImage;
+    private final int tokensPerDocument;
 
     public HeuristicTokenEstimator(int tokensPerImage) {
+        this(tokensPerImage, DEFAULT_DOCUMENT_TOKENS);
+    }
+
+    public HeuristicTokenEstimator(int tokensPerImage, int tokensPerDocument) {
         if (tokensPerImage < 0) {
             throw new IllegalArgumentException("tokensPerImage must be >= 0: " + tokensPerImage);
         }
+        if (tokensPerDocument < 0) {
+            throw new IllegalArgumentException("tokensPerDocument must be >= 0: " + tokensPerDocument);
+        }
         this.tokensPerImage = tokensPerImage;
+        this.tokensPerDocument = tokensPerDocument;
     }
 
     public int tokensPerImage() {
         return tokensPerImage;
+    }
+
+    public int tokensPerDocument() {
+        return tokensPerDocument;
     }
 
     @Override
@@ -126,6 +142,8 @@ public final class HeuristicTokenEstimator implements TokenEstimator {
             return estimateText(th.thinking());
         } else if (block instanceof ContentBlock.ImageBlock) {
             return tokensPerImage;
+        } else if (block instanceof ContentBlock.DocumentBlock doc) {
+            return estimateDocument(doc);
         } else if (block instanceof ContentBlock.ToolCallBlock tc) {
             return (long) estimateText(tc.id())
                     + estimateText(tc.name())
@@ -139,6 +157,17 @@ public final class HeuristicTokenEstimator implements TokenEstimator {
         } else {
             throw new IllegalStateException("Unhandled ContentBlock: " + block);
         }
+    }
+
+    private long estimateDocument(ContentBlock.DocumentBlock doc) {
+        if (doc.base64Data() != null) {
+            long decodedBytes = (doc.base64Data().length() * 3L) / 4L;
+            if (doc.mediaType() != null && doc.mediaType().toLowerCase(Locale.ROOT).startsWith("text/")) {
+                return Math.max(1L, decodedBytes / 4L);
+            }
+            return Math.max(tokensPerDocument, Math.min(100_000L, decodedBytes / 40L));
+        }
+        return tokensPerDocument;
     }
 
     private static int clampToInt(long value) {

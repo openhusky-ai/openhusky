@@ -62,6 +62,17 @@ public record ModelSpec(
         pricing = pricing == null ? Pricing.ZERO : pricing;
     }
 
+    /**
+     * Returns a copy of this spec with a different wire model ID (or {@code this} if already equal).
+     */
+    public ModelSpec withId(String newId) {
+        Objects.requireNonNull(newId, "newId");
+        if (this.id.equals(newId)) {
+            return this;
+        }
+        return new ModelSpec(newId, provider, protocol, contextWindow, maxOutputTokens, capabilities, pricing);
+    }
+
     public static ModelSpec custom(String id, int contextWindow, int maxOutputTokens) {
         return new ModelSpec(id, "custom", Protocol.CUSTOM, contextWindow, maxOutputTokens,
                 Capabilities.full(), Pricing.ZERO);

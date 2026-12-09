@@ -4,7 +4,10 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.EnvProxySelector;
+import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.transport.SseReader;
+import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.tool.Principal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,7 +20,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -29,18 +35,45 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * Pure JDK 21 Streamable HTTP {@link McpTransport} built on {@link HttpClient} and {@link SseReader}.
- * Supports both {@code application/json} and {@code text/event-stream} responses, {@code Mcp-Session-Id}
- * tracking, lock-protected HTTP 404 session re-initialization, dynamic {@link McpAuthProvider} auth headers
- * with single-shot 401 refresh retry, and instant {@link AbortSignal} stream close.
+ * Pure JDK 17+ / Virtual-Thread Streamable HTTP {@link McpTransport} built on {@link HttpClient}
+ * and {@link SseReader}.
+ *
+ * <p>Supports {@code application/json} and {@code text/event-stream} responses, multi-tenant
+ * {@link SessionMode} isolation ({@link SessionMode#SHARED_STATEFUL}, {@link SessionMode#STATELESS},
+ * {@link SessionMode#TENANT_SCOPED_STATEFUL} with bounded LRU + idle-TTL + 64-way striped init locks),
+ * per-request {@link McpAuthProvider} headers with single-shot 401 refresh retry, shared
+ * {@link ProviderConfig#sharedHttpClient()} reuse, and instant {@link AbortSignal} stream close.</p>
  */
 public final class StreamableHttpMcpTransport implements McpTransport {
+
+    /**
+     * Multi-tenant session handling policy for {@code Mcp-Session-Id}.
+     */
+    public enum SessionMode {
+        /** Default (100% backward compatible): single transport-wide {@code Mcp-Session-Id}. */
+        SHARED_STATEFUL,
+        /** Never caches or sends {@code Mcp-Session-Id}; eliminates cross-tenant session bleed on stateless MCP gateways. */
+        STATELESS,
+        /** Per-{@code (tenantId, principalId)} bounded LRU + idle-TTL session cache with per-scope initialization &amp; 404 recovery. */
+        TENANT_SCOPED_STATEFUL
+    }
 
     /** Default maximum JSON response body size accepted from an MCP server (16 MiB). */
     public static final int DEFAULT_MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 
+    /** Default maximum number of tenant-scoped sessions retained in {@link SessionMode#TENANT_SCOPED_STATEFUL}. */
+    public static final int DEFAULT_MAX_SCOPED_SESSIONS = 1024;
+
+    /** Default idle expiration TTL for tenant-scoped sessions. */
+    public static final Duration DEFAULT_SESSION_IDLE_TTL = Duration.ofMinutes(30);
+
     private static final Logger log = LoggerFactory.getLogger(StreamableHttpMcpTransport.class);
     private static final int MAX_ERROR_BODY_BYTES = 16 * 1024;
+    private static final int SCOPE_LOCK_STRIPES = 64;
+    private static final int MAX_CLOSE_DELETES = 16;
+
+    /** Stores ONLY sessionId and lastAccessNanos — NEVER user JWTs or toolAttributes. */
+    private record ScopedSessionEntry(String sessionId, long lastAccessNanos) {}
 
     private final URI endpointUri;
     private final Map<String, String> customHeaders;
@@ -48,13 +81,19 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private final Duration requestTimeout;
     private final int maxResponseBodyBytes;
     private final HttpClient httpClient;
+    private final SessionMode sessionMode;
+    private final int maxScopedSessions;
+    private final long sessionIdleTtlNanos;
     private final ReentrantLock reinitLock = new ReentrantLock();
+    private final ReentrantLock cacheLock = new ReentrantLock();
+    private final LinkedHashMap<String, ScopedSessionEntry> scopedSessions;
+    private final ReentrantLock[] scopeInitLocks;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private volatile String sessionId;
     private volatile String protocolVersion = McpProtocol.LATEST_PROTOCOL_VERSION;
     private volatile Consumer<JsonNode> notificationHandler;
-    private volatile Runnable sessionExpiredHandler;
+    private volatile Consumer<McpRequestContext> sessionExpiredHandler;
 
     private StreamableHttpMcpTransport(Builder builder) {
         this.endpointUri = URI.create(Objects.requireNonNull(builder.endpointUrl, "endpointUrl"));
@@ -62,16 +101,48 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         this.authProvider = builder.authProvider;
         this.requestTimeout = builder.requestTimeout;
         this.maxResponseBodyBytes = builder.maxResponseBodyBytes;
-        this.httpClient = builder.httpClient != null
-                ? builder.httpClient
-                : HttpClient.newBuilder()
-                        .connectTimeout(builder.connectTimeout)
-                        .proxy(builder.proxySelector)
-                        .build();
+        this.sessionMode = builder.sessionMode;
+        this.maxScopedSessions = builder.maxScopedSessions;
+        this.sessionIdleTtlNanos = builder.sessionIdleTtl.toNanos();
+        if (builder.httpClient != null) {
+            this.httpClient = builder.httpClient;
+        } else if (!builder.connectTimeoutExplicit && !builder.proxySelectorExplicit) {
+            this.httpClient = ProviderConfig.sharedHttpClient();
+        } else {
+            this.httpClient = HttpClient.newBuilder()
+                    .connectTimeout(builder.connectTimeout)
+                    .proxy(builder.proxySelector)
+                    .executor(HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mcp-http-"))
+                    .build();
+        }
+        if (this.sessionMode == SessionMode.TENANT_SCOPED_STATEFUL) {
+            final int capacity = this.maxScopedSessions;
+            this.scopedSessions = new LinkedHashMap<>(Math.min(64, capacity + 1), 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ScopedSessionEntry> eldest) {
+                    return size() > capacity;
+                }
+            };
+            this.scopeInitLocks = new ReentrantLock[SCOPE_LOCK_STRIPES];
+            for (int i = 0; i < SCOPE_LOCK_STRIPES; i++) {
+                this.scopeInitLocks[i] = new ReentrantLock();
+            }
+        } else {
+            this.scopedSessions = null;
+            this.scopeInitLocks = null;
+        }
     }
 
     public static Builder builder(String endpointUrl) {
         return new Builder(endpointUrl);
+    }
+
+    HttpClient httpClient() {
+        return httpClient;
+    }
+
+    public SessionMode sessionMode() {
+        return sessionMode;
     }
 
     @Override
@@ -90,6 +161,11 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
     @Override
     public void setSessionExpiredHandler(Runnable onSessionExpired) {
+        this.sessionExpiredHandler = onSessionExpired == null ? null : ignored -> onSessionExpired.run();
+    }
+
+    @Override
+    public void setSessionExpiredHandler(Consumer<McpRequestContext> onSessionExpired) {
         this.sessionExpiredHandler = onSessionExpired;
     }
 
@@ -99,7 +175,41 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     }
 
     public String sessionId() {
-        return sessionId;
+        return sessionMode == SessionMode.SHARED_STATEFUL ? sessionId : null;
+    }
+
+    /**
+     * Returns the active cached {@code Mcp-Session-Id} for {@code principal} when in
+     * {@link SessionMode#TENANT_SCOPED_STATEFUL} mode (or {@code null} if absent or idle-expired).
+     */
+    public String sessionIdFor(Principal principal) {
+        if (sessionMode == SessionMode.SHARED_STATEFUL) {
+            return sessionId;
+        }
+        if (sessionMode != SessionMode.TENANT_SCOPED_STATEFUL) {
+            return null;
+        }
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        String scopeKey = effective.tenantId() + "\0" + effective.id();
+        return peekActiveScopedSession(scopeKey);
+    }
+
+    /**
+     * Returns the number of currently active (non-expired) tenant-scoped sessions in
+     * {@link SessionMode#TENANT_SCOPED_STATEFUL} mode, or {@code 0} in other modes.
+     */
+    public int activeScopedSessionCount() {
+        if (sessionMode != SessionMode.TENANT_SCOPED_STATEFUL) {
+            return 0;
+        }
+        long now = System.nanoTime();
+        cacheLock.lock();
+        try {
+            pruneExpiredLocked(now);
+            return scopedSessions.size();
+        } finally {
+            cacheLock.unlock();
+        }
     }
 
     @Override
@@ -109,11 +219,23 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                                 Duration timeout,
                                 AbortSignal signal,
                                 Consumer<JsonNode> onNotification) {
+        return sendRequest(requestId, method, params, timeout, signal, onNotification, McpRequestContext.SYSTEM);
+    }
+
+    @Override
+    public Response sendRequest(long requestId,
+                                String method,
+                                JsonNode params,
+                                Duration timeout,
+                                AbortSignal signal,
+                                Consumer<JsonNode> onNotification,
+                                McpRequestContext requestContext) {
         if (closed.get()) {
             throw new McpException("Streamable HTTP MCP transport is closed");
         }
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         effectiveSignal.throwIfAborted();
+        McpRequestContext effectiveCtx = requestContext != null ? requestContext : McpRequestContext.SYSTEM;
 
         final String payload;
         try {
@@ -122,39 +244,55 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             throw new McpException("Failed to serialize MCP request '" + method + "'", e);
         }
 
-        return sendRequestInternal(requestId, method, payload, timeout, effectiveSignal, onNotification, true, true);
+        // Cold-start per-scope session initialization in TENANT_SCOPED_STATEFUL mode.
+        if (sessionMode == SessionMode.TENANT_SCOPED_STATEFUL && !"initialize".equals(method)) {
+            ensureScopedSessionInitialized(effectiveCtx);
+        }
+
+        return sendRequestInternal(
+                requestId, method, payload, timeout, effectiveSignal, onNotification, effectiveCtx, true, true);
     }
 
     @Override
     public void sendNotification(String method, JsonNode params) {
+        sendNotification(method, params, McpRequestContext.SYSTEM);
+    }
+
+    @Override
+    public void sendNotification(String method, JsonNode params, McpRequestContext requestContext) {
         if (closed.get()) {
             return;
         }
+        McpRequestContext effectiveCtx = requestContext != null ? requestContext : McpRequestContext.SYSTEM;
         final String payload;
         try {
             payload = McpProtocol.mapper().writeValueAsString(McpProtocol.notification(method, params));
         } catch (JsonProcessingException e) {
             throw new McpException("Failed to serialize MCP notification '" + method + "'", e);
         }
-        sendNotificationInternal(method, payload, true);
+        sendNotificationInternal(method, payload, effectiveCtx, true);
     }
 
-    private void sendNotificationInternal(String method, String payload, boolean allowAuthRetry) {
-        HttpRequest httpRequest = newPostBuilder(requestTimeout)
+    private void sendNotificationInternal(String method,
+                                          String payload,
+                                          McpRequestContext requestContext,
+                                          boolean allowAuthRetry) {
+        String outgoingSessionId = resolveOutgoingSessionId(method, requestContext);
+        HttpRequest httpRequest = newPostBuilder(requestTimeout, requestContext, outgoingSessionId)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
         String sentAuthHeader = httpRequest.headers().firstValue("Authorization").orElse(null);
         try {
             HttpResponse<InputStream> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
             try (InputStream body = response.body()) {
-                captureSessionId(response);
+                captureSessionId(response, requestContext);
                 int status = response.statusCode();
                 if (status == 401) {
                     String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
                     if (allowAuthRetry && authProvider != null
-                            && authProvider.onUnauthorized(401, wwwAuth, sentAuthHeader)) {
+                            && authProvider.onUnauthorized(requestContext, 401, wwwAuth, sentAuthHeader)) {
                         body.close();
-                        sendNotificationInternal(method, payload, false);
+                        sendNotificationInternal(method, payload, requestContext, false);
                         return;
                     }
                     String errBody = readBounded(body);
@@ -179,10 +317,40 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        String sid = this.sessionId;
-        if (sid == null) {
+        if (sessionMode == SessionMode.STATELESS) {
             return;
         }
+        if (sessionMode == SessionMode.SHARED_STATEFUL) {
+            String sid = this.sessionId;
+            if (sid != null) {
+                sendBestEffortDelete(sid);
+            }
+            return;
+        }
+        // TENANT_SCOPED_STATEFUL: snapshot & clear under cacheLock, then send bounded DELETEs outside lock.
+        List<String> toDelete = new ArrayList<>();
+        long now = System.nanoTime();
+        cacheLock.lock();
+        try {
+            pruneExpiredLocked(now);
+            for (ScopedSessionEntry entry : scopedSessions.values()) {
+                if (toDelete.size() >= MAX_CLOSE_DELETES) {
+                    break;
+                }
+                if (entry.sessionId() != null && !entry.sessionId().isBlank()) {
+                    toDelete.add(entry.sessionId());
+                }
+            }
+            scopedSessions.clear();
+        } finally {
+            cacheLock.unlock();
+        }
+        for (String sid : toDelete) {
+            sendBestEffortDelete(sid);
+        }
+    }
+
+    private void sendBestEffortDelete(String sid) {
         try {
             HttpRequest.Builder builder = HttpRequest.newBuilder(endpointUri)
                     .timeout(Duration.ofSeconds(3))
@@ -190,7 +358,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             if (protocolVersion != null && !protocolVersion.isBlank()) {
                 builder.header(McpProtocol.HEADER_PROTOCOL_VERSION, protocolVersion);
             }
-            applyCustomHeaders(builder);
+            applyCustomHeaders(builder, McpRequestContext.SYSTEM);
             HttpResponse<Void> resp = httpClient.send(builder.DELETE().build(), HttpResponse.BodyHandlers.discarding());
             log.debug("MCP HTTP DELETE session {} returned {}", sid, resp.statusCode());
         } catch (InterruptedException e) {
@@ -206,15 +374,16 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                                          Duration timeout,
                                          AbortSignal effectiveSignal,
                                          Consumer<JsonNode> onNotification,
+                                         McpRequestContext requestContext,
                                          boolean allowSessionRetry,
                                          boolean allowAuthRetry) {
         effectiveSignal.throwIfAborted();
         Duration effectiveTimeout = (timeout != null && !timeout.isZero() && !timeout.isNegative())
                 ? timeout
                 : requestTimeout;
-        String usedSessionId = this.sessionId;
+        String usedSessionId = resolveOutgoingSessionId(method, requestContext);
 
-        HttpRequest httpRequest = newPostBuilder(effectiveTimeout)
+        HttpRequest httpRequest = newPostBuilder(effectiveTimeout, requestContext, usedSessionId)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
         String sentAuthHeader = httpRequest.headers().firstValue("Authorization").orElse(null);
@@ -242,32 +411,33 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                     throw new AbortSignal.AbortedException(effectiveSignal.reason());
                 }
 
-                captureSessionId(response);
+                captureSessionId(response, requestContext);
                 int status = response.statusCode();
 
                 if (status == 401) {
                     String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
                     if (allowAuthRetry && authProvider != null
-                            && authProvider.onUnauthorized(401, wwwAuth, sentAuthHeader)) {
+                            && authProvider.onUnauthorized(requestContext, 401, wwwAuth, sentAuthHeader)) {
                         bodyStream.close();
                         return sendRequestInternal(
                                 requestId, method, payload, timeout, effectiveSignal, onNotification,
-                                allowSessionRetry, false);
+                                requestContext, allowSessionRetry, false);
                     }
                     String errorBody = readBounded(bodyStream);
                     throw new McpException("MCP HTTP error (401): " + errorBody, null, 401, wwwAuth, null);
                 }
 
                 if (status == 404
+                        && sessionMode != SessionMode.STATELESS
                         && allowSessionRetry
                         && usedSessionId != null
                         && !"initialize".equals(method)
                         && sessionExpiredHandler != null) {
                     bodyStream.close();
-                    reinitializeIfStale(usedSessionId);
+                    reinitializeIfStale(usedSessionId, requestContext);
                     return sendRequestInternal(
                             requestId, method, payload, timeout, effectiveSignal, onNotification,
-                            false, allowAuthRetry);
+                            requestContext, false, allowAuthRetry);
                 }
 
                 if (status < 200 || status >= 300) {
@@ -295,20 +465,135 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         }
     }
 
-    private void reinitializeIfStale(String staleSessionId) {
-        Runnable handler = this.sessionExpiredHandler;
+    private void ensureScopedSessionInitialized(McpRequestContext requestContext) {
+        Consumer<McpRequestContext> handler = this.sessionExpiredHandler;
         if (handler == null) {
             return;
         }
-        reinitLock.lock();
+        String scopeKey = requestContext.tenantScopeKey();
+        if (lookupAndTouchScopedSession(scopeKey) != null) {
+            return;
+        }
+        ReentrantLock scopeLock = scopeLockFor(scopeKey);
+        scopeLock.lock();
         try {
-            if (Objects.equals(this.sessionId, staleSessionId)) {
-                this.sessionId = null;
-                handler.run();
+            if (lookupAndTouchScopedSession(scopeKey) == null) {
+                handler.accept(requestContext);
             }
         } finally {
-            reinitLock.unlock();
+            scopeLock.unlock();
         }
+    }
+
+    private void reinitializeIfStale(String staleSessionId, McpRequestContext requestContext) {
+        Consumer<McpRequestContext> handler = this.sessionExpiredHandler;
+        if (handler == null) {
+            return;
+        }
+        if (sessionMode == SessionMode.SHARED_STATEFUL) {
+            reinitLock.lock();
+            try {
+                if (Objects.equals(this.sessionId, staleSessionId)) {
+                    this.sessionId = null;
+                    handler.accept(requestContext);
+                }
+            } finally {
+                reinitLock.unlock();
+            }
+            return;
+        }
+        if (sessionMode == SessionMode.TENANT_SCOPED_STATEFUL) {
+            String scopeKey = requestContext.tenantScopeKey();
+            ReentrantLock scopeLock = scopeLockFor(scopeKey);
+            scopeLock.lock();
+            try {
+                boolean needsReinit;
+                cacheLock.lock();
+                try {
+                    ScopedSessionEntry current = scopedSessions.get(scopeKey);
+                    if (current == null || Objects.equals(current.sessionId(), staleSessionId)) {
+                        scopedSessions.remove(scopeKey);
+                        needsReinit = true;
+                    } else {
+                        needsReinit = false;
+                    }
+                } finally {
+                    cacheLock.unlock();
+                }
+                if (needsReinit) {
+                    handler.accept(requestContext);
+                }
+            } finally {
+                scopeLock.unlock();
+            }
+        }
+    }
+
+    private String resolveOutgoingSessionId(String method, McpRequestContext requestContext) {
+        if (sessionMode == SessionMode.STATELESS) {
+            return null;
+        }
+        if (sessionMode == SessionMode.SHARED_STATEFUL) {
+            return this.sessionId;
+        }
+        if ("initialize".equals(method)) {
+            return null;
+        }
+        return lookupAndTouchScopedSession(requestContext.tenantScopeKey());
+    }
+
+    private String lookupAndTouchScopedSession(String scopeKey) {
+        long now = System.nanoTime();
+        cacheLock.lock();
+        try {
+            ScopedSessionEntry entry = scopedSessions.get(scopeKey);
+            if (entry == null) {
+                return null;
+            }
+            if (isExpired(entry, now)) {
+                scopedSessions.remove(scopeKey);
+                return null;
+            }
+            scopedSessions.put(scopeKey, new ScopedSessionEntry(entry.sessionId(), now));
+            return entry.sessionId();
+        } finally {
+            cacheLock.unlock();
+        }
+    }
+
+    private String peekActiveScopedSession(String scopeKey) {
+        long now = System.nanoTime();
+        cacheLock.lock();
+        try {
+            ScopedSessionEntry entry = scopedSessions.get(scopeKey);
+            if (entry == null) {
+                return null;
+            }
+            if (isExpired(entry, now)) {
+                scopedSessions.remove(scopeKey);
+                return null;
+            }
+            return entry.sessionId();
+        } finally {
+            cacheLock.unlock();
+        }
+    }
+
+    private boolean isExpired(ScopedSessionEntry entry, long nowNanos) {
+        return nowNanos - entry.lastAccessNanos() >= sessionIdleTtlNanos;
+    }
+
+    private void pruneExpiredLocked(long nowNanos) {
+        Iterator<Map.Entry<String, ScopedSessionEntry>> it = scopedSessions.entrySet().iterator();
+        while (it.hasNext()) {
+            if (isExpired(it.next().getValue(), nowNanos)) {
+                it.remove();
+            }
+        }
+    }
+
+    private ReentrantLock scopeLockFor(String scopeKey) {
+        return scopeInitLocks[Math.floorMod(scopeKey.hashCode(), SCOPE_LOCK_STRIPES)];
     }
 
     private Response readSseResponse(long requestId,
@@ -391,31 +676,32 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         }
     }
 
-    private HttpRequest.Builder newPostBuilder(Duration timeout) {
+    private HttpRequest.Builder newPostBuilder(Duration timeout,
+                                               McpRequestContext requestContext,
+                                               String outgoingSessionId) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(endpointUri)
                 .timeout(timeout);
-        applyCustomHeaders(builder);
+        applyCustomHeaders(builder, requestContext);
         builder.setHeader("Content-Type", "application/json")
                 .setHeader("Accept", McpProtocol.ACCEPT_STREAMABLE_HTTP);
         String pv = this.protocolVersion;
         if (pv != null && !pv.isBlank()) {
             builder.setHeader(McpProtocol.HEADER_PROTOCOL_VERSION, pv);
         }
-        String sid = this.sessionId;
-        if (sid != null && !sid.isBlank()) {
-            builder.setHeader(McpProtocol.HEADER_SESSION_ID, sid);
+        if (outgoingSessionId != null && !outgoingSessionId.isBlank()) {
+            builder.setHeader(McpProtocol.HEADER_SESSION_ID, outgoingSessionId);
         }
         return builder;
     }
 
-    private void applyCustomHeaders(HttpRequest.Builder builder) {
+    private void applyCustomHeaders(HttpRequest.Builder builder, McpRequestContext requestContext) {
         for (Map.Entry<String, String> entry : customHeaders.entrySet()) {
             if (entry.getKey() != null && entry.getValue() != null) {
                 builder.setHeader(entry.getKey(), entry.getValue());
             }
         }
         if (authProvider != null) {
-            Map<String, String> dynamicHeaders = authProvider.authorizationHeaders();
+            Map<String, String> dynamicHeaders = authProvider.authorizationHeaders(requestContext);
             if (dynamicHeaders != null) {
                 for (Map.Entry<String, String> entry : dynamicHeaders.entrySet()) {
                     if (entry.getKey() != null && entry.getValue() != null) {
@@ -426,10 +712,41 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         }
     }
 
-    private void captureSessionId(HttpResponse<?> response) {
-        response.headers().firstValue(McpProtocol.HEADER_SESSION_ID)
+    private void captureSessionId(HttpResponse<?> response, McpRequestContext requestContext) {
+        if (sessionMode == SessionMode.STATELESS) {
+            return;
+        }
+        String headerSid = response.headers().firstValue(McpProtocol.HEADER_SESSION_ID)
+                .map(String::trim)
                 .filter(v -> !v.isBlank())
-                .ifPresent(v -> this.sessionId = v.trim());
+                .orElse(null);
+        if (headerSid != null) {
+            if (sessionMode == SessionMode.SHARED_STATEFUL) {
+                this.sessionId = headerSid;
+            } else {
+                String scopeKey = requestContext.tenantScopeKey();
+                long now = System.nanoTime();
+                cacheLock.lock();
+                try {
+                    scopedSessions.put(scopeKey, new ScopedSessionEntry(headerSid, now));
+                } finally {
+                    cacheLock.unlock();
+                }
+            }
+        } else if (sessionMode == SessionMode.TENANT_SCOPED_STATEFUL
+                && response.statusCode() >= 200 && response.statusCode() < 300) {
+            String scopeKey = requestContext.tenantScopeKey();
+            long now = System.nanoTime();
+            cacheLock.lock();
+            try {
+                ScopedSessionEntry existing = scopedSessions.get(scopeKey);
+                if (existing != null) {
+                    scopedSessions.put(scopeKey, new ScopedSessionEntry(existing.sessionId(), now));
+                }
+            } finally {
+                cacheLock.unlock();
+            }
+        }
     }
 
     private static HttpResponse<InputStream> awaitResponse(
@@ -494,10 +811,15 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         private Map<String, String> headers = new LinkedHashMap<>();
         private McpAuthProvider authProvider;
         private Duration connectTimeout = Duration.ofSeconds(15);
+        private boolean connectTimeoutExplicit = false;
         private Duration requestTimeout = Duration.ofSeconds(60);
         private int maxResponseBodyBytes = DEFAULT_MAX_RESPONSE_BODY_BYTES;
         private ProxySelector proxySelector = EnvProxySelector.systemDefault();
+        private boolean proxySelectorExplicit = false;
         private HttpClient httpClient;
+        private SessionMode sessionMode = SessionMode.SHARED_STATEFUL;
+        private int maxScopedSessions = DEFAULT_MAX_SCOPED_SESSIONS;
+        private Duration sessionIdleTtl = DEFAULT_SESSION_IDLE_TTL;
 
         private Builder(String endpointUrl) {
             this.endpointUrl = Objects.requireNonNull(endpointUrl, "endpointUrl");
@@ -515,6 +837,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
         public Builder connectTimeout(Duration connectTimeout) {
             this.connectTimeout = connectTimeout == null ? Duration.ofSeconds(15) : connectTimeout;
+            this.connectTimeoutExplicit = connectTimeout != null;
             return this;
         }
 
@@ -525,6 +848,7 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
         public Builder proxySelector(ProxySelector proxySelector) {
             this.proxySelector = proxySelector == null ? EnvProxySelector.systemDefault() : proxySelector;
+            this.proxySelectorExplicit = proxySelector != null;
             return this;
         }
 
@@ -538,6 +862,27 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
         public Builder httpClient(HttpClient httpClient) {
             this.httpClient = httpClient;
+            return this;
+        }
+
+        public Builder sessionMode(SessionMode sessionMode) {
+            this.sessionMode = sessionMode == null ? SessionMode.SHARED_STATEFUL : sessionMode;
+            return this;
+        }
+
+        public Builder maxScopedSessions(int maxScopedSessions) {
+            if (maxScopedSessions <= 0) {
+                throw new IllegalArgumentException("maxScopedSessions must be positive: " + maxScopedSessions);
+            }
+            this.maxScopedSessions = maxScopedSessions;
+            return this;
+        }
+
+        public Builder sessionIdleTtl(Duration sessionIdleTtl) {
+            if (sessionIdleTtl == null || sessionIdleTtl.isZero() || sessionIdleTtl.isNegative()) {
+                throw new IllegalArgumentException("sessionIdleTtl must be positive: " + sessionIdleTtl);
+            }
+            this.sessionIdleTtl = sessionIdleTtl;
             return this;
         }
 

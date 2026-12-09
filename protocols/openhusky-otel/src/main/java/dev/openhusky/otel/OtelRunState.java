@@ -173,6 +173,23 @@ final class OtelRunState {
                             .put("delay_ms", e.delayMs())
                             .put("reason", nonNull(e.reason()))
                             .build());
+        } else if (event instanceof AgentEvent.GuardrailTriggered gt) {
+            // Low-cardinality metadata ONLY — never record raw user/output text or sensitive payloads.
+            recordLifecycleEvent(gt.runId(), "openhusky.guardrail_triggered",
+                    Attributes.builder()
+                            .put("direction", gt.direction().name())
+                            .put("guardrail_name", nonNull(gt.guardrailName()))
+                            .put("code", nonNull(gt.code()))
+                            .put("action", gt.action().name())
+                            .put("retract_previous", gt.retractPrevious())
+                            .build());
+        } else if (event instanceof AgentEvent.QuotaExceeded qe) {
+            AttributesBuilder attrs = Attributes.builder()
+                    .put("quota_type", nonNull(qe.quotaType()));
+            if (qe.retryAfter() != null) {
+                attrs.put("retry_after_ms", qe.retryAfter().toMillis());
+            }
+            recordLifecycleEvent(qe.runId(), "openhusky.quota_exceeded", attrs.build());
         } else {
             // Other intermediate markers require no run-span mutation.
         }

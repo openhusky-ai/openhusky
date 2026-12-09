@@ -250,7 +250,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         }
 
         emitTaskUpdated(record, principal, "Subagent task started", now);
-        LocalExecution exec = spawnChildExecution(record, childRuntime, principal, task, effectiveWait <= 0);
+        LocalExecution exec = spawnChildExecution(
+                record, childRuntime, principal, task, effectiveWait <= 0, context.runId());
         return awaitOrReturnRunning(exec, record, effectiveWait, context.abortSignal(), false);
     }
 
@@ -311,7 +312,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         emitTaskUpdated(resumedRecord, effectivePrincipal, "Subagent task resumed with follow-up message", now);
 
         int effectiveWait = Math.max(0, waitSeconds);
-        LocalExecution exec = spawnChildExecution(resumedRecord, childRuntime, effectivePrincipal, message, effectiveWait <= 0);
+        LocalExecution exec = spawnChildExecution(
+                resumedRecord, childRuntime, effectivePrincipal, message, effectiveWait <= 0, null);
         return awaitOrReturnRunning(exec, resumedRecord, effectiveWait, parentSignal != null ? parentSignal : AbortSignal.none(), true);
     }
 
@@ -475,7 +477,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                                                AgentRuntime childRuntime,
                                                Principal principal,
                                                String message,
-                                               boolean initialAsyncDeliveryEnabled) {
+                                               boolean initialAsyncDeliveryEnabled,
+                                               String parentRunId) {
         AbortSignal.Controller childController = AbortSignal.create();
         LocalExecution exec = new LocalExecution(
                 record.taskId(),
@@ -502,10 +505,18 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         parentRuntime.toolExecutor().execute(() -> {
             try {
                 AgentSession childSession = childRuntime.openSession(record.childSessionId(), principal);
+                Map<String, Object> inherited = new LinkedHashMap<>();
+                inherited.put(SubagentTool.ATTR_DELEGATION_DEPTH, record.delegationDepth());
+                inherited.put(ToolContext.ATTR_INTERNAL_IS_SUBAGENT, Boolean.TRUE);
+                inherited.put(ToolContext.ATTR_INTERNAL_PARENT_SESSION_ID, record.parentSessionId());
+                if (parentRunId != null && !parentRunId.isBlank()) {
+                    inherited.put(ToolContext.ATTR_INTERNAL_PARENT_RUN_ID, parentRunId);
+                }
+                inherited.put(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, "SUBAGENT");
                 RunResult result = childSession.promptWithParentSignal(
                         Message.UserMessage.of(message),
                         childController.signal(),
-                        Map.of(SubagentTool.ATTR_DELEGATION_DEPTH, record.delegationDepth()),
+                        inherited,
                         null
                 );
                 handleChildCompleted(exec, record, result, null);
@@ -560,8 +571,12 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         } else if (result.stopReason() == StopReason.ABORTED) {
             handleChildAborted(exec, record, exec.controller.signal().reason());
             return;
-        } else if (result.stopReason() == StopReason.ERROR) {
-            String errText = result.finalText().isBlank() ? "Subagent ended with ERROR" : result.finalText();
+        } else if (result.stopReason() == StopReason.ERROR
+                || result.terminationReason() == RunTerminationReason.QUOTA_EXCEEDED) {
+            String fallbackErr = result.terminationReason() == RunTerminationReason.QUOTA_EXCEEDED
+                    ? "Subagent halted: tenant quota exceeded"
+                    : "Subagent ended with ERROR";
+            String errText = result.finalText().isBlank() ? fallbackErr : result.finalText();
             Map<String, Object> details = buildRunDetails(record, result);
             taskStore.markTerminalIfRunning(
                     record.taskId(), BackgroundTaskStatus.FAILED, null, errText, details, now);
@@ -928,6 +943,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         details.put("stepsExecuted", result.stepsExecuted());
         details.put("turnsExecuted", result.turnsExecuted());
         details.put("stopReason", result.stopReason().name());
+        details.put("terminationReason", result.terminationReason().name());
         details.put("inputTokens", result.totalUsage().inputTokens());
         details.put("outputTokens", result.totalUsage().outputTokens());
         return details;

@@ -153,6 +153,15 @@ public final class StructuredCompactor implements ContextPipeline.Compactor {
                     sb.append("[thinking: ").append(truncateBlock(th.thinking())).append(']');
                 } else if (block instanceof ContentBlock.ImageBlock) {
                     sb.append("[image]");
+                } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                    String label = doc.filename() != null ? doc.filename()
+                            : (doc.url() != null ? doc.url()
+                            : (doc.fileId() != null ? doc.fileId() : "document"));
+                    sb.append("[document: ").append(truncateBlock(label));
+                    if (doc.mediaType() != null) {
+                        sb.append(" (").append(doc.mediaType()).append(')');
+                    }
+                    sb.append(']');
                 } else if (block instanceof ContentBlock.ToolCallBlock tc) {
                     sb.append("call ").append(tc.name())
                             .append('(').append(truncateBlock(tc.argumentsJson())).append(')');

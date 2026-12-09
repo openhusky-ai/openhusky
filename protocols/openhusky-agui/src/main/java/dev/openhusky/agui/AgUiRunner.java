@@ -908,6 +908,12 @@ public final class AgUiRunner implements AutoCloseable {
         if (event instanceof AgentEvent.CompactionApplied e) {
             return e.runId();
         }
+        if (event instanceof AgentEvent.GuardrailTriggered e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.QuotaExceeded e) {
+            return e.runId();
+        }
         if (event instanceof AgentEvent.ModelChanged e) {
             return e.runId();
         }

@@ -274,6 +274,33 @@ public final class AgUiEventMapper {
                 v.put("nextRetryAt", ts + Math.max(0L, mrs.delayMs()));
                 v.put("reason", mrs.reason() != null ? mrs.reason() : "");
                 out.add(new AgUiEvent.Custom("openhusky:model_retry", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.GuardrailTriggered gt) {
+                String retractedMessageId = null;
+                if (gt.retractPrevious()) {
+                    retractedMessageId = openTextMessageId;
+                    closeReasoning(out, ts);
+                    closeText(out, ts);
+                    closeOpenToolCalls(out, ts);
+                }
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("direction", gt.direction().name());
+                v.put("guardrailName", gt.guardrailName());
+                v.put("code", gt.code());
+                v.put("reason", gt.reason());
+                v.put("action", gt.action().name());
+                v.put("retractPrevious", gt.retractPrevious());
+                if (retractedMessageId != null) {
+                    v.put("retractedMessageId", retractedMessageId);
+                }
+                out.add(new AgUiEvent.Custom("openhusky:guardrail_triggered", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.QuotaExceeded qe) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("quotaType", qe.quotaType());
+                v.put("reason", qe.reason());
+                if (qe.retryAfter() != null) {
+                    v.put("retryAfterMs", qe.retryAfter().toMillis());
+                }
+                out.add(new AgUiEvent.Custom("openhusky:quota_exceeded", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.TurnStarted || event instanceof AgentEvent.TurnFinished) {
                 // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
             } else {

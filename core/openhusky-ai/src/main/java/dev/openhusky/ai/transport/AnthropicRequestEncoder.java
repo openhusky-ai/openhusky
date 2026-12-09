@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
@@ -11,11 +12,14 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transform.MessageTransformer;
 import dev.openhusky.ai.util.UnicodeSanitizer;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -39,18 +43,20 @@ final class AnthropicRequestEncoder {
         applyThinkingAndMaxTokens(root, request, model, streaming);
 
         ObjectNode cacheControl = buildCacheControl(request.cacheRetention(), model.capabilities().promptCaching());
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        MessageTransformer.Target target = new MessageTransformer.Target(
+                model.protocol(), config.providerId(), model.id());
+        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
         ObjectNode outputConfig = applySystemAndOutputConfig(
                 root, request, config, model, transformed, cacheControl, mapper);
 
         ArrayNode messagesArray = root.putArray("messages");
-        appendConvertedMessages(messagesArray, transformed, model);
+        appendConvertedMessages(messagesArray, transformed, model, config.providerId());
         if (cacheControl != null && !messagesArray.isEmpty()) {
             int targetIdx = messagesArray.size() >= 2 ? messagesArray.size() - 2 : 0;
             applyCacheControlToMessage(messagesArray, targetIdx, cacheControl);
         }
 
-        appendTools(root, request.tools(), cacheControl);
+        appendTools(root, request.tools(), request.serverTools(), cacheControl, config.providerId());
         if (outputConfig != null) {
             root.set("output_config", outputConfig);
         }
@@ -132,8 +138,14 @@ final class AnthropicRequestEncoder {
         return outputConfig;
     }
 
-    private static void appendTools(ObjectNode root, List<ToolSpec> tools, ObjectNode cacheControl) {
-        if (tools.isEmpty()) {
+    private static void appendTools(
+            ObjectNode root,
+            List<ToolSpec> tools,
+            List<ServerTool> serverTools,
+            ObjectNode cacheControl,
+            String providerId
+    ) {
+        if (tools.isEmpty() && serverTools.isEmpty()) {
             return;
         }
         ArrayNode toolsArray = root.putArray("tools");
@@ -145,6 +157,26 @@ final class AnthropicRequestEncoder {
             toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
             if (cacheControl != null && i == tools.size() - 1) {
                 toolObj.set("cache_control", cacheControl.deepCopy());
+            }
+        }
+        for (ServerTool serverTool : serverTools) {
+            if (serverTool instanceof ServerTool.WebSearch) {
+                ObjectNode ws = toolsArray.addObject();
+                ws.put("type", "web_search_20250305");
+                ws.put("name", "web_search");
+            } else if (serverTool instanceof ServerTool.CodeExecution) {
+                ObjectNode ce = toolsArray.addObject();
+                ce.put("type", "code_execution_20250522");
+                ce.put("name", "code_execution");
+            } else if (serverTool instanceof ServerTool.UrlContext) {
+                throw new InvalidRequestException(
+                        "Anthropic Messages API does not support portable ServerTool.UrlContext; "
+                                + "use Google Gemini or ServerTool.raw(...)",
+                        providerId, 400, null, null);
+            } else if (serverTool instanceof ServerTool.Raw raw) {
+                toolsArray.add(raw.spec().deepCopy());
+            } else {
+                throw new IllegalStateException("Unhandled ServerTool: " + serverTool);
             }
         }
     }
@@ -201,25 +233,35 @@ final class AnthropicRequestEncoder {
         return out;
     }
 
-    private static void appendConvertedMessages(ArrayNode out, List<Message> messages, ModelSpec model) {
+    private static void appendConvertedMessages(
+            ArrayNode out,
+            List<Message> messages,
+            ModelSpec model,
+            String providerId
+    ) {
         ObjectMapper mapper = TransportSupport.mapper();
         for (int i = 0; i < messages.size(); i++) {
             Message msg = messages.get(i);
             if (msg instanceof Message.SystemMessage) {
                 // Folded into top-level system blocks above.
             } else if (msg instanceof Message.UserMessage um) {
-                appendUserMessage(out, um, mapper);
+                appendUserMessage(out, um, providerId, mapper);
             } else if (msg instanceof Message.AssistantMessage am) {
                 appendAssistantMessage(out, am, mapper);
             } else if (msg instanceof Message.ToolMessage) {
-                i = appendToolMessageRun(out, messages, i, model, mapper);
+                i = appendToolMessageRun(out, messages, i, model, providerId, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
     }
 
-    private static void appendUserMessage(ArrayNode out, Message.UserMessage um, ObjectMapper mapper) {
+    private static void appendUserMessage(
+            ArrayNode out,
+            Message.UserMessage um,
+            String providerId,
+            ObjectMapper mapper
+    ) {
         ArrayNode content = mapper.createArrayNode();
         for (ContentBlock block : um.content()) {
             if (block instanceof ContentBlock.TextBlock tb && !tb.text().isBlank()) {
@@ -227,6 +269,8 @@ final class AnthropicRequestEncoder {
                         .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
             } else if (block instanceof ContentBlock.ImageBlock ib) {
                 content.add(buildImageBlock(ib));
+            } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                content.add(buildDocumentBlock(doc, providerId));
             }
         }
         if (!content.isEmpty()) {
@@ -274,18 +318,19 @@ final class AnthropicRequestEncoder {
             List<Message> messages,
             int startIndex,
             ModelSpec model,
+            String providerId,
             ObjectMapper mapper
     ) {
         ArrayNode content = mapper.createArrayNode();
-        List<ObjectNode> errorImages = new ArrayList<>();
+        List<ObjectNode> errorAttachments = new ArrayList<>();
         int j = startIndex;
         while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
             for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                appendToolResultBlock(content, errorImages, tr, model.capabilities().vision(), mapper);
+                appendToolResultBlock(content, errorAttachments, tr, model.capabilities().vision(), providerId, mapper);
             }
             j++;
         }
-        for (ObjectNode extra : errorImages) {
+        for (ObjectNode extra : errorAttachments) {
             content.add(extra);
         }
         if (!content.isEmpty()) {
@@ -298,9 +343,10 @@ final class AnthropicRequestEncoder {
 
     private static void appendToolResultBlock(
             ArrayNode content,
-            List<ObjectNode> errorImages,
+            List<ObjectNode> errorAttachments,
             ContentBlock.ToolResultBlock tr,
             boolean visionSupported,
+            String providerId,
             ObjectMapper mapper
     ) {
         ObjectNode resultBlock = content.addObject();
@@ -310,24 +356,30 @@ final class AnthropicRequestEncoder {
             resultBlock.put("is_error", true);
         }
 
-        boolean hasImages = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-        if (hasImages && tr.isError() && visionSupported) {
-            // Anthropic rejects images inside is_error=true tool_result; place them after tool_results.
+        boolean includeImages = visionSupported
+                && tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+        boolean hasDocuments = tr.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
+        if ((includeImages || hasDocuments) && tr.isError()) {
+            // Anthropic rejects multimodal attachments inside is_error=true tool_result; place them after tool_results.
             String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
-            String withNote = text.isBlank()
+            String note = includeImages && !hasDocuments
                     ? "(image attached after the tool results)"
-                    : text + "\n(image attached after the tool results)";
+                    : "(attachment placed after the tool results)";
+            String withNote = text.isBlank() ? note : text + "\n" + note;
             resultBlock.put("content", withNote);
-            errorImages.add(mapper.createObjectNode()
+            String labelPrefix = includeImages && !hasDocuments ? "Images" : "Attachments";
+            errorAttachments.add(mapper.createObjectNode()
                     .put("type", "text")
-                    .put("text", "Images from the error result of tool call "
+                    .put("text", labelPrefix + " from the error result of tool call "
                             + tr.toolCallId() + " (" + tr.toolName() + "):"));
             for (ContentBlock b : tr.content()) {
-                if (b instanceof ContentBlock.ImageBlock ib) {
-                    errorImages.add(buildImageBlock(ib));
+                if (includeImages && b instanceof ContentBlock.ImageBlock ib) {
+                    errorAttachments.add(buildImageBlock(ib));
+                } else if (b instanceof ContentBlock.DocumentBlock doc) {
+                    errorAttachments.add(buildDocumentBlock(doc, providerId));
                 }
             }
-        } else if (hasImages && visionSupported) {
+        } else if (includeImages || hasDocuments) {
             ArrayNode trContent = resultBlock.putArray("content");
             boolean addedText = false;
             for (ContentBlock b : tr.content()) {
@@ -335,12 +387,15 @@ final class AnthropicRequestEncoder {
                     trContent.addObject().put("type", "text")
                             .put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
                     addedText = true;
-                } else if (b instanceof ContentBlock.ImageBlock ib) {
+                } else if (includeImages && b instanceof ContentBlock.ImageBlock ib) {
                     trContent.add(buildImageBlock(ib));
+                } else if (b instanceof ContentBlock.DocumentBlock doc) {
+                    trContent.add(buildDocumentBlock(doc, providerId));
                 }
             }
             if (!addedText) {
-                trContent.insertObject(0).put("type", "text").put("text", "(see attached image)");
+                String fallback = includeImages && !hasDocuments ? "(see attached image)" : "(see attached document)";
+                trContent.insertObject(0).put("type", "text").put("text", fallback);
             }
         } else {
             String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
@@ -375,6 +430,42 @@ final class AnthropicRequestEncoder {
         node.put("type", "ephemeral");
         if (retention == CacheRetention.LONG) {
             node.put("ttl", "1h");
+        }
+        return node;
+    }
+
+    private static ObjectNode buildDocumentBlock(ContentBlock.DocumentBlock doc, String providerId) {
+        ObjectNode node = TransportSupport.mapper().createObjectNode();
+        node.put("type", "document");
+        ObjectNode source = node.putObject("source");
+        if (doc.base64Data() != null) {
+            if ("text/plain".equalsIgnoreCase(doc.mediaType())) {
+                String decodedText;
+                try {
+                    byte[] bytes = Base64.getDecoder().decode(doc.base64Data());
+                    decodedText = UnicodeSanitizer.sanitizeSurrogates(new String(bytes, StandardCharsets.UTF_8));
+                } catch (IllegalArgumentException e) {
+                    throw new InvalidRequestException(
+                            "Invalid base64Data for text/plain DocumentBlock",
+                            providerId, 400, null, e);
+                }
+                source.put("type", "text");
+                source.put("media_type", "text/plain");
+                source.put("data", decodedText);
+            } else {
+                source.put("type", "base64");
+                source.put("media_type", doc.mediaType());
+                source.put("data", doc.base64Data());
+            }
+        } else if (doc.url() != null) {
+            source.put("type", "url");
+            source.put("url", doc.url());
+        } else {
+            source.put("type", "file");
+            source.put("file_id", doc.fileId());
+        }
+        if (doc.filename() != null) {
+            node.put("title", UnicodeSanitizer.sanitizeSurrogates(doc.filename()));
         }
         return node;
     }

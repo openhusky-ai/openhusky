@@ -61,6 +61,13 @@ public sealed interface Message permits
             TokenUsage usage,
             Map<String, Object> metadata
     ) implements Message {
+        /** Standardized {@link #metadata()} key for normalized citation entries across providers. */
+        public static final String META_CITATIONS = "citations";
+        /** Standardized {@link #metadata()} key for provider grounding metadata (e.g. Gemini Search / URL Context). */
+        public static final String META_GROUNDING_METADATA = "groundingMetadata";
+        /** Standardized {@link #metadata()} key for provider-executed server tool items. */
+        public static final String META_SERVER_TOOL_RESULTS = "serverToolResults";
+
         public AssistantMessage {
             content = content == null ? List.of() : List.copyOf(content);
             usage = usage == null ? TokenUsage.ZERO : usage;

@@ -22,6 +22,10 @@ public enum RunTerminationReason {
     QUEUED,
     /** The run was halted by loop/progress protection (e.g. {@code DoomLoopGuardInterceptor}) due to lack of progress. */
     NO_PROGRESS,
+    /** The run was halted because an {@link dev.openhusky.core.guardrail.InputGuardrail} or {@link dev.openhusky.core.guardrail.OutputStreamGuardrail} returned {@code Block}. */
+    GUARDRAIL_BLOCKED,
+    /** The run was halted mid-run because {@link dev.openhusky.core.quota.QuotaPolicy#checkBeforeStep} returned {@code Deny}. */
+    QUOTA_EXCEEDED,
     /** The run terminated with an unhandled error. */
     ERROR
 }

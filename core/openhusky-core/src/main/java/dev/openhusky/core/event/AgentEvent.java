@@ -3,13 +3,17 @@ package dev.openhusky.core.event;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.core.guardrail.GuardrailAction;
+import dev.openhusky.core.guardrail.GuardrailDirection;
 import dev.openhusky.core.runtime.CancelTiming;
 import dev.openhusky.core.runtime.RunTerminationReason;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -39,6 +43,8 @@ public sealed interface AgentEvent permits
         AgentEvent.PermissionPolicyChanged,
         AgentEvent.DoomLoopDetected,
         AgentEvent.ModelRetryScheduled,
+        AgentEvent.GuardrailTriggered,
+        AgentEvent.QuotaExceeded,
         AgentEvent.TurnFinished,
         AgentEvent.RunFinished,
         AgentEvent.RunError {
@@ -194,6 +200,53 @@ public sealed interface AgentEvent permits
             String reason,
             Instant timestamp
     ) implements AgentEvent {}
+
+    /**
+     * Emitted whenever an {@link dev.openhusky.core.guardrail.InputGuardrail} or
+     * {@link dev.openhusky.core.guardrail.OutputStreamGuardrail} modifies or blocks content.
+     */
+    record GuardrailTriggered(
+            String sessionId,
+            String runId,
+            GuardrailDirection direction,
+            String guardrailName,
+            String code,
+            String reason,
+            GuardrailAction action,
+            boolean retractPrevious,
+            Instant timestamp
+    ) implements AgentEvent {
+        public GuardrailTriggered {
+            direction = Objects.requireNonNull(direction, "direction");
+            guardrailName = guardrailName != null ? guardrailName : "";
+            code = code != null ? code : "";
+            reason = reason != null ? reason : "";
+            action = Objects.requireNonNull(action, "action");
+            timestamp = timestamp != null ? timestamp : Instant.now();
+        }
+    }
+
+    /**
+     * Emitted when a running execution is denied mid-run by
+     * {@link dev.openhusky.core.quota.QuotaPolicy#checkBeforeStep}.
+     */
+    record QuotaExceeded(
+            String sessionId,
+            String runId,
+            String quotaType,
+            String reason,
+            Duration retryAfter,
+            Instant timestamp
+    ) implements AgentEvent {
+        public QuotaExceeded {
+            quotaType = quotaType != null ? quotaType : "QUOTA";
+            reason = reason != null ? reason : "";
+            if (retryAfter != null && retryAfter.isNegative()) {
+                retryAfter = Duration.ZERO;
+            }
+            timestamp = timestamp != null ? timestamp : Instant.now();
+        }
+    }
 
     /**
      * Emitted at the end of a turn. {@code finalMessage} may be {@code null} if the turn stopped

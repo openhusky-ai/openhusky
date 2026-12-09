@@ -153,13 +153,32 @@ public final class AtifTrajectoryExporter {
         }
         for (int i = seenInputMessages; i < reqMessages.size(); i++) {
             Message msg = reqMessages.get(i);
-            if (msg instanceof Message.UserMessage) {
-                stepsArray.add(buildInputStepNode(nextStepId++, timestamp, "user", msg.plainText()));
+            if (msg instanceof Message.UserMessage um) {
+                stepsArray.add(buildInputStepNode(nextStepId++, timestamp, "user", formatUserMessageText(um)));
             } else if (msg instanceof Message.SystemMessage) {
                 stepsArray.add(buildInputStepNode(nextStepId++, timestamp, "system", msg.plainText()));
             }
         }
         return new StepCursor(nextStepId, reqMessages.size());
+    }
+
+    private static String formatUserMessageText(Message.UserMessage um) {
+        String text = um.plainText();
+        StringBuilder markers = new StringBuilder();
+        for (ContentBlock block : um.content()) {
+            if (block instanceof ContentBlock.DocumentBlock doc) {
+                if (!markers.isEmpty()) {
+                    markers.append(' ');
+                }
+                String label = doc.filename() != null ? doc.filename()
+                        : (doc.mediaType() != null ? doc.mediaType() : "attachment");
+                markers.append("[document: ").append(label).append(']');
+            }
+        }
+        if (markers.isEmpty()) {
+            return text;
+        }
+        return text.isBlank() ? markers.toString() : text + "\n" + markers;
     }
 
     private static ObjectNode buildInputStepNode(int stepId, String timestamp, String source, String message) {

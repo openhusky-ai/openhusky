@@ -1,0 +1,839 @@
+{
+  "schemaVersion": 1,
+  "models": [
+    {
+      "id": "gpt-4o",
+      "provider": "openai",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 16384,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 2.50,
+        "outputPerMillionUsd": 10.00,
+        "cacheReadPerMillionUsd": 1.25,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["chatgpt-4o-latest"]
+    },
+    {
+      "id": "gpt-4o-mini",
+      "provider": "openai",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 16384,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.15,
+        "outputPerMillionUsd": 0.60,
+        "cacheReadPerMillionUsd": 0.075,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-4.1",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 1047576,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 2.00,
+        "outputPerMillionUsd": 8.00,
+        "cacheReadPerMillionUsd": 0.50,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-4.1-mini",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 1047576,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.40,
+        "outputPerMillionUsd": 1.60,
+        "cacheReadPerMillionUsd": 0.10,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-4.1-nano",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 1047576,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.10,
+        "outputPerMillionUsd": 0.40,
+        "cacheReadPerMillionUsd": 0.025,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-5",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 400000,
+      "maxOutputTokens": 128000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.25,
+        "outputPerMillionUsd": 10.00,
+        "cacheReadPerMillionUsd": 0.125,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-5-mini",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 400000,
+      "maxOutputTokens": 128000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.25,
+        "outputPerMillionUsd": 2.00,
+        "cacheReadPerMillionUsd": 0.025,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gpt-5-nano",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 400000,
+      "maxOutputTokens": 128000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.05,
+        "outputPerMillionUsd": 0.40,
+        "cacheReadPerMillionUsd": 0.005,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "o3",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 100000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 2.00,
+        "outputPerMillionUsd": 8.00,
+        "cacheReadPerMillionUsd": 0.50,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "o3-mini",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 100000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.10,
+        "outputPerMillionUsd": 4.40,
+        "cacheReadPerMillionUsd": 0.55,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "o4-mini",
+      "provider": "openai",
+      "protocol": "OPENAI_RESPONSES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 100000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.10,
+        "outputPerMillionUsd": 4.40,
+        "cacheReadPerMillionUsd": 0.275,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "claude-sonnet-4-20250514",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 64000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 3.00,
+        "outputPerMillionUsd": 15.00,
+        "cacheReadPerMillionUsd": 0.30,
+        "cacheWritePerMillionUsd": 3.75
+      },
+      "aliases": ["claude-sonnet-4", "claude-sonnet-4-0"]
+    },
+    {
+      "id": "claude-opus-4-20250514",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 15.00,
+        "outputPerMillionUsd": 75.00,
+        "cacheReadPerMillionUsd": 1.50,
+        "cacheWritePerMillionUsd": 18.75
+      },
+      "aliases": ["claude-opus-4", "claude-opus-4-0"]
+    },
+    {
+      "id": "claude-opus-4-1-20250805",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 15.00,
+        "outputPerMillionUsd": 75.00,
+        "cacheReadPerMillionUsd": 1.50,
+        "cacheWritePerMillionUsd": 18.75
+      },
+      "aliases": ["claude-opus-4-1", "claude-opus-4.1"]
+    },
+    {
+      "id": "claude-sonnet-4-5-20250929",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 64000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 3.00,
+        "outputPerMillionUsd": 15.00,
+        "cacheReadPerMillionUsd": 0.30,
+        "cacheWritePerMillionUsd": 3.75
+      },
+      "aliases": ["claude-sonnet-4-5", "claude-sonnet-4.5"]
+    },
+    {
+      "id": "claude-haiku-4-5-20251001",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 64000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.00,
+        "outputPerMillionUsd": 5.00,
+        "cacheReadPerMillionUsd": 0.10,
+        "cacheWritePerMillionUsd": 1.25
+      },
+      "aliases": ["claude-haiku-4-5", "claude-haiku-4.5"]
+    },
+    {
+      "id": "claude-3-7-sonnet-20250219",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 64000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 3.00,
+        "outputPerMillionUsd": 15.00,
+        "cacheReadPerMillionUsd": 0.30,
+        "cacheWritePerMillionUsd": 3.75
+      },
+      "aliases": ["claude-3-7-sonnet-latest", "claude-3-7-sonnet"]
+    },
+    {
+      "id": "claude-3-5-sonnet-20241022",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 3.00,
+        "outputPerMillionUsd": 15.00,
+        "cacheReadPerMillionUsd": 0.30,
+        "cacheWritePerMillionUsd": 3.75
+      },
+      "aliases": ["claude-3-5-sonnet-latest", "claude-3-5-sonnet"]
+    },
+    {
+      "id": "claude-3-5-haiku-20241022",
+      "provider": "anthropic",
+      "protocol": "ANTHROPIC_MESSAGES",
+      "contextWindow": 200000,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.80,
+        "outputPerMillionUsd": 4.00,
+        "cacheReadPerMillionUsd": 0.08,
+        "cacheWritePerMillionUsd": 1.00
+      },
+      "aliases": ["claude-3-5-haiku-latest", "claude-3-5-haiku"]
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "provider": "google",
+      "protocol": "GOOGLE_GEMINI",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 65536,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.25,
+        "outputPerMillionUsd": 10.00,
+        "cacheReadPerMillionUsd": 0.31,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gemini-2.5-flash",
+      "provider": "google",
+      "protocol": "GOOGLE_GEMINI",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 65536,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.15,
+        "outputPerMillionUsd": 0.60,
+        "cacheReadPerMillionUsd": 0.0375,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gemini-2.5-flash-lite",
+      "provider": "google",
+      "protocol": "GOOGLE_GEMINI",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 65536,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.10,
+        "outputPerMillionUsd": 0.40,
+        "cacheReadPerMillionUsd": 0.025,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "gemini-2.0-flash",
+      "provider": "google",
+      "protocol": "GOOGLE_GEMINI",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.10,
+        "outputPerMillionUsd": 0.40,
+        "cacheReadPerMillionUsd": 0.025,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "deepseek-chat",
+      "provider": "deepseek",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.27,
+        "outputPerMillionUsd": 1.10,
+        "cacheReadPerMillionUsd": 0.07,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "deepseek-reasoner",
+      "provider": "deepseek",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 64000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.55,
+        "outputPerMillionUsd": 2.19,
+        "cacheReadPerMillionUsd": 0.14,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwen3-max",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 262144,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.20,
+        "outputPerMillionUsd": 6.00,
+        "cacheReadPerMillionUsd": 0.30,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwen-plus",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 131072,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.40,
+        "outputPerMillionUsd": 1.20,
+        "cacheReadPerMillionUsd": 0.10,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwen-turbo",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 1000000,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.05,
+        "outputPerMillionUsd": 0.20,
+        "cacheReadPerMillionUsd": 0.0125,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwen-max",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 131072,
+      "maxOutputTokens": 8192,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 1.60,
+        "outputPerMillionUsd": 6.40,
+        "cacheReadPerMillionUsd": 0.40,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwq-plus",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 131072,
+      "maxOutputTokens": 16384,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.22,
+        "outputPerMillionUsd": 0.66,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "qwen3-coder-plus",
+      "provider": "qwen",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 1000000,
+      "maxOutputTokens": 65536,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.55,
+        "outputPerMillionUsd": 2.20,
+        "cacheReadPerMillionUsd": 0.14,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "glm-4.5",
+      "provider": "zhipu",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 96000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.60,
+        "outputPerMillionUsd": 2.20,
+        "cacheReadPerMillionUsd": 0.11,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "glm-4.5-air",
+      "provider": "zhipu",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 96000,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.20,
+        "outputPerMillionUsd": 1.10,
+        "cacheReadPerMillionUsd": 0.03,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "glm-4-plus",
+      "provider": "zhipu",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 4096,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.70,
+        "outputPerMillionUsd": 0.70,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "glm-4-flash",
+      "provider": "zhipu",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 4096,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.01,
+        "outputPerMillionUsd": 0.01,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      }
+    },
+    {
+      "id": "doubao-seed-1-6-250615",
+      "provider": "volcengine-ark",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 256000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.11,
+        "outputPerMillionUsd": 0.85,
+        "cacheReadPerMillionUsd": 0.028,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["doubao-seed-1-6"]
+    },
+    {
+      "id": "doubao-seed-1-6-thinking-250615",
+      "provider": "volcengine-ark",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 256000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.11,
+        "outputPerMillionUsd": 0.85,
+        "cacheReadPerMillionUsd": 0.028,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["doubao-seed-1-6-thinking"]
+    },
+    {
+      "id": "doubao-seed-1-6-flash-250615",
+      "provider": "volcengine-ark",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 256000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": true,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.02,
+        "outputPerMillionUsd": 0.20,
+        "cacheReadPerMillionUsd": 0.005,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["doubao-seed-1-6-flash"]
+    },
+    {
+      "id": "doubao-1-5-pro-32k-250115",
+      "provider": "volcengine-ark",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 32768,
+      "maxOutputTokens": 12288,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.11,
+        "outputPerMillionUsd": 0.28,
+        "cacheReadPerMillionUsd": 0.028,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["doubao-1-5-pro-32k"]
+    },
+    {
+      "id": "doubao-1-5-thinking-pro-250415",
+      "provider": "volcengine-ark",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 131072,
+      "maxOutputTokens": 16384,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": true,
+        "vision": false,
+        "promptCaching": true
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.55,
+        "outputPerMillionUsd": 2.20,
+        "cacheReadPerMillionUsd": 0.14,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["doubao-1-5-thinking-pro"]
+    },
+    {
+      "id": "mistral-large-latest",
+      "provider": "mistral",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 2.00,
+        "outputPerMillionUsd": 6.00,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["mistral-large"]
+    },
+    {
+      "id": "mistral-medium-latest",
+      "provider": "mistral",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 128000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": true,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.40,
+        "outputPerMillionUsd": 2.00,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["mistral-medium"]
+    },
+    {
+      "id": "codestral-latest",
+      "provider": "mistral",
+      "protocol": "OPENAI_CHAT_COMPLETIONS",
+      "contextWindow": 256000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "toolCalling": true,
+        "thinking": false,
+        "vision": false,
+        "promptCaching": false
+      },
+      "pricing": {
+        "inputPerMillionUsd": 0.30,
+        "outputPerMillionUsd": 0.90,
+        "cacheReadPerMillionUsd": 0.0,
+        "cacheWritePerMillionUsd": 0.0
+      },
+      "aliases": ["codestral"]
+    }
+  ]
+}

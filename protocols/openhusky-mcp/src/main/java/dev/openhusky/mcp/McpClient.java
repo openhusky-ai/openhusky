@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -32,7 +33,7 @@ public final class McpClient implements AutoCloseable {
     private final String clientName;
     private final String clientVersion;
     private final Duration defaultTimeout;
-    private final Runnable onToolsChanged;
+    private final CopyOnWriteArrayList<Runnable> toolsChangedListeners = new CopyOnWriteArrayList<>();
     private final boolean trustReadOnlyHint;
 
     private final AtomicLong nextRequestId = new AtomicLong(1);
@@ -47,9 +48,21 @@ public final class McpClient implements AutoCloseable {
         this.clientName = builder.clientName;
         this.clientVersion = builder.clientVersion;
         this.defaultTimeout = builder.defaultTimeout;
-        this.onToolsChanged = builder.onToolsChanged;
+        if (builder.onToolsChanged != null) {
+            this.toolsChangedListeners.add(builder.onToolsChanged);
+        }
         this.trustReadOnlyHint = builder.trustReadOnlyHint;
         this.transport.setNotificationHandler(this::handleGlobalNotification);
+    }
+
+    /**
+     * Registers an additional listener notified whenever the server emits
+     * {@code notifications/tools/list_changed}. Close the returned handle to unregister.
+     */
+    public AutoCloseable addOnToolsChangedListener(Runnable listener) {
+        Objects.requireNonNull(listener, "listener");
+        toolsChangedListeners.add(listener);
+        return () -> toolsChangedListeners.remove(listener);
     }
 
     public static McpClient stdio(String serverName, List<String> command) {
@@ -78,8 +91,8 @@ public final class McpClient implements AutoCloseable {
                 return serverInfo;
             }
             transport.start();
-            performInitialize();
-            transport.setSessionExpiredHandler(this::reinitialize);
+            performInitialize(McpRequestContext.forServer(serverName));
+            transport.setSessionExpiredHandler((Consumer<McpRequestContext>) this::reinitialize);
             initialized = true;
             return serverInfo;
         } finally {
@@ -96,16 +109,24 @@ public final class McpClient implements AutoCloseable {
     }
 
     public void ping() {
+        ping(McpRequestContext.forServer(serverName));
+    }
+
+    public void ping(McpRequestContext requestContext) {
         ensureInitialized();
-        executeRequest("ping", null, defaultTimeout, AbortSignal.none(), null);
+        executeRequest("ping", null, defaultTimeout, AbortSignal.none(), null, effectiveContext(requestContext));
     }
 
     public List<McpModels.ToolDefinition> listTools() {
-        return paginate("tools/list", "tools", McpClient::parseToolDefinition);
+        return listTools(McpRequestContext.forServer(serverName));
+    }
+
+    public List<McpModels.ToolDefinition> listTools(McpRequestContext requestContext) {
+        return paginate("tools/list", "tools", McpClient::parseToolDefinition, effectiveContext(requestContext));
     }
 
     public McpModels.CallToolResult callTool(String toolName, Map<String, Object> arguments) {
-        return callTool(toolName, arguments, defaultTimeout, AbortSignal.none(), null);
+        return callTool(toolName, arguments, defaultTimeout, AbortSignal.none(), null, McpRequestContext.forServer(serverName));
     }
 
     public McpModels.CallToolResult callTool(String toolName,
@@ -113,9 +134,19 @@ public final class McpClient implements AutoCloseable {
                                              Duration timeout,
                                              AbortSignal signal,
                                              Consumer<McpModels.ProgressNotification> onProgress) {
+        return callTool(toolName, arguments, timeout, signal, onProgress, McpRequestContext.forServer(serverName));
+    }
+
+    public McpModels.CallToolResult callTool(String toolName,
+                                             Map<String, Object> arguments,
+                                             Duration timeout,
+                                             AbortSignal signal,
+                                             Consumer<McpModels.ProgressNotification> onProgress,
+                                             McpRequestContext requestContext) {
         Objects.requireNonNull(toolName, "toolName");
         ensureInitialized();
 
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         effectiveSignal.throwIfAborted();
 
@@ -139,10 +170,10 @@ public final class McpClient implements AutoCloseable {
         };
 
         AutoCloseable abortReg = effectiveSignal.onAbort(() ->
-                HuskyExecutors.startThread(() -> sendCancelledBestEffort(requestId, effectiveSignal.reason())));
+                HuskyExecutors.startThread(() -> sendCancelledBestEffort(requestId, effectiveSignal.reason(), effectiveCtx)));
         try {
             McpTransport.Response response = transport.sendRequest(
-                    requestId, "tools/call", params, effectiveTimeout, effectiveSignal, notifConsumer);
+                    requestId, "tools/call", params, effectiveTimeout, effectiveSignal, notifConsumer, effectiveCtx);
             JsonNode result = unwrapResponse("tools/call", response);
             return parseCallToolResult(result);
         } finally {
@@ -239,17 +270,15 @@ public final class McpClient implements AutoCloseable {
         }
     }
 
-    private void reinitialize() {
-        initLock.lock();
-        try {
-            performInitialize();
-            initialized = true;
-        } finally {
-            initLock.unlock();
-        }
+    private void reinitialize(McpRequestContext requestContext) {
+        // Transport already serializes re-initialization per session scope (global reinitLock in
+        // SHARED_STATEFUL, or 64-way striped scopeInitLocks in TENANT_SCOPED_STATEFUL), so we MUST
+        // NOT take a global McpClient lock here — otherwise independent tenants would stall each other.
+        performInitialize(effectiveContext(requestContext));
+        initialized = true;
     }
 
-    private void performInitialize() {
+    private void performInitialize(McpRequestContext requestContext) {
         ObjectNode params = McpProtocol.objectNode();
         params.put("protocolVersion", McpProtocol.LATEST_PROTOCOL_VERSION);
         params.putObject("capabilities");
@@ -257,7 +286,7 @@ public final class McpClient implements AutoCloseable {
         clientInfo.put("name", clientName);
         clientInfo.put("version", clientVersion);
 
-        JsonNode result = executeRequest("initialize", params, defaultTimeout, AbortSignal.none(), null);
+        JsonNode result = executeRequest("initialize", params, defaultTimeout, AbortSignal.none(), null, requestContext);
         String negotiatedVersion = result.path("protocolVersion").asText(McpProtocol.LATEST_PROTOCOL_VERSION);
         JsonNode infoNode = result.path("serverInfo");
         String remoteName = infoNode.path("name").asText(serverName);
@@ -267,16 +296,23 @@ public final class McpClient implements AutoCloseable {
 
         this.serverInfo = new McpModels.ServerInfo(remoteName, remoteVersion, negotiatedVersion, instructions, caps);
         transport.setProtocolVersion(negotiatedVersion);
-        transport.sendNotification("notifications/initialized", null);
+        transport.sendNotification("notifications/initialized", null, requestContext);
     }
 
     private <T> List<T> paginate(String method, String arrayField, Function<JsonNode, T> itemMapper) {
+        return paginate(method, arrayField, itemMapper, McpRequestContext.forServer(serverName));
+    }
+
+    private <T> List<T> paginate(String method,
+                                 String arrayField,
+                                 Function<JsonNode, T> itemMapper,
+                                 McpRequestContext requestContext) {
         ensureInitialized();
         List<T> all = new ArrayList<>();
         String cursor = null;
         for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
             ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest(method, params, defaultTimeout, AbortSignal.none(), null);
+            JsonNode result = executeRequest(method, params, defaultTimeout, AbortSignal.none(), null, requestContext);
             JsonNode arr = result.path(arrayField);
             if (arr.isArray()) {
                 for (JsonNode item : arr) {
@@ -296,9 +332,29 @@ public final class McpClient implements AutoCloseable {
                                     Duration timeout,
                                     AbortSignal signal,
                                     Consumer<JsonNode> onNotification) {
+        return executeRequest(method, params, timeout, signal, onNotification, McpRequestContext.forServer(serverName));
+    }
+
+    private JsonNode executeRequest(String method,
+                                    JsonNode params,
+                                    Duration timeout,
+                                    AbortSignal signal,
+                                    Consumer<JsonNode> onNotification,
+                                    McpRequestContext requestContext) {
         long requestId = nextRequestId.getAndIncrement();
-        McpTransport.Response response = transport.sendRequest(requestId, method, params, timeout, signal, onNotification);
+        McpTransport.Response response = transport.sendRequest(
+                requestId, method, params, timeout, signal, onNotification, effectiveContext(requestContext));
         return unwrapResponse(method, response);
+    }
+
+    private McpRequestContext effectiveContext(McpRequestContext requestContext) {
+        if (requestContext == null) {
+            return McpRequestContext.forServer(serverName);
+        }
+        if (requestContext.serverName().isEmpty() && !serverName.isEmpty()) {
+            return new McpRequestContext(serverName, requestContext.principal(), requestContext.toolAttributes());
+        }
+        return requestContext;
     }
 
     private static JsonNode unwrapResponse(String method, McpTransport.Response response) {
@@ -314,14 +370,14 @@ public final class McpClient implements AutoCloseable {
         return response.result() == null ? McpProtocol.objectNode() : response.result();
     }
 
-    private void sendCancelledBestEffort(long requestId, String reason) {
+    private void sendCancelledBestEffort(long requestId, String reason, McpRequestContext requestContext) {
         try {
             ObjectNode params = McpProtocol.objectNode();
             params.put("requestId", requestId);
             if (reason != null && !reason.isBlank()) {
                 params.put("reason", reason);
             }
-            transport.sendNotification("notifications/cancelled", params);
+            transport.sendNotification("notifications/cancelled", params, requestContext);
         } catch (Exception e) {
             log.debug("Best-effort notifications/cancelled failed for requestId={}: {}", requestId, e.getMessage());
         }
@@ -329,11 +385,13 @@ public final class McpClient implements AutoCloseable {
 
     private void handleGlobalNotification(JsonNode notification) {
         String method = notification.path("method").asText("");
-        if ("notifications/tools/list_changed".equals(method) && onToolsChanged != null) {
-            try {
-                onToolsChanged.run();
-            } catch (Exception e) {
-                log.warn("onToolsChanged listener threw exception for server '{}': {}", serverName, e.getMessage());
+        if ("notifications/tools/list_changed".equals(method)) {
+            for (Runnable listener : toolsChangedListeners) {
+                try {
+                    listener.run();
+                } catch (Exception e) {
+                    log.warn("onToolsChanged listener threw exception for server '{}': {}", serverName, e.getMessage());
+                }
             }
         }
     }

@@ -173,6 +173,24 @@ final class OtelGenAiContentMapper {
                 }
                 node.put("content", img.base64Data() != null ? img.base64Data() : "");
             }
+        } else if (block instanceof ContentBlock.DocumentBlock doc) {
+            node.put("modality", "document");
+            if (doc.url() != null) {
+                node.put("type", "uri");
+                node.put("uri", doc.url());
+            } else if (doc.fileId() != null) {
+                node.put("type", "file");
+                node.put("file_id", doc.fileId());
+            } else {
+                node.put("type", "blob");
+                node.put("content", doc.base64Data() != null ? doc.base64Data() : "");
+            }
+            if (doc.mediaType() != null) {
+                node.put("mime_type", doc.mediaType());
+            }
+            if (doc.filename() != null) {
+                node.put("filename", doc.filename());
+            }
         } else {
             throw new IllegalStateException("Unhandled ContentBlock type: " + block);
         }

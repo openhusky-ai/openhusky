@@ -148,10 +148,10 @@ public final class OpenAiJsonlTrajectoryExporter {
             node.put("role", "system");
             node.put("content", msg.plainText());
             out.add(node);
-        } else if (msg instanceof Message.UserMessage) {
+        } else if (msg instanceof Message.UserMessage um) {
             ObjectNode node = MAPPER.createObjectNode();
             node.put("role", "user");
-            node.put("content", msg.plainText());
+            node.put("content", formatUserMessageText(um));
             out.add(node);
         } else if (msg instanceof Message.AssistantMessage am) {
             ObjectNode node = MAPPER.createObjectNode();
@@ -196,6 +196,25 @@ public final class OpenAiJsonlTrajectoryExporter {
         } else {
             throw new IllegalStateException("Unhandled Message type: " + msg);
         }
+    }
+
+    private static String formatUserMessageText(Message.UserMessage um) {
+        String text = um.plainText();
+        StringBuilder markers = new StringBuilder();
+        for (ContentBlock block : um.content()) {
+            if (block instanceof ContentBlock.DocumentBlock doc) {
+                if (!markers.isEmpty()) {
+                    markers.append(' ');
+                }
+                String label = doc.filename() != null ? doc.filename()
+                        : (doc.mediaType() != null ? doc.mediaType() : "attachment");
+                markers.append("[document: ").append(label).append(']');
+            }
+        }
+        if (markers.isEmpty()) {
+            return text;
+        }
+        return text.isBlank() ? markers.toString() : text + "\n" + markers;
     }
 
     private static String extractReasoning(List<ContentBlock> blocks) {

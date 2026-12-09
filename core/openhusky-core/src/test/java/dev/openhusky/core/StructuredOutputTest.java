@@ -1,5 +1,7 @@
 package dev.openhusky.core;
 
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.core.type.TypeReference;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
@@ -261,5 +263,58 @@ class StructuredOutputTest {
                         .promptStructured("Go", SprintSummary.class));
         assertEquals(1, budgetCalls.get());
         assertEquals(RunTerminationReason.TOKEN_BUDGET_EXHAUSTED, budgetEx.runResult().terminationReason());
+    }
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "action")
+    @JsonSubTypes({
+            @JsonSubTypes.Type(value = ApproveOrder.class, name = "approve"),
+            @JsonSubTypes.Type(value = RejectOrder.class, name = "reject")
+    })
+    sealed interface OrderDecision permits ApproveOrder, RejectOrder {}
+
+    record ApproveOrder(
+            @ToolParam(pattern = "^ORD-[0-9]+$", notBlank = true) String orderId,
+            @ToolParam(minimum = 1, maximum = 100) int priority
+    ) implements OrderDecision {}
+
+    record RejectOrder(
+            @ToolParam(minLength = 5, notBlank = true) String reason
+    ) implements OrderDecision {}
+
+    @Test
+    void roundTripsPolymorphicSealedStructuredOutputAndSelfCorrectsExtendedConstraintsInStrictMode() {
+        ModelSpec model = ModelSpec.custom("gpt-4o", 128_000, 4_096);
+        AtomicInteger step = new AtomicInteger();
+
+        LlmProvider provider = (req, sig, onEvent) -> {
+            ResponseFormat.JsonSchema rf = assertInstanceOf(ResponseFormat.JsonSchema.class, req.responseFormat());
+            // Sealed interface root must be wrapped in {"result": {"anyOf": [...]}}
+            assertEquals("object", rf.schemaNode().path("type").asText());
+            assertTrue(rf.schemaNode().path("properties").path("result").has("anyOf"));
+            // Strict wire schema must NOT contain pattern/minimum/minLength keywords
+            var approveProps = rf.schemaNode().path("properties").path("result").path("anyOf").get(0).path("properties");
+            assertTrue(approveProps.path("orderId").path("pattern").isMissingNode());
+            assertTrue(approveProps.path("priority").path("minimum").isMissingNode());
+
+            int n = step.incrementAndGet();
+            if (n == 1) {
+                // Fails client-side pattern + minimum constraint validation even though wire schema stripped them!
+                return new ChatResponse(
+                        Message.AssistantMessage.text("{\"result\":{\"action\":\"approve\",\"orderId\":\"BAD\",\"priority\":0}}"),
+                        StopReason.END_TURN, TokenUsage.ZERO, model.id());
+            }
+            return new ChatResponse(
+                    Message.AssistantMessage.text("{\"result\":{\"action\":\"approve\",\"orderId\":\"ORD-42\",\"priority\":5}}"),
+                    StopReason.END_TURN, TokenUsage.ZERO, model.id());
+        };
+
+        AgentRuntime runtime = AgentRuntime.builder().provider(provider).model(model).build();
+        StructuredRunResult<OrderDecision> res = runtime.openSession("so-sealed", Principal.anonymous())
+                .promptStructured("Decide order", OrderDecision.class);
+
+        assertEquals(2, step.get(), "Client-side validation must catch pattern/minimum violation and trigger retry");
+        ApproveOrder decision = assertInstanceOf(ApproveOrder.class, res.value());
+        assertEquals("ORD-42", decision.orderId());
+        assertEquals(5, decision.priority());
     }
 }

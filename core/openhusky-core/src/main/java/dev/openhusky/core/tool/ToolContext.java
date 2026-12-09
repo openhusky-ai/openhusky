@@ -1,10 +1,14 @@
 package dev.openhusky.core.tool;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.session.StateSnapshotFreezer;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -18,13 +22,47 @@ public record ToolContext(
         Principal principal,
         AbortSignal abortSignal,
         Consumer<String> progressEmitter,
-        Map<String, Object> attributes
+        Map<String, Object> attributes,
+        Map<String, Map<String, Object>> state
 ) {
     /** Runtime-populated attribute key storing approval wait duration in milliseconds ({@link Long}). */
     public static final String ATTR_APPROVAL_WAIT_MS = "openhusky.tool.approval_wait_ms";
 
     /** Runtime-populated attribute key indicating whether the tool was dispatched eagerly ({@link Boolean}). */
     public static final String ATTR_EAGER = "openhusky.tool.eager";
+
+    /**
+     * Transitional alias for {@link #state()}. Maintained during 0.7.x for backward compatibility;
+     * callers should migrate to {@link #state()}, {@link #state(String)}, and {@link #stateValue(String, String, Class)}.
+     */
+    @Deprecated(since = "0.7.0")
+    public static final String ATTR_PROJECTED_STATE = "projectedState";
+
+    /** Reserved attribute key prefix owned by the OpenHusky runtime for tool metadata. */
+    public static final String RESERVED_ATTR_PREFIX = "openhusky.tool.";
+
+    /** Reserved attribute key prefix owned by the OpenHusky runtime for internal execution lineage & quota accounting. */
+    public static final String RESERVED_INTERNAL_ATTR_PREFIX = "openhusky.internal.";
+
+    /** Internal runtime-populated attribute key indicating whether a run is a delegated subagent ({@link Boolean}). */
+    public static final String ATTR_INTERNAL_IS_SUBAGENT = "openhusky.internal.isSubagent";
+
+    /** Internal runtime-populated attribute key storing the delegating parent session ID ({@link String}). */
+    public static final String ATTR_INTERNAL_PARENT_SESSION_ID = "openhusky.internal.parentSessionId";
+
+    /** Internal runtime-populated attribute key storing the delegating parent run ID ({@link String}). */
+    public static final String ATTR_INTERNAL_PARENT_RUN_ID = "openhusky.internal.parentRunId";
+
+    /** Internal runtime-populated attribute key storing the trigger source ({@link String}). */
+    public static final String ATTR_INTERNAL_TRIGGER_SOURCE = "openhusky.internal.triggerSource";
+
+    /** Exact attribute keys reserved by the runtime and forbidden in user-supplied RunOptions / ToolContextKey. */
+    public static final Set<String> RESERVED_ATTRIBUTE_KEYS = Set.of(
+            ATTR_APPROVAL_WAIT_MS,
+            ATTR_EAGER,
+            ATTR_PROJECTED_STATE,
+            "delegationDepth"
+    );
 
     public ToolContext {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -33,7 +71,23 @@ public record ToolContext(
         principal = principal == null ? Principal.anonymous() : principal;
         abortSignal = abortSignal == null ? AbortSignal.none() : abortSignal;
         progressEmitter = progressEmitter == null ? ignored -> {} : progressEmitter;
-        attributes = attributes == null ? Map.of() : Map.copyOf(attributes);
+        attributes = (attributes == null || attributes.isEmpty())
+                ? Map.of()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(attributes));
+        state = StateSnapshotFreezer.freezeState(state);
+    }
+
+    /** Backward-compatible 7-arg constructor delegating to the 8-arg canonical constructor with {@code Map.of()}. */
+    public ToolContext(
+            String sessionId,
+            String runId,
+            String toolCallId,
+            Principal principal,
+            AbortSignal abortSignal,
+            Consumer<String> progressEmitter,
+            Map<String, Object> attributes
+    ) {
+        this(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes, Map.of());
     }
 
     /**
@@ -62,5 +116,69 @@ public record ToolContext(
             return Optional.of(type.cast(value));
         }
         return Optional.empty();
+    }
+
+    /** Returns an immutable snapshot of the specified state namespace, or {@link Map#of()} if absent. */
+    public Map<String, Object> state(String namespace) {
+        if (namespace == null || namespace.isBlank()) {
+            return Map.of();
+        }
+        Map<String, Object> ns = state.get(namespace);
+        return ns != null ? ns : Map.of();
+    }
+
+    /** Type-safe lookup inside a state namespace; returns {@link Optional#empty()} if absent or type-mismatched. */
+    public <T> Optional<T> stateValue(String namespace, String key, Class<T> type) {
+        Objects.requireNonNull(type, "type");
+        if (key == null) {
+            return Optional.empty();
+        }
+        Object value = state(namespace).get(key);
+        return type.isInstance(value) ? Optional.of(type.cast(value)) : Optional.empty();
+    }
+
+    /** Type-safe lookup for a {@link ToolContextKey}, falling back to {@link ToolContextKey#defaultValue()} if present. */
+    public <T> Optional<T> get(ToolContextKey<T> key) {
+        Objects.requireNonNull(key, "key");
+        Object raw = attributes.get(key.name());
+        if (raw == null) {
+            return Optional.ofNullable(key.defaultValue());
+        }
+        if (!key.type().isInstance(raw)) {
+            throw new ClassCastException(
+                    "ToolContextKey '" + key.name() + "' expected " + key.type().getName()
+                            + " but found " + raw.getClass().getName());
+        }
+        return Optional.of(key.type().cast(raw));
+    }
+
+    /** Returns the typed value for {@code key} (or its defaultValue), throwing {@link IllegalStateException} if absent. */
+    public <T> T require(ToolContextKey<T> key) {
+        return get(key).orElseThrow(() ->
+                new IllegalStateException("Missing required ToolContextKey '" + key.name() + "'"));
+    }
+
+    /**
+     * Returns the typed value for {@code key} if present in {@link #attributes()}, otherwise returns
+     * the caller-supplied {@code fallback} (which takes precedence over {@link ToolContextKey#defaultValue()}).
+     */
+    public <T> T getOrDefault(ToolContextKey<T> key, T fallback) {
+        Objects.requireNonNull(key, "key");
+        Object raw = attributes.get(key.name());
+        if (raw == null) {
+            return fallback;
+        }
+        if (!key.type().isInstance(raw)) {
+            throw new ClassCastException(
+                    "ToolContextKey '" + key.name() + "' expected " + key.type().getName()
+                            + " but found " + raw.getClass().getName());
+        }
+        return key.type().cast(raw);
+    }
+
+    public static boolean isReservedAttributeKey(String key) {
+        return key != null && (RESERVED_ATTRIBUTE_KEYS.contains(key)
+                || key.startsWith(RESERVED_ATTR_PREFIX)
+                || key.startsWith(RESERVED_INTERNAL_ATTR_PREFIX));
     }
 }

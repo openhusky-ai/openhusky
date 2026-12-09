@@ -12,6 +12,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.RunResult;
+import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
@@ -218,10 +219,18 @@ public final class SubagentTool implements AgentTool {
 
         AgentSession childSession = childRuntime.openSession(childSessionId, context.principal());
         try {
+            Map<String, Object> inherited = new LinkedHashMap<>();
+            inherited.put(ATTR_DELEGATION_DEPTH, depth + 1);
+            inherited.put(ToolContext.ATTR_INTERNAL_IS_SUBAGENT, Boolean.TRUE);
+            inherited.put(ToolContext.ATTR_INTERNAL_PARENT_SESSION_ID, context.sessionId());
+            if (context.runId() != null && !context.runId().isBlank()) {
+                inherited.put(ToolContext.ATTR_INTERNAL_PARENT_RUN_ID, context.runId());
+            }
+            inherited.put(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, "SUBAGENT");
             RunResult result = childSession.promptWithParentSignal(
                     Message.UserMessage.of(task),
                     context.abortSignal(),
-                    Map.of(ATTR_DELEGATION_DEPTH, depth + 1),
+                    inherited,
                     childEvent -> {
                         if (childEvent instanceof AgentEvent.ToolCallStarted tcs) {
                             context.emitProgress("[" + spec.name() + "] calling " + tcs.toolName());
@@ -237,6 +246,7 @@ public final class SubagentTool implements AgentTool {
             details.put("stepsExecuted", result.stepsExecuted());
             details.put("turnsExecuted", result.turnsExecuted());
             details.put("stopReason", result.stopReason().name());
+            details.put("terminationReason", result.terminationReason().name());
             details.put("inputTokens", result.totalUsage().inputTokens());
             details.put("outputTokens", result.totalUsage().outputTokens());
 
@@ -246,6 +256,10 @@ public final class SubagentTool implements AgentTool {
             }
             if (result.stopReason() == StopReason.ERROR) {
                 String errText = result.finalText().isBlank() ? "Subagent ended with ERROR" : result.finalText();
+                return ToolResult.error(errText, details);
+            }
+            if (result.terminationReason() == RunTerminationReason.QUOTA_EXCEEDED) {
+                String errText = result.finalText().isBlank() ? "Subagent halted: tenant quota exceeded" : result.finalText();
                 return ToolResult.error(errText, details);
             }
             String finalText = result.finalText();
@@ -264,6 +278,10 @@ public final class SubagentTool implements AgentTool {
     private static boolean resolveReadOnly(AgentRuntime childRuntime, Boolean explicitReadOnly) {
         if (explicitReadOnly != null) {
             return explicitReadOnly;
+        }
+        // Fail-Closed: dynamic tools resolved at step time cannot be proven read-only at build time.
+        if (!childRuntime.toolProviders().isEmpty()) {
+            return false;
         }
         PermissionPolicy policy = childRuntime.permissionPolicy();
         for (AgentTool tool : childRuntime.tools().values()) {

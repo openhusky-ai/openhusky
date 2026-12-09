@@ -1,5 +1,6 @@
 package dev.openhusky.core;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
@@ -20,14 +21,24 @@ import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolParam;
 import dev.openhusky.core.tool.ToolResult;
+import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.NotBlank;
 import org.junit.jupiter.api.Test;
 
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 import java.math.BigDecimal;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -205,5 +216,154 @@ class AnnotatedToolScannerTest {
 
         RunResult result = runtime.openSession("s-anno", Principal.of("bob")).prompt("Check order");
         assertEquals("Done!", result.finalText());
+    }
+
+    record SearchFilter(
+            @ToolParam(minimum = 1, maximum = 50) int limit,
+            @NotBlank String category
+    ) {}
+
+    static class ValidatedTools {
+        final AtomicBoolean invoked = new AtomicBoolean(false);
+
+        @Tool(name = "search_orders", description = "Search orders with constraints")
+        public String searchOrders(
+                @ToolParam(notBlank = true, minLength = 3, maxLength = 20, pattern = "ORD-[0-9]+") String query,
+                @ToolParam(minimum = 1, maximum = 100, defaultValue = "25") int pageSize,
+                @ToolParam(defaultValue = "HIGH") Priority priority,
+                @ToolParam(defaultValue = "true") boolean includeArchived,
+                @JsonProperty("filter_obj") SearchFilter filter,
+                @Schema(name = "region_code", allowableValues = {"us", "eu"}, defaultValue = "us") String region
+        ) {
+            invoked.set(true);
+            return query + ":" + pageSize + ":" + priority + ":" + includeArchived + ":" + filter.limit() + ":" + region;
+        }
+    }
+
+    static class InvalidRegexTools {
+        @Tool(name = "bad_regex", description = "Broken regex")
+        public String bad(@ToolParam(pattern = "[unclosed") String q) { return q; }
+    }
+
+    static class InvalidDefaultTools {
+        @Tool(name = "bad_default", description = "Broken default")
+        public String bad(@ToolParam(defaultValue = "not_an_int") int n) { return "" + n; }
+    }
+
+    @Test
+    void preCompilesConstraintsFailFastAppliesDefaultsAndAggregatesViolationsWithoutInvokingMethod() {
+        // 1. Fail-Fast at scan time on invalid regex or invalid defaultValue
+        assertThrows(IllegalArgumentException.class, () -> AnnotatedToolScanner.scan(new InvalidRegexTools()));
+        assertThrows(IllegalArgumentException.class, () -> AnnotatedToolScanner.scan(new InvalidDefaultTools()));
+
+        // 2. Schema emits defaults, marks defaulted params optional, respects @JsonProperty & @Schema names
+        ValidatedTools bean = new ValidatedTools();
+        AgentTool tool = AnnotatedToolScanner.scan(bean).get(0);
+        JsonNode props = tool.spec().inputSchema().path("properties");
+        assertTrue(props.has("filter_obj"));
+        assertTrue(props.has("region_code"));
+        assertEquals(25, props.path("pageSize").path("default").asInt());
+        assertTrue(props.path("includeArchived").path("default").asBoolean());
+        assertEquals("HIGH", props.path("priority").path("default").asText());
+
+        List<String> req = new java.util.ArrayList<>();
+        tool.spec().inputSchema().path("required").forEach(n -> req.add(n.asText()));
+        assertTrue(req.contains("query"));
+        assertTrue(req.contains("filter_obj"));
+        assertFalse(req.contains("pageSize"), "Parameter with defaultValue must be optional in schema");
+        assertFalse(req.contains("priority"));
+        assertFalse(req.contains("includeArchived"));
+        assertFalse(req.contains("region_code"));
+
+        ToolContext ctx = new ToolContext("s1", "r1", "tc1", Principal.anonymous(), AbortSignal.none(), null, Map.of());
+
+        // 3. Multiple violations across top-level + nested record fields aggregated in one ToolResult.error without invoking body
+        ToolResult invalid = tool.execute(ctx, Map.of(
+                "query", "  ",
+                "pageSize", 500,
+                "filter_obj", Map.of("limit", 0, "category", "   "),
+                "region_code", "ap"
+        ));
+        assertTrue(invalid.isError());
+        assertFalse(bean.invoked.get(), "Method body MUST NOT be invoked when validation fails");
+        String errText = invalid.plainText();
+        assertTrue(errText.contains("Invalid arguments for tool 'search_orders'"));
+        assertTrue(errText.contains("query: must not be blank"));
+        assertTrue(errText.contains("pageSize: value 500 must be <= 100"));
+        assertTrue(errText.contains("filter_obj.limit: value 0 must be >= 1"));
+        assertTrue(errText.contains("filter_obj.category: must not be blank"));
+        assertTrue(errText.contains("region_code: value 'ap' must be one of [us, eu]"));
+        assertTrue(errText.contains("Please fix the arguments and retry."));
+
+        // 4. Valid call omitting defaulted parameters applies defaults & uses unanchored find() pattern matching
+        ToolResult valid = tool.execute(ctx, Map.of(
+                "query", "prefix-ORD-123",
+                "filter_obj", Map.of("limit", 10, "category", "books")
+        ));
+        assertFalse(valid.isError(), valid.plainText());
+        assertTrue(bean.invoked.get());
+        assertEquals("prefix-ORD-123:25:HIGH:true:10:us", valid.plainText());
+    }
+
+    @Test
+    void fallsBackToJsonPropertyAndEmitsActionableErrorWhenCompiledWithoutParametersFlag() throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler, "JDK javac must be available in test environment");
+
+        Path tempDir = Files.createTempDirectory("no-params-tool-test");
+        try {
+            Path fallbackSrc = tempDir.resolve("NoParamsFallbackTool.java");
+            Files.writeString(fallbackSrc, """
+                    import com.fasterxml.jackson.annotation.JsonProperty;
+                    import dev.openhusky.core.tool.Tool;
+                    public class NoParamsFallbackTool {
+                        @Tool(name = "fallback_ok", description = "Uses @JsonProperty without -parameters")
+                        public String run(@JsonProperty("order_id") String orderId) {
+                            return orderId;
+                        }
+                    }
+                    """, StandardCharsets.UTF_8);
+
+            Path missingNameSrc = tempDir.resolve("NoParamsMissingNameTool.java");
+            Files.writeString(missingNameSrc, """
+                    import dev.openhusky.core.tool.Tool;
+                    public class NoParamsMissingNameTool {
+                        @Tool(name = "missing_name", description = "No annotations and no -parameters")
+                        public String searchOrders(String query) {
+                            return query;
+                        }
+                    }
+                    """, StandardCharsets.UTF_8);
+
+            // Compile explicitly WITHOUT -parameters
+            String classpath = System.getProperty("java.class.path");
+            int rc = compiler.run(null, null, null,
+                    "-cp", classpath, "-d", tempDir.toString(),
+                    fallbackSrc.toString(), missingNameSrc.toString());
+            assertEquals(0, rc);
+
+            try (URLClassLoader loader = new URLClassLoader(
+                    new URL[]{tempDir.toUri().toURL()}, AnnotatedToolScannerTest.class.getClassLoader())) {
+                Object fallbackBean = loader.loadClass("NoParamsFallbackTool").getDeclaredConstructor().newInstance();
+                List<AgentTool> scanned = AnnotatedToolScanner.scan(fallbackBean);
+                assertEquals(1, scanned.size());
+                assertTrue(scanned.get(0).spec().inputSchema().path("properties").has("order_id"));
+
+                Object missingBean = loader.loadClass("NoParamsMissingNameTool").getDeclaredConstructor().newInstance();
+                IllegalStateException ex = assertThrows(IllegalStateException.class,
+                        () -> AnnotatedToolScanner.scan(missingBean));
+                assertTrue(ex.getMessage().contains("Parameter #1 (String)"));
+                assertTrue(ex.getMessage().contains("NoParamsMissingNameTool.searchOrders"));
+                assertTrue(ex.getMessage().contains("-parameters"));
+                assertTrue(ex.getMessage().contains("@ToolParam(name = \"...\")"));
+                assertTrue(ex.getMessage().contains("@JsonProperty(\"...\")"));
+            }
+        } finally {
+            try (var walk = Files.walk(tempDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
     }
 }

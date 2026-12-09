@@ -101,7 +101,8 @@ public final class AgUiSessionProjector {
         out.put("role", "user");
 
         boolean hasImages = um.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
-        if (!hasImages) {
+        boolean hasDocuments = um.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
+        if (!hasImages && !hasDocuments) {
             out.put("content", um.plainText());
         } else {
             List<Map<String, Object>> parts = new ArrayList<>(um.content().size());
@@ -121,6 +122,23 @@ public final class AgUiSessionProjector {
                         binPart.put("data", ib.base64Data());
                     } else if (ib.url() != null && !ib.url().isBlank()) {
                         binPart.put("url", ib.url());
+                    }
+                    parts.add(Collections.unmodifiableMap(binPart));
+                } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                    Map<String, Object> binPart = new LinkedHashMap<>();
+                    binPart.put("type", "binary");
+                    if (doc.mediaType() != null) {
+                        binPart.put("mimeType", doc.mediaType());
+                    }
+                    if (doc.filename() != null) {
+                        binPart.put("filename", doc.filename());
+                    }
+                    if (doc.base64Data() != null) {
+                        binPart.put("data", doc.base64Data());
+                    } else if (doc.url() != null) {
+                        binPart.put("url", doc.url());
+                    } else if (doc.fileId() != null) {
+                        binPart.put("fileId", doc.fileId());
                     }
                     parts.add(Collections.unmodifiableMap(binPart));
                 }

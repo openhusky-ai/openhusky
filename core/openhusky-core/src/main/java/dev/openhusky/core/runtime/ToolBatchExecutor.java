@@ -70,6 +70,7 @@ final class ToolBatchExecutor {
                                       String assistantMessageEntryId,
                                       List<ContentBlock.ToolCallBlock> calls,
                                       StepProjectionSnapshot stepSnapshot,
+                                      ResolvedToolCatalog toolCatalog,
                                       EffectiveRunConfig runConfig,
                                       AgentSession.ModelBinding binding,
                                       Supplier<String> steeringDrainer,
@@ -80,10 +81,11 @@ final class ToolBatchExecutor {
                                       EagerToolDispatcher eagerDispatcher) {
         Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
+        Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchResultLedger ledger = newLedger(windowState, fencingToken, stepSnapshot.state());
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
-                runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
             if (earlySteered != null) {
@@ -128,6 +130,7 @@ final class ToolBatchExecutor {
                                             List<ContentBlock.ToolCallBlock> remainingCalls,
                                             BatchResultLedger ledger,
                                             StepProjectionSnapshot stepSnapshot,
+                                            ResolvedToolCatalog toolCatalog,
                                             EffectiveRunConfig runConfig,
                                             AgentSession.ModelBinding binding,
                                             Supplier<String> steeringDrainer,
@@ -137,9 +140,10 @@ final class ToolBatchExecutor {
                                             long fencingToken) {
         Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
+        Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
-                runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
         } catch (StaleSessionWriteException stale) {
@@ -198,7 +202,7 @@ final class ToolBatchExecutor {
         List<ContentBlock.ToolCallBlock> parallelSafe = new ArrayList<>();
         List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
         for (ContentBlock.ToolCallBlock call : remainingCalls) {
-            AgentTool tool = runtime.tools().get(call.name());
+            AgentTool tool = ctx.toolCatalog().get(call.name());
             PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
             if (tool != null
                     && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
@@ -267,7 +271,7 @@ final class ToolBatchExecutor {
                                        List<ContentBlock.ToolCallBlock> movedToSequential) {
         ctx.signal().throwIfAborted();
         String toolName = call.name();
-        AgentTool tool = runtime.tools().get(toolName);
+        AgentTool tool = ctx.toolCatalog().get(toolName);
         AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, ctx.policyStateSupplier());
         PermissionPolicy.Decision decision = tool != null
                 ? beforePolicy.policy().evaluate(tool)
@@ -340,8 +344,8 @@ final class ToolBatchExecutor {
             }
             ContentBlock.ToolCallBlock call = sequential.get(i);
             ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
-                    ctx.runId(), ctx.windowState(), call, ctx.stepSnapshot(), ctx.runConfig(), ctx.signal(),
-                    ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken());
+                    ctx.runId(), ctx.windowState(), call, ctx.stepSnapshot(), ctx.toolCatalog(), ctx.runConfig(),
+                    ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
             }
@@ -472,7 +476,8 @@ final class ToolBatchExecutor {
                 toolAbort.signal(),
                 msg -> AgentLoop.emit(ctx.emitter(), new AgentEvent.ToolCallProgress(
                         sessionId, ctx.runId(), call.id(), toolName, msg, Instant.now())),
-                attrs
+                attrs,
+                projectedState
         );
 
         // Single-layer submission onto runtime.toolExecutor() — never nests another submit!
@@ -583,6 +588,7 @@ final class ToolBatchExecutor {
             List<ContentBlock.ToolCallBlock> allCalls,
             BatchResultLedger ledger,
             StepProjectionSnapshot stepSnapshot,
+            ResolvedToolCatalog toolCatalog,
             EffectiveRunConfig runConfig,
             AgentSession.ModelBinding binding,
             Supplier<String> steeringDrainer,

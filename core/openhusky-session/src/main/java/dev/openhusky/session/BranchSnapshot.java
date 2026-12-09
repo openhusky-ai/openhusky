@@ -27,20 +27,7 @@ public record BranchSnapshot(
     public static final BranchSnapshot EMPTY = new BranchSnapshot(Map.of(), null, null, Map.of(), null);
 
     public BranchSnapshot {
-        if (state == null || state.isEmpty()) {
-            state = Map.of();
-        } else {
-            Map<String, Map<String, Object>> copy = new LinkedHashMap<>(state.size());
-            for (Map.Entry<String, Map<String, Object>> entry : state.entrySet()) {
-                if (entry.getKey() != null) {
-                    Map<String, Object> ns = entry.getValue();
-                    copy.put(entry.getKey(), ns == null || ns.isEmpty()
-                            ? Map.of()
-                            : Collections.unmodifiableMap(new LinkedHashMap<>(ns)));
-                }
-            }
-            state = copy.isEmpty() ? Map.of() : Collections.unmodifiableMap(copy);
-        }
+        state = StateSnapshotFreezer.freezeState(state);
         if (approvedToolsByPolicy == null || approvedToolsByPolicy.isEmpty()) {
             approvedToolsByPolicy = Map.of();
         } else {
@@ -92,13 +79,11 @@ public record BranchSnapshot(
                 if (kv.getValue() == null) {
                     nextNs.remove(kv.getKey());
                 } else {
-                    nextNs.put(kv.getKey(), kv.getValue());
+                    nextNs.put(kv.getKey(), StateSnapshotFreezer.deepFreeze(kv.getValue()));
                 }
             }
             Map<String, Map<String, Object>> nextState = new LinkedHashMap<>(state);
-            nextState.put(sp.namespace(), nextNs.isEmpty()
-                    ? Map.of()
-                    : Collections.unmodifiableMap(nextNs));
+            nextState.put(sp.namespace(), StateSnapshotFreezer.freezeNamespace(nextNs));
             return new BranchSnapshot(nextState, title, activeModel, approvedToolsByPolicy, pendingApproval);
         }
         if (entry instanceof SessionEntry.SessionInfoEntry si) {

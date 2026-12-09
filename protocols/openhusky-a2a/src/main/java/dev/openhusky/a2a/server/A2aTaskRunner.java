@@ -17,6 +17,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.PendingApprovalInfo;
@@ -362,6 +363,8 @@ public final class A2aTaskRunner {
                 return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, aborted.getMessage(), listener);
             } catch (SessionAccessDeniedException | A2aException ex) {
                 throw ex;
+            } catch (QuotaExceededException quotaEx) {
+                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, quotaEx.getMessage(), listener);
             } catch (SessionBusyException busy) {
                 return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, busy.getMessage(), listener);
             } catch (RuntimeShuttingDownException shuttingDown) {
@@ -469,6 +472,16 @@ public final class A2aTaskRunner {
             return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, "Run aborted", listener);
         }
 
+        if (reason == RunTerminationReason.GUARDRAIL_BLOCKED) {
+            String refusal = !result.finalText().isBlank() ? result.finalText() : "Request rejected by guardrail";
+            return markTerminalStatus(taskId, contextId, A2aTaskState.REJECTED, refusal, listener);
+        }
+
+        if (reason == RunTerminationReason.QUOTA_EXCEEDED) {
+            String quotaMsg = !result.finalText().isBlank() ? result.finalText() : "Tenant quota exceeded";
+            return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, quotaMsg, listener);
+        }
+
         if (reason == RunTerminationReason.ERROR) {
             String errText = !result.finalText().isBlank() ? result.finalText() : "Run terminated with error";
             return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, errText, listener);
@@ -509,7 +522,9 @@ public final class A2aTaskRunner {
             String message,
             Consumer<A2aStreamEvent> listener
     ) {
-        String defaultMessage = state == A2aTaskState.CANCELED ? "Task canceled" : "Task failed";
+        String defaultMessage = state == A2aTaskState.CANCELED
+                ? "Task canceled"
+                : (state == A2aTaskState.REJECTED ? "Task rejected" : "Task failed");
         String effectiveMessage = (message != null && !message.isBlank()) ? message : defaultMessage;
         A2aTaskStatus status = A2aTaskStatus.of(
                 state,

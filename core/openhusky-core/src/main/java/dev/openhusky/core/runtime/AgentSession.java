@@ -15,8 +15,9 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
-import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolContext;
+import dev.openhusky.core.tool.ToolResolutionContext;
 import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionException;
@@ -25,6 +26,8 @@ import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Type;
 import java.time.Instant;
@@ -47,6 +50,8 @@ import java.util.function.Supplier;
  * {@link AgentEvent} stream.
  */
 public final class AgentSession {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AgentSession.class);
 
     /**
      * Atomic snapshot coupling {@code (model, client, reasoningEffort)} so step execution
@@ -390,7 +395,7 @@ public final class AgentSession {
                             nudged,
                             drainRequested,
                             fencingToken,
-                            Map.of(),
+                            Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, "RESUME_APPROVAL"),
                             broadcast
                     );
                 });
@@ -577,6 +582,14 @@ public final class AgentSession {
                                         Message.UserMessage userMessage,
                                         RunOptions runOptions,
                                         Consumer<AgentEvent> perRunListener) {
+        return executeUnderAcquiredLease(lease, userMessage, runOptions, Map.of(), perRunListener);
+    }
+
+    RunResult executeUnderAcquiredLease(SessionLease lease,
+                                        Message.UserMessage userMessage,
+                                        RunOptions runOptions,
+                                        Map<String, Object> inheritedAttributes,
+                                        Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(lease, "lease");
         Objects.requireNonNull(userMessage, "userMessage");
         EffectiveRunConfig runConfig;
@@ -589,7 +602,8 @@ public final class AgentSession {
             throw t;
         }
         return runAdmission.executePromptUnderLease(
-                lease, userMessage, runConfig, AbortSignal.none(), Map.of(), perRunListener);
+                lease, userMessage, runConfig, AbortSignal.none(),
+                inheritedAttributes != null ? inheritedAttributes : Map.of(), perRunListener);
     }
 
     /**
@@ -599,16 +613,25 @@ public final class AgentSession {
      * @return {@code true} if compaction ran and persisted a summary, {@code false} otherwise.
      */
     public boolean compactNow() {
-        return compactNow(AbortSignal.none());
+        return compactNow(RunOptions.empty(), AbortSignal.none());
     }
 
     /**
      * Manually triggers context compaction on the active branch with cooperative cancellation.
      */
     public boolean compactNow(AbortSignal signal) {
+        return compactNow(RunOptions.empty(), signal);
+    }
+
+    /**
+     * Manually triggers context compaction on the active branch with per-run {@link RunOptions}
+     * (for accurate dynamic tool schema token estimation) and cooperative cancellation.
+     */
+    public boolean compactNow(RunOptions runOptions, AbortSignal signal) {
         leaseRunner.ensureRuntimeAcceptingWork();
+        RunOptions opts = runOptions != null ? runOptions : RunOptions.empty();
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
-        ModelBinding preflight = bindingState.get().binding();
+        ModelBinding preflight = resolveEffectiveModelBinding(opts);
         if (preflight.model() == null || preflight.client() == null) {
             throw new IllegalStateException(
                     "Both LlmClient and ModelSpec must be bound before calling compactNow()");
@@ -618,7 +641,7 @@ public final class AgentSession {
         try (AbortSignal.Controller compactCtrl = AbortSignal.createLinked(effectiveSignal);
              SessionLeaseRunner.LeaseHeartbeat heartbeat = leaseRunner.startLeaseHeartbeat(lease, compactCtrl)) {
             verifyAccessIfExists();
-            ModelBinding binding = bindingState.get().binding();
+            ModelBinding binding = resolveEffectiveModelBinding(opts);
             if (binding.model() == null || binding.client() == null) {
                 throw new IllegalStateException(
                         "Both LlmClient and ModelSpec must be bound before calling compactNow()");
@@ -631,16 +654,25 @@ public final class AgentSession {
             List<SessionEntry> branch = windowOpt.map(ActiveSessionWindow::entries).orElse(List.of());
             SessionProjection projection = windowOpt.map(ActiveSessionWindow::project)
                     .orElseGet(() -> SessionProjector.project(List.of()));
-            PermissionPolicy policy = policyState.get().policy();
-            List<ToolSpec> visibleTools = runtime.tools().values().stream()
-                    .filter(tool -> policy.evaluate(tool) != PermissionPolicy.Decision.DENY)
-                    .map(AgentTool::spec)
-                    .toList();
-            String systemPrompt = runtime.systemPromptSupplier() != null
-                    ? runtime.systemPromptSupplier().apply(
-                            new AgentRuntime.SessionContext(sessionId, principal, binding.model(), projection.state()))
-                    : runtime.systemPrompt();
-            ContextStrategy strategy = runtime.contextStrategy();
+            EffectiveRunConfig compactConfig = resolveEffectiveRunConfig(opts);
+            PermissionPolicy policy = compactConfig.policyStateSupplier().get().policy();
+            ResolvedToolCatalog catalog;
+            try {
+                Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
+                        Map.of(), compactConfig.toolAttributes());
+                ToolResolutionContext resolutionContext = new ToolResolutionContext(
+                        sessionId, principal, binding.model(), projection.state(), resolutionAttrs);
+                catalog = ResolvedToolCatalog.resolve(runtime, compactConfig, resolutionContext);
+            } catch (RuntimeException ex) {
+                LOG.warn("ToolProvider resolution failed during manual compactNow for session '{}'; "
+                        + "falling back to static tools: {}", sessionId, ex.getMessage(), ex);
+                catalog = runtime.staticToolCatalog();
+            }
+            List<ToolSpec> visibleTools = catalog.visibleSpecs(policy);
+            String systemPrompt = compactConfig.resolveSystemPrompt(
+                    runtime,
+                    new AgentRuntime.SessionContext(sessionId, principal, binding.model(), projection.state()));
+            ContextStrategy strategy = compactConfig.contextStrategy();
             ContextPipeline.PreparedContext prepared = strategy.prepare(new ContextStrategy.Request(
                     sessionId,
                     principal,
@@ -651,7 +683,7 @@ public final class AgentSession {
                     systemPrompt,
                     visibleTools,
                     ContextPipeline.CompactionMode.MANUAL,
-                    null,
+                    compactConfig.maxRecentTurnsOverride(),
                     compactCtrl.signal()
             ));
             if (prepared == null) {
@@ -672,6 +704,18 @@ public final class AgentSession {
         } finally {
             lease.close();
         }
+    }
+
+    private ModelBinding resolveEffectiveModelBinding(RunOptions opts) {
+        ModelBinding base = bindingState.get().binding();
+        if (opts == null || (opts.model() == null && opts.llmClient() == null && opts.reasoningEffort() == null)) {
+            return base;
+        }
+        return new ModelBinding(
+                opts.model() != null ? opts.model() : base.model(),
+                opts.llmClient() != null ? opts.llmClient() : base.client(),
+                opts.reasoningEffort() != null ? opts.reasoningEffort() : base.reasoningEffort()
+        );
     }
 
     /**

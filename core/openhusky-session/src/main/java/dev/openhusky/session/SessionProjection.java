@@ -26,18 +26,7 @@ public record SessionProjection(
 
     public SessionProjection {
         messages = messages == null ? List.of() : List.copyOf(messages);
-        if (state == null || state.isEmpty()) {
-            state = Map.of();
-        } else {
-            Map<String, Map<String, Object>> copy = new LinkedHashMap<>(state.size());
-            for (Map.Entry<String, Map<String, Object>> entry : state.entrySet()) {
-                Map<String, Object> ns = entry.getValue();
-                copy.put(entry.getKey(), ns == null || ns.isEmpty()
-                        ? Map.of()
-                        : Collections.unmodifiableMap(new LinkedHashMap<>(ns)));
-            }
-            state = Collections.unmodifiableMap(copy);
-        }
+        state = StateSnapshotFreezer.freezeState(state);
         if (approvedToolsByPolicy == null || approvedToolsByPolicy.isEmpty()) {
             approvedToolsByPolicy = Map.of();
         } else {

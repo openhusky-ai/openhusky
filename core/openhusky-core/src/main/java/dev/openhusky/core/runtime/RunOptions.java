@@ -2,17 +2,27 @@ package dev.openhusky.core.runtime;
 
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.guardrail.InputGuardrail;
+import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolContextKey;
+import dev.openhusky.core.tool.ToolProvider;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Immutable per-run configuration overrides passed to {@link AgentSession#prompt} without
@@ -44,6 +54,12 @@ public final class RunOptions {
     private final PendingApprovalPolicy pendingApprovalPolicy;
     private final Boolean eagerToolExecution;
     private final Map<String, Object> toolAttributes;
+    private final List<AgentTool> extraTools;
+    private final List<ToolProvider> toolProviders;
+    private final Predicate<AgentTool> toolFilter;
+    private final List<ServerTool> serverTools;
+    private final List<InputGuardrail> inputGuardrails;
+    private final List<OutputStreamGuardrail> outputStreamGuardrails;
 
     private RunOptions(Builder builder) {
         this.llmClient = builder.llmClient;
@@ -68,6 +84,12 @@ public final class RunOptions {
         this.toolAttributes = builder.toolAttributes.isEmpty()
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(builder.toolAttributes));
+        this.extraTools = List.copyOf(builder.extraTools);
+        this.toolProviders = List.copyOf(builder.toolProviders);
+        this.toolFilter = builder.toolFilter;
+        this.serverTools = builder.serverTools;
+        this.inputGuardrails = List.copyOf(builder.inputGuardrails);
+        this.outputStreamGuardrails = List.copyOf(builder.outputStreamGuardrails);
     }
 
     public static RunOptions empty() {
@@ -99,7 +121,13 @@ public final class RunOptions {
                 .approvalMode(approvalMode)
                 .pendingApprovalPolicy(pendingApprovalPolicy)
                 .eagerToolExecution(eagerToolExecution)
-                .toolAttributes(toolAttributes);
+                .toolAttributes(toolAttributes)
+                .extraTools(extraTools)
+                .toolProviders(toolProviders)
+                .toolFilter(toolFilter)
+                .serverTools(serverTools)
+                .inputGuardrails(inputGuardrails)
+                .outputStreamGuardrails(outputStreamGuardrails);
     }
 
     public LlmClient llmClient() { return llmClient; }
@@ -125,6 +153,12 @@ public final class RunOptions {
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public Boolean eagerToolExecution() { return eagerToolExecution; }
     public Map<String, Object> toolAttributes() { return toolAttributes; }
+    public List<AgentTool> extraTools() { return extraTools; }
+    public List<ToolProvider> toolProviders() { return toolProviders; }
+    public Predicate<AgentTool> toolFilter() { return toolFilter; }
+    public List<ServerTool> serverTools() { return serverTools; }
+    public List<InputGuardrail> inputGuardrails() { return inputGuardrails; }
+    public List<OutputStreamGuardrail> outputStreamGuardrails() { return outputStreamGuardrails; }
 
     public static final class Builder {
         private LlmClient llmClient;
@@ -147,6 +181,12 @@ public final class RunOptions {
         private PendingApprovalPolicy pendingApprovalPolicy;
         private Boolean eagerToolExecution;
         private final Map<String, Object> toolAttributes = new LinkedHashMap<>();
+        private final List<AgentTool> extraTools = new ArrayList<>();
+        private final List<ToolProvider> toolProviders = new ArrayList<>();
+        private Predicate<AgentTool> toolFilter;
+        private List<ServerTool> serverTools;
+        private final List<InputGuardrail> inputGuardrails = new ArrayList<>();
+        private final List<OutputStreamGuardrail> outputStreamGuardrails = new ArrayList<>();
 
         private Builder() {}
 
@@ -258,6 +298,21 @@ public final class RunOptions {
             return this;
         }
 
+        public <T> Builder toolAttribute(ToolContextKey<T> key, T value) {
+            Objects.requireNonNull(key, "key");
+            if (value == null) {
+                this.toolAttributes.remove(key.name());
+            } else {
+                if (!key.type().isInstance(value)) {
+                    throw new IllegalArgumentException(
+                            "Value for ToolContextKey '" + key.name() + "' must be an instance of "
+                                    + key.type().getName() + ", got " + value.getClass().getName());
+                }
+                this.toolAttributes.put(key.name(), value);
+            }
+            return this;
+        }
+
         public Builder toolAttribute(String key, Object value) {
             Objects.requireNonNull(key, "key");
             if (value == null) {
@@ -275,6 +330,100 @@ public final class RunOptions {
                     if (entry.getKey() != null && entry.getValue() != null) {
                         this.toolAttributes.put(entry.getKey(), entry.getValue());
                     }
+                }
+            }
+            return this;
+        }
+
+        public Builder extraTool(AgentTool tool) {
+            this.extraTools.add(Objects.requireNonNull(tool, "tool"));
+            return this;
+        }
+
+        public Builder extraTools(AgentTool... tools) {
+            if (tools != null) {
+                for (AgentTool tool : tools) {
+                    extraTool(tool);
+                }
+            }
+            return this;
+        }
+
+        public Builder extraTools(Collection<? extends AgentTool> tools) {
+            if (tools != null) {
+                for (AgentTool tool : tools) {
+                    extraTool(tool);
+                }
+            }
+            return this;
+        }
+
+        public Builder toolProvider(ToolProvider provider) {
+            this.toolProviders.add(Objects.requireNonNull(provider, "provider"));
+            return this;
+        }
+
+        public Builder toolProviders(Collection<? extends ToolProvider> providers) {
+            if (providers != null) {
+                for (ToolProvider provider : providers) {
+                    toolProvider(provider);
+                }
+            }
+            return this;
+        }
+
+        public Builder toolFilter(Predicate<AgentTool> toolFilter) {
+            this.toolFilter = toolFilter;
+            return this;
+        }
+
+        public Builder serverTools(Collection<? extends ServerTool> serverTools) {
+            this.serverTools = serverTools == null ? null : List.copyOf(serverTools);
+            return this;
+        }
+
+        public Builder serverTools(ServerTool... serverTools) {
+            this.serverTools = serverTools == null ? null : List.of(serverTools);
+            return this;
+        }
+
+        /**
+         * Appends an additional per-run {@link InputGuardrail}. Strictly additive: executes after
+         * all {@link AgentRuntime}-level input guardrails and can never skip or weaken them.
+         */
+        public Builder inputGuardrail(InputGuardrail guardrail) {
+            this.inputGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            return this;
+        }
+
+        /**
+         * Appends additional per-run {@link InputGuardrail}s. Strictly additive.
+         */
+        public Builder inputGuardrails(Collection<? extends InputGuardrail> guardrails) {
+            if (guardrails != null) {
+                for (InputGuardrail guardrail : guardrails) {
+                    inputGuardrail(guardrail);
+                }
+            }
+            return this;
+        }
+
+        /**
+         * Appends an additional per-run {@link OutputStreamGuardrail}. Strictly additive: executes
+         * after all {@link AgentRuntime}-level output stream guardrails and can never skip or weaken them.
+         */
+        public Builder outputStreamGuardrail(OutputStreamGuardrail guardrail) {
+            this.outputStreamGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            return this;
+        }
+
+        /**
+         * Appends additional per-run {@link OutputStreamGuardrail}s. Strictly additive.
+         */
+        public Builder outputStreamGuardrails(Collection<? extends OutputStreamGuardrail> guardrails) {
+            if (guardrails != null) {
+                for (OutputStreamGuardrail guardrail : guardrails) {
+                    outputStreamGuardrail(guardrail);
                 }
             }
             return this;

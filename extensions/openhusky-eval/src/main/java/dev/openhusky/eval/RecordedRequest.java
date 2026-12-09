@@ -6,6 +6,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.model.ToolSpec;
 
 import java.util.List;
@@ -25,7 +26,8 @@ public record RecordedRequest(
         ReasoningEffort reasoningEffort,
         ResponseFormat responseFormat,
         CacheRetention cacheRetention,
-        String cacheKey
+        String cacheKey,
+        List<ServerTool> serverTools
 ) {
     public RecordedRequest {
         systemPrompt = systemPrompt == null ? "" : systemPrompt;
@@ -33,6 +35,24 @@ public record RecordedRequest(
         tools = tools == null ? List.of() : List.copyOf(tools);
         reasoningEffort = reasoningEffort == null ? ReasoningEffort.NONE : reasoningEffort;
         cacheRetention = cacheRetention == null ? CacheRetention.SHORT : cacheRetention;
+        serverTools = serverTools == null ? List.of() : List.copyOf(serverTools);
+    }
+
+    /** Backward-compatible 10-argument constructor delegating with {@code serverTools = List.of()}. */
+    public RecordedRequest(
+            ModelSpec model,
+            String systemPrompt,
+            List<Message> messages,
+            List<ToolSpec> tools,
+            Double temperature,
+            Integer maxOutputTokens,
+            ReasoningEffort reasoningEffort,
+            ResponseFormat responseFormat,
+            CacheRetention cacheRetention,
+            String cacheKey
+    ) {
+        this(model, systemPrompt, messages, tools, temperature, maxOutputTokens,
+                reasoningEffort, responseFormat, cacheRetention, cacheKey, List.of());
     }
 
     public static RecordedRequest from(ChatRequest request) {
@@ -49,7 +69,8 @@ public record RecordedRequest(
                 request.reasoningEffort(),
                 request.responseFormat(),
                 request.cacheRetention(),
-                request.cacheKey()
+                request.cacheKey(),
+                request.serverTools()
         );
     }
 
@@ -67,7 +88,8 @@ public record RecordedRequest(
                 cacheKey,
                 Map.of(),
                 Map.of(),
-                responseFormat
+                responseFormat,
+                serverTools
         );
     }
 }

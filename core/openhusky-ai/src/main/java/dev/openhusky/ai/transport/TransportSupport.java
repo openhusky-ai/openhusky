@@ -20,6 +20,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.ai.util.UnicodeSanitizer;
 
 import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
@@ -32,8 +33,12 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -177,6 +182,70 @@ final class TransportSupport {
         return "data:" + image.mediaType() + ";base64," + image.base64Data();
     }
 
+    static String defaultDocumentFilename(String mediaType) {
+        if (mediaType == null || mediaType.isBlank()) {
+            return "document";
+        }
+        String lower = mediaType.trim().toLowerCase(Locale.ROOT);
+        int semi = lower.indexOf(';');
+        if (semi > 0) {
+            lower = lower.substring(0, semi).trim();
+        }
+        return switch (lower) {
+            case "application/pdf" -> "document.pdf";
+            case "text/plain" -> "document.txt";
+            case "text/markdown" -> "document.md";
+            case "text/csv" -> "document.csv";
+            case "text/html" -> "document.html";
+            default -> "document";
+        };
+    }
+
+    static String effectiveDocumentFilename(ContentBlock.DocumentBlock doc) {
+        if (doc.filename() != null && !doc.filename().isBlank()) {
+            return UnicodeSanitizer.sanitizeSurrogates(doc.filename());
+        }
+        return defaultDocumentFilename(doc.mediaType());
+    }
+
+    static String inferDocumentMediaType(String uriOrFilename) {
+        if (uriOrFilename == null || uriOrFilename.isBlank()) {
+            return null;
+        }
+        String clean = uriOrFilename.trim();
+        int q = clean.indexOf('?');
+        if (q >= 0) {
+            clean = clean.substring(0, q);
+        }
+        int hash = clean.indexOf('#');
+        if (hash >= 0) {
+            clean = clean.substring(0, hash);
+        }
+        String lower = clean.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".pdf")) {
+            return "application/pdf";
+        }
+        if (lower.endsWith(".txt")) {
+            return "text/plain";
+        }
+        if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+            return "text/markdown";
+        }
+        if (lower.endsWith(".csv")) {
+            return "text/csv";
+        }
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+            return "text/html";
+        }
+        if (lower.endsWith(".json")) {
+            return "application/json";
+        }
+        if (lower.endsWith(".xml")) {
+            return "application/xml";
+        }
+        return null;
+    }
+
     static void mergeExtraOptions(ObjectNode root, Map<String, Object> extraOptions) {
         if (extraOptions == null || extraOptions.isEmpty()) {
             return;
@@ -235,7 +304,7 @@ final class TransportSupport {
     }
 
     static Map<String, String> bearerAuthHeaders(ProviderConfig config) {
-        if (config.apiKey().isBlank()) {
+        if (config.requestAuth() != null || config.apiKey().isBlank()) {
             return Map.of();
         }
         return Map.of("Authorization", "Bearer " + config.apiKey());
@@ -261,8 +330,36 @@ final class TransportSupport {
             TokenUsage usage,
             String rawBody
     ) {
+        return finalizeChatResponse(
+                providerId, model, responseModelId, blocks, stopReason, usage, rawBody, Map.of());
+    }
+
+    static ChatResponse finalizeChatResponse(
+            String providerId,
+            ModelSpec model,
+            String responseModelId,
+            List<ContentBlock> blocks,
+            StopReason stopReason,
+            TokenUsage usage,
+            String rawBody,
+            Map<String, Object> extraMetadata
+    ) {
+        Map<String, Object> metadata;
+        if (extraMetadata == null || extraMetadata.isEmpty()) {
+            metadata = assistantMetadata(providerId, model);
+        } else {
+            Map<String, Object> merged = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> entry : extraMetadata.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    merged.put(entry.getKey(), entry.getValue());
+                }
+            }
+            // Always preserve core routing metadata so MessageTransformer invariants remain intact.
+            merged.putAll(assistantMetadata(providerId, model));
+            metadata = Collections.unmodifiableMap(merged);
+        }
         Message.AssistantMessage assistant = new Message.AssistantMessage(
-                blocks, stopReason, usage, assistantMetadata(providerId, model));
+                blocks, stopReason, usage, metadata);
         ChatResponse response = new ChatResponse(assistant, stopReason, usage, responseModelId);
         if (ContextOverflowDetector.isSilentOverflow(response, model.contextWindow())) {
             throw new ContextOverflowException(
@@ -271,6 +368,59 @@ final class TransportSupport {
                     providerId, 400, rawBody == null ? "" : rawBody);
         }
         return response;
+    }
+
+    static Object jsonNodeToImmutableJava(JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return null;
+        }
+        if (node.isObject()) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                Object converted = jsonNodeToImmutableJava(entry.getValue());
+                if (converted != null) {
+                    map.put(entry.getKey(), converted);
+                }
+            }
+            return Collections.unmodifiableMap(map);
+        }
+        if (node.isArray()) {
+            List<Object> list = new ArrayList<>(node.size());
+            for (JsonNode elem : node) {
+                Object converted = jsonNodeToImmutableJava(elem);
+                if (converted != null) {
+                    list.add(converted);
+                }
+            }
+            return List.copyOf(list);
+        }
+        if (node.isTextual()) {
+            return node.asText();
+        }
+        if (node.isBoolean()) {
+            return node.asBoolean();
+        }
+        if (node.isIntegralNumber()) {
+            if (node.canConvertToInt()) {
+                return node.asInt();
+            }
+            return node.asLong();
+        }
+        if (node.isFloatingPointNumber()) {
+            return node.asDouble();
+        }
+        return node.asText();
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> jsonObjectToImmutableMap(JsonNode node) {
+        Object converted = jsonNodeToImmutableJava(node);
+        if (converted instanceof Map<?, ?> map) {
+            return (Map<String, Object>) map;
+        }
+        return Map.of();
     }
 
     static String sanitizeSchemaName(String name) {
@@ -372,18 +522,44 @@ final class TransportSupport {
                     config.providerId(), 0, null, e);
         }
 
+        URI uri = URI.create(endpointUrl);
+        Map<String, String> authHeaders = resolveRequestAuthHeaders(config, uri, requestBytes);
+
         HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                .uri(URI.create(endpointUrl))
+                .uri(uri)
                 .timeout(config.readTimeout())
                 .POST(HttpRequest.BodyPublishers.ofByteArray(requestBytes));
 
-        Map<String, String> mergedHeaders = mergeHeaders(acceptHeader, protocolHeaders, config.defaultHeaders(), extraHeaders);
+        Map<String, String> mergedHeaders = mergeHeaders(
+                acceptHeader, protocolHeaders, config.defaultHeaders(), authHeaders, extraHeaders);
         for (Map.Entry<String, String> entry : mergedHeaders.entrySet()) {
             reqBuilder.header(entry.getKey(), entry.getValue());
         }
 
         HttpClient client = config.effectiveHttpClient();
         return client.sendAsync(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+    }
+
+    private static Map<String, String> resolveRequestAuthHeaders(
+            ProviderConfig config,
+            URI uri,
+            byte[] requestBytes
+    ) {
+        RequestAuth requestAuth = config.requestAuth();
+        if (requestAuth == null) {
+            return Map.of();
+        }
+        try {
+            Map<String, String> headers = requestAuth.headers(
+                    new RequestAuth.RequestContext(config.providerId(), "POST", uri, requestBytes));
+            return (headers == null || headers.isEmpty()) ? Map.of() : headers;
+        } catch (AbortSignal.AbortedException | LlmException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw new AuthException(
+                    "RequestAuth failed for provider '" + config.providerId() + "': " + ex.getClass().getSimpleName(),
+                    config.providerId(), 401, null, ex);
+        }
     }
 
     private static void executeRequest(
@@ -714,9 +890,11 @@ final class TransportSupport {
             String acceptHeader,
             Map<String, String> protocolHeaders,
             Map<String, String> defaultHeaders,
+            Map<String, String> authHeaders,
             Map<String, String> extraHeaders
     ) {
         // Maintain case-insensitive deduplication while preserving latest key casing.
+        // Precedence (lowest -> highest): Defaults < protocolHeaders < defaultHeaders < requestAuth < extraHeaders.
         Map<String, String> keysByLower = new LinkedHashMap<>();
         Map<String, String> valuesByLower = new LinkedHashMap<>();
 
@@ -724,6 +902,7 @@ final class TransportSupport {
         putHeader(keysByLower, valuesByLower, "Accept", acceptHeader);
         putAllHeaders(keysByLower, valuesByLower, protocolHeaders);
         putAllHeaders(keysByLower, valuesByLower, defaultHeaders);
+        putAllHeaders(keysByLower, valuesByLower, authHeaders);
         putAllHeaders(keysByLower, valuesByLower, extraHeaders);
 
         Map<String, String> result = new LinkedHashMap<>(valuesByLower.size());

@@ -42,6 +42,17 @@ final class AgUiJdkHttpSupport {
     }
 
     void sendError(HttpExchange exchange, AgUiHttpProtocol.HttpError error) throws IOException {
+        if (error.headers() != null && !error.headers().isEmpty()) {
+            Headers responseHeaders = exchange.getResponseHeaders();
+            for (Map.Entry<String, String> entry : error.headers().entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    responseHeaders.set(entry.getKey(), entry.getValue());
+                }
+            }
+            if (error.headers().containsKey("Retry-After")) {
+                responseHeaders.set("Access-Control-Expose-Headers", "Retry-After");
+            }
+        }
         sendJson(exchange, error.statusCode(), Map.of("error", error.message()));
     }
 

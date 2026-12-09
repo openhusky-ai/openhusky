@@ -185,6 +185,7 @@ public final class RetryInterceptor implements LlmInterceptor {
                 }
             } else if (block instanceof ContentBlock.ToolCallBlock
                     || block instanceof ContentBlock.ImageBlock
+                    || block instanceof ContentBlock.DocumentBlock
                     || block instanceof ContentBlock.ToolResultBlock) {
                 return false;
             } else {

@@ -280,7 +280,7 @@ public final class SessionProjector {
             if (kv.getValue() == null) {
                 nsMap.remove(kv.getKey());
             } else {
-                nsMap.put(kv.getKey(), kv.getValue());
+                nsMap.put(kv.getKey(), StateSnapshotFreezer.deepFreeze(kv.getValue()));
             }
         }
     }
@@ -333,6 +333,8 @@ public final class SessionProjector {
                 appendToken(sb, tr.plainText());
             } else if (block instanceof ContentBlock.ImageBlock) {
                 // Images have no searchable text.
+            } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                appendToken(sb, doc.filename());
             } else {
                 throw new IllegalStateException("Unhandled ContentBlock: " + block);
             }

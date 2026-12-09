@@ -7,6 +7,8 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolResolutionContext;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionProjection;
@@ -36,17 +38,20 @@ final class ApprovalCheckpointRecovery {
 
     private final AgentRuntime runtime;
     private final String sessionId;
+    private final Principal principal;
     private final ToolInvocationRunner toolRunner;
     private final ToolBatchExecutor toolBatchExecutor;
     private final ControlPlaneBridge controlPlane;
 
     ApprovalCheckpointRecovery(AgentRuntime runtime,
                                String sessionId,
+                               Principal principal,
                                ToolInvocationRunner toolRunner,
                                ToolBatchExecutor toolBatchExecutor,
                                ControlPlaneBridge controlPlane) {
         this.runtime = runtime;
         this.sessionId = sessionId;
+        this.principal = principal;
         this.toolRunner = toolRunner;
         this.toolBatchExecutor = toolBatchExecutor;
         this.controlPlane = controlPlane;
@@ -55,7 +60,8 @@ final class ApprovalCheckpointRecovery {
     record ResumedPendingContext(
             List<ContentBlock.ToolCallBlock> allOriginalCalls,
             BatchResultLedger ledger,
-            AgentSession.ModelBinding binding
+            AgentSession.ModelBinding binding,
+            ResolvedToolCatalog toolCatalog
     ) {}
 
     void handleDanglingApprovalAndCrashRecovery(RunWindowState windowState,
@@ -100,7 +106,12 @@ final class ApprovalCheckpointRecovery {
 
         AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
         AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier());
-        AgentTool tool = runtime.tools().get(pending.pendingToolName());
+        Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
+                inheritedAttributes, runConfig.toolAttributes());
+        ToolResolutionContext resolutionContext = new ToolResolutionContext(
+                sessionId, principal, binding.model(), stepSnapshot.state(), resolutionAttrs);
+        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(runtime, runConfig, resolutionContext);
+        AgentTool tool = toolCatalog.get(pending.pendingToolName());
         PermissionPolicy.Decision permDecision = tool != null
                 ? currentPolicy.policy().evaluate(tool)
                 : PermissionPolicy.Decision.DENY;
@@ -111,9 +122,11 @@ final class ApprovalCheckpointRecovery {
         ResumedApprovalInvocation invocation = new ResumedApprovalInvocation(
                 runId, windowState, pending, pendingCall, ledger, fencingToken, approvalWaitMs, System.nanoTime(), emitter);
         try {
-            ResumedPendingContext resumedContext = new ResumedPendingContext(allOriginalCalls, ledger, binding);
+            ResumedPendingContext resumedContext = new ResumedPendingContext(
+                    allOriginalCalls, ledger, binding, toolCatalog);
             if (tool == null) {
-                String msg = "Unknown tool: " + pending.pendingToolName();
+                String msg = "Tool '" + pending.pendingToolName()
+                        + "' is no longer available upon approval resume (dynamic tool may have been removed or omitted from RunOptions).";
                 resolveAndRejectPendingApproval(invocation, msg, msg);
                 return resumedContext;
             }

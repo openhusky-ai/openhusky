@@ -2,7 +2,9 @@ package dev.openhusky.core.interceptor;
 
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
+import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.tool.Principal;
 
 import java.util.function.Consumer;
 
@@ -19,10 +21,32 @@ public interface StepInterceptor {
             String runId,
             int stepIndex,
             ChatRequest request,
-            Consumer<AgentEvent> eventEmitter
+            Consumer<AgentEvent> eventEmitter,
+            Principal principal,
+            AbortSignal abortSignal,
+            int turnIndex
     ) {
+        public Context {
+            principal = principal != null ? principal : Principal.anonymous();
+            abortSignal = abortSignal != null ? abortSignal : AbortSignal.none();
+            turnIndex = Math.max(0, turnIndex);
+        }
+
+        /** Backward-compatible 5-arg constructor (RFC-006). */
+        public Context(
+                String sessionId,
+                String runId,
+                int stepIndex,
+                ChatRequest request,
+                Consumer<AgentEvent> eventEmitter
+        ) {
+            this(sessionId, runId, stepIndex, request, eventEmitter,
+                    Principal.anonymous(), AbortSignal.none(), 0);
+        }
+
         public Context withRequest(ChatRequest updated) {
-            return new Context(sessionId, runId, stepIndex, updated, eventEmitter);
+            return new Context(sessionId, runId, stepIndex, updated, eventEmitter,
+                    principal, abortSignal, turnIndex);
         }
 
         public void emitEvent(AgentEvent event) {

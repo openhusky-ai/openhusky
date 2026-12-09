@@ -122,14 +122,25 @@ final class A2aMessageMapper {
                 }
             } else if (part instanceof A2aPart.FilePart fp) {
                 A2aPart.FileContent fc = fp.file();
-                if (fc.bytes() != null && fc.mimeType() != null
-                        && fc.mimeType().toLowerCase(Locale.ROOT).startsWith("image/")) {
+                boolean hasBytes = fc.bytes() != null && !fc.bytes().isBlank();
+                boolean hasUri = fc.uri() != null && !fc.uri().isBlank();
+                boolean isImage = fc.mimeType() != null
+                        && fc.mimeType().toLowerCase(Locale.ROOT).startsWith("image/");
+                if (isImage && hasBytes) {
                     blocks.add(ContentBlock.ImageBlock.fromBase64(fc.mimeType(), fc.bytes()));
+                } else if (isImage && hasUri) {
+                    blocks.add(ContentBlock.ImageBlock.fromUrl(fc.uri()));
+                } else if (hasBytes) {
+                    String effectiveMime = (fc.mimeType() != null && !fc.mimeType().isBlank())
+                            ? fc.mimeType()
+                            : "application/octet-stream";
+                    blocks.add(ContentBlock.DocumentBlock.fromBase64(effectiveMime, fc.name(), fc.bytes()));
+                } else if (hasUri) {
+                    blocks.add(ContentBlock.DocumentBlock.fromUrl(fc.mimeType(), fc.name(), fc.uri()));
                 } else {
-                    String label = fc.name() != null ? fc.name() : (fc.uri() != null ? fc.uri() : "attachment");
+                    String label = fc.name() != null ? fc.name() : "attachment";
                     String mime = fc.mimeType() != null ? fc.mimeType() : "application/octet-stream";
-                    String ref = fc.uri() != null ? " (" + fc.uri() + ")" : "";
-                    blocks.add(new ContentBlock.TextBlock("[File: " + label + " (" + mime + ")" + ref + "]"));
+                    blocks.add(new ContentBlock.TextBlock("[File: " + label + " (" + mime + ")]"));
                 }
             } else {
                 throw new IllegalStateException("Unhandled A2aPart: " + part);
@@ -139,6 +150,45 @@ final class A2aMessageMapper {
             throw A2aException.invalidParams("Message must contain at least one non-empty part");
         }
         return new Message.UserMessage(blocks, Map.of());
+    }
+
+    static List<A2aPart> toA2aParts(List<ContentBlock> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return List.of();
+        }
+        List<A2aPart> parts = new ArrayList<>(blocks.size());
+        for (ContentBlock block : blocks) {
+            if (block instanceof ContentBlock.TextBlock tb) {
+                if (!tb.text().isEmpty()) {
+                    parts.add(A2aPart.text(tb.text()));
+                }
+            } else if (block instanceof ContentBlock.ImageBlock ib) {
+                if (ib.base64Data() != null && !ib.base64Data().isBlank()) {
+                    parts.add(A2aPart.file(A2aPart.FileContent.fromBytes(null, ib.mediaType(), ib.base64Data())));
+                } else if (ib.url() != null && !ib.url().isBlank()) {
+                    parts.add(A2aPart.file(A2aPart.FileContent.fromUri(null, ib.mediaType(), ib.url())));
+                }
+            } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                if (doc.base64Data() != null) {
+                    parts.add(A2aPart.file(A2aPart.FileContent.fromBytes(
+                            doc.filename(), doc.mediaType(), doc.base64Data())));
+                } else if (doc.url() != null) {
+                    parts.add(A2aPart.file(A2aPart.FileContent.fromUri(
+                            doc.filename(), doc.mediaType(), doc.url())));
+                } else if (doc.fileId() != null) {
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    meta.put("fileId", doc.fileId());
+                    if (doc.filename() != null) {
+                        meta.put("filename", doc.filename());
+                    }
+                    if (doc.mediaType() != null) {
+                        meta.put("mediaType", doc.mediaType());
+                    }
+                    parts.add(A2aPart.text("[Document fileId: " + doc.fileId() + "]", meta));
+                }
+            }
+        }
+        return List.copyOf(parts);
     }
 
     @SuppressWarnings("unchecked")

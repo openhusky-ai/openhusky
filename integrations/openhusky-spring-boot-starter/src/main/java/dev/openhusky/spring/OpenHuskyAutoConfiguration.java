@@ -12,12 +12,15 @@ import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.guardrail.InputGuardrail;
+import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ModelBindingResolver;
 import dev.openhusky.core.runtime.WakeupRunOptionsResolver;
@@ -185,17 +188,18 @@ public class OpenHuskyAutoConfiguration {
 
         ModelSpec catalogSpec = ModelCatalog.defaults().find(trimmedId).orElse(null);
         if (catalogSpec != null) {
+            ModelSpec resolved = catalogSpec.withId(trimmedId);
             if (cwOverride == null && motOverride == null) {
-                return catalogSpec;
+                return resolved;
             }
             return new ModelSpec(
-                    catalogSpec.id(),
-                    catalogSpec.provider(),
-                    catalogSpec.protocol(),
-                    cwOverride != null ? cwOverride : catalogSpec.contextWindow(),
-                    motOverride != null ? motOverride : catalogSpec.maxOutputTokens(),
-                    catalogSpec.capabilities(),
-                    catalogSpec.pricing()
+                    resolved.id(),
+                    resolved.provider(),
+                    resolved.protocol(),
+                    cwOverride != null ? cwOverride : resolved.contextWindow(),
+                    motOverride != null ? motOverride : resolved.maxOutputTokens(),
+                    resolved.capabilities(),
+                    resolved.pricing()
             );
         }
         return ModelSpec.custom(
@@ -270,6 +274,9 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
             ObjectProvider<ToolInterceptor> toolInterceptors,
+            ObjectProvider<InputGuardrail> inputGuardrails,
+            ObjectProvider<OutputStreamGuardrail> outputStreamGuardrails,
+            ObjectProvider<QuotaPolicy> quotaPolicyProvider,
             ObjectProvider<AgentTool> agentTools,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             ApplicationContext applicationContext
@@ -343,6 +350,9 @@ public class OpenHuskyAutoConfiguration {
 
         stepInterceptors.orderedStream().forEach(builder::stepInterceptor);
         toolInterceptors.orderedStream().forEach(builder::toolInterceptor);
+        inputGuardrails.orderedStream().forEach(builder::inputGuardrail);
+        outputStreamGuardrails.orderedStream().forEach(builder::outputStreamGuardrail);
+        quotaPolicyProvider.ifUnique(builder::quotaPolicy);
 
         OpenHuskyProperties.Wakeup wakeup = properties.getWakeup();
         if (wakeup.isEnabled()) {

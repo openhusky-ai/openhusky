@@ -365,9 +365,10 @@ public class OpenHuskyAgUiMvcController {
         } catch (RuntimeException ex) {
             AgUiHttpProtocol.HttpError httpError = AgUiHttpProtocol.mapException(ex);
             if (httpError != null) {
-                return ResponseEntity.status(httpError.statusCode())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of("error", httpError.message()));
+                ResponseEntity.BodyBuilder builder = ResponseEntity.status(httpError.statusCode())
+                        .contentType(MediaType.APPLICATION_JSON);
+                applyHeaders(builder, httpError.headers());
+                return builder.body(Map.of("error", httpError.message()));
             }
             throw ex;
         }
@@ -549,12 +550,13 @@ public class OpenHuskyAgUiMvcController {
 
     private static SpringMvcSseBridge.EarlyJsonResponse toEarlyError(AgUiHttpProtocol.HttpError error) {
         return SpringMvcSseBridge.EarlyJsonResponse.error(
-                HttpStatus.valueOf(error.statusCode()), error.message());
+                HttpStatus.valueOf(error.statusCode()), error.message(), error.headers());
     }
 
     private static boolean writeMappedError(HttpServletResponse response, Throwable ex) throws IOException {
         AgUiHttpProtocol.HttpError httpError = AgUiHttpProtocol.mapException(ex);
         if (httpError != null) {
+            SpringMvcSseBridge.applyEarlyHeaders(response, httpError.headers());
             writeJsonError(response, HttpStatus.valueOf(httpError.statusCode()), httpError.message());
             return true;
         }
@@ -574,9 +576,24 @@ public class OpenHuskyAgUiMvcController {
         if (httpError == null) {
             return null;
         }
-        return ResponseEntity.status(httpError.statusCode())
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("error", httpError.message()));
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(httpError.statusCode())
+                .contentType(MediaType.APPLICATION_JSON);
+        applyHeaders(builder, httpError.headers());
+        return builder.body(Map.of("error", httpError.message()));
+    }
+
+    private static void applyHeaders(ResponseEntity.BodyBuilder builder, Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                builder.header(entry.getKey(), entry.getValue());
+            }
+        }
+        if (headers.containsKey("Retry-After")) {
+            builder.header("Access-Control-Expose-Headers", "Retry-After");
+        }
     }
 
     private static void writeJsonError(HttpServletResponse response, HttpStatus status, String message) throws IOException {

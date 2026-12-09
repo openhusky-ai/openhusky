@@ -1,10 +1,18 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.guardrail.InputGuardrail;
+import dev.openhusky.core.guardrail.OutputStreamGuardrail;
+import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolProvider;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -29,7 +37,13 @@ record EffectiveRunConfig(
         ApprovalMode approvalMode,
         PendingApprovalPolicy pendingApprovalPolicy,
         boolean eagerToolExecution,
-        Map<String, Object> toolAttributes
+        Map<String, Object> toolAttributes,
+        List<AgentTool> extraTools,
+        List<ToolProvider> toolProviders,
+        Predicate<AgentTool> toolFilter,
+        List<ServerTool> serverTools,
+        List<InputGuardrail> inputGuardrails,
+        List<OutputStreamGuardrail> outputStreamGuardrails
 ) {
     static EffectiveRunConfig resolve(
             AgentRuntime runtime,
@@ -60,8 +74,30 @@ record EffectiveRunConfig(
                 opts.approvalMode() != null ? opts.approvalMode() : runtime.approvalMode(),
                 opts.pendingApprovalPolicy() != null ? opts.pendingApprovalPolicy() : runtime.pendingApprovalPolicy(),
                 opts.eagerToolExecution() != null ? opts.eagerToolExecution() : runtime.eagerToolExecution(),
-                opts.toolAttributes()
+                opts.toolAttributes(),
+                opts.extraTools(),
+                opts.toolProviders(),
+                opts.toolFilter(),
+                opts.serverTools() != null ? opts.serverTools() : runtime.serverTools(),
+                concatLists(runtime.inputGuardrails(), opts.inputGuardrails()),
+                concatLists(runtime.outputStreamGuardrails(), opts.outputStreamGuardrails())
         );
+    }
+
+    private static <T> List<T> concatLists(List<T> baseline, List<T> additive) {
+        if (baseline.isEmpty() && additive.isEmpty()) {
+            return List.of();
+        }
+        if (additive.isEmpty()) {
+            return baseline;
+        }
+        if (baseline.isEmpty()) {
+            return additive;
+        }
+        List<T> merged = new ArrayList<>(baseline.size() + additive.size());
+        merged.addAll(baseline);
+        merged.addAll(additive);
+        return List.copyOf(merged);
     }
 
     String resolveSystemPrompt(AgentRuntime runtime, AgentRuntime.SessionContext ctx) {

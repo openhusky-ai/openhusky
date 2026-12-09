@@ -74,6 +74,7 @@ final class ToolInvocationRunner {
                                         RunWindowState windowState,
                                         ContentBlock.ToolCallBlock call,
                                         StepProjectionSnapshot stepSnapshot,
+                                        ResolvedToolCatalog toolCatalog,
                                         EffectiveRunConfig runConfig,
                                         AbortSignal signal,
                                         Map<String, Object> inheritedAttributes,
@@ -87,7 +88,7 @@ final class ToolInvocationRunner {
                 sessionId, runId, call.id(), toolName, call.argumentsJson(), Instant.now()));
         signal.throwIfAborted();
 
-        AgentTool tool = runtime.tools().get(toolName);
+        AgentTool tool = toolCatalog.get(toolName);
         if (tool == null) {
             return new SingleToolOutcome(
                     ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName),
@@ -180,7 +181,8 @@ final class ToolInvocationRunner {
                     toolAbort.signal(),
                     msg -> AgentLoop.emit(emitter, new AgentEvent.ToolCallProgress(
                             sessionId, runId, call.id(), toolName, msg, Instant.now())),
-                    attrs
+                    attrs,
+                    projectedState
             );
 
             execStartNanos = System.nanoTime();
@@ -338,11 +340,46 @@ final class ToolInvocationRunner {
             attrs.putAll(inheritedAttributes);
         }
         if (runToolAttributes != null && !runToolAttributes.isEmpty()) {
-            attrs.putAll(runToolAttributes);
+            for (Map.Entry<String, Object> entry : runToolAttributes.entrySet()) {
+                String key = entry.getKey();
+                if (key != null && !ToolContext.isReservedAttributeKey(key) && entry.getValue() != null) {
+                    attrs.put(key, entry.getValue());
+                }
+            }
         }
-        attrs.put("projectedState", projectedState);
+        attrs.put(ToolContext.ATTR_PROJECTED_STATE, projectedState);
         attrs.put(ToolContext.ATTR_APPROVAL_WAIT_MS, approvalWaitMs);
         attrs.put(ToolContext.ATTR_EAGER, eager ? Boolean.TRUE : Boolean.FALSE);
+        return attrs;
+    }
+
+    static Map<String, Object> buildResolutionAttributes(Map<String, Object> inheritedAttributes,
+                                                         Map<String, Object> runToolAttributes) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        if (inheritedAttributes != null && !inheritedAttributes.isEmpty()) {
+            for (Map.Entry<String, Object> entry : inheritedAttributes.entrySet()) {
+                String key = entry.getKey();
+                if (key == null || entry.getValue() == null) {
+                    continue;
+                }
+                if (ToolContext.ATTR_PROJECTED_STATE.equals(key)
+                        || ToolContext.ATTR_APPROVAL_WAIT_MS.equals(key)
+                        || ToolContext.ATTR_EAGER.equals(key)
+                        || key.startsWith(ToolContext.RESERVED_ATTR_PREFIX)
+                        || key.startsWith(ToolContext.RESERVED_INTERNAL_ATTR_PREFIX)) {
+                    continue;
+                }
+                attrs.put(key, entry.getValue());
+            }
+        }
+        if (runToolAttributes != null && !runToolAttributes.isEmpty()) {
+            for (Map.Entry<String, Object> entry : runToolAttributes.entrySet()) {
+                String key = entry.getKey();
+                if (key != null && !ToolContext.isReservedAttributeKey(key) && entry.getValue() != null) {
+                    attrs.put(key, entry.getValue());
+                }
+            }
+        }
         return attrs;
     }
 

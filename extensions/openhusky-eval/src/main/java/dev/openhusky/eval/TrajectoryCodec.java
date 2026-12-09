@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.session.SessionJsonCodec;
 
 import java.io.BufferedReader;
@@ -40,6 +41,7 @@ public final class TrajectoryCodec {
         mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         mapper.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         mapper.addMixIn(ResponseFormat.class, ResponseFormatMixIn.class);
+        mapper.addMixIn(ServerTool.class, ServerToolMixIn.class);
         return mapper;
     }
 
@@ -117,4 +119,13 @@ public final class TrajectoryCodec {
             @JsonSubTypes.Type(value = ResponseFormat.JsonSchema.class, name = "json_schema")
     })
     private interface ResponseFormatMixIn {}
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
+    @JsonSubTypes({
+            @JsonSubTypes.Type(value = ServerTool.WebSearch.class, name = "web_search"),
+            @JsonSubTypes.Type(value = ServerTool.CodeExecution.class, name = "code_execution"),
+            @JsonSubTypes.Type(value = ServerTool.UrlContext.class, name = "url_context"),
+            @JsonSubTypes.Type(value = ServerTool.Raw.class, name = "raw")
+    })
+    private interface ServerToolMixIn {}
 }

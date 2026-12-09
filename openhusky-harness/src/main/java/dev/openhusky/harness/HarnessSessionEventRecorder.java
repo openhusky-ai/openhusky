@@ -90,6 +90,14 @@ final class HarnessSessionEventRecorder {
                                 managed.id,
                                 "Response truncated: model reached its maximum output token limit."
                         );
+                        case GUARDRAIL_BLOCKED -> recordRunError(
+                                managed.id,
+                                "Stopped: content was blocked by a safety guardrail."
+                        );
+                        case QUOTA_EXCEEDED -> recordRunError(
+                                managed.id,
+                                "Stopped: tenant quota or rate limit was exceeded."
+                        );
                         default -> {}
                     }
                 }
@@ -168,12 +176,13 @@ final class HarnessSessionEventRecorder {
         }
     }
 
-    private static String deriveAutoTitle(String lastUserPrompt, List<SessionEntry> branch) {
+    static String deriveAutoTitle(String lastUserPrompt, List<SessionEntry> branch) {
         if (lastUserPrompt != null && !lastUserPrompt.isBlank()) {
             String singleLine = lastUserPrompt.replaceAll("\\s+", " ").trim();
             return singleLine.length() > 56 ? singleLine.substring(0, 53) + "..." : singleLine;
         }
         boolean foundUserImage = false;
+        ContentBlock.DocumentBlock firstDocument = null;
         for (SessionEntry entry : branch) {
             if (entry instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.UserMessage um) {
                 String text = um.plainText();
@@ -186,9 +195,22 @@ final class HarnessSessionEventRecorder {
                         foundUserImage = true;
                         break;
                     }
+                    if (firstDocument == null && cb instanceof ContentBlock.DocumentBlock doc) {
+                        firstDocument = doc;
+                    }
                 }
             }
         }
-        return foundUserImage ? "[Image]" : null;
+        if (foundUserImage) {
+            return "[Image]";
+        }
+        if (firstDocument != null) {
+            if (firstDocument.filename() != null) {
+                String title = "[Document: " + firstDocument.filename().replaceAll("\\s+", " ").trim() + "]";
+                return title.length() > 56 ? title.substring(0, 53) + "..." : title;
+            }
+            return "[Document]";
+        }
+        return null;
     }
 }

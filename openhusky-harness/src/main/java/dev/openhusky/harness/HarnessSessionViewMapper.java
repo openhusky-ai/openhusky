@@ -359,6 +359,17 @@ final class HarnessSessionViewMapper {
                         : "image/png";
                 map.put("url", "data:" + mediaType + ";base64," + img.base64Data());
             }
+        } else if (cb instanceof ContentBlock.DocumentBlock doc) {
+            map.put("type", "document");
+            map.put("mediaType", doc.mediaType());
+            map.put("filename", doc.filename());
+            if (doc.url() != null) {
+                map.put("url", doc.url());
+            }
+            if (doc.fileId() != null) {
+                map.put("fileId", doc.fileId());
+            }
+            map.put("hasInlineData", doc.base64Data() != null);
         } else if (cb instanceof ContentBlock.ToolCallBlock tc) {
             map.put("type", "tool_call");
             map.put("id", tc.id());

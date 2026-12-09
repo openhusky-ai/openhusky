@@ -19,7 +19,7 @@ import java.util.Objects;
 /**
  * Built-in {@link ToolInterceptor} that protects the context window from oversized tool text outputs
  * by spilling full text to disk (optional) and returning a bounded head+tail preview while preserving
- * non-text blocks such as {@link ContentBlock.ImageBlock}.
+ * non-text blocks such as {@link ContentBlock.ImageBlock} and {@link ContentBlock.DocumentBlock}.
  */
 public final class OutputOffloadToolInterceptor implements ToolInterceptor {
 

@@ -423,6 +423,7 @@ final class SpringMvcSseBridge {
                     ? startupOutcome.get(startupTimeout.toNanos(), TimeUnit.NANOSECONDS)
                     : startupOutcome.get();
             if (early != null) {
+                applyEarlyHeaders(response, early.headers());
                 writeJsonBytes(response, early.status(), early.bodyBytes());
                 return null;
             }
@@ -438,11 +439,13 @@ final class SpringMvcSseBridge {
                 streamBroken.set(true);
                 cancelHeartbeat();
                 signalController.abort("Startup timed out after " + startupTimeout);
+                applyEarlyHeaders(response, timeoutResp.headers());
                 writeJsonBytes(response, timeoutResp.status(), timeoutResp.bodyBytes());
                 return null;
             }
             EarlyJsonResponse winner = startupOutcome.getNow(null);
             if (winner != null) {
+                applyEarlyHeaders(response, winner.headers());
                 writeJsonBytes(response, winner.status(), winner.bodyBytes());
                 return null;
             }
@@ -458,6 +461,7 @@ final class SpringMvcSseBridge {
             signalController.abort("Servlet thread interrupted");
             EarlyJsonResponse failure = startupFailureFactory.apply("Interrupted while starting");
             startupOutcome.complete(failure);
+            applyEarlyHeaders(response, failure.headers());
             writeJsonBytes(response, failure.status(), failure.bodyBytes());
             return null;
         } catch (ExecutionException e) {
@@ -466,6 +470,7 @@ final class SpringMvcSseBridge {
             signalController.abort("Startup failure");
             EarlyJsonResponse failure = startupFailureFactory.apply("Failed to start");
             startupOutcome.complete(failure);
+            applyEarlyHeaders(response, failure.headers());
             writeJsonBytes(response, failure.status(), failure.bodyBytes());
             return null;
         }
@@ -505,22 +510,52 @@ final class SpringMvcSseBridge {
         return (msg != null && !msg.isBlank()) ? msg : fallback;
     }
 
-    record EarlyJsonResponse(HttpStatus status, byte[] bodyBytes) {
+    static void applyEarlyHeaders(HttpServletResponse response, Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                response.setHeader(entry.getKey(), entry.getValue());
+            }
+        }
+        if (headers.containsKey("Retry-After")) {
+            response.setHeader("Access-Control-Expose-Headers", "Retry-After");
+        }
+    }
+
+    record EarlyJsonResponse(HttpStatus status, byte[] bodyBytes, Map<String, String> headers) {
+
+        EarlyJsonResponse {
+            headers = (headers == null || headers.isEmpty()) ? Map.of() : Map.copyOf(headers);
+        }
+
+        EarlyJsonResponse(HttpStatus status, byte[] bodyBytes) {
+            this(status, bodyBytes, Map.of());
+        }
 
         static EarlyJsonResponse fromJson(HttpStatus status, String rawJson) {
-            return new EarlyJsonResponse(status, rawJson.getBytes(StandardCharsets.UTF_8));
+            return new EarlyJsonResponse(status, rawJson.getBytes(StandardCharsets.UTF_8), Map.of());
         }
 
         static EarlyJsonResponse fromObject(HttpStatus status, Object body) {
+            return fromObject(status, body, Map.of());
+        }
+
+        static EarlyJsonResponse fromObject(HttpStatus status, Object body, Map<String, String> headers) {
             try {
-                return new EarlyJsonResponse(status, MAPPER.writeValueAsBytes(body));
+                return new EarlyJsonResponse(status, MAPPER.writeValueAsBytes(body), headers);
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to serialize early JSON response", e);
             }
         }
 
         static EarlyJsonResponse error(HttpStatus status, String message) {
-            return fromObject(status, Map.of("error", message));
+            return fromObject(status, Map.of("error", message), Map.of());
+        }
+
+        static EarlyJsonResponse error(HttpStatus status, String message, Map<String, String> headers) {
+            return fromObject(status, Map.of("error", message), headers);
         }
     }
 }

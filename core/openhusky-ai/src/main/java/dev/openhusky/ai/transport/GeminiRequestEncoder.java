@@ -4,12 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transform.MessageTransformer;
 import dev.openhusky.ai.util.UnicodeSanitizer;
@@ -37,15 +39,17 @@ final class GeminiRequestEncoder {
 
     private GeminiRequestEncoder() {}
 
-    static ObjectNode buildPayload(ChatRequest request) {
+    static ObjectNode buildPayload(ChatRequest request, ProviderConfig config) {
         ObjectMapper mapper = TransportSupport.mapper();
         ObjectNode root = mapper.createObjectNode();
         ModelSpec model = request.model();
 
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        MessageTransformer.Target target = new MessageTransformer.Target(
+                model.protocol(), config.providerId(), model.id());
+        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
         String systemPrompt = TransportSupport.collectSystemPrompt(request.systemPrompt(), transformed);
 
-        boolean hasTools = !request.tools().isEmpty();
+        boolean hasTools = !request.tools().isEmpty() || !request.serverTools().isEmpty();
         ObjectNode genConfig = mapper.createObjectNode();
         if (request.temperature() != null) {
             genConfig.put("temperature", request.temperature());
@@ -86,17 +90,32 @@ final class GeminiRequestEncoder {
         }
 
         ArrayNode contents = root.putArray("contents");
-        appendConvertedContents(contents, transformed, model);
+        appendConvertedContents(contents, transformed, model, config.providerId());
 
         if (hasTools) {
             ArrayNode toolsArr = root.putArray("tools");
-            ObjectNode toolEntry = toolsArr.addObject();
-            ArrayNode decls = toolEntry.putArray("functionDeclarations");
-            for (ToolSpec tool : request.tools()) {
-                ObjectNode fn = decls.addObject();
-                fn.put("name", tool.name());
-                fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
-                fn.set("parameters", sanitizeSchema(tool.inputSchema(), false));
+            if (!request.tools().isEmpty()) {
+                ObjectNode toolEntry = toolsArr.addObject();
+                ArrayNode decls = toolEntry.putArray("functionDeclarations");
+                for (ToolSpec tool : request.tools()) {
+                    ObjectNode fn = decls.addObject();
+                    fn.put("name", tool.name());
+                    fn.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                    fn.set("parameters", sanitizeSchema(tool.inputSchema(), false));
+                }
+            }
+            for (ServerTool serverTool : request.serverTools()) {
+                if (serverTool instanceof ServerTool.WebSearch) {
+                    toolsArr.addObject().putObject("googleSearch");
+                } else if (serverTool instanceof ServerTool.CodeExecution) {
+                    toolsArr.addObject().putObject("codeExecution");
+                } else if (serverTool instanceof ServerTool.UrlContext) {
+                    toolsArr.addObject().putObject("urlContext");
+                } else if (serverTool instanceof ServerTool.Raw raw) {
+                    toolsArr.add(raw.spec().deepCopy());
+                } else {
+                    throw new IllegalStateException("Unhandled ServerTool: " + serverTool);
+                }
             }
         }
 
@@ -108,7 +127,12 @@ final class GeminiRequestEncoder {
         return root;
     }
 
-    private static void appendConvertedContents(ArrayNode contents, List<Message> messages, ModelSpec model) {
+    private static void appendConvertedContents(
+            ArrayNode contents,
+            List<Message> messages,
+            ModelSpec model,
+            String providerId
+    ) {
         ObjectMapper mapper = TransportSupport.mapper();
         boolean includeToolCallId = requiresToolCallId(model.id());
 
@@ -117,24 +141,31 @@ final class GeminiRequestEncoder {
             if (msg instanceof Message.SystemMessage) {
                 // Folded into top-level systemInstruction.
             } else if (msg instanceof Message.UserMessage um) {
-                appendUserMessage(contents, um, mapper);
+                appendUserMessage(contents, um, providerId, mapper);
             } else if (msg instanceof Message.AssistantMessage am) {
                 appendAssistantMessage(contents, am, includeToolCallId, mapper);
             } else if (msg instanceof Message.ToolMessage) {
-                i = appendToolMessageRun(contents, messages, i, model, includeToolCallId, mapper);
+                i = appendToolMessageRun(contents, messages, i, model, includeToolCallId, providerId, mapper);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
         }
     }
 
-    private static void appendUserMessage(ArrayNode contents, Message.UserMessage um, ObjectMapper mapper) {
+    private static void appendUserMessage(
+            ArrayNode contents,
+            Message.UserMessage um,
+            String providerId,
+            ObjectMapper mapper
+    ) {
         ArrayNode parts = mapper.createArrayNode();
         for (ContentBlock block : um.content()) {
             if (block instanceof ContentBlock.TextBlock tb && !tb.text().isEmpty()) {
                 parts.addObject().put("text", UnicodeSanitizer.sanitizeSurrogates(tb.text()));
             } else if (block instanceof ContentBlock.ImageBlock ib) {
                 parts.add(buildImagePart(ib));
+            } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                parts.add(buildDocumentPart(doc, providerId));
             }
         }
         if (!parts.isEmpty()) {
@@ -194,6 +225,7 @@ final class GeminiRequestEncoder {
             int startIndex,
             ModelSpec model,
             boolean includeToolCallId,
+            String providerId,
             ObjectMapper mapper
     ) {
         ArrayNode parts = mapper.createArrayNode();
@@ -202,10 +234,20 @@ final class GeminiRequestEncoder {
             for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
                 boolean hasImgs = model.capabilities().vision()
                         && tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+                boolean hasDocs = tr.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
                 String rawText = tr.plainText();
-                String wireText = !rawText.isBlank()
-                        ? UnicodeSanitizer.sanitizeSurrogates(rawText)
-                        : (hasImgs ? "(see attached image)" : "");
+                String wireText;
+                if (!rawText.isBlank()) {
+                    wireText = UnicodeSanitizer.sanitizeSurrogates(rawText);
+                } else if (hasImgs && hasDocs) {
+                    wireText = "(see attached image and document)";
+                } else if (hasImgs) {
+                    wireText = "(see attached image)";
+                } else if (hasDocs) {
+                    wireText = "(see attached document)";
+                } else {
+                    wireText = "";
+                }
 
                 ObjectNode part = parts.addObject();
                 ObjectNode fnResp = part.putObject("functionResponse");
@@ -216,10 +258,12 @@ final class GeminiRequestEncoder {
                 ObjectNode respObj = fnResp.putObject("response");
                 respObj.put(tr.isError() ? "error" : "output", wireText);
 
-                if (hasImgs) {
+                if (hasImgs || hasDocs) {
                     for (ContentBlock b : tr.content()) {
-                        if (b instanceof ContentBlock.ImageBlock ib) {
+                        if (hasImgs && b instanceof ContentBlock.ImageBlock ib) {
                             parts.add(buildImagePart(ib));
+                        } else if (b instanceof ContentBlock.DocumentBlock doc) {
+                            parts.add(buildDocumentPart(doc, providerId));
                         }
                     }
                 }
@@ -232,6 +276,69 @@ final class GeminiRequestEncoder {
             userNode.set("parts", parts);
         }
         return j - 1;
+    }
+
+    private static ObjectNode buildDocumentPart(ContentBlock.DocumentBlock doc, String providerId) {
+        ObjectNode part = TransportSupport.mapper().createObjectNode();
+        if (doc.base64Data() != null) {
+            ObjectNode inline = part.putObject("inlineData");
+            inline.put("mimeType", doc.mediaType());
+            inline.put("data", doc.base64Data());
+            return part;
+        }
+        if (doc.url() != null) {
+            String url = doc.url();
+            if (url.startsWith("data:")) {
+                int base64Idx = url.indexOf(";base64,");
+                if (base64Idx > 5) {
+                    String mime = url.substring(5, base64Idx);
+                    String data = url.substring(base64Idx + ";base64,".length());
+                    ObjectNode inline = part.putObject("inlineData");
+                    inline.put("mimeType", mime);
+                    inline.put("data", data);
+                    return part;
+                }
+            }
+            String effectiveMime = resolveGeminiDocumentMimeType(doc, url);
+            if (effectiveMime == null) {
+                throw new InvalidRequestException(
+                        "Gemini fileData requires a mediaType for document URL: " + url,
+                        providerId, 400, null, null);
+            }
+            ObjectNode fileData = part.putObject("fileData");
+            fileData.put("fileUri", url);
+            fileData.put("mimeType", effectiveMime);
+            return part;
+        }
+        String fileId = doc.fileId();
+        String lowerId = fileId.toLowerCase(Locale.ROOT);
+        if (lowerId.startsWith("https://") || lowerId.startsWith("gs://")) {
+            String effectiveMime = resolveGeminiDocumentMimeType(doc, fileId);
+            if (effectiveMime == null) {
+                throw new InvalidRequestException(
+                        "Gemini fileData requires a mediaType for document URL: " + fileId,
+                        providerId, 400, null, null);
+            }
+            ObjectNode fileData = part.putObject("fileData");
+            fileData.put("fileUri", fileId);
+            fileData.put("mimeType", effectiveMime);
+            return part;
+        }
+        throw new InvalidRequestException(
+                "Gemini does not support opaque provider fileId '" + fileId
+                        + "'; use DocumentBlock.fromUrl(...) with a Gemini Files API / GCS URI or inline base64Data",
+                providerId, 400, null, null);
+    }
+
+    private static String resolveGeminiDocumentMimeType(ContentBlock.DocumentBlock doc, String uri) {
+        if (doc.mediaType() != null && !doc.mediaType().isBlank()) {
+            return doc.mediaType();
+        }
+        String fromUri = TransportSupport.inferDocumentMediaType(uri);
+        if (fromUri != null) {
+            return fromUri;
+        }
+        return TransportSupport.inferDocumentMediaType(doc.filename());
     }
 
     private static ObjectNode buildImagePart(ContentBlock.ImageBlock ib) {

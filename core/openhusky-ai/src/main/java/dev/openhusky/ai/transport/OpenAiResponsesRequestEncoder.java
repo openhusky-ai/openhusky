@@ -3,6 +3,7 @@ package dev.openhusky.ai.transport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.ai.error.InvalidRequestException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
@@ -10,6 +11,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
+import dev.openhusky.ai.model.ServerTool;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transform.MessageTransformer;
 import dev.openhusky.ai.util.UnicodeSanitizer;
@@ -27,7 +29,7 @@ final class OpenAiResponsesRequestEncoder {
 
     private OpenAiResponsesRequestEncoder() {}
 
-    static ObjectNode buildPayload(ChatRequest request, boolean streaming) {
+    static ObjectNode buildPayload(ChatRequest request, ProviderConfig config, boolean streaming) {
         ObjectMapper mapper = TransportSupport.mapper();
         ObjectNode root = mapper.createObjectNode();
         ModelSpec model = request.model();
@@ -61,10 +63,12 @@ final class OpenAiResponsesRequestEncoder {
         }
 
         ArrayNode inputArray = root.putArray("input");
-        List<Message> transformed = MessageTransformer.transform(request.messages(), model);
+        MessageTransformer.Target target = new MessageTransformer.Target(
+                model.protocol(), config.providerId(), model.id());
+        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
         appendConvertedInput(inputArray, transformed, model);
 
-        if (!request.tools().isEmpty()) {
+        if (!request.tools().isEmpty() || !request.serverTools().isEmpty()) {
             ArrayNode toolsArray = root.putArray("tools");
             for (ToolSpec tool : request.tools()) {
                 ObjectNode toolObj = toolsArray.addObject();
@@ -72,6 +76,24 @@ final class OpenAiResponsesRequestEncoder {
                 toolObj.put("name", tool.name());
                 toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 toolObj.set("parameters", tool.inputSchema());
+            }
+            for (ServerTool serverTool : request.serverTools()) {
+                if (serverTool instanceof ServerTool.WebSearch) {
+                    toolsArray.addObject().put("type", "web_search");
+                } else if (serverTool instanceof ServerTool.CodeExecution) {
+                    ObjectNode codeTool = toolsArray.addObject();
+                    codeTool.put("type", "code_interpreter");
+                    codeTool.putObject("container").put("type", "auto");
+                } else if (serverTool instanceof ServerTool.UrlContext) {
+                    throw new InvalidRequestException(
+                            "OpenAI Responses API does not support portable ServerTool.UrlContext; "
+                                    + "use Google Gemini or ServerTool.raw(...)",
+                            config.providerId(), 400, null, null);
+                } else if (serverTool instanceof ServerTool.Raw raw) {
+                    toolsArray.add(raw.spec().deepCopy());
+                } else {
+                    throw new IllegalStateException("Unhandled ServerTool: " + serverTool);
+                }
             }
         }
 
@@ -125,6 +147,8 @@ final class OpenAiResponsesRequestEncoder {
                                 .put("type", "input_image")
                                 .put("detail", "auto")
                                 .put("image_url", TransportSupport.imageUrl(ib));
+                    } else if (block instanceof ContentBlock.DocumentBlock doc) {
+                        content.add(buildInputFilePart(doc));
                     }
                 }
                 if (content.isEmpty()) {
@@ -173,8 +197,10 @@ final class OpenAiResponsesRequestEncoder {
                     outItem.put("call_id", callId);
 
                     boolean hasImgs = tr.content().stream().anyMatch(ContentBlock.ImageBlock.class::isInstance);
+                    boolean includeImgs = hasImgs && model.capabilities().vision();
+                    boolean hasDocs = tr.content().stream().anyMatch(ContentBlock.DocumentBlock.class::isInstance);
                     String text = UnicodeSanitizer.sanitizeSurrogates(tr.plainText());
-                    if (!hasImgs || !model.capabilities().vision()) {
+                    if (!includeImgs && !hasDocs) {
                         String strOut = !text.isBlank() ? text : (hasImgs ? "(see attached image)" : "(no tool output)");
                         outItem.put("output", strOut);
                     } else {
@@ -183,11 +209,13 @@ final class OpenAiResponsesRequestEncoder {
                             arr.addObject().put("type", "input_text").put("text", text);
                         }
                         for (ContentBlock b : tr.content()) {
-                            if (b instanceof ContentBlock.ImageBlock ib) {
+                            if (includeImgs && b instanceof ContentBlock.ImageBlock ib) {
                                 arr.addObject()
                                         .put("type", "input_image")
                                         .put("detail", "auto")
                                         .put("image_url", TransportSupport.imageUrl(ib));
+                            } else if (b instanceof ContentBlock.DocumentBlock doc) {
+                                arr.add(buildInputFilePart(doc));
                             }
                         }
                     }
@@ -197,6 +225,20 @@ final class OpenAiResponsesRequestEncoder {
             }
             msgCounter++;
         }
+    }
+
+    private static ObjectNode buildInputFilePart(ContentBlock.DocumentBlock doc) {
+        ObjectNode part = TransportSupport.mapper().createObjectNode();
+        part.put("type", "input_file");
+        if (doc.base64Data() != null) {
+            part.put("filename", TransportSupport.effectiveDocumentFilename(doc));
+            part.put("file_data", "data:" + doc.mediaType() + ";base64," + doc.base64Data());
+        } else if (doc.url() != null) {
+            part.put("file_url", doc.url());
+        } else {
+            part.put("file_id", doc.fileId());
+        }
+        return part;
     }
 
     private static String[] splitToolCallId(String id) {

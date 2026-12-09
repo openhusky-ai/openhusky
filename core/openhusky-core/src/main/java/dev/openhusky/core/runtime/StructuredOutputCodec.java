@@ -18,30 +18,34 @@ import dev.openhusky.core.schema.JsonSchemaGenerator;
 
 import java.io.IOException;
 import java.lang.reflect.Type;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
- * Package-private schema wrapper, lightweight validator, and Jackson codec for {@code promptStructured(...)}.
+ * Package-private schema wrapper, client-side constraint validator, and Jackson codec for {@code promptStructured(...)}.
  */
 final class StructuredOutputCodec<T> {
 
     private static final ObjectMapper CODEC_MAPPER = createCodecMapper();
+    private static final ConcurrentHashMap<String, Pattern> PATTERN_CACHE = new ConcurrentHashMap<>();
 
     private final JavaType targetType;
-    private final ObjectNode wireSchema;
+    private final ObjectNode validationSchema;
     private final boolean wrappedAtRoot;
     private final ResponseFormat.JsonSchema responseFormat;
 
     private StructuredOutputCodec(
             JavaType targetType,
-            ObjectNode wireSchema,
+            ObjectNode validationSchema,
             boolean wrappedAtRoot,
             ResponseFormat.JsonSchema responseFormat
     ) {
         this.targetType = targetType;
-        this.wireSchema = wireSchema;
+        this.validationSchema = validationSchema;
         this.wrappedAtRoot = wrappedAtRoot;
         this.responseFormat = responseFormat;
     }
@@ -50,17 +54,17 @@ final class StructuredOutputCodec<T> {
         StructuredOutputOptions effective = options != null ? options : StructuredOutputOptions.defaults();
         JavaType javaType = CODEC_MAPPER.getTypeFactory().constructType(targetType);
         ObjectNode generated = JsonSchemaGenerator.generate(targetType, effective.strict());
+        ObjectNode generatedValidation = JsonSchemaGenerator.generateValidationSchema(targetType, effective.strict());
 
         boolean wrapped = !"object".equals(generated.path("type").asText());
         ObjectNode wireSchema;
+        ObjectNode validationSchema;
         if (wrapped) {
-            wireSchema = CODEC_MAPPER.createObjectNode();
-            wireSchema.put("type", "object");
-            wireSchema.putObject("properties").set("result", generated);
-            wireSchema.putArray("required").add("result");
-            wireSchema.put("additionalProperties", false);
+            wireSchema = wrapRootObject(generated);
+            validationSchema = wrapRootObject(generatedValidation);
         } else {
             wireSchema = generated;
+            validationSchema = generatedValidation;
         }
 
         String name = effective.schemaName() != null
@@ -68,7 +72,16 @@ final class StructuredOutputCodec<T> {
                 : JsonSchemaGenerator.defaultSchemaName(targetType);
         ResponseFormat.JsonSchema responseFormat = ResponseFormat.jsonSchema(
                 name, effective.schemaDescription(), wireSchema, effective.strict());
-        return new StructuredOutputCodec<>(javaType, wireSchema, wrapped, responseFormat);
+        return new StructuredOutputCodec<>(javaType, validationSchema, wrapped, responseFormat);
+    }
+
+    private static ObjectNode wrapRootObject(ObjectNode inner) {
+        ObjectNode wrapper = CODEC_MAPPER.createObjectNode();
+        wrapper.put("type", "object");
+        wrapper.putObject("properties").set("result", inner);
+        wrapper.putArray("required").add("result");
+        wrapper.put("additionalProperties", false);
+        return wrapper;
     }
 
     ResponseFormat.JsonSchema responseFormat() {
@@ -86,7 +99,7 @@ final class StructuredOutputCodec<T> {
         if (root == null) {
             throw new IllegalArgumentException("Response contained no JSON value");
         }
-        validate(root, wireSchema, "$");
+        validate(root, validationSchema, "$");
         JsonNode valueNode = wrappedAtRoot ? root.get("result") : root;
         try {
             return CODEC_MAPPER.readValue(CODEC_MAPPER.treeAsTokens(valueNode), targetType);
@@ -163,6 +176,16 @@ final class StructuredOutputCodec<T> {
         }
 
         if (allowedTypes.contains("array") && value.isArray()) {
+            JsonNode minItems = schema.get("minItems");
+            if (minItems != null && minItems.isIntegralNumber() && value.size() < minItems.asInt()) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' must have at least " + minItems.asInt() + " items (got " + value.size() + ")");
+            }
+            JsonNode maxItems = schema.get("maxItems");
+            if (maxItems != null && maxItems.isIntegralNumber() && value.size() > maxItems.asInt()) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' must have at most " + maxItems.asInt() + " items (got " + value.size() + ")");
+            }
             JsonNode itemsSchema = schema.get("items");
             if (itemsSchema != null && itemsSchema.isObject()) {
                 for (int i = 0; i < value.size(); i++) {
@@ -186,18 +209,64 @@ final class StructuredOutputCodec<T> {
             }
         }
 
-        JsonNode enumNode = schema.get("enum");
-        if (enumNode != null && enumNode.isArray() && value.isTextual()) {
+        if (value.isTextual()) {
             String text = value.asText();
-            boolean validEnum = false;
-            for (JsonNode allowed : enumNode) {
-                if (text.equals(allowed.asText())) {
-                    validEnum = true;
-                    break;
+            JsonNode enumNode = schema.get("enum");
+            if (enumNode != null && enumNode.isArray()) {
+                boolean validEnum = false;
+                for (JsonNode allowed : enumNode) {
+                    if (text.equals(allowed.asText())) {
+                        validEnum = true;
+                        break;
+                    }
+                }
+                if (!validEnum) {
+                    throw new IllegalArgumentException("Field '" + path + "' has invalid enum value '" + text + "'");
                 }
             }
-            if (!validEnum) {
-                throw new IllegalArgumentException("Field '" + path + "' has invalid enum value '" + text + "'");
+            if (schema.path(JsonSchemaGenerator.VALIDATION_NOT_BLANK_KEY).asBoolean(false) && text.isBlank()) {
+                throw new IllegalArgumentException("Field '" + path + "' must not be blank");
+            }
+            JsonNode minLen = schema.get("minLength");
+            if (minLen != null && minLen.isIntegralNumber() && text.length() < minLen.asInt()) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' length " + text.length() + " must be >= " + minLen.asInt());
+            }
+            JsonNode maxLen = schema.get("maxLength");
+            if (maxLen != null && maxLen.isIntegralNumber() && text.length() > maxLen.asInt()) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' length " + text.length() + " must be <= " + maxLen.asInt());
+            }
+            JsonNode patternNode = schema.get("pattern");
+            if (patternNode != null && patternNode.isTextual()) {
+                String regex = patternNode.asText();
+                Pattern compiled = PATTERN_CACHE.computeIfAbsent(regex, Pattern::compile);
+                if (!compiled.matcher(text).find()) {
+                    throw new IllegalArgumentException(
+                            "Field '" + path + "' value '" + text + "' does not match pattern '" + regex + "'");
+                }
+            }
+        } else if (value.isNumber()) {
+            BigDecimal num = value.decimalValue();
+            JsonNode minNode = schema.get("minimum");
+            if (minNode != null && minNode.isNumber() && num.compareTo(minNode.decimalValue()) < 0) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' value " + num.toPlainString() + " must be >= " + minNode.asText());
+            }
+            JsonNode exclMinNode = schema.get("exclusiveMinimum");
+            if (exclMinNode != null && exclMinNode.isNumber() && num.compareTo(exclMinNode.decimalValue()) <= 0) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' value " + num.toPlainString() + " must be > " + exclMinNode.asText());
+            }
+            JsonNode maxNode = schema.get("maximum");
+            if (maxNode != null && maxNode.isNumber() && num.compareTo(maxNode.decimalValue()) > 0) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' value " + num.toPlainString() + " must be <= " + maxNode.asText());
+            }
+            JsonNode exclMaxNode = schema.get("exclusiveMaximum");
+            if (exclMaxNode != null && exclMaxNode.isNumber() && num.compareTo(exclMaxNode.decimalValue()) >= 0) {
+                throw new IllegalArgumentException(
+                        "Field '" + path + "' value " + num.toPlainString() + " must be < " + exclMaxNode.asText());
             }
         }
     }

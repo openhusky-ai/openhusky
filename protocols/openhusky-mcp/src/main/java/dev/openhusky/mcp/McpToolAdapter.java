@@ -90,6 +90,7 @@ public final class McpToolAdapter implements AgentTool {
     @Override
     public ToolResult execute(ToolContext context, Map<String, Object> arguments) {
         AbortSignal signal = context != null ? context.abortSignal() : AbortSignal.none();
+        McpRequestContext requestContext = McpRequestContext.fromToolContext(client.serverName(), context);
         try {
             McpModels.CallToolResult callResult = client.callTool(
                     definition.name(),
@@ -100,7 +101,8 @@ public final class McpToolAdapter implements AgentTool {
                         if (context != null) {
                             context.emitProgress(formatProgress(progress));
                         }
-                    }
+                    },
+                    requestContext
             );
             return convertResult(callResult);
         } catch (AbortSignal.AbortedException aborted) {

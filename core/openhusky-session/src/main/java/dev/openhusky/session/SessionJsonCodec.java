@@ -148,6 +148,7 @@ public final class SessionJsonCodec {
             @JsonSubTypes.Type(value = ContentBlock.TextBlock.class, name = "text"),
             @JsonSubTypes.Type(value = ContentBlock.ThinkingBlock.class, name = "thinking"),
             @JsonSubTypes.Type(value = ContentBlock.ImageBlock.class, name = "image"),
+            @JsonSubTypes.Type(value = ContentBlock.DocumentBlock.class, name = "document"),
             @JsonSubTypes.Type(value = ContentBlock.ToolCallBlock.class, name = "tool_call"),
             @JsonSubTypes.Type(value = ContentBlock.ToolResultBlock.class, name = "tool_result")
     })

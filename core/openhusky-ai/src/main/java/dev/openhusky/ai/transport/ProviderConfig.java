@@ -41,7 +41,8 @@ public record ProviderConfig(
         Map<String, String> defaultHeaders,
         boolean includeStreamUsage,
         HttpClient httpClient,
-        OpenAiCompat openAiCompat
+        OpenAiCompat openAiCompat,
+        RequestAuth requestAuth
 ) {
     public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
     public static final Duration DEFAULT_READ_TIMEOUT = Duration.ofMinutes(5);
@@ -104,8 +105,36 @@ public record ProviderConfig(
         defaultHeaders = defaultHeaders == null ? Map.of() : Map.copyOf(defaultHeaders);
     }
 
+    /** Backward-compatible 12-argument constructor delegating with {@code requestAuth = null}. */
+    public ProviderConfig(
+            String providerId,
+            String baseUrl,
+            String apiKey,
+            String endpointPath,
+            Duration connectTimeout,
+            Duration readTimeout,
+            Duration streamIdleTimeout,
+            Duration streamTotalTimeout,
+            Map<String, String> defaultHeaders,
+            boolean includeStreamUsage,
+            HttpClient httpClient,
+            OpenAiCompat openAiCompat
+    ) {
+        this(providerId, baseUrl, apiKey, endpointPath,
+                connectTimeout, readTimeout, streamIdleTimeout, streamTotalTimeout,
+                defaultHeaders, includeStreamUsage, httpClient, openAiCompat, null);
+    }
+
     public static ObjectMapper sharedObjectMapper() {
         return SHARED_OBJECT_MAPPER;
+    }
+
+    /**
+     * Returns the process-wide shared virtual-thread-backed {@link HttpClient} configured with
+     * {@link EnvProxySelector#systemDefault()} and {@link #DEFAULT_CONNECT_TIMEOUT}.
+     */
+    public static HttpClient sharedHttpClient() {
+        return DefaultHttpClientHolder.INSTANCE;
     }
 
     static int customTimeoutClientCacheSize() {
@@ -171,6 +200,7 @@ public record ProviderConfig(
         private boolean includeStreamUsage = true;
         private HttpClient httpClient;
         private OpenAiCompat openAiCompat;
+        private RequestAuth requestAuth;
 
         private Builder(String providerId, String baseUrl) {
             this.providerId = providerId;
@@ -187,11 +217,12 @@ public record ProviderConfig(
         public Builder includeStreamUsage(boolean includeStreamUsage) { this.includeStreamUsage = includeStreamUsage; return this; }
         public Builder httpClient(HttpClient httpClient) { this.httpClient = httpClient; return this; }
         public Builder openAiCompat(OpenAiCompat openAiCompat) { this.openAiCompat = openAiCompat; return this; }
+        public Builder requestAuth(RequestAuth requestAuth) { this.requestAuth = requestAuth; return this; }
 
         public ProviderConfig build() {
             return new ProviderConfig(providerId, baseUrl, apiKey, endpointPath,
                     connectTimeout, readTimeout, streamIdleTimeout, streamTotalTimeout,
-                    defaultHeaders, includeStreamUsage, httpClient, openAiCompat);
+                    defaultHeaders, includeStreamUsage, httpClient, openAiCompat, requestAuth);
         }
     }
 }

@@ -387,4 +387,21 @@ class OpenHuskyAutoConfigurationTest {
             return "pong:" + target;
         }
     }
+
+    @Test
+    void gatewayPrefixedModelPreservesConfiguredWireIdWhileInheritingCatalogMetadata() {
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.provider.type=openrouter",
+                        "openhusky.provider.api-key=sk-or-test",
+                        "openhusky.provider.model=openai/gpt-4o"
+                )
+                .run(context -> {
+                    ModelSpec spec = context.getBean(ModelSpec.class);
+                    assertThat(spec.id()).isEqualTo("openai/gpt-4o");
+                    assertThat(spec.contextWindow()).isEqualTo(128_000);
+                    assertThat(spec.maxOutputTokens()).isEqualTo(16_384);
+                    assertThat(spec.pricing().inputPerMillionUsd()).isEqualTo(2.50);
+                });
+    }
 }

@@ -102,8 +102,32 @@ public record AgUiRunInput(
             }
             return;
         }
-        if ("binary".equalsIgnoreCase(type)
-                || "image".equalsIgnoreCase(type)
+        if ("document".equalsIgnoreCase(type)
+                || "file".equalsIgnoreCase(type)
+                || "input_file".equalsIgnoreCase(type)) {
+            ContentBlock.DocumentBlock doc = extractDocumentBlock(part);
+            if (doc != null) {
+                blocks.add(doc);
+            }
+            return;
+        }
+        if ("binary".equalsIgnoreCase(type)) {
+            String mimeType = resolveMimeType(part);
+            if (mimeType != null && !mimeType.isBlank()
+                    && !mimeType.toLowerCase(java.util.Locale.ROOT).startsWith("image/")) {
+                ContentBlock.DocumentBlock doc = extractDocumentBlock(part);
+                if (doc != null) {
+                    blocks.add(doc);
+                }
+                return;
+            }
+            ContentBlock.ImageBlock image = extractImageBlock(part);
+            if (image != null) {
+                blocks.add(image);
+            }
+            return;
+        }
+        if ("image".equalsIgnoreCase(type)
                 || "input_image".equalsIgnoreCase(type)
                 || "image_url".equalsIgnoreCase(type)) {
             ContentBlock.ImageBlock image = extractImageBlock(part);
@@ -111,6 +135,85 @@ public record AgUiRunInput(
                 blocks.add(image);
             }
         }
+    }
+
+    private static String resolveMimeType(Map<?, ?> part) {
+        String mimeType = stringVal(part.get("mimeType"));
+        if (mimeType == null || mimeType.isBlank()) {
+            mimeType = stringVal(part.get("mediaType"));
+        }
+        return (mimeType != null && !mimeType.isBlank()) ? mimeType.trim() : null;
+    }
+
+    private static ContentBlock.DocumentBlock extractDocumentBlock(Map<?, ?> part) {
+        String mimeType = resolveMimeType(part);
+        String filename = stringVal(part.get("filename"));
+        if (filename == null || filename.isBlank()) {
+            filename = stringVal(part.get("name"));
+        }
+
+        String data = stringVal(part.get("data"));
+        if (data == null || data.isBlank()) {
+            data = stringVal(part.get("file_data"));
+        }
+        if (data != null && !data.isBlank()) {
+            ContentBlock.DocumentBlock dataUriDoc = parseBase64DataUriDocument(data, mimeType, filename);
+            if (dataUriDoc != null) {
+                return dataUriDoc;
+            }
+            String effectiveMime = mimeType != null ? mimeType : "application/octet-stream";
+            return ContentBlock.DocumentBlock.fromBase64(effectiveMime, filename, data);
+        }
+
+        String url = stringVal(part.get("url"));
+        if (url == null || url.isBlank()) {
+            url = stringVal(part.get("file_url"));
+        }
+        if (url != null && !url.isBlank()) {
+            ContentBlock.DocumentBlock dataUriDoc = parseBase64DataUriDocument(url, mimeType, filename);
+            if (dataUriDoc != null) {
+                return dataUriDoc;
+            }
+            return ContentBlock.DocumentBlock.fromUrl(mimeType, filename, url);
+        }
+
+        String fileId = stringVal(part.get("fileId"));
+        if (fileId == null || fileId.isBlank()) {
+            fileId = stringVal(part.get("file_id"));
+        }
+        if (fileId != null && !fileId.isBlank()) {
+            return ContentBlock.DocumentBlock.fromFileId(mimeType, filename, fileId);
+        }
+        return null;
+    }
+
+    private static ContentBlock.DocumentBlock parseBase64DataUriDocument(
+            String value,
+            String fallbackMimeType,
+            String filename
+    ) {
+        String trimmed = value.trim();
+        if (trimmed.length() < 5 || !trimmed.regionMatches(true, 0, "data:", 0, 5)) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        int markerIdx = lower.indexOf(";base64,", 5);
+        if (markerIdx < 0) {
+            return null;
+        }
+        String header = trimmed.substring(5, markerIdx).trim();
+        int paramIdx = header.indexOf(';');
+        String parsedMime = (paramIdx >= 0 ? header.substring(0, paramIdx) : header).trim();
+        String effectiveMime = !parsedMime.isEmpty()
+                ? parsedMime
+                : (fallbackMimeType != null && !fallbackMimeType.isBlank()
+                        ? fallbackMimeType.trim()
+                        : "application/octet-stream");
+        String base64Payload = trimmed.substring(markerIdx + ";base64,".length()).trim();
+        if (base64Payload.isEmpty()) {
+            return null;
+        }
+        return ContentBlock.DocumentBlock.fromBase64(effectiveMime, filename, base64Payload);
     }
 
     private static ContentBlock.ImageBlock extractImageBlock(Map<?, ?> part) {

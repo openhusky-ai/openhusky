@@ -9,6 +9,7 @@ import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolContext;
 
 import java.time.Instant;
 import java.util.List;
@@ -103,15 +104,18 @@ final class ConcurrentRunAdmission {
                 return result;
             }
             Message.UserMessage handoffMessage = null;
+            String handoffTriggerSource = "HANDOFF_FOLLOW_UP";
             try {
                 Optional<RunControlPlane.Command.FollowUp> lateFollowUp = runtime.controlPlane().pollFollowUp(sessionId);
                 if (lateFollowUp.isPresent() && lateFollowUp.get().text() != null && !lateFollowUp.get().text().isBlank()) {
                     handoffMessage = Message.UserMessage.of(lateFollowUp.get().text());
+                    handoffTriggerSource = "HANDOFF_FOLLOW_UP";
                 } else {
                     ControlPlaneBridge.InjectedBatch lateInject =
                             ControlPlaneBridge.mergeInjects(runtime.controlPlane().drainInject(sessionId));
                     if (lateInject != null) {
                         handoffMessage = lateInject.toUserMessage();
+                        handoffTriggerSource = "INJECT_WAKEUP";
                     }
                 }
             } catch (Throwable ex) {
@@ -123,6 +127,8 @@ final class ConcurrentRunAdmission {
                 return result;
             }
             final Message.UserMessage nextMessage = handoffMessage;
+            final Map<String, Object> handoffAttrs = Map.of(
+                    ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, handoffTriggerSource);
             currentLease = reacquired.get();
             currentInvocation = (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) ->
                     loop.run(
@@ -133,7 +139,7 @@ final class ConcurrentRunAdmission {
                             nudged,
                             drainRequested,
                             fencingToken,
-                            Map.of(),
+                            handoffAttrs,
                             broadcast);
         }
     }
