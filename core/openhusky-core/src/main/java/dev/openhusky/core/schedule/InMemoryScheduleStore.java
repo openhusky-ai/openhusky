@@ -24,6 +24,7 @@ public final class InMemoryScheduleStore implements ScheduleStore {
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<String, ScheduleRecord> records = new LinkedHashMap<>();
     private final Map<String, String> dedupIndex = new LinkedHashMap<>();
+    private final Map<String, Integer> autonomousWakeupCounts = new LinkedHashMap<>();
 
     public InMemoryScheduleStore() {
         this(Clock.systemUTC());
@@ -513,6 +514,68 @@ public final class InMemoryScheduleStore implements ScheduleStore {
                 }
             }
             return Optional.ofNullable(earliest);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int getAutonomousWakeupCount(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return 0;
+        }
+        lock.lock();
+        try {
+            return autonomousWakeupCounts.getOrDefault(sessionId, 0);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean tryIncrementAutonomousWakeup(String sessionId, int maxAllowed, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        lock.lock();
+        try {
+            int current = autonomousWakeupCounts.getOrDefault(sessionId, 0);
+            if (maxAllowed > 0 && current >= maxAllowed) {
+                return false;
+            }
+            autonomousWakeupCounts.put(sessionId, current + 1);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void decrementAutonomousWakeup(String sessionId, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        lock.lock();
+        try {
+            int current = autonomousWakeupCounts.getOrDefault(sessionId, 0);
+            if (current <= 1) {
+                autonomousWakeupCounts.remove(sessionId);
+            } else {
+                autonomousWakeupCounts.put(sessionId, current - 1);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void resetAutonomousWakeupCount(String sessionId, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        lock.lock();
+        try {
+            autonomousWakeupCounts.remove(sessionId);
         } finally {
             lock.unlock();
         }

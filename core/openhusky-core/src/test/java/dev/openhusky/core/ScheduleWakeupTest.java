@@ -928,8 +928,8 @@ class ScheduleWakeupTest {
             clock.advance(Duration.ofSeconds(30));
             dispatcher.pollOnceAndAwait();
 
-            assertEquals("sched:" + rec.scheduleId() + ":1", capturedCommandId.get(),
-                    "ScheduleDispatcher must emit deterministic occurrence commandId");
+            assertEquals("sched:" + rec.scheduleId() + ":1:a0", capturedCommandId.get(),
+                    "ScheduleDispatcher must emit attempt-scoped deterministic occurrence commandId");
             assertNotNull(capturedOutcome.get());
             assertEquals(WakeupOutcome.Status.WOKEN_AND_COMPLETED, capturedOutcome.get().status());
             assertTrue(capturedOutcome.get().suppressedNoAction(),
@@ -1065,6 +1065,213 @@ class ScheduleWakeupTest {
             assertEquals("CANCELLED", alreadyDone.details().get("status"));
             assertEquals(true, alreadyDone.details().get("alreadySatisfied"));
             assertEquals(0, scheduleStore.countActiveBySession("s-tk"));
+        }
+    }
+
+    @Test
+    void transient503RetryActuallyRetriesWithNewAttemptCommandIdAndSucceeds() {
+        Instant t0 = Instant.parse("2026-05-01T10:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        InMemoryScheduleStore store = new InMemoryScheduleStore(clock);
+        AtomicInteger llmCalls = new AtomicInteger();
+        List<String> commandIds = new CopyOnWriteArrayList<>();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> {
+                    int call = llmCalls.incrementAndGet();
+                    if (call == 1) {
+                        throw new TransientLlmException("Upstream 503", "openai", 503, "busy", null);
+                    }
+                    return new ChatResponse(Message.AssistantMessage.text("Recovered on retry"),
+                            StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+                })
+                .model(TEST_MODEL)
+                .build();
+             ScheduleDispatcher dispatcher = ScheduleDispatcher.builder(runtime)
+                     .scheduleStore(store)
+                     .clock(clock)
+                     .maxFailures(3)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build()) {
+
+            runtime.addInjectListener(inj -> commandIds.add(inj.commandId()));
+            Principal p = Principal.of("u-retry");
+            ensureSession(runtime, "s-503-ok", p);
+
+            ScheduleRecord rec = dispatcher.scheduleOnceDelay(
+                    "s-503-ok", p, Duration.ofSeconds(10), "Check deployment",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            // Attempt 0 -> LLM returns 503 -> backs off, refunds autonomous wakeup slot
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcher.pollOnceAndAwait());
+
+            ScheduleRecord afterFail = store.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.ACTIVE, afterFail.status());
+            assertEquals(1, afterFail.consecutiveFailures());
+            assertEquals(0, afterFail.fireCount());
+            assertEquals(1, llmCalls.get());
+            assertEquals(0, dispatcher.autonomousWakeupCount("s-503-ok"),
+                    "Transient 503 failure must refund reserved autonomous wakeup slot");
+
+            // Advance past backoff (5s) -> Attempt 1 MUST actually invoke LLM and succeed!
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcher.pollOnceAndAwait());
+
+            ScheduleRecord afterRetry = store.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.COMPLETED, afterRetry.status());
+            assertEquals(1, afterRetry.fireCount());
+            assertEquals(0, afterRetry.consecutiveFailures());
+            assertEquals(2, llmCalls.get(), "Retry must invoke LLM a second time instead of hitting DUPLICATE_IGNORED");
+            assertEquals(1, dispatcher.autonomousWakeupCount("s-503-ok"));
+            assertEquals(
+                    List.of("sched:" + rec.scheduleId() + ":1:a0", "sched:" + rec.scheduleId() + ":1:a1"),
+                    commandIds
+            );
+        }
+    }
+
+    @Test
+    void transient503FailsMaxFailuresTimesBeforeDeadLetter() {
+        Instant t0 = Instant.parse("2026-05-01T10:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        InMemoryScheduleStore store = new InMemoryScheduleStore(clock);
+        AtomicInteger llmCalls = new AtomicInteger();
+        List<String> commandIds = new CopyOnWriteArrayList<>();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> {
+                    llmCalls.incrementAndGet();
+                    throw new TransientLlmException("Upstream 503", "openai", 503, "busy", null);
+                })
+                .model(TEST_MODEL)
+                .build();
+             ScheduleDispatcher dispatcher = ScheduleDispatcher.builder(runtime)
+                     .scheduleStore(store)
+                     .clock(clock)
+                     .maxFailures(3)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build()) {
+
+            runtime.addInjectListener(inj -> commandIds.add(inj.commandId()));
+            Principal p = Principal.of("u-dlq");
+            ensureSession(runtime, "s-503-dlq", p);
+
+            ScheduleRecord rec = dispatcher.scheduleOnceDelay(
+                    "s-503-dlq", p, Duration.ofSeconds(10), "Always failing check",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            // Attempt 0 (backoff 5s)
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcher.pollOnceAndAwait());
+            assertEquals(ScheduleStatus.ACTIVE, store.get(rec.scheduleId()).orElseThrow().status());
+            assertEquals(1, llmCalls.get());
+
+            // Attempt 1 (backoff 10s)
+            clock.advance(Duration.ofSeconds(6));
+            assertEquals(1, dispatcher.pollOnceAndAwait());
+            assertEquals(ScheduleStatus.ACTIVE, store.get(rec.scheduleId()).orElseThrow().status());
+            assertEquals(2, llmCalls.get());
+
+            // Attempt 2 -> reaches maxFailures=3 -> DEAD_LETTER
+            clock.advance(Duration.ofSeconds(11));
+            assertEquals(1, dispatcher.pollOnceAndAwait());
+
+            ScheduleRecord dlq = store.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.DEAD_LETTER, dlq.status());
+            assertEquals(3, dlq.consecutiveFailures());
+            assertEquals(0, dlq.fireCount());
+            assertEquals(3, llmCalls.get(), "LLM must be invoked maxFailures times before DEAD_LETTER");
+            assertEquals(0, dispatcher.autonomousWakeupCount("s-503-dlq"));
+            assertEquals(
+                    List.of(
+                            "sched:" + rec.scheduleId() + ":1:a0",
+                            "sched:" + rec.scheduleId() + ":1:a1",
+                            "sched:" + rec.scheduleId() + ":1:a2"
+                    ),
+                    commandIds
+            );
+        }
+    }
+
+    @Test
+    void crashRecoveryAfterPublishBeforeCompleteFirePreservesIdempotencyWithoutDoubleCallingLlm() throws Exception {
+        Instant t0 = Instant.parse("2026-05-01T10:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        InMemorySessionStore sessionStore = new InMemorySessionStore();
+        InMemoryRunControlPlane controlPlane = new InMemoryRunControlPlane();
+        InMemoryScheduleStore scheduleStore = new InMemoryScheduleStore(clock);
+        AtomicInteger llmCalls = new AtomicInteger();
+
+        LlmProvider provider = (req, sig, onEvent) -> {
+            llmCalls.incrementAndGet();
+            return new ChatResponse(Message.AssistantMessage.text("Handled once"),
+                    StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+        };
+
+        try (AgentRuntime podARuntime = AgentRuntime.builder()
+                .instanceId("pod-a")
+                .provider(provider)
+                .model(TEST_MODEL)
+                .sessionStore(sessionStore)
+                .controlPlane(controlPlane)
+                .build();
+             AgentRuntime podBRuntime = AgentRuntime.builder()
+                     .instanceId("pod-b")
+                     .provider(provider)
+                     .model(TEST_MODEL)
+                     .sessionStore(sessionStore)
+                     .controlPlane(controlPlane)
+                     .build();
+             ScheduleDispatcher podBDispatcher = ScheduleDispatcher.builder(podBRuntime)
+                     .scheduleStore(scheduleStore)
+                     .clock(clock)
+                     .claimLease(Duration.ofSeconds(30))
+                     .autoStart(false)
+                     .build()) {
+
+            Principal p = Principal.of("u-crash");
+            ensureSession(podARuntime, "s-crash", p);
+
+            ScheduleRecord rec = podBDispatcher.scheduleOnceDelay(
+                    "s-crash", p, Duration.ofSeconds(10), "One-time billing check",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            // Simulate Pod A claiming the due schedule, reserving counter, publishing :a0, executing LLM,
+            // and CRASHING before calling completeFire/recordFailure (consecutiveFailures remains 0).
+            clock.advance(Duration.ofSeconds(10));
+            List<ScheduleRecord> claimedByA = scheduleStore.claimDue(
+                    clock.instant(), "pod-a", Duration.ofSeconds(30), 10);
+            assertEquals(1, claimedByA.size());
+            assertTrue(scheduleStore.tryIncrementAutonomousWakeup("s-crash", 50, clock.instant()));
+
+            String cmdId = "sched:" + rec.scheduleId() + ":1:a0";
+            WakeupOutcome podAOutcome = podARuntime.deliverInjectAsync(
+                    "s-crash",
+                    p,
+                    new RunControlPlane.Command.Inject(
+                            cmdId, "s-crash", "One-time billing check",
+                            ScheduleDispatcher.SOURCE_SCHEDULE,
+                            Map.of("scheduleId", rec.scheduleId(), "fireCount", 1),
+                            false, p.id(), clock.instant()),
+                    true
+            ).get(5, TimeUnit.SECONDS);
+            assertEquals(WakeupOutcome.Status.WOKEN_AND_COMPLETED, podAOutcome.status());
+            assertEquals(1, llmCalls.get());
+
+            // Claim lease expires -> Pod B reclaims with consecutiveFailures == 0 -> generates same :a0
+            // -> hits DUPLICATE_IGNORED -> refunds its extra reservation & marks COMPLETED with 0 extra LLM calls!
+            clock.advance(Duration.ofSeconds(35));
+            assertEquals(1, podBDispatcher.pollOnceAndAwait());
+
+            ScheduleRecord afterRecovery = scheduleStore.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.COMPLETED, afterRecovery.status());
+            assertEquals(1, afterRecovery.fireCount());
+            assertEquals(1, llmCalls.get(), "Crash recovery MUST NOT double-invoke the LLM");
+            assertEquals(1, podBDispatcher.autonomousWakeupCount("s-crash"),
+                    "DUPLICATE_IGNORED must refund Pod B's speculative slot so count stays 1");
         }
     }
 

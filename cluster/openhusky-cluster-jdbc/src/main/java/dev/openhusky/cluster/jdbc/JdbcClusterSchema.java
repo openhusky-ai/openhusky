@@ -12,8 +12,9 @@ import java.util.Objects;
  * Idempotent DDL helper for optional {@code schemaAutoInit} across PostgreSQL, MySQL, and H2.
  *
  * <p>Production deployments using Flyway or Liquibase can apply the packaged
- * {@code META-INF/openhusky/sql/V1__openhusky_cluster.sql} and
- * {@code META-INF/openhusky/sql/V2__openhusky_wakeup.sql} migrations and leave
+ * {@code META-INF/openhusky/sql/V1__openhusky_cluster.sql},
+ * {@code META-INF/openhusky/sql/V2__openhusky_wakeup.sql}, and
+ * {@code META-INF/openhusky/sql/V3__openhusky_wakeup_counters.sql} migrations and leave
  * {@code schemaAutoInit(false)}.</p>
  */
 public final class JdbcClusterSchema {
@@ -281,6 +282,26 @@ public final class JdbcClusterSchema {
                     "tenant_id, status");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC schedule schema", e);
+        }
+        initWakeupCounterTable(dataSource, effectiveDialect, prefix);
+    }
+
+    public static void initWakeupCounterTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        JdbcDialect effectiveDialect = dialect != null ? dialect : JdbcDialect.detect(dataSource);
+        String prefix = JdbcDialect.normalizeTablePrefix(tablePrefix);
+        String tsType = effectiveDialect.timestampTypeSql();
+        String countersTable = prefix + "session_wakeup_counters";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS " + countersTable + " ("
+                    + "session_id VARCHAR(128) PRIMARY KEY, "
+                    + "autonomous_count INT NOT NULL DEFAULT 0, "
+                    + "updated_at " + tsType + " NOT NULL"
+                    + ")");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC wakeup counter schema", e);
         }
     }
 }

@@ -658,6 +658,93 @@ class CommandInjectAndWakeupTest {
         }
     }
 
+    @Test
+    void shuttingDownRuntimeFailsFastWithoutPublishingOrphanedInjectCommand() throws Exception {
+        InMemorySessionStore sessionStore = new InMemorySessionStore();
+        InMemoryRunControlPlane cp = new InMemoryRunControlPlane();
+        Principal p = Principal.of("u-shut");
+        sessionStore.create(SessionHeader.builder("s-shut").tenantId(p.tenantId()).principalId(p.id()).build());
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> new ChatResponse(Message.AssistantMessage.text("ok"),
+                        StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id()))
+                .model(TEST_MODEL)
+                .sessionStore(sessionStore)
+                .controlPlane(cp)
+                .build()) {
+            runtime.shutdownGracefully(java.time.Duration.ofSeconds(1));
+            assertTrue(runtime.isShuttingDown());
+
+            WakeupOutcome outcome = runtime.deliverInjectAsync(
+                    "s-shut",
+                    p,
+                    new RunControlPlane.Command.Inject(
+                            "sched:sc1:1:a0", "s-shut", "Wakeup", "SCHEDULE",
+                            Map.of("scheduleId", "sc1", "fireCount", 1),
+                            false, p.id(), Instant.now()),
+                    true
+            ).get(5, TimeUnit.SECONDS);
+
+            assertEquals(WakeupOutcome.Status.FAILED_TRANSIENT, outcome.status());
+            assertTrue(cp.drainInject("s-shut").isEmpty(),
+                    "Shutting down pod must NOT publish an orphaned unclaimed inject command");
+            assertTrue(cp.publishIdempotent(new RunControlPlane.Command.Inject(
+                    "sched:sc1:1:a0", "s-shut", "Wakeup", "SCHEDULE",
+                    Map.of("scheduleId", "sc1", "fireCount", 1),
+                    false, p.id(), Instant.now())),
+                    "CommandId must remain free for a healthy pod to publish");
+        }
+    }
+
+    @Test
+    void orphanedScheduleAttemptIsCoalescedWithRetryAttemptWithoutDoublePromptOrDroppingSubagentInjects() throws Exception {
+        InMemorySessionStore sessionStore = new InMemorySessionStore();
+        InMemoryRunControlPlane cp = new InMemoryRunControlPlane();
+        Principal p = Principal.of("u-coal");
+        sessionStore.create(SessionHeader.builder("s-coal").tenantId(p.tenantId()).principalId(p.id()).build());
+
+        AtomicReference<String> receivedPrompt = new AtomicReference<>();
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .provider((req, sig, onEvent) -> {
+                    Message last = req.messages().get(req.messages().size() - 1);
+                    receivedPrompt.set(last.plainText());
+                    return new ChatResponse(Message.AssistantMessage.text("done"),
+                            StopReason.END_TURN, TokenUsage.ZERO, TEST_MODEL.id());
+                })
+                .model(TEST_MODEL)
+                .sessionStore(sessionStore)
+                .controlPlane(cp)
+                .build()) {
+
+            // Simulate orphaned attempt :a0 and an unrelated SUBAGENT inject already queued before retry :a1
+            cp.publishIdempotent(new RunControlPlane.Command.Inject(
+                    "sched:sc-dup:1:a0", "s-coal", "<scheduled-wakeup>attempt-0</scheduled-wakeup>",
+                    "SCHEDULE", Map.of("scheduleId", "sc-dup", "fireCount", 1),
+                    false, p.id(), Instant.now()));
+            cp.publishIdempotent(new RunControlPlane.Command.Inject(
+                    "subagent:t-1", "s-coal", "<subagent-result>worker-ok</subagent-result>",
+                    "SUBAGENT", Map.of("taskId", "t-1"),
+                    false, p.id(), Instant.now()));
+
+            WakeupOutcome outcome = runtime.deliverInjectAsync(
+                    "s-coal",
+                    p,
+                    new RunControlPlane.Command.Inject(
+                            "sched:sc-dup:1:a1", "s-coal", "<scheduled-wakeup>attempt-1</scheduled-wakeup>",
+                            "SCHEDULE", Map.of("scheduleId", "sc-dup", "fireCount", 1),
+                            false, p.id(), Instant.now()),
+                    true
+            ).get(5, TimeUnit.SECONDS);
+
+            assertEquals(WakeupOutcome.Status.WOKEN_AND_COMPLETED, outcome.status());
+            String prompt = receivedPrompt.get();
+            assertNotNull(prompt);
+            assertFalse(prompt.contains("attempt-0"), "Stale attempt :a0 must be deduplicated");
+            assertTrue(prompt.contains("attempt-1"), "Latest retry attempt :a1 must be delivered");
+            assertTrue(prompt.contains("worker-ok"), "Unrelated SUBAGENT inject must be preserved");
+        }
+    }
+
     private static AgentTool simpleTool(String name,
                                         ToolExecutionMode mode,
                                         boolean endsTurnOnSuccess,

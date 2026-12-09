@@ -100,11 +100,12 @@ final class ControlPlaneBridge {
         if (drained == null || drained.isEmpty()) {
             return null;
         }
-        List<String> texts = new ArrayList<>(drained.size());
+        List<RunControlPlane.Command.Inject> effective = deduplicateScheduleRetries(drained);
+        List<String> texts = new ArrayList<>(effective.size());
         String primarySource = null;
         Map<String, Object> mergedMeta = new LinkedHashMap<>();
         int count = 0;
-        for (RunControlPlane.Command.Inject cmd : drained) {
+        for (RunControlPlane.Command.Inject cmd : effective) {
             if (cmd == null || cmd.text() == null || cmd.text().isBlank()) {
                 continue;
             }
@@ -134,6 +135,50 @@ final class ControlPlaneBridge {
                 count,
                 Collections.unmodifiableMap(mergedMeta)
         );
+    }
+
+    private static List<RunControlPlane.Command.Inject> deduplicateScheduleRetries(
+            List<RunControlPlane.Command.Inject> drained) {
+        if (drained.size() <= 1) {
+            return drained;
+        }
+        Map<String, Integer> lastOccurrenceIndex = null;
+        boolean hasDuplicate = false;
+        for (int i = 0; i < drained.size(); i++) {
+            String key = scheduleOccurrenceKey(drained.get(i));
+            if (key != null) {
+                if (lastOccurrenceIndex == null) {
+                    lastOccurrenceIndex = new LinkedHashMap<>();
+                }
+                if (lastOccurrenceIndex.put(key, i) != null) {
+                    hasDuplicate = true;
+                }
+            }
+        }
+        if (!hasDuplicate) {
+            return drained;
+        }
+        List<RunControlPlane.Command.Inject> deduplicated = new ArrayList<>(drained.size());
+        for (int i = 0; i < drained.size(); i++) {
+            RunControlPlane.Command.Inject cmd = drained.get(i);
+            String key = scheduleOccurrenceKey(cmd);
+            if (key == null || lastOccurrenceIndex.get(key) == i) {
+                deduplicated.add(cmd);
+            }
+        }
+        return deduplicated;
+    }
+
+    private static String scheduleOccurrenceKey(RunControlPlane.Command.Inject cmd) {
+        if (cmd == null || !"SCHEDULE".equalsIgnoreCase(cmd.source()) || cmd.metadata() == null) {
+            return null;
+        }
+        Object scheduleId = cmd.metadata().get("scheduleId");
+        Object fireCount = cmd.metadata().get("fireCount");
+        if (scheduleId == null || fireCount == null) {
+            return null;
+        }
+        return scheduleId + "\u0000" + fireCount;
     }
 
     static String textPreview(String text) {

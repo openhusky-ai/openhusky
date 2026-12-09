@@ -27,13 +27,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 
@@ -82,7 +80,6 @@ public final class ScheduleDispatcher implements AutoCloseable {
     private final AutoCloseable injectSubscription;
     private final AutoCloseable humanTurnSubscription;
     private final AutoCloseable runtimeEventSubscription;
-    private final ConcurrentHashMap<String, AtomicInteger> autonomousWakeupsBySession = new ConcurrentHashMap<>();
     private volatile ScheduledFuture<?> pollerFuture;
 
     private ScheduleDispatcher(Builder builder) {
@@ -115,8 +112,8 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
         // Early-cancel ON_ANY_INJECT / ON_TASK_COMPLETED timers whenever non-schedule injects arrive
         this.injectSubscription = registerConditionCancelHook(runtime, scheduleStore, clock, closed);
-        // Reset autonomous wakeup counter ONLY when a genuine human user turn executes
-        this.humanTurnSubscription = runtime.addHumanTurnListener(this::resetAutonomousWakeupCount);
+        // Reset shared autonomous wakeup counter ONLY when a genuine human user turn executes
+        this.humanTurnSubscription = registerHumanTurnResetHook(runtime, scheduleStore, clock, closed);
         // On single-turn run abort, cancel ONLY discardOnAbort == true schedules (never unrelated reminders)
         this.runtimeEventSubscription = runtime.addEventListener(this::onRuntimeEvent);
 
@@ -130,8 +127,12 @@ public final class ScheduleDispatcher implements AutoCloseable {
     }
 
     /**
-     * Registers a lightweight multi-pod {@link TimerCondition} cancellation hook on {@code runtime}
-     * without requiring a polling {@link ScheduleDispatcher} on API/worker pods (RFC-019 §4.2).
+     * Registers lightweight multi-pod schedule hooks on {@code runtime} without requiring a polling
+     * {@link ScheduleDispatcher} on API/worker pods (RFC-019 §4.2):
+     * <ul>
+     *   <li>Early-cancels {@link TimerCondition} timers when non-schedule injects arrive; and</li>
+     *   <li>Resets the shared autonomous wakeup counter in {@code scheduleStore} on genuine human turns.</li>
+     * </ul>
      */
     public static AutoCloseable registerConditionCancelHook(AgentRuntime runtime,
                                                             ScheduleStore scheduleStore,
@@ -139,7 +140,31 @@ public final class ScheduleDispatcher implements AutoCloseable {
         Objects.requireNonNull(runtime, "runtime");
         Objects.requireNonNull(scheduleStore, "scheduleStore");
         Clock effectiveClock = clock != null ? clock : Clock.systemUTC();
-        return registerConditionCancelHook(runtime, scheduleStore, effectiveClock, new AtomicBoolean(false));
+        AtomicBoolean closedFlag = new AtomicBoolean(false);
+        AutoCloseable injectSub = registerConditionCancelHook(runtime, scheduleStore, effectiveClock, closedFlag);
+        AutoCloseable humanTurnSub = registerHumanTurnResetHook(runtime, scheduleStore, effectiveClock, closedFlag);
+        return () -> {
+            closedFlag.set(true);
+            closeQuietly(injectSub);
+            closeQuietly(humanTurnSub);
+        };
+    }
+
+    private static AutoCloseable registerHumanTurnResetHook(AgentRuntime runtime,
+                                                            ScheduleStore scheduleStore,
+                                                            Clock clock,
+                                                            AtomicBoolean closedFlag) {
+        return runtime.addHumanTurnListener(sessionId -> {
+            if (closedFlag.get() || sessionId == null || sessionId.isBlank()) {
+                return;
+            }
+            try {
+                scheduleStore.resetAutonomousWakeupCount(sessionId, clock.instant());
+            } catch (RuntimeException ex) {
+                LOG.warn("Failed to reset autonomous wakeup counter for session '{}': {}",
+                        sessionId, ex.getMessage(), ex);
+            }
+        });
     }
 
     private static AutoCloseable registerConditionCancelHook(AgentRuntime runtime,
@@ -200,13 +225,12 @@ public final class ScheduleDispatcher implements AutoCloseable {
         if (sessionId == null || sessionId.isBlank()) {
             return 0;
         }
-        AtomicInteger counter = autonomousWakeupsBySession.get(sessionId);
-        return counter != null ? counter.get() : 0;
+        return scheduleStore.getAutonomousWakeupCount(sessionId);
     }
 
     public void resetAutonomousWakeupCount(String sessionId) {
         if (sessionId != null && !sessionId.isBlank()) {
-            autonomousWakeupsBySession.remove(sessionId);
+            scheduleStore.resetAutonomousWakeupCount(sessionId, clock.instant());
         }
     }
 
@@ -483,8 +507,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
         if (sessionId == null || sessionId.isBlank()) {
             return 0;
         }
-        autonomousWakeupsBySession.remove(sessionId);
-        return scheduleStore.cancelAllBySession(sessionId, clock.instant());
+        Instant now = clock.instant();
+        scheduleStore.resetAutonomousWakeupCount(sessionId, now);
+        return scheduleStore.cancelAllBySession(sessionId, now);
     }
 
     public List<ScheduleRecord> listSchedules(String sessionId, Principal principal, boolean activeOnly) {
@@ -611,18 +636,6 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
-        if (autonomousWakeupCount(record.sessionId()) >= maxAutonomousWakeupsWithoutHumanInput) {
-            String capError = "Autonomous wakeup limit (" + maxAutonomousWakeupsWithoutHumanInput
-                    + ") reached without human input";
-            scheduleStore.recordFailure(
-                    record.scheduleId(), runtime.instanceId(), ScheduleStatus.CANCELLED,
-                    record.consecutiveFailures(), null, capError, now);
-            runtime.emitRuntimeEvent(record.sessionId(), principal, new AgentEvent.ScheduleUpdated(
-                    record.sessionId(), record.scheduleId(), record.kind().name(),
-                    ScheduleStatus.CANCELLED.name(), null, now));
-            return CompletableFuture.completedFuture(null);
-        }
-
         if (runtime.sessionStore().getHeader(record.sessionId()).isEmpty()) {
             scheduleStore.recordFailure(
                     record.scheduleId(), runtime.instanceId(), ScheduleStatus.CANCELLED,
@@ -650,8 +663,22 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
+        if (!scheduleStore.tryIncrementAutonomousWakeup(
+                record.sessionId(), maxAutonomousWakeupsWithoutHumanInput, now)) {
+            String capError = "Autonomous wakeup limit (" + maxAutonomousWakeupsWithoutHumanInput
+                    + ") reached without human input";
+            scheduleStore.recordFailure(
+                    record.scheduleId(), runtime.instanceId(), ScheduleStatus.CANCELLED,
+                    record.consecutiveFailures(), null, capError, now);
+            runtime.emitRuntimeEvent(record.sessionId(), principal, new AgentEvent.ScheduleUpdated(
+                    record.sessionId(), record.scheduleId(), record.kind().name(),
+                    ScheduleStatus.CANCELLED.name(), null, now));
+            return CompletableFuture.completedFuture(null);
+        }
+
         int newFireCount = record.fireCount() + 1;
-        String deterministicCommandId = "sched:" + record.scheduleId() + ":" + newFireCount;
+        String deterministicCommandId = "sched:" + record.scheduleId() + ":" + newFireCount
+                + ":a" + record.consecutiveFailures();
         try {
             String wakeupText = formatWakeupMessage(record, newFireCount, now);
             Map<String, Object> injectMeta = new LinkedHashMap<>();
@@ -688,7 +715,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
                             : throwable;
                     LOG.warn("Failed to deliver scheduled wakeup '{}' for session '{}': {}",
                             record.scheduleId(), record.sessionId(), cause.getMessage(), cause);
-                    recordDeliveryFailure(record, false, errorMessageOf(cause), clock.instant());
+                    Instant failedAt = clock.instant();
+                    safeDecrementAutonomousWakeup(record.sessionId(), failedAt);
+                    recordDeliveryFailure(record, false, errorMessageOf(cause), failedAt);
                     return null;
                 }
                 handleWakeupOutcome(record, principal, newFireCount, now, outcome);
@@ -697,6 +726,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
         } catch (RuntimeException ex) {
             LOG.warn("Failed to deliver scheduled wakeup '{}' for session '{}': {}",
                     record.scheduleId(), record.sessionId(), ex.getMessage(), ex);
+            safeDecrementAutonomousWakeup(record.sessionId(), now);
             recordDeliveryFailure(record, false, errorMessageOf(ex), now);
             return CompletableFuture.completedFuture(null);
         }
@@ -720,6 +750,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
         WakeupOutcome.Status status = effective.status();
         if (status == WakeupOutcome.Status.SKIPPED_SESSION_DELETED) {
+            safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
             scheduleStore.recordFailure(
                     record.scheduleId(), runtime.instanceId(), ScheduleStatus.CANCELLED,
                     record.consecutiveFailures(), null,
@@ -731,18 +762,18 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return;
         }
         if (status == WakeupOutcome.Status.FAILED_PERMANENT || effective.permanentlyFailed()) {
+            safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
             recordDeliveryFailure(record, true, effective.errorMessage(), completedAt);
             return;
         }
         if (status == WakeupOutcome.Status.FAILED_TRANSIENT) {
+            safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
             recordDeliveryFailure(record, false, effective.errorMessage(), completedAt);
             return;
         }
 
-        if (status != WakeupOutcome.Status.DUPLICATE_IGNORED) {
-            autonomousWakeupsBySession
-                    .computeIfAbsent(record.sessionId(), ignored -> new AtomicInteger())
-                    .incrementAndGet();
+        if (status == WakeupOutcome.Status.DUPLICATE_IGNORED) {
+            safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
         }
         NextScheduleState next = computeNextState(record, newFireCount, fireTime);
         scheduleStore.completeFire(
@@ -811,6 +842,15 @@ public final class ScheduleDispatcher implements AutoCloseable {
         } catch (RuntimeException ex) {
             LOG.warn("Failed to unclaim schedule '{}' during shutdown: {}",
                     record.scheduleId(), ex.getMessage(), ex);
+        }
+    }
+
+    private void safeDecrementAutonomousWakeup(String sessionId, Instant now) {
+        try {
+            scheduleStore.decrementAutonomousWakeup(sessionId, now);
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to refund autonomous wakeup slot for session '{}': {}",
+                    sessionId, ex.getMessage(), ex);
         }
     }
 

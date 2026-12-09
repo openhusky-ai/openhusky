@@ -424,5 +424,130 @@ class JdbcScheduleStoreTest {
         JdbcBackgroundTaskStore taskStore = JdbcBackgroundTaskStore.builder(ds).schemaAutoInit(false).build();
         assertEquals(0, scheduleStore.countActiveBySession("s1"));
         assertEquals(0, taskStore.countRunningGlobal());
+        assertEquals(0, scheduleStore.getAutonomousWakeupCount("s1"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void packagedV3WakeupCountersMigrationScriptAppliesCleanlyAndSupportsSchemaAutoInitFalse(JdbcDialect mode)
+            throws Exception {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "v3_migration");
+        for (String resource : List.of(
+                "META-INF/openhusky/sql/V2__openhusky_wakeup.sql",
+                "META-INF/openhusky/sql/V3__openhusky_wakeup_counters.sql")) {
+            String sql;
+            try (InputStream is = JdbcScheduleStore.class.getClassLoader().getResourceAsStream(resource)) {
+                assertNotNull(is, resource + " must be packaged on classpath");
+                sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            String stripped = sql.replaceAll("(?m)^--.*$", "");
+            try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+                for (String stmt : stripped.split(";")) {
+                    String trimmed = stmt.trim();
+                    if (!trimmed.isEmpty()) {
+                        st.execute(trimmed);
+                    }
+                }
+            }
+        }
+
+        // Calling initAll on top of V2 + V3 must be 100% idempotent
+        JdbcClusterSchema.initAll(ds);
+        JdbcClusterSchema.initAll(ds);
+
+        Instant t0 = Instant.parse("2026-12-09T14:00:00Z");
+        JdbcScheduleStore store = JdbcScheduleStore.builder(ds)
+                .schemaAutoInit(false)
+                .clock(Clock.fixed(t0, ZoneOffset.UTC))
+                .build();
+
+        assertEquals(0, store.getAutonomousWakeupCount("s-v3"));
+        assertTrue(store.tryIncrementAutonomousWakeup("s-v3", 1, t0));
+        assertEquals(1, store.getAutonomousWakeupCount("s-v3"));
+        assertFalse(store.tryIncrementAutonomousWakeup("s-v3", 1, t0));
+        store.decrementAutonomousWakeup("s-v3", t0);
+        assertEquals(0, store.getAutonomousWakeupCount("s-v3"));
+        store.decrementAutonomousWakeup("s-v3", t0);
+        assertEquals(0, store.getAutonomousWakeupCount("s-v3"), "Decrement must floor at 0");
+        assertTrue(store.tryIncrementAutonomousWakeup("s-v3", 2, t0));
+        assertTrue(store.tryIncrementAutonomousWakeup("s-v3", 2, t0));
+        assertEquals(2, store.getAutonomousWakeupCount("s-v3"));
+        store.resetAutonomousWakeupCount("s-v3", t0);
+        assertEquals(0, store.getAutonomousWakeupCount("s-v3"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void autonomousWakeupCountersAreAtomicAcrossConcurrentPodsAndDialects(JdbcDialect mode) throws Exception {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "sched_counters");
+        Instant t0 = Instant.parse("2026-12-09T15:00:00Z");
+
+        JdbcScheduleStore podA = JdbcScheduleStore.builder(ds)
+                .schemaAutoInit(true)
+                .clock(Clock.fixed(t0, ZoneOffset.UTC))
+                .build();
+        JdbcScheduleStore podB = JdbcScheduleStore.builder(ds)
+                .schemaAutoInit(true)
+                .clock(Clock.fixed(t0, ZoneOffset.UTC))
+                .build();
+
+        // Reset on absent row is a clean no-op
+        podA.resetAutonomousWakeupCount("s-absent", t0);
+        assertEquals(0, podB.getAutonomousWakeupCount("s-absent"));
+
+        // 8 concurrent threads racing on a brand-new session with maxAllowed=1 -> strictly 1 succeeds!
+        int threads = 8;
+        CountDownLatch gate1 = new CountDownLatch(1);
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+        try {
+            List<Future<Boolean>> futures1 = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                JdbcScheduleStore store = (i % 2 == 0) ? podA : podB;
+                futures1.add(exec.submit(() -> {
+                    gate1.await();
+                    return store.tryIncrementAutonomousWakeup("s-race-1", 1, t0);
+                }));
+            }
+            gate1.countDown();
+            int winners1 = 0;
+            for (Future<Boolean> f : futures1) {
+                if (Boolean.TRUE.equals(f.get())) {
+                    winners1++;
+                }
+            }
+            assertEquals(1, winners1, "Exactly 1 pod/thread must win the single autonomous wakeup slot");
+            assertEquals(1, podA.getAutonomousWakeupCount("s-race-1"));
+            assertEquals(1, podB.getAutonomousWakeupCount("s-race-1"));
+
+            // 8 concurrent threads racing on a fresh session with maxAllowed=3 -> strictly 3 succeed!
+            CountDownLatch gate3 = new CountDownLatch(1);
+            List<Future<Boolean>> futures3 = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                JdbcScheduleStore store = (i % 2 == 0) ? podA : podB;
+                futures3.add(exec.submit(() -> {
+                    gate3.await();
+                    return store.tryIncrementAutonomousWakeup("s-race-3", 3, t0);
+                }));
+            }
+            gate3.countDown();
+            int winners3 = 0;
+            for (Future<Boolean> f : futures3) {
+                if (Boolean.TRUE.equals(f.get())) {
+                    winners3++;
+                }
+            }
+            assertEquals(3, winners3, "Exactly 3 threads must win when maxAllowed=3");
+            assertEquals(3, podB.getAutonomousWakeupCount("s-race-3"));
+
+            // Cross-pod decrement & reset visibility
+            podA.decrementAutonomousWakeup("s-race-3", t0.plusSeconds(1));
+            assertEquals(2, podB.getAutonomousWakeupCount("s-race-3"));
+            podB.resetAutonomousWakeupCount("s-race-3", t0.plusSeconds(2));
+            assertEquals(0, podA.getAutonomousWakeupCount("s-race-3"));
+            assertTrue(podA.tryIncrementAutonomousWakeup("s-race-3", 1, t0.plusSeconds(3)));
+            assertFalse(podB.tryIncrementAutonomousWakeup("s-race-3", 1, t0.plusSeconds(3)));
+        } finally {
+            HuskyExecutors.close(exec);
+        }
     }
 }

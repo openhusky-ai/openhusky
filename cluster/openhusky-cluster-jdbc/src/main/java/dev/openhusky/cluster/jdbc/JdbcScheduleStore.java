@@ -77,6 +77,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
     private final JdbcDialect dialect;
     private final String tablePrefix;
     private final String schedulesTable;
+    private final String countersTable;
     private final Clock clock;
 
     private JdbcScheduleStore(Builder builder) {
@@ -84,6 +85,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
         this.dialect = builder.dialect != null ? builder.dialect : JdbcDialect.detect(this.dataSource);
         this.tablePrefix = JdbcDialect.normalizeTablePrefix(builder.tablePrefix);
         this.schedulesTable = this.tablePrefix + "schedules";
+        this.countersTable = this.tablePrefix + "session_wakeup_counters";
         this.clock = builder.clock;
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initScheduleTable(this.dataSource, this.dialect, this.tablePrefix);
@@ -604,6 +606,122 @@ public final class JdbcScheduleStore implements ScheduleStore {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error querying nextDueAt", e);
+        }
+    }
+
+    @Override
+    public int getAutonomousWakeupCount(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return 0;
+        }
+        String sql = "SELECT autonomous_count FROM " + countersTable + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "JDBC error reading autonomous wakeup count for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public boolean tryIncrementAutonomousWakeup(String sessionId, int maxAllowed, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        String selectSql = "SELECT autonomous_count FROM " + countersTable
+                + " WHERE session_id = ? FOR UPDATE";
+        String insertSql = "INSERT INTO " + countersTable
+                + " (session_id, autonomous_count, updated_at) VALUES (?, ?, ?)";
+        String updateSql = "UPDATE " + countersTable
+                + " SET autonomous_count = autonomous_count + 1, updated_at = ?"
+                + " WHERE session_id = ?";
+
+        Boolean incremented = JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    Instant effectiveNow = resolveNow(conn, now);
+                    validateMysqlTimestamp("updatedAt", effectiveNow);
+                    Integer current = null;
+                    try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                        ps.setString(1, sessionId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                current = Math.max(0, rs.getInt(1));
+                            }
+                        }
+                    }
+                    if (current == null) {
+                        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+                            ps.setString(1, sessionId);
+                            ps.setInt(2, 1);
+                            JdbcSupport.setTimestampUtc(ps, 3, effectiveNow);
+                            ps.executeUpdate();
+                        }
+                        return Boolean.TRUE;
+                    }
+                    if (maxAllowed > 0 && current >= maxAllowed) {
+                        return Boolean.FALSE;
+                    }
+                    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                        JdbcSupport.setTimestampUtc(ps, 1, effectiveNow);
+                        ps.setString(2, sessionId);
+                        ps.executeUpdate();
+                    }
+                    return Boolean.TRUE;
+                },
+                8,
+                e -> e instanceof SQLException se && JdbcDialect.isDuplicateKey(se),
+                "JDBC error incrementing autonomous wakeup count for session " + sessionId,
+                () -> new IllegalStateException(
+                        "Failed to increment autonomous wakeup count after retries for session " + sessionId)
+        );
+        return Boolean.TRUE.equals(incremented);
+    }
+
+    @Override
+    public void decrementAutonomousWakeup(String sessionId, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        String sql = "UPDATE " + countersTable
+                + " SET autonomous_count = CASE WHEN autonomous_count > 0 THEN autonomous_count - 1 ELSE 0 END,"
+                + " updated_at = ?"
+                + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            Instant effectiveNow = resolveNow(conn, now);
+            validateMysqlTimestamp("updatedAt", effectiveNow);
+            JdbcSupport.setTimestampUtc(ps, 1, effectiveNow);
+            ps.setString(2, sessionId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "JDBC error decrementing autonomous wakeup count for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public void resetAutonomousWakeupCount(String sessionId, Instant now) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        String sql = "UPDATE " + countersTable
+                + " SET autonomous_count = 0, updated_at = ?"
+                + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            Instant effectiveNow = resolveNow(conn, now);
+            validateMysqlTimestamp("updatedAt", effectiveNow);
+            JdbcSupport.setTimestampUtc(ps, 1, effectiveNow);
+            ps.setString(2, sessionId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "JDBC error resetting autonomous wakeup count for session " + sessionId, e);
         }
     }
 

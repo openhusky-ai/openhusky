@@ -113,4 +113,32 @@ public interface ScheduleStore {
      * Returns the earliest {@code nextRunAt} among all {@link ScheduleStatus#ACTIVE} schedules.
      */
     Optional<Instant> nextDueAt();
+
+    /**
+     * Returns the current consecutive autonomous wakeup count for {@code sessionId} since the
+     * last genuine human user turn.
+     */
+    int getAutonomousWakeupCount(String sessionId);
+
+    /**
+     * Atomically checks and increments the autonomous wakeup counter for {@code sessionId}.
+     *
+     * <p>When {@code maxAllowed > 0} and the current count is already {@code >= maxAllowed},
+     * returns {@code false} without incrementing. Otherwise increments atomically by {@code 1}
+     * and returns {@code true}.</p>
+     */
+    boolean tryIncrementAutonomousWakeup(String sessionId, int maxAllowed, Instant now);
+
+    /**
+     * Decrements the autonomous wakeup counter for {@code sessionId} (floored at {@code 0}),
+     * refunding a previously reserved slot when wakeup delivery fails, is skipped, or is
+     * deduplicated as an already-delivered command.
+     */
+    void decrementAutonomousWakeup(String sessionId, Instant now);
+
+    /**
+     * Resets the autonomous wakeup counter for {@code sessionId} to {@code 0} across all pods
+     * (invoked on genuine human user turns or session cancellation).
+     */
+    void resetAutonomousWakeupCount(String sessionId, Instant now);
 }

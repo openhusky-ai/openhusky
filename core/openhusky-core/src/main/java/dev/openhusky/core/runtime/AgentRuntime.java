@@ -314,6 +314,11 @@ public final class AgentRuntime implements AutoCloseable {
         if (sessionStore.getHeader(sessionId).isEmpty()) {
             return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.skippedSessionDeleted()));
         }
+        // Fail fast before publishing an orphaned unclaimed command if this pod is shutting down.
+        if (wakeOnIdle && isShuttingDown()) {
+            return new DeliverySubmission(false, CompletableFuture.completedFuture(
+                    WakeupOutcome.failedTransient("AgentRuntime is shutting down")));
+        }
 
         Principal effectivePrincipal = principal != null ? principal : Principal.anonymous();
         boolean inserted;

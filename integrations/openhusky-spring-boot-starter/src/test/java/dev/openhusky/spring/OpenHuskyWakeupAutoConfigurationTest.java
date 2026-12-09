@@ -173,6 +173,13 @@ class OpenHuskyWakeupAutoConfigurationTest {
                             .get()
                             .extracting(ScheduleRecord::status)
                             .isEqualTo(ScheduleStatus.CANCELLED);
+
+                    // Genuine human turn on an API pod without ScheduleDispatcher must also reset
+                    // the shared autonomous wakeup counter in ScheduleStore
+                    assertThat(store.tryIncrementAutonomousWakeup("s-cond-1", 5, now)).isTrue();
+                    assertThat(store.getAutonomousWakeupCount("s-cond-1")).isEqualTo(1);
+                    runtime.openSession("s-cond-1", Principal.of("alice", "acme")).prompt("Human check-in");
+                    assertThat(store.getAutonomousWakeupCount("s-cond-1")).isZero();
                 });
     }
 

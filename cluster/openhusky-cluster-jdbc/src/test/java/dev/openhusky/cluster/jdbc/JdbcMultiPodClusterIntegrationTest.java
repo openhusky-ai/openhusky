@@ -8,6 +8,7 @@ import dev.openhusky.agui.AgUiJdkHttpHandler;
 import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
@@ -26,7 +27,13 @@ import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.schedule.ScheduleDeliveryMode;
+import dev.openhusky.core.schedule.ScheduleDispatcher;
+import dev.openhusky.core.schedule.ScheduleRecord;
+import dev.openhusky.core.schedule.ScheduleStatus;
+import dev.openhusky.core.schedule.TimerCondition;
 import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
@@ -752,6 +759,259 @@ class JdbcMultiPodClusterIntegrationTest {
             assertFalse(cp.tryClaimApproval("mig-s", "ap-mig-1", "pod-2"));
             log.registerRunThread("run-mig-1", "mig-s");
             assertEquals("mig-s", log.threadIdForRun("run-mig-1").orElseThrow());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 7: Multi-pod H2 JDBC 503 retry across 2 independent Pods
+    // -------------------------------------------------------------------------
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void scenario7MultiPodTransient503RetryAcrossTwoPodsActuallyRetriesAndCompletes(JdbcDialect mode) {
+        DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s7_503");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-09T16:00:00Z"));
+        AtomicInteger totalLlmCalls = new AtomicInteger();
+        AtomicInteger podACalls = new AtomicInteger();
+        AtomicInteger podBCalls = new AtomicInteger();
+
+        LlmProvider failingPodAProvider = (req, sig, onEvent) -> {
+            totalLlmCalls.incrementAndGet();
+            podACalls.incrementAndGet();
+            throw new TransientLlmException("Upstream 503 on Pod A", "openai", 503, "busy", null);
+        };
+        LlmProvider healthyPodBProvider = (req, sig, onEvent) -> {
+            totalLlmCalls.incrementAndGet();
+            podBCalls.incrementAndGet();
+            return new ChatResponse(Message.AssistantMessage.text("Recovered on Pod B"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
+        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
+        JdbcSessionLeaseManager leaseA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionLeaseManager leaseB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcScheduleStore scheduleStoreA = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcScheduleStore scheduleStoreB = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+
+        try (JdbcRunControlPlane cpA = JdbcRunControlPlane.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+             JdbcRunControlPlane cpB = JdbcRunControlPlane.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+             AgentRuntime runtimeA = AgentRuntime.builder()
+                     .instanceId("pod-a")
+                     .provider(failingPodAProvider)
+                     .model(MODEL)
+                     .sessionStore(sessionStoreA)
+                     .leaseManager(leaseA)
+                     .controlPlane(cpA)
+                     .build();
+             AgentRuntime runtimeB = AgentRuntime.builder()
+                     .instanceId("pod-b")
+                     .provider(healthyPodBProvider)
+                     .model(MODEL)
+                     .sessionStore(sessionStoreB)
+                     .leaseManager(leaseB)
+                     .controlPlane(cpB)
+                     .build();
+             ScheduleDispatcher dispatcherA = ScheduleDispatcher.builder(runtimeA)
+                     .scheduleStore(scheduleStoreA)
+                     .clock(clock)
+                     .maxFailures(3)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build();
+             ScheduleDispatcher dispatcherB = ScheduleDispatcher.builder(runtimeB)
+                     .scheduleStore(scheduleStoreB)
+                     .clock(clock)
+                     .maxFailures(3)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build()) {
+
+            Principal p = Principal.of("u-mp-503");
+            sessionStoreA.create(SessionHeader.builder("s-mp-503")
+                    .tenantId(p.tenantId())
+                    .principalId(p.id())
+                    .build());
+
+            ScheduleRecord rec = dispatcherA.scheduleOnceDelay(
+                    "s-mp-503", p, Duration.ofSeconds(15), "Check upstream health",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            // Attempt 0 hits Pod A -> 503 transient failure -> backs off and refunds autonomous counter
+            clock.advance(Duration.ofSeconds(15));
+            assertEquals(1, dispatcherA.pollOnceAndAwait());
+
+            ScheduleRecord afterPodAFail = scheduleStoreB.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.ACTIVE, afterPodAFail.status());
+            assertEquals(1, afterPodAFail.consecutiveFailures());
+            assertEquals(0, afterPodAFail.fireCount());
+            assertEquals(1, podACalls.get());
+            assertEquals(0, podBCalls.get());
+            assertEquals(0, dispatcherB.autonomousWakeupCount("s-mp-503"),
+                    "Pod A's 503 failure must refund the shared JDBC autonomous wakeup slot");
+
+            // Advance past exponential backoff (5s) -> Pod B picks up retry and ACTUALLY invokes LLM!
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcherB.pollOnceAndAwait());
+
+            ScheduleRecord afterPodBRetry = scheduleStoreA.get(rec.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.COMPLETED, afterPodBRetry.status());
+            assertEquals(1, afterPodBRetry.fireCount());
+            assertEquals(0, afterPodBRetry.consecutiveFailures());
+            assertEquals(2, totalLlmCalls.get(),
+                    "Pod B retry must invoke LLM a second time rather than misreporting DUPLICATE_IGNORED");
+            assertEquals(1, podBCalls.get());
+            assertEquals(1, dispatcherA.autonomousWakeupCount("s-mp-503"));
+            assertEquals(1, dispatcherB.autonomousWakeupCount("s-mp-503"));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 8: Cross-pod autonomous wakeup limit (=1) shared in JDBC + restart + human-turn reset
+    // -------------------------------------------------------------------------
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void scenario8CrossPodAutonomousWakeupLimitEnforcedAcrossPodsRestartsAndResetOnHumanTurn(JdbcDialect mode)
+            throws Exception {
+        DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s8_cap");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-09T17:00:00Z"));
+        AtomicInteger wakeupLlmCalls = new AtomicInteger();
+
+        LlmProvider provider = (req, sig, onEvent) -> {
+            Message last = req.messages().get(req.messages().size() - 1);
+            if (last.plainText().contains("<scheduled-wakeup")) {
+                wakeupLlmCalls.incrementAndGet();
+            }
+            return new ChatResponse(Message.AssistantMessage.text("ok"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
+        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
+        JdbcSessionLeaseManager leaseA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionLeaseManager leaseB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcScheduleStore scheduleStoreA = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcScheduleStore scheduleStoreB = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+
+        Principal p = Principal.of("u-mp-cap");
+        String sid = "s-mp-cap";
+
+        try (JdbcRunControlPlane cpA = JdbcRunControlPlane.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+             JdbcRunControlPlane cpB = JdbcRunControlPlane.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+             AgentRuntime runtimeA = AgentRuntime.builder()
+                     .instanceId("pod-a")
+                     .provider(provider)
+                     .model(MODEL)
+                     .sessionStore(sessionStoreA)
+                     .leaseManager(leaseA)
+                     .controlPlane(cpA)
+                     .build();
+             AgentRuntime runtimeB = AgentRuntime.builder()
+                     .instanceId("pod-b")
+                     .provider(provider)
+                     .model(MODEL)
+                     .sessionStore(sessionStoreB)
+                     .leaseManager(leaseB)
+                     .controlPlane(cpB)
+                     .build();
+             ScheduleDispatcher dispatcherA = ScheduleDispatcher.builder(runtimeA)
+                     .scheduleStore(scheduleStoreA)
+                     .clock(clock)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build();
+             ScheduleDispatcher dispatcherB = ScheduleDispatcher.builder(runtimeB)
+                     .scheduleStore(scheduleStoreB)
+                     .clock(clock)
+                     .maxAutonomousWakeupsWithoutHumanInput(1)
+                     .autoStart(false)
+                     .build()) {
+
+            sessionStoreA.create(SessionHeader.builder(sid)
+                    .tenantId(p.tenantId())
+                    .principalId(p.id())
+                    .build());
+
+            // Schedule 2 wakeups for the same session with NO human input in between (cap = 1)
+            ScheduleRecord sched1 = dispatcherA.scheduleOnceDelay(
+                    sid, p, Duration.ofSeconds(10), "Wakeup #1",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+            ScheduleRecord sched2 = dispatcherB.scheduleOnceDelay(
+                    sid, p, Duration.ofSeconds(20), "Wakeup #2",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            // Pod A fires Wakeup #1 -> succeeds, increments shared JDBC counter to 1
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcherA.pollOnceAndAwait());
+            assertEquals(ScheduleStatus.COMPLETED, scheduleStoreB.get(sched1.scheduleId()).orElseThrow().status());
+            assertEquals(1, wakeupLlmCalls.get());
+            assertEquals(1, dispatcherA.autonomousWakeupCount(sid));
+            assertEquals(1, dispatcherB.autonomousWakeupCount(sid));
+
+            // Pod B claims Wakeup #2 -> MUST be blocked/cancelled by shared JDBC counter!
+            clock.advance(Duration.ofSeconds(10));
+            assertEquals(1, dispatcherB.pollOnceAndAwait());
+            ScheduleRecord sched2After = scheduleStoreA.get(sched2.scheduleId()).orElseThrow();
+            assertEquals(ScheduleStatus.CANCELLED, sched2After.status(),
+                    "Second wakeup on Pod B must be cancelled when cross-pod limit=1 is exhausted");
+            assertEquals(1, wakeupLlmCalls.get(), "Total successful wakeups across Pod A + Pod B must be strictly 1");
+
+            // Simulated pod restart (brand new ScheduleDispatcher instance Pod C) STILL enforces persisted count=1!
+            try (ScheduleDispatcher restartedPodC = ScheduleDispatcher.builder(runtimeB)
+                    .scheduleStore(JdbcScheduleStore.builder(sharedDs).schemaAutoInit(false).clock(clock).build())
+                    .clock(clock)
+                    .maxAutonomousWakeupsWithoutHumanInput(1)
+                    .autoStart(false)
+                    .build()) {
+                assertEquals(1, restartedPodC.autonomousWakeupCount(sid));
+                assertThrows(IllegalStateException.class, () -> restartedPodC.scheduleOnceDelay(
+                        sid, p, Duration.ofSeconds(10), "Blocked after restart",
+                        TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of()));
+            }
+
+            // Genuine human turn on Pod A resets shared JDBC counter -> Pod B sees 0 and can wake up 1 more time!
+            runtimeA.openSession(sid, p).prompt("Human check-in on Pod A");
+            assertEquals(0, dispatcherA.autonomousWakeupCount(sid));
+            assertEquals(0, dispatcherB.autonomousWakeupCount(sid),
+                    "Human turn on Pod A must reset shared JDBC counter visible to Pod B");
+
+            // Schedule 2 concurrent due wakeups -> race Pod A and Pod B simultaneously -> strictly 1 wakes up!
+            ScheduleRecord sched3 = dispatcherB.scheduleOnceDelay(
+                    sid, p, Duration.ofSeconds(10), "Post-human wakeup A",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+            ScheduleRecord sched4 = dispatcherA.scheduleOnceDelay(
+                    sid, p, Duration.ofSeconds(10), "Post-human wakeup B",
+                    TimerCondition.none(), ScheduleDeliveryMode.WAKEUP, null, Map.of());
+
+            clock.advance(Duration.ofSeconds(10));
+            CountDownLatch gate = new CountDownLatch(1);
+            ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+            try {
+                Future<Integer> fA = exec.submit(() -> {
+                    gate.await();
+                    return dispatcherA.pollOnceAndAwait();
+                });
+                Future<Integer> fB = exec.submit(() -> {
+                    gate.await();
+                    return dispatcherB.pollOnceAndAwait();
+                });
+                gate.countDown();
+                fA.get(10, TimeUnit.SECONDS);
+                fB.get(10, TimeUnit.SECONDS);
+            } finally {
+                HuskyExecutors.close(exec);
+            }
+
+            // Total wakeups across entire test: 1 (before human turn) + 1 (after human turn) = 2!
+            assertEquals(2, wakeupLlmCalls.get(),
+                    "Concurrent cross-pod wakeups with cap=1 must allow strictly 1 wakeup after human turn");
+            Set<ScheduleStatus> postHumanStatuses = Set.of(
+                    scheduleStoreA.get(sched3.scheduleId()).orElseThrow().status(),
+                    scheduleStoreB.get(sched4.scheduleId()).orElseThrow().status()
+            );
+            assertEquals(Set.of(ScheduleStatus.COMPLETED, ScheduleStatus.CANCELLED), postHumanStatuses,
+                    "One schedule must complete and the other must be cancelled by the atomic JDBC counter");
+            assertEquals(1, dispatcherA.autonomousWakeupCount(sid));
+            assertEquals(1, dispatcherB.autonomousWakeupCount(sid));
         }
     }
 
