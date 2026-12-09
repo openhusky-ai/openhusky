@@ -169,6 +169,8 @@ public class OpenHuskyMicrometerAutoConfiguration {
                 recordGuardrailTriggered(gt.direction().name(), gt.action().name(), gt.guardrailName(), gt.code());
             } else if (event instanceof AgentEvent.QuotaExceeded qe) {
                 recordQuotaExceeded(qe.quotaType());
+            } else if (event instanceof AgentEvent.AgentHandoff ah) {
+                recordAgentHandoff(ah.fromProfileId(), ah.toProfileId());
             } else if (event instanceof AgentEvent.RunFinished rf) {
                 drainPendingApprovalsForRun(rf.runId());
                 recordRunCompleted(rf.terminationReason() != null ? rf.terminationReason().name() : "UNKNOWN");
@@ -360,6 +362,21 @@ public class OpenHuskyMicrometerAutoConfiguration {
             Counter.builder("openhusky.quota.exceeded.count")
                     .baseUnit("{event}")
                     .description("Count of quota exceeded denials")
+                    .tags(tags)
+                    .register(registry)
+                    .increment();
+        }
+
+        private void recordAgentHandoff(String fromProfile, String toProfile) {
+            String from = (fromProfile == null || fromProfile.isBlank()) ? "root" : capLabel(fromProfile.trim());
+            String to = (toProfile == null || toProfile.isBlank()) ? "root" : capLabel(toProfile.trim());
+            List<Tag> tags = new ArrayList<>(3);
+            tags.add(Tag.of("openhusky.handoff.from_profile", from));
+            tags.add(Tag.of("openhusky.handoff.to_profile", to));
+            appendAgentTag(tags);
+            Counter.builder("openhusky.agent.handoffs")
+                    .baseUnit("{handoff}")
+                    .description("Count of same-session agent profile handoffs")
                     .tags(tags)
                     .register(registry)
                     .increment();

@@ -314,6 +314,12 @@ final class HarnessSessionViewMapper {
             map.put("providerId", mc.providerId());
             map.put("modelId", mc.modelId());
             map.put("reasoningEffort", mc.reasoningEffort());
+        } else if (entry instanceof SessionEntry.ProfileChangeEntry pc) {
+            map.put("entryType", "profile_change");
+            map.put("profileId", pc.profileId());
+            map.put("previousProfileId", pc.previousProfileId());
+            map.put("reason", pc.reason());
+            map.put("sticky", pc.sticky());
         } else if (entry instanceof SessionEntry.SessionInfoEntry si) {
             map.put("entryType", "session_info");
             map.put("title", si.title());

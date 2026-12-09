@@ -203,6 +203,7 @@ class JdbcSessionStoreTest {
             store.appendToLeaf("s-all", p -> new SessionEntry.StatePatchEntry("e3", p, t0.plusMillis(30), "cart", Map.of("dropMe", 1, "a", 2)));
             store.appendToLeaf("s-all", p -> new SessionEntry.StatePatchEntry("e4", p, t0.plusMillis(40), "cart", patchWithNull));
             store.appendToLeaf("s-all", p -> new SessionEntry.ModelChangeEntry("e5", p, t0.plusMillis(50), "openai", "gpt-4o", "high"));
+            store.appendToLeaf("s-all", p -> new SessionEntry.ProfileChangeEntry("e5b", p, t0.plusMillis(55), "billing", "triage", "refund", true));
             store.appendToLeaf("s-all", p -> new SessionEntry.CustomEntry("e6", p, t0.plusMillis(60), "audit", Map.of("ok", true), false));
             BranchSnapshot compBase = SessionProjector.computeBaseSnapshot(store.getActiveBranch("s-all"), "e2");
             store.appendToLeaf("s-all", p -> new SessionEntry.CompactionEntry("e7", p, t0.plusMillis(70), "Summary", "e2", 100, Map.of(), compBase));
@@ -218,9 +219,11 @@ class JdbcSessionStoreTest {
                     "gpt-4o", "openai", "fp-abc", Map.of("k", "v")));
 
             List<SessionEntry> branch = store.getActiveBranch("s-all");
-            assertEquals(9, branch.size());
+            assertEquals(10, branch.size());
             SessionProjection projection = SessionProjector.project(branch);
             assertEquals("All Types", projection.title());
+            assertEquals("billing", projection.activeProfileId());
+            assertEquals("billing", store.loadHead("s-all").orElseThrow().snapshot().activeProfileId());
             assertEquals(Map.of("a", 2, "keep", "yes"), projection.state().get("cart"));
             assertTrue(projection.approvedToolsByPolicy().get("fp-abc").contains("refund_order"));
             SessionEntry.PendingApprovalEntry pa = projection.activePendingApproval().orElseThrow();

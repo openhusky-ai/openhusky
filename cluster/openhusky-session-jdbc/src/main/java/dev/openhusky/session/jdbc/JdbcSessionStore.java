@@ -661,6 +661,8 @@ public final class JdbcSessionStore implements SessionStore {
             return "state_patch";
         } else if (entry instanceof SessionEntry.ModelChangeEntry) {
             return "model_change";
+        } else if (entry instanceof SessionEntry.ProfileChangeEntry) {
+            return "profile_change";
         } else if (entry instanceof SessionEntry.SessionInfoEntry) {
             return "session_info";
         } else if (entry instanceof SessionEntry.CustomEntry) {

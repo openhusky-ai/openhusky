@@ -303,6 +303,41 @@ class AgUiEventMapperTest {
         assertEquals("Refund Policy", citations.get(0).get("title"));
     }
 
+    @Test
+    void mapsAgentHandoffWithoutClosingStreamAndMapsPlanStateDeltaToJsonPatch() {
+        AgUiEventMapper mapper = new AgUiEventMapper("t1", "r1");
+        mapper.map(new AgentEvent.RunStarted("t1", "r1", T0, Map.of()));
+        mapper.map(new AgentEvent.StepStarted("t1", "r1", 1, T0));
+
+        // AgentHandoff emits CUSTOM "openhusky:agent_handoff" and leaves run/step open
+        List<AgUiEvent> handoffMapped = mapper.map(new AgentEvent.AgentHandoff(
+                "t1", "r1", "triage", "billing", "Customer asked for refund", true, 1, T0));
+        assertCustom(handoffMapped, "openhusky:agent_handoff");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> hv = (Map<String, Object>) ((AgUiEvent.Custom) handoffMapped.get(0)).value();
+        assertEquals("triage", hv.get("fromProfile"));
+        assertEquals("billing", hv.get("toProfile"));
+        assertEquals("Customer asked for refund", hv.get("reason"));
+        assertEquals(true, hv.get("sticky"));
+        assertEquals(1, hv.get("handoffCount"));
+
+        // Plan StateDelta maps to RFC 6902 JSON Patch under /plan/*
+        Map<String, Object> planPatch = new LinkedHashMap<>();
+        planPatch.put("goal", "Refund order");
+        planPatch.put("revision", 1);
+        List<AgUiEvent> planMapped = mapper.map(new AgentEvent.StateDelta("t1", "r1", "plan", planPatch, T0));
+        AgUiEvent.StateDelta sd = assertInstanceOf(AgUiEvent.StateDelta.class, planMapped.get(0));
+        assertEquals(List.of(
+                JsonPatchOp.add("/plan/goal", "Refund order"),
+                JsonPatchOp.add("/plan/revision", 1)
+        ), sd.delta());
+
+        // Stream continues and finishes cleanly with STEP_FINISHED -> RUN_FINISHED
+        List<AgUiEvent> finished = mapper.map(new AgentEvent.RunFinished(
+                "t1", "r1", StopReason.END_TURN, RunTerminationReason.COMPLETED, TokenUsage.ZERO, 10L, null, T0));
+        assertEquals(List.of(AgUiEventType.STEP_FINISHED, AgUiEventType.RUN_FINISHED), types(finished));
+    }
+
     private static void assertCustom(List<AgUiEvent> events, String expectedName) {
         assertEquals(1, events.size());
         AgUiEvent.Custom custom = assertInstanceOf(AgUiEvent.Custom.class, events.get(0));

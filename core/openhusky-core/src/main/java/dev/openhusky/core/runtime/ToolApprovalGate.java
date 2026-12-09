@@ -141,7 +141,7 @@ final class ToolApprovalGate {
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         // Re-verify policy generation after waiting for human approval (fail closed on mid-wait policy switch).
         AgentSession.PolicyState afterPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
-        PermissionPolicy.Decision postDecision = afterPolicy.policy().evaluate(tool);
+        PermissionPolicy.Decision postDecision = ToolInvocationRunner.evaluatePermission(afterPolicy.policy(), tool);
         if (afterPolicy.generation() != beforePolicy.generation() || postDecision == PermissionPolicy.Decision.DENY) {
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",

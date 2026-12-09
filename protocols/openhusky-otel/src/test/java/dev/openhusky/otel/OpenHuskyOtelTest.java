@@ -878,6 +878,111 @@ class OpenHuskyOtelTest {
                 .noneMatch(e -> e.getName().equals("gen_ai.client.inference.operation.details")));
     }
 
+    @Test
+    void updatesGenAiAgentNameRecordsSpanEventAndLowCardinalityHandoffCounter() {
+        OpenTelemetry openTelemetry = OTEL.getOpenTelemetry();
+        OTEL.clearSpans();
+        OTEL.clearMetrics();
+
+        AgentTool refundTool = simpleTool("issue_refund", ToolExecutionMode.SEQUENTIAL,
+                (ctx, args) -> ToolResult.ok("refunded"));
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            int s = step.incrementAndGet();
+            if (s == 1) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c1", "transfer_to_billing", "{\"reason\":\"invoice issue\"}")),
+                        StopReason.TOOL_USE, new TokenUsage(10, 4, 0, 0), Map.of()),
+                        StopReason.TOOL_USE, new TokenUsage(10, 4, 0, 0), MODEL.id());
+            } else if (s == 2) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("c2", "issue_refund", "{}")),
+                        StopReason.TOOL_USE, new TokenUsage(12, 5, 0, 0), Map.of()),
+                        StopReason.TOOL_USE, new TokenUsage(12, 5, 0, 0), MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("Done"),
+                    StopReason.END_TURN, new TokenUsage(8, 3, 0, 0), MODEL.id());
+        };
+
+        var triage = dev.openhusky.core.handoff.AgentProfile.builder("triage")
+                .description("Triage")
+                .handoffTarget("billing")
+                .build();
+        var billing = dev.openhusky.core.handoff.AgentProfile.builder("billing")
+                .description("Billing")
+                .tool(refundTool)
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+
+        // 1. captureContent = false -> reason is omitted from span event
+        AgentRuntime.Builder builderNoContent = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .profile(triage)
+                .profile(billing)
+                .defaultProfileId("triage");
+        OpenHuskyOtel.install(builderNoContent, openTelemetry, OpenHuskyOtelConfig.builder()
+                .agentName("triage-root")
+                .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT)
+                .build());
+
+        try (AgentRuntime rt = builderNoContent.build()) {
+            assertEquals("Done", rt.openSession("otel-handoff-1", Principal.anonymous()).prompt("refund").finalText());
+        }
+
+        List<SpanData> spans = OTEL.getSpans();
+        SpanData invoke = findSingle(spans, "invoke_agent triage-root");
+        EventData handoffEvent = invoke.getEvents().stream()
+                .filter(e -> "openhusky.agent.handoff".equals(e.getName()))
+                .findFirst().orElseThrow();
+        assertEquals("triage", handoffEvent.getAttributes().get(AttributeKey.stringKey("from_profile")));
+        assertEquals("billing", handoffEvent.getAttributes().get(AttributeKey.stringKey("to_profile")));
+        assertEquals(1L, handoffEvent.getAttributes().get(AttributeKey.longKey("handoff_count")));
+        assertNull(handoffEvent.getAttributes().get(AttributeKey.stringKey("reason")),
+                "Handoff reason MUST NOT be recorded when captureContent is false");
+
+        List<SpanData> chatSpans = spans.stream().filter(s -> s.getName().startsWith("chat ")).toList();
+        assertEquals(3, chatSpans.size());
+        assertEquals("triage-root", attr(chatSpans.get(0), "gen_ai.agent.name"));
+        assertEquals("billing", attr(chatSpans.get(1), "gen_ai.agent.name"));
+        assertEquals("billing", attr(chatSpans.get(2), "gen_ai.agent.name"));
+
+        SpanData refundSpan = findSingle(spans, "execute_tool issue_refund");
+        assertEquals("billing", attr(refundSpan, "gen_ai.agent.name"));
+
+        // Verify low-cardinality counter openhusky.agent.handoffs
+        var handoffMetric = OTEL.getMetrics().stream()
+                .filter(m -> "openhusky.agent.handoffs".equals(m.getName()))
+                .findFirst().orElseThrow();
+        var point = handoffMetric.getLongSumData().getPoints().iterator().next();
+        assertEquals(1L, point.getValue());
+        assertEquals("triage", point.getAttributes().get(AttributeKey.stringKey("openhusky.handoff.from_profile")));
+        assertEquals("billing", point.getAttributes().get(AttributeKey.stringKey("openhusky.handoff.to_profile")));
+        assertNull(point.getAttributes().get(AttributeKey.stringKey("reason")));
+
+        // 2. captureContent = true -> reason IS recorded on span event
+        OTEL.clearSpans();
+        step.set(0);
+        AgentRuntime.Builder builderWithContent = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .profile(triage)
+                .profile(billing)
+                .defaultProfileId("triage");
+        OpenHuskyOtel.install(builderWithContent, openTelemetry, OpenHuskyOtelConfig.builder()
+                .agentName("triage-root")
+                .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.SPAN_ONLY)
+                .build());
+        try (AgentRuntime rt2 = builderWithContent.build()) {
+            assertEquals("Done", rt2.openSession("otel-handoff-2", Principal.anonymous()).prompt("refund").finalText());
+        }
+        SpanData invoke2 = findSingle(OTEL.getSpans(), "invoke_agent triage-root");
+        EventData handoffEvent2 = invoke2.getEvents().stream()
+                .filter(e -> "openhusky.agent.handoff".equals(e.getName()))
+                .findFirst().orElseThrow();
+        assertEquals("invoice issue", handoffEvent2.getAttributes().get(AttributeKey.stringKey("reason")));
+    }
+
     private static void sleepQuietly(long ms) {
         try {
             Thread.sleep(ms);

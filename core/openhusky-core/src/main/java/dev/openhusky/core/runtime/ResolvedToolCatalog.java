@@ -1,6 +1,8 @@
 package dev.openhusky.core.runtime;
 
 import dev.openhusky.ai.model.ToolSpec;
+import dev.openhusky.core.handoff.AgentProfile;
+import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolProvider;
@@ -48,6 +50,22 @@ final class ResolvedToolCatalog {
     static ResolvedToolCatalog resolve(AgentRuntime runtime,
                                        EffectiveRunConfig runConfig,
                                        ToolResolutionContext context) {
+        return resolve(runtime, null, runConfig, context);
+    }
+
+    static ResolvedToolCatalog resolve(AgentRuntime runtime,
+                                       AgentProfile activeProfile,
+                                       EffectiveRunConfig runConfig,
+                                       ToolResolutionContext context) {
+        if (activeProfile == null) {
+            return resolveRoot(runtime, runConfig, context);
+        }
+        return resolveForProfile(runtime, activeProfile, runConfig, context);
+    }
+
+    private static ResolvedToolCatalog resolveRoot(AgentRuntime runtime,
+                                                   EffectiveRunConfig runConfig,
+                                                   ToolResolutionContext context) {
         List<ToolProvider> runtimeProviders = runtime.toolProviders();
         List<ToolProvider> runProviders = runConfig != null ? runConfig.toolProviders() : List.of();
         List<AgentTool> extraTools = runConfig != null ? runConfig.extraTools() : List.of();
@@ -69,6 +87,57 @@ final class ResolvedToolCatalog {
         }
         collectDynamic(extraTools, staticTools, dynamicByName);
 
+        return freezeCatalog(staticTools, dynamicByName, filter);
+    }
+
+    private static ResolvedToolCatalog resolveForProfile(AgentRuntime runtime,
+                                                         AgentProfile profile,
+                                                         EffectiveRunConfig runConfig,
+                                                         ToolResolutionContext context) {
+        Map<String, AgentTool> staticTools = new LinkedHashMap<>();
+        if (profile.inheritRuntimeTools()) {
+            staticTools.putAll(runtime.tools());
+        }
+        staticTools.putAll(profile.tools());
+        for (String targetId : profile.handoffTargets()) {
+            AgentProfile target = runtime.profile(targetId).orElseThrow(() ->
+                    new IllegalStateException("Profile '" + profile.id() + "' declares unknown handoff target '" + targetId + "'"));
+            HandoffTool handoffTool = HandoffTool.forTarget(target);
+            staticTools.put(handoffTool.spec().name(), handoffTool);
+        }
+
+        List<ToolProvider> profileProviders = profile.toolProviders();
+        List<ToolProvider> runtimeProviders = profile.inheritRuntimeTools() ? runtime.toolProviders() : List.of();
+        List<ToolProvider> runProviders = runConfig != null ? runConfig.toolProviders() : List.of();
+        List<AgentTool> extraTools = runConfig != null ? runConfig.extraTools() : List.of();
+        Predicate<AgentTool> filter = runConfig != null ? runConfig.toolFilter() : null;
+
+        if (profileProviders.isEmpty()
+                && runtimeProviders.isEmpty()
+                && runProviders.isEmpty()
+                && extraTools.isEmpty()
+                && filter == null) {
+            return staticOnly(staticTools);
+        }
+
+        Map<String, AgentTool> dynamicByName = new LinkedHashMap<>();
+        for (int i = 0, n = profileProviders.size(); i < n; i++) {
+            collectDynamic(profileProviders.get(i).resolve(context), staticTools, dynamicByName);
+        }
+        for (int i = 0, n = runtimeProviders.size(); i < n; i++) {
+            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName);
+        }
+        for (int i = 0, n = runProviders.size(); i < n; i++) {
+            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName);
+        }
+        collectDynamic(extraTools, staticTools, dynamicByName);
+
+        return freezeCatalog(staticTools, dynamicByName, filter);
+    }
+
+    private static ResolvedToolCatalog freezeCatalog(Map<String, AgentTool> staticTools,
+                                                     Map<String, AgentTool> dynamicByName,
+                                                     Predicate<AgentTool> filter) {
         List<AgentTool> sortedDynamic = dynamicByName.isEmpty()
                 ? List.of()
                 : new ArrayList<>(dynamicByName.values());
@@ -144,7 +213,7 @@ final class ResolvedToolCatalog {
         List<ToolSpec> specs = new ArrayList<>(orderedTools.size());
         for (int i = 0, n = orderedTools.size(); i < n; i++) {
             AgentTool tool = orderedTools.get(i);
-            if (policy == null || policy.evaluate(tool) != PermissionPolicy.Decision.DENY) {
+            if (policy == null || ToolInvocationRunner.evaluatePermission(policy, tool) != PermissionPolicy.Decision.DENY) {
                 specs.add(tool.spec());
             }
         }

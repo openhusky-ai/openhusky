@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -31,6 +32,8 @@ public final class PermissionPolicy {
     private final Set<String> denyPatterns;
     private final Decision readOnlyDefault;
     private final Decision writeDefault;
+    private final PermissionPolicy compositeFirst;
+    private final PermissionPolicy compositeSecond;
     private final String fingerprint;
 
     private PermissionPolicy(Set<String> allowPatterns,
@@ -43,9 +46,22 @@ public final class PermissionPolicy {
         this.denyPatterns = Set.copyOf(denyPatterns);
         this.readOnlyDefault = readOnlyDefault != null ? readOnlyDefault : Decision.DENY;
         this.writeDefault = writeDefault != null ? writeDefault : Decision.DENY;
+        this.compositeFirst = null;
+        this.compositeSecond = null;
         this.fingerprint = computeFingerprint(
                 this.allowPatterns, this.approvalPatterns, this.denyPatterns,
                 this.readOnlyDefault, this.writeDefault);
+    }
+
+    private PermissionPolicy(PermissionPolicy compositeFirst, PermissionPolicy compositeSecond) {
+        this.allowPatterns = Set.of();
+        this.approvalPatterns = Set.of();
+        this.denyPatterns = Set.of();
+        this.readOnlyDefault = Decision.DENY;
+        this.writeDefault = Decision.DENY;
+        this.compositeFirst = Objects.requireNonNull(compositeFirst, "compositeFirst");
+        this.compositeSecond = Objects.requireNonNull(compositeSecond, "compositeSecond");
+        this.fingerprint = computeCompositeFingerprint(compositeFirst.fingerprint(), compositeSecond.fingerprint());
     }
 
     /**
@@ -69,6 +85,31 @@ public final class PermissionPolicy {
             updatePatternSection(md, "deny", denyPatterns);
             updateToken(md, "readOnlyDefault:" + readOnlyDefault.name());
             updateToken(md, "writeDefault:" + writeDefault.name());
+            byte[] digest = md.digest();
+            char[] hex = new char[digest.length * 2];
+            final char[] digits = "0123456789abcdef".toCharArray();
+            for (int i = 0; i < digest.length; i++) {
+                int v = digest[i] & 0xFF;
+                hex[i * 2] = digits[v >>> 4];
+                hex[i * 2 + 1] = digits[v & 0x0F];
+            }
+            return new String(hex);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String computeCompositeFingerprint(String fp1, String fp2) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            updateToken(md, "strictest:2");
+            if (fp1.compareTo(fp2) <= 0) {
+                updateToken(md, fp1);
+                updateToken(md, fp2);
+            } else {
+                updateToken(md, fp2);
+                updateToken(md, fp1);
+            }
             byte[] digest = md.digest();
             char[] hex = new char[digest.length * 2];
             final char[] digits = "0123456789abcdef".toCharArray();
@@ -121,6 +162,47 @@ public final class PermissionPolicy {
         return failClosed().allowReadOnlyTools().requireApprovalForWrites().build();
     }
 
+    /**
+     * Composes two {@link PermissionPolicy} instances using strictest-wins semantics
+     * ({@code DENY > REQUIRE_APPROVAL > ALLOW}).
+     */
+    public static PermissionPolicy strictest(PermissionPolicy first, PermissionPolicy second) {
+        Objects.requireNonNull(first, "first");
+        Objects.requireNonNull(second, "second");
+        if (first == second || first.fingerprint().equals(second.fingerprint())) {
+            return first;
+        }
+        return new PermissionPolicy(first, second);
+    }
+
+    /**
+     * Evaluates only explicit {@code deny}, {@code requireApproval}, and {@code allow} rules
+     * in strict precedence order without applying {@code readOnlyDefault} or {@code writeDefault}.
+     */
+    public Optional<Decision> evaluateExplicitRule(String toolName) {
+        if (toolName == null || toolName.isBlank()) {
+            return Optional.of(Decision.DENY);
+        }
+        if (compositeFirst != null && compositeSecond != null) {
+            Optional<Decision> d1 = compositeFirst.evaluateExplicitRule(toolName);
+            Optional<Decision> d2 = compositeSecond.evaluateExplicitRule(toolName);
+            if (d1.isPresent() && d2.isPresent()) {
+                return Optional.of(stricterDecision(d1.get(), d2.get()));
+            }
+            return d1.isPresent() ? d1 : d2;
+        }
+        if (matchesAny(denyPatterns, toolName)) {
+            return Optional.of(Decision.DENY);
+        }
+        if (matchesAny(approvalPatterns, toolName)) {
+            return Optional.of(Decision.REQUIRE_APPROVAL);
+        }
+        if (matchesAny(allowPatterns, toolName)) {
+            return Optional.of(Decision.ALLOW);
+        }
+        return Optional.empty();
+    }
+
     public Decision evaluate(AgentTool tool) {
         if (tool == null) {
             return Decision.DENY;
@@ -136,6 +218,11 @@ public final class PermissionPolicy {
         if (toolName == null || toolName.isBlank()) {
             return Decision.DENY;
         }
+        if (compositeFirst != null && compositeSecond != null) {
+            return stricterDecision(
+                    compositeFirst.evaluate(toolName, isReadOnly),
+                    compositeSecond.evaluate(toolName, isReadOnly));
+        }
         if (matchesAny(denyPatterns, toolName)) {
             return Decision.DENY;
         }
@@ -146,6 +233,16 @@ public final class PermissionPolicy {
             return Decision.ALLOW;
         }
         return isReadOnly ? readOnlyDefault : writeDefault;
+    }
+
+    private static Decision stricterDecision(Decision a, Decision b) {
+        if (a == Decision.DENY || b == Decision.DENY) {
+            return Decision.DENY;
+        }
+        if (a == Decision.REQUIRE_APPROVAL || b == Decision.REQUIRE_APPROVAL) {
+            return Decision.REQUIRE_APPROVAL;
+        }
+        return Decision.ALLOW;
     }
 
     private static boolean matchesAny(Set<String> patterns, String toolName) {

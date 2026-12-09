@@ -239,6 +239,17 @@ final class BatchResultLedger {
         }
     }
 
+    void recordHandoffSkipped(ContentBlock.ToolCallBlock call, String targetProfileId) {
+        stateLock.lock();
+        try {
+            if (!closed) {
+                byCallId.putIfAbsent(call.id(), handoffSkippedResult(call, targetProfileId));
+            }
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
     void closeAndPersistAborted(List<ContentBlock.ToolCallBlock> calls) {
         stateLock.lock();
         try {
@@ -326,6 +337,16 @@ final class BatchResultLedger {
                 call.name(),
                 "Skipped because user sent a steering instruction mid-turn.",
                 true
+        );
+    }
+
+    private static ContentBlock.ToolResultBlock handoffSkippedResult(
+            ContentBlock.ToolCallBlock call, String targetProfileId) {
+        return ContentBlock.ToolResultBlock.text(
+                call.id(),
+                call.name(),
+                "Skipped because conversation was handed off to '" + targetProfileId + "'.",
+                false
         );
     }
 

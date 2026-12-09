@@ -88,6 +88,11 @@
             </dependency>
             <dependency>
                 <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-flow</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-spring-boot-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>

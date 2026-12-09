@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -66,7 +67,12 @@ final class OtelRunState {
     private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_URI = AttributeKey.stringKey("openhusky.trajectory.uri");
     private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_ID = AttributeKey.stringKey("openhusky.trajectory.id");
 
-    private record ActiveRun(Span span, Context context, EventContext eventContext) {}
+    private record ActiveRun(
+            Span span,
+            Context context,
+            EventContext eventContext,
+            AtomicReference<String> activeAgentName
+    ) {}
 
     private record PendingApproval(
             String approvalId,
@@ -223,6 +229,24 @@ final class OtelRunState {
                 attrs.put("retry_after_ms", qe.retryAfter().toMillis());
             }
             recordLifecycleEvent(qe.runId(), "openhusky.quota_exceeded", attrs.build());
+        } else if (event instanceof AgentEvent.AgentHandoff ah) {
+            if (ah.runId() != null) {
+                ActiveRun active = activeRuns.get(ah.runId());
+                if (active != null) {
+                    active.activeAgentName().set(
+                            ah.toProfileId() != null ? ah.toProfileId() : config.agentName());
+                }
+            }
+            metrics.recordAgentHandoff(ah.fromProfileId(), ah.toProfileId());
+            AttributesBuilder attrs = Attributes.builder()
+                    .put("from_profile", nonNull(ah.fromProfileId()))
+                    .put("to_profile", nonNull(ah.toProfileId()))
+                    .put("sticky", ah.sticky())
+                    .put("handoff_count", (long) ah.handoffCount());
+            if (config.captureContent() && ah.reason() != null) {
+                attrs.put("reason", truncateContent(ah.reason(), config.maxCapturedChars()).value());
+            }
+            recordLifecycleEvent(ah.runId(), "openhusky.agent.handoff", attrs.build());
         } else {
             // Other intermediate markers require no run-span mutation.
         }
@@ -246,6 +270,10 @@ final class OtelRunState {
                     .setAttribute(OPENHUSKY_SESSION_ID, ctx.sessionId())
                     .setAttribute(OPENHUSKY_RUN_ID, ctx.runId())
                     .setAttribute(OPENHUSKY_STEP_INDEX, (long) ctx.stepIndex());
+            String currentAgentName = activeAgentNameForRun(ctx.runId());
+            if (currentAgentName != null && !currentAgentName.isBlank()) {
+                span.setAttribute(GEN_AI_AGENT_NAME, currentAgentName);
+            }
             ActiveStep activeStep = new ActiveStep(span, model, config.recordLifecycleSpanEvents());
             if (ctx.runId() != null) {
                 activeSteps.put(ctx.runId(), activeStep);
@@ -298,6 +326,10 @@ final class OtelRunState {
                     .setAttribute(OPENHUSKY_TENANT_ID, tc.principal().tenantId())
                     .setAttribute(OPENHUSKY_TOOL_APPROVAL_WAIT_MS, approvalWaitMs)
                     .setAttribute(OPENHUSKY_TOOL_EAGER, eager);
+            String currentAgentName = activeAgentNameForRun(tc.runId());
+            if (currentAgentName != null && !currentAgentName.isBlank()) {
+                sb.setAttribute(GEN_AI_AGENT_NAME, currentAgentName);
+            }
             if (config.captureContentOnSpans()) {
                 OtelGenAiContentMapper.BoundedValue argsVal = truncateContent(
                         Objects.toString(invocation.arguments(), "{}"), config.maxCapturedChars());
@@ -388,7 +420,21 @@ final class OtelRunState {
 
         Span runSpan = sb.startSpan();
         attachTrajectoryRef(runSpan, rs.runId());
-        activeRuns.put(rs.runId(), new ActiveRun(runSpan, parentCtx.with(runSpan), eventContext));
+        activeRuns.put(rs.runId(), new ActiveRun(
+                runSpan, parentCtx.with(runSpan), eventContext, new AtomicReference<>(config.agentName())));
+    }
+
+    private String activeAgentNameForRun(String runId) {
+        if (runId != null) {
+            ActiveRun run = activeRuns.get(runId);
+            if (run != null) {
+                String current = run.activeAgentName().get();
+                if (current != null && !current.isBlank()) {
+                    return current;
+                }
+            }
+        }
+        return config.agentName();
     }
 
     private void handleRunError(AgentEvent.RunError re) {

@@ -60,6 +60,8 @@ final class OtelMetrics {
     static final AttributeKey<String> OPENHUSKY_GUARDRAIL_CODE = AttributeKey.stringKey("openhusky.guardrail.code");
     static final AttributeKey<String> OPENHUSKY_QUOTA_TYPE = AttributeKey.stringKey("openhusky.quota.type");
     static final AttributeKey<String> OPENHUSKY_RETRY_REASON = AttributeKey.stringKey("openhusky.retry.reason");
+    static final AttributeKey<String> OPENHUSKY_HANDOFF_FROM_PROFILE = AttributeKey.stringKey("openhusky.handoff.from_profile");
+    static final AttributeKey<String> OPENHUSKY_HANDOFF_TO_PROFILE = AttributeKey.stringKey("openhusky.handoff.to_profile");
 
     private static final OtelMetrics DISABLED = new OtelMetrics();
 
@@ -79,6 +81,7 @@ final class OtelMetrics {
     private final LongCounter quotaExceededCount;
     private final LongCounter runCompleted;
     private final LongCounter llmRetries;
+    private final LongCounter agentHandoffs;
 
     private OtelMetrics() {
         this.enabled = false;
@@ -96,6 +99,7 @@ final class OtelMetrics {
         this.quotaExceededCount = null;
         this.runCompleted = null;
         this.llmRetries = null;
+        this.agentHandoffs = null;
     }
 
     private OtelMetrics(Meter meter, OpenHuskyOtelConfig config) {
@@ -167,6 +171,11 @@ final class OtelMetrics {
         this.llmRetries = meter.counterBuilder("openhusky.llm.retries")
                 .setUnit("{retry}")
                 .setDescription("Count of scheduled LLM retries by normalized reason")
+                .build();
+
+        this.agentHandoffs = meter.counterBuilder("openhusky.agent.handoffs")
+                .setUnit("{handoff}")
+                .setDescription("Count of same-session agent profile handoffs")
                 .build();
     }
 
@@ -362,6 +371,19 @@ final class OtelMetrics {
         attrs.put(OPENHUSKY_RETRY_REASON, classifyRetryReason(rawReason));
         appendAgentName(attrs);
         llmRetries.add(1L, attrs.build());
+    }
+
+    void recordAgentHandoff(String fromProfile, String toProfile) {
+        if (!enabled) {
+            return;
+        }
+        String from = (fromProfile == null || fromProfile.isBlank()) ? "root" : capLabel(fromProfile.trim());
+        String to = (toProfile == null || toProfile.isBlank()) ? "root" : capLabel(toProfile.trim());
+        AttributesBuilder attrs = Attributes.builder()
+                .put(OPENHUSKY_HANDOFF_FROM_PROFILE, from)
+                .put(OPENHUSKY_HANDOFF_TO_PROFILE, to);
+        appendAgentName(attrs);
+        agentHandoffs.add(1L, attrs.build());
     }
 
     static String classifyRetryReason(String reason) {

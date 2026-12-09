@@ -24,6 +24,7 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.guardrail.GuardrailAction;
 import dev.openhusky.core.guardrail.GuardrailDirection;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
+import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaPolicy;
@@ -101,7 +102,9 @@ final class ModelStepExecutor {
             ParallelGuardrailGate.BlockOutcome parallelInputBlock,
             EagerToolDispatcher eagerDispatcher,
             StepProjectionSnapshot projectionSnapshot,
-            ResolvedToolCatalog toolCatalog
+            ResolvedToolCatalog toolCatalog,
+            EffectiveRunConfig effectiveRunConfig,
+            AgentSession.ModelBinding effectiveBinding
     ) {
         boolean isGuardrailBlocked() {
             return outputGuardrailBlocked || parallelInputBlock != null;
@@ -123,33 +126,72 @@ final class ModelStepExecutor {
                                      long fencingToken,
                                      ParallelGuardrailGate parallelGate,
                                      StepUsageRecorder stepUsageRecorder) {
+        return executeModelStep(runId, turnIndex, stepIndex, windowState, binding, runConfig,
+                forceNoTools, responseFormat, signal, steeringPending, inheritedAttributes,
+                emitter, fencingToken, parallelGate, stepUsageRecorder, null);
+    }
+
+    ModelStepResult executeModelStep(String runId,
+                                     int turnIndex,
+                                     int stepIndex,
+                                     RunWindowState windowState,
+                                     AgentSession.ModelBinding binding,
+                                     EffectiveRunConfig runConfig,
+                                     boolean forceNoTools,
+                                     ResponseFormat responseFormat,
+                                     AbortSignal signal,
+                                     BooleanSupplier steeringPending,
+                                     Map<String, Object> inheritedAttributes,
+                                     Consumer<AgentEvent> emitter,
+                                     long fencingToken,
+                                     ParallelGuardrailGate parallelGate,
+                                     StepUsageRecorder stepUsageRecorder,
+                                     String activeProfileId) {
         signal.throwIfAborted();
-        long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
+        AgentProfile activeProfile = ProfileResolver.resolveActiveProfile(runtime, activeProfileId);
+        EffectiveRunConfig stepRunConfig;
+        AgentSession.ModelBinding stepBinding;
+        if (activeProfile != null) {
+            Supplier<AgentSession.PolicyState> stepPolicySupplier =
+                    ProfileResolver.resolvePolicyStateSupplier(activeProfile, runConfig);
+            stepBinding = ProfileResolver.resolveModelBinding(
+                    runtime, activeProfile, runConfig, principal,
+                    runConfig.sessionModelBindingSupplier().get());
+            stepRunConfig = runConfig.withOverrides(() -> stepBinding, stepPolicySupplier);
+        } else {
+            stepRunConfig = runConfig;
+            stepBinding = binding;
+        }
+
+        long policyGen = AgentLoop.effectivePolicyState(runtime, stepRunConfig.policyStateSupplier()).generation();
         RunWindowState.Snapshot windowSnapshot = windowState.snapshotBranchAndProjection();
         List<SessionEntry> branch = windowSnapshot.branch();
         SessionProjection projection = windowSnapshot.projection();
         StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
 
-        ModelSpec model = binding.model();
-        LlmClient llmClient = binding.client();
-        ReasoningEffort effort = binding.reasoningEffort();
-        ContextStrategy strategy = runConfig.contextStrategy();
+        ModelSpec model = stepBinding.model();
+        LlmClient llmClient = stepBinding.client();
+        ReasoningEffort effort = stepBinding.reasoningEffort();
+        ContextStrategy strategy = stepRunConfig.contextStrategy();
         TokenEstimator stepEstimator = strategy instanceof ContextPipeline cp
                 ? cp.tokenEstimator()
                 : HeuristicTokenEstimator.DEFAULT;
 
         Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
-                inheritedAttributes, runConfig.toolAttributes());
+                inheritedAttributes, stepRunConfig.toolAttributes());
         ToolResolutionContext resolutionContext = new ToolResolutionContext(
                 sessionId, principal, model, projection.state(), resolutionAttrs);
-        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(runtime, runConfig, resolutionContext);
-        List<ToolSpec> visibleTools = resolveVisibleTools(toolCatalog, runConfig, forceNoTools);
-        String systemPrompt = resolveSystemPrompt(model, runConfig, projection.state());
+        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
+                runtime, activeProfile, stepRunConfig, resolutionContext);
+        List<ToolSpec> visibleTools = resolveVisibleTools(toolCatalog, stepRunConfig, forceNoTools);
+        String systemPrompt = ProfileResolver.resolveSystemPrompt(
+                runtime, activeProfile, stepRunConfig,
+                new AgentRuntime.SessionContext(sessionId, principal, model, projection.state()));
 
         ContextStrategy.Request contextRequest = new ContextStrategy.Request(
                 sessionId, principal, branch, projection, model, llmClient,
                 systemPrompt, visibleTools, ContextPipeline.CompactionMode.PROACTIVE,
-                runConfig.maxRecentTurnsOverride(), signal);
+                stepRunConfig.maxRecentTurnsOverride(), signal);
         ContextPipeline.PreparedContext prepared = strategy.prepare(contextRequest);
         if (prepared == null) {
             throw new IllegalStateException(
@@ -159,22 +201,24 @@ final class ModelStepExecutor {
         signal.throwIfAborted();
         recordCompactionIfApplied(runId, windowState, branch, prepared, signal, emitter, fencingToken);
 
-        List<Message> safeMessages = appendStagedMessageIfPresent(
-                ToolPairSanitizer.sanitize(prepared.messages()), parallelGate);
+        List<Message> sanitized = ProfileResolver.applyHistoryFilter(
+                activeProfile, ToolPairSanitizer.sanitize(prepared.messages()));
+        List<Message> safeMessages = appendStagedMessageIfPresent(sanitized, parallelGate);
         ChatRequest request = assembleChatRequest(
-                model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, safeMessages, responseFormat);
+                model, effort, stepRunConfig, systemPrompt, visibleTools, forceNoTools, safeMessages, responseFormat);
         try {
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, request,
-                    runConfig, forceNoTools, signal, steeringPending, inheritedAttributes, resolutionAttrs,
-                    projection.state(), emitter, stepEstimator, stepSnapshot, toolCatalog,
+                    stepRunConfig, stepBinding, forceNoTools, signal, steeringPending, inheritedAttributes,
+                    resolutionAttrs, projection.state(), emitter, stepEstimator, stepSnapshot, toolCatalog,
                     parallelGate, stepUsageRecorder);
         } catch (ContextOverflowException overflow) {
             signal.throwIfAborted();
             if (parallelGate != null) {
                 if (parallelGate.isBlocked()) {
                     return buildParallelBlockedResult(
-                            parallelGate.currentBlockOutcome(), model, stepSnapshot, toolCatalog);
+                            parallelGate.currentBlockOutcome(), model, stepSnapshot, toolCatalog,
+                            stepRunConfig, stepBinding);
                 }
                 if (parallelGate.isFailed()) {
                     throw wrapFailure(parallelGate.currentFailure());
@@ -184,7 +228,7 @@ final class ModelStepExecutor {
             final SessionProjection retryProjection;
             final StepProjectionSnapshot retrySnapshot;
             if (prepared.compacted()) {
-                long retryPolicyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
+                long retryPolicyGen = AgentLoop.effectivePolicyState(runtime, stepRunConfig.policyStateSupplier()).generation();
                 RunWindowState.Snapshot retryWindowSnap = windowState.snapshotBranchAndProjection();
                 emergencyBranch = retryWindowSnap.branch();
                 retryProjection = retryWindowSnap.projection();
@@ -196,12 +240,14 @@ final class ModelStepExecutor {
             }
             Map<String, Map<String, Object>> retryState = retryProjection.state();
             String retrySystemPrompt = prepared.compacted()
-                    ? resolveSystemPrompt(model, runConfig, retryState)
+                    ? ProfileResolver.resolveSystemPrompt(
+                            runtime, activeProfile, stepRunConfig,
+                            new AgentRuntime.SessionContext(sessionId, principal, model, retryState))
                     : systemPrompt;
             ContextStrategy.Request emergencyRequest = new ContextStrategy.Request(
                     sessionId, principal, emergencyBranch, retryProjection, model, llmClient,
                     retrySystemPrompt, visibleTools, ContextPipeline.CompactionMode.EMERGENCY,
-                    runConfig.maxRecentTurnsOverride(), signal);
+                    stepRunConfig.maxRecentTurnsOverride(), signal);
             ContextPipeline.PreparedContext emergency = strategy.prepare(emergencyRequest);
             if (emergency == null) {
                 throw new IllegalStateException(
@@ -209,8 +255,9 @@ final class ModelStepExecutor {
                                 + "' (mode=EMERGENCY, strategy=" + strategy.getClass().getName() + ")");
             }
             signal.throwIfAborted();
-            List<Message> emergencySafeMessages = appendStagedMessageIfPresent(
-                    ToolPairSanitizer.sanitize(emergency.messages()), parallelGate);
+            List<Message> emergencySanitized = ProfileResolver.applyHistoryFilter(
+                    activeProfile, ToolPairSanitizer.sanitize(emergency.messages()));
+            List<Message> emergencySafeMessages = appendStagedMessageIfPresent(emergencySanitized, parallelGate);
             boolean reducedContext = !emergencySafeMessages.isEmpty()
                     && (emergencySafeMessages.size() < safeMessages.size()
                             || stepEstimator.estimateMessages(emergencySafeMessages)
@@ -220,11 +267,11 @@ final class ModelStepExecutor {
             }
             recordCompactionIfApplied(runId, windowState, emergencyBranch, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = assembleChatRequest(
-                    model, effort, runConfig, retrySystemPrompt, visibleTools, forceNoTools, emergencySafeMessages, responseFormat);
+                    model, effort, stepRunConfig, retrySystemPrompt, visibleTools, forceNoTools, emergencySafeMessages, responseFormat);
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, retriedRequest,
-                    runConfig, forceNoTools, signal, steeringPending, inheritedAttributes, resolutionAttrs,
-                    retryState, emitter, stepEstimator, retrySnapshot, toolCatalog,
+                    stepRunConfig, stepBinding, forceNoTools, signal, steeringPending, inheritedAttributes,
+                    resolutionAttrs, retryState, emitter, stepEstimator, retrySnapshot, toolCatalog,
                     parallelGate, stepUsageRecorder);
         }
     }
@@ -294,6 +341,7 @@ final class ModelStepExecutor {
                                     ModelSpec model,
                                     ChatRequest request,
                                     EffectiveRunConfig runConfig,
+                                    AgentSession.ModelBinding binding,
                                     boolean forceNoTools,
                                     AbortSignal runSignal,
                                     BooleanSupplier steeringPending,
@@ -513,7 +561,8 @@ final class ModelStepExecutor {
                                 rawGeneratedThinking(pipelineRef.get(), rawThinkingFallback), true);
                         stepAttemptRecorded = true;
                         return buildParallelBlockedResult(
-                                parallelGate.currentBlockOutcome(), model, estUsage, stepSnapshotFrom(projectionSnapshot), toolCatalog);
+                                parallelGate.currentBlockOutcome(), model, estUsage, stepSnapshotFrom(projectionSnapshot),
+                                toolCatalog, runConfig, binding);
                     }
                     if (parallelGate != null && parallelGate.isFailed()) {
                         if (eagerDispatcher != null) {
@@ -540,7 +589,7 @@ final class ModelStepExecutor {
                                 activePipeline.blockDecision(),
                                 hasEmittedDeltaToClient(parallelGate, emittedDeltaDirectlyToClient),
                                 parallelGate, emitter, projectionSnapshot, toolCatalog,
-                                attemptStartNanos.get(), firstOutputNanos.get());
+                                attemptStartNanos.get(), firstOutputNanos.get(), runConfig, binding);
                     }
                     if (eagerDispatcher != null) {
                         eagerDispatcher.cancelAndDiscard();
@@ -599,7 +648,8 @@ final class ModelStepExecutor {
                                 activePipeline.rawGeneratedText(), activePipeline.rawGeneratedThinking(), true);
                         stepAttemptRecorded = true;
                         return buildParallelBlockedResult(
-                                parallelGate.currentBlockOutcome(), model, used, projectionSnapshot, toolCatalog);
+                                parallelGate.currentBlockOutcome(), model, used, projectionSnapshot, toolCatalog,
+                                runConfig, binding);
                     }
                     if (activePipeline.isBlocked()) {
                         if (eagerDispatcher != null) {
@@ -617,7 +667,7 @@ final class ModelStepExecutor {
                                 used, activePipeline.blockDecision(),
                                 hasEmittedDeltaToClient(parallelGate, emittedDeltaDirectlyToClient),
                                 parallelGate, emitter, projectionSnapshot, toolCatalog,
-                                attemptStartNanos.get(), firstOutputNanos.get());
+                                attemptStartNanos.get(), firstOutputNanos.get(), runConfig, binding);
                     }
                 }
 
@@ -636,7 +686,8 @@ final class ModelStepExecutor {
                                 rawGeneratedThinking(activePipeline, rawThinkingFallback), true);
                         stepAttemptRecorded = true;
                         return buildParallelBlockedResult(
-                                settlement.blockOutcome(), model, used, projectionSnapshot, toolCatalog);
+                                settlement.blockOutcome(), model, used, projectionSnapshot, toolCatalog,
+                                runConfig, binding);
                     }
                     if (settlement.failed()) {
                         if (eagerDispatcher != null) {
@@ -699,7 +750,7 @@ final class ModelStepExecutor {
                         effectiveResponse, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
                 return new ModelStepResult(
                         enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(),
-                        false, null, eagerDispatcher, projectionSnapshot, toolCatalog);
+                        false, null, eagerDispatcher, projectionSnapshot, toolCatalog, runConfig, binding);
             } catch (ContextOverflowException overflow) {
                 if (eagerDispatcher != null) {
                     eagerDispatcher.cancelAndDiscard();
@@ -738,7 +789,9 @@ final class ModelStepExecutor {
                                                       StepProjectionSnapshot projectionSnapshot,
                                                       ResolvedToolCatalog toolCatalog,
                                                       long startNanos,
-                                                      long firstNanos) {
+                                                      long firstNanos,
+                                                      EffectiveRunConfig runConfig,
+                                                      AgentSession.ModelBinding binding) {
         if (parallelGate != null) {
             parallelGate.cancelBecauseOutputBlocked();
             // If parallel input guardrail already PASSED before output tripped, commit staged user msg
@@ -781,25 +834,31 @@ final class ModelStepExecutor {
 
         return new ModelStepResult(
                 response, ttftMs, generationMs, totalMs, false,
-                true, null, null, projectionSnapshot, toolCatalog);
+                true, null, null, projectionSnapshot, toolCatalog, runConfig, binding);
     }
 
     private static ModelStepResult buildParallelBlockedResult(ParallelGuardrailGate.BlockOutcome blockOutcome,
                                                               ModelSpec model,
                                                               StepProjectionSnapshot projectionSnapshot,
-                                                              ResolvedToolCatalog toolCatalog) {
-        return buildParallelBlockedResult(blockOutcome, model, TokenUsage.ZERO, projectionSnapshot, toolCatalog);
+                                                              ResolvedToolCatalog toolCatalog,
+                                                              EffectiveRunConfig runConfig,
+                                                              AgentSession.ModelBinding binding) {
+        return buildParallelBlockedResult(blockOutcome, model, TokenUsage.ZERO, projectionSnapshot, toolCatalog,
+                runConfig, binding);
     }
 
     private static ModelStepResult buildParallelBlockedResult(ParallelGuardrailGate.BlockOutcome blockOutcome,
                                                               ModelSpec model,
                                                               TokenUsage usage,
                                                               StepProjectionSnapshot projectionSnapshot,
-                                                              ResolvedToolCatalog toolCatalog) {
+                                                              ResolvedToolCatalog toolCatalog,
+                                                              EffectiveRunConfig runConfig,
+                                                              AgentSession.ModelBinding binding) {
         TokenUsage safeUsage = usage != null ? usage : TokenUsage.ZERO;
         Message.AssistantMessage empty = new Message.AssistantMessage(List.of(), StopReason.END_TURN, safeUsage, Map.of());
         ChatResponse resp = new ChatResponse(empty, StopReason.END_TURN, safeUsage, model != null ? model.id() : null);
-        return new ModelStepResult(resp, 0L, 0L, 0L, false, false, blockOutcome, null, projectionSnapshot, toolCatalog);
+        return new ModelStepResult(resp, 0L, 0L, 0L, false, false, blockOutcome, null,
+                projectionSnapshot, toolCatalog, runConfig, binding);
     }
 
     private static StepProjectionSnapshot stepSnapshotFrom(StepProjectionSnapshot snap) {

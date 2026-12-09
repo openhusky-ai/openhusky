@@ -1,9 +1,13 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ServerTool;
+import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
+import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolProvider;
 
@@ -22,6 +26,12 @@ import java.util.function.Supplier;
 record EffectiveRunConfig(
         Supplier<AgentSession.ModelBinding> modelBindingSupplier,
         Supplier<AgentSession.PolicyState> policyStateSupplier,
+        Supplier<AgentSession.ModelBinding> sessionModelBindingSupplier,
+        Supplier<AgentSession.PolicyState> sessionPolicyStateSupplier,
+        ModelSpec runOptionsModel,
+        LlmClient runOptionsLlmClient,
+        ReasoningEffort runOptionsReasoningEffort,
+        PermissionPolicy runOptionsPermissionPolicy,
         Double temperature,
         Integer maxOutputTokens,
         String systemPromptOverride,
@@ -51,6 +61,18 @@ record EffectiveRunConfig(
             Supplier<AgentSession.ModelBinding> modelBindingSupplier,
             Supplier<AgentSession.PolicyState> policyStateSupplier
     ) {
+        return resolve(runtime, options, modelBindingSupplier, policyStateSupplier,
+                modelBindingSupplier, policyStateSupplier);
+    }
+
+    static EffectiveRunConfig resolve(
+            AgentRuntime runtime,
+            RunOptions options,
+            Supplier<AgentSession.ModelBinding> modelBindingSupplier,
+            Supplier<AgentSession.PolicyState> policyStateSupplier,
+            Supplier<AgentSession.ModelBinding> sessionModelBindingSupplier,
+            Supplier<AgentSession.PolicyState> sessionPolicyStateSupplier
+    ) {
         RunOptions opts = options != null ? options : RunOptions.empty();
         ContextStrategy effectiveStrategy = opts.contextStrategy() != null
                 ? opts.contextStrategy()
@@ -59,6 +81,12 @@ record EffectiveRunConfig(
         return new EffectiveRunConfig(
                 modelBindingSupplier,
                 policyStateSupplier,
+                sessionModelBindingSupplier,
+                sessionPolicyStateSupplier,
+                opts.model(),
+                opts.llmClient(),
+                opts.reasoningEffort(),
+                opts.permissionPolicy(),
                 opts.temperature() != null ? opts.temperature() : runtime.temperature(),
                 opts.maxOutputTokens() != null ? opts.maxOutputTokens() : runtime.maxOutputTokens(),
                 opts.systemPrompt(),
@@ -81,6 +109,42 @@ record EffectiveRunConfig(
                 opts.serverTools() != null ? opts.serverTools() : runtime.serverTools(),
                 concatLists(runtime.inputGuardrails(), opts.inputGuardrails()),
                 concatLists(runtime.outputStreamGuardrails(), opts.outputStreamGuardrails())
+        );
+    }
+
+    EffectiveRunConfig withOverrides(Supplier<AgentSession.ModelBinding> stepBindingSupplier,
+                                     Supplier<AgentSession.PolicyState> stepPolicySupplier) {
+        return new EffectiveRunConfig(
+                stepBindingSupplier,
+                stepPolicySupplier,
+                sessionModelBindingSupplier,
+                sessionPolicyStateSupplier,
+                runOptionsModel,
+                runOptionsLlmClient,
+                runOptionsReasoningEffort,
+                runOptionsPermissionPolicy,
+                temperature,
+                maxOutputTokens,
+                systemPromptOverride,
+                systemPromptSupplierOverride,
+                contextStrategy,
+                maxRecentTurnsOverride,
+                maxStepsPerTurn,
+                maxTotalTokensPerRun,
+                maxRunDuration,
+                toolTimeout,
+                approvalTimeout,
+                concurrentRunPolicy,
+                approvalMode,
+                pendingApprovalPolicy,
+                eagerToolExecution,
+                toolAttributes,
+                extraTools,
+                toolProviders,
+                toolFilter,
+                serverTools,
+                inputGuardrails,
+                outputStreamGuardrails
         );
     }
 

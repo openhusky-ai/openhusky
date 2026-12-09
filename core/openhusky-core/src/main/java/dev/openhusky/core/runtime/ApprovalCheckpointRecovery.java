@@ -4,6 +4,8 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.handoff.AgentProfile;
+import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -61,7 +63,10 @@ final class ApprovalCheckpointRecovery {
             List<ContentBlock.ToolCallBlock> allOriginalCalls,
             BatchResultLedger ledger,
             AgentSession.ModelBinding binding,
-            ResolvedToolCatalog toolCatalog
+            ResolvedToolCatalog toolCatalog,
+            EffectiveRunConfig effectiveRunConfig,
+            String handoffTargetProfileId,
+            int handoffCount
     ) {}
 
     void handleDanglingApprovalAndCrashRecovery(RunWindowState windowState,
@@ -91,7 +96,9 @@ final class ApprovalCheckpointRecovery {
                                                     AbortSignal.Controller controller,
                                                     long fencingToken,
                                                     Map<String, Object> inheritedAttributes,
-                                                    Consumer<AgentEvent> emitter) {
+                                                    Consumer<AgentEvent> emitter,
+                                                    String activeProfileId,
+                                                    int handoffCount) {
         Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(branch, "branch");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
@@ -104,17 +111,23 @@ final class ApprovalCheckpointRecovery {
                 pending.completedToolDetails(),
                 pending.completedApprovalModifications());
 
-        AgentSession.ModelBinding binding = runConfig.modelBindingSupplier().get();
-        AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier());
+        AgentProfile activeProfile = ProfileResolver.resolveActiveProfile(runtime, activeProfileId);
+        EffectiveRunConfig effectiveRunConfig = runConfig.withOverrides(
+                runConfig.modelBindingSupplier(),
+                ProfileResolver.resolvePolicyStateSupplier(activeProfile, runConfig));
+        AgentSession.ModelBinding binding = ProfileResolver.resolveModelBinding(
+                runtime, activeProfile, effectiveRunConfig, principal,
+                effectiveRunConfig.sessionModelBindingSupplier().get());
+        AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(
+                runtime, effectiveRunConfig.policyStateSupplier());
         Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
-                inheritedAttributes, runConfig.toolAttributes());
+                inheritedAttributes, effectiveRunConfig.toolAttributes());
         ToolResolutionContext resolutionContext = new ToolResolutionContext(
                 sessionId, principal, binding.model(), stepSnapshot.state(), resolutionAttrs);
-        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(runtime, runConfig, resolutionContext);
+        ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
+                runtime, activeProfile, effectiveRunConfig, resolutionContext);
         AgentTool tool = toolCatalog.get(pending.pendingToolName());
-        PermissionPolicy.Decision permDecision = tool != null
-                ? currentPolicy.policy().evaluate(tool)
-                : PermissionPolicy.Decision.DENY;
+        PermissionPolicy.Decision permDecision = ToolInvocationRunner.evaluatePermission(currentPolicy.policy(), tool);
 
         long approvalWaitMs = pending.timestamp() != null
                 ? Math.max(0L, Duration.between(pending.timestamp(), Instant.now()).toMillis())
@@ -122,34 +135,72 @@ final class ApprovalCheckpointRecovery {
         ResumedApprovalInvocation invocation = new ResumedApprovalInvocation(
                 runId, windowState, pending, pendingCall, ledger, fencingToken, approvalWaitMs, System.nanoTime(), emitter);
         try {
-            ResumedPendingContext resumedContext = new ResumedPendingContext(
-                    allOriginalCalls, ledger, binding, toolCatalog);
+            ResumedPendingContext defaultOutcome = new ResumedPendingContext(
+                    allOriginalCalls, ledger, binding, toolCatalog, effectiveRunConfig, null, handoffCount);
             if (tool == null) {
                 String msg = "Tool '" + pending.pendingToolName()
                         + "' is no longer available upon approval resume (dynamic tool may have been removed or omitted from RunOptions).";
                 resolveAndRejectPendingApproval(invocation, msg, msg);
-                return resumedContext;
+                return defaultOutcome;
             }
             if (permDecision == PermissionPolicy.Decision.DENY) {
                 String denyMsg = "Permission denied for tool '" + pending.pendingToolName() + "' under current policy.";
                 resolveAndRejectPendingApproval(invocation, denyMsg, denyMsg);
-                return resumedContext;
+                return defaultOutcome;
             }
             if (!decision.isApproved()) {
                 String rejectMsg = decision.reason() != null ? decision.reason() : "Rejected by user";
                 resolveAndRejectPendingApproval(invocation, rejectMsg, "Approval rejected: " + rejectMsg);
-                return resumedContext;
+                return defaultOutcome;
             }
 
             ParsedResumedArguments parsed = parseResumedArguments(pending, decision);
             if (parsed.parseError() != null) {
                 resolveAndRejectPendingApproval(invocation, parsed.parseError(), parsed.parseError());
-                return resumedContext;
+                return defaultOutcome;
             }
 
-            executeApprovedResumedTool(
-                    invocation, decision, tool, parsed, currentPolicy, runConfig, controller, inheritedAttributes);
-            return resumedContext;
+            if (tool instanceof HandoffTool && handoffCount >= runtime.maxHandoffsPerRun()) {
+                String limitMsg = "Handoff limit reached (" + runtime.maxHandoffsPerRun()
+                        + " handoffs in this run). Continue answering directly without transferring.";
+                appendPendingApprovalTransition(
+                        windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+                AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
+                        sessionId, runId, pending.approvalId(), pending.pendingToolName(),
+                        true, decision.reason(), false, null, Instant.now()));
+                ledger.commitAndEmit(
+                        runId, pendingCall, ToolResult.error(limitMsg),
+                        Math.max(approvalWaitMs, AbortableTaskExecutor.elapsedMillis(invocation.toolStartNanos())),
+                        approvalWaitMs, 0L, false, emitter);
+                return defaultOutcome;
+            }
+
+            ContentBlock.ToolResultBlock resultBlock = executeApprovedResumedTool(
+                    invocation, decision, tool, parsed, currentPolicy, effectiveRunConfig, controller,
+                    inheritedAttributes, activeProfileId, handoffCount);
+
+            if (tool instanceof HandoffTool ht && resultBlock != null && !resultBlock.isError()) {
+                int nextHandoffCount = handoffCount + 1;
+                String targetProfileId = ht.targetProfileId();
+                String reason = HandoffTool.extractReason(parsed.effectiveArgs());
+                boolean sticky = ht.targetProfile().sticky();
+                windowState.appendFenced(fencingToken, parentId ->
+                        new SessionEntry.ProfileChangeEntry(
+                                UUID.randomUUID().toString(),
+                                parentId,
+                                Instant.now(),
+                                targetProfileId,
+                                activeProfileId,
+                                reason,
+                                sticky));
+                AgentLoop.emit(emitter, new AgentEvent.AgentHandoff(
+                        sessionId, runId, activeProfileId, targetProfileId,
+                        reason, sticky, nextHandoffCount, Instant.now()));
+                return new ResumedPendingContext(
+                        allOriginalCalls, ledger, binding, toolCatalog, effectiveRunConfig,
+                        targetProfileId, nextHandoffCount);
+            }
+            return defaultOutcome;
         } catch (AbortSignal.AbortedException aborted) {
             ledger.closeAndPersistAborted(allOriginalCalls);
             throw aborted;
@@ -278,14 +329,16 @@ final class ApprovalCheckpointRecovery {
         }
     }
 
-    private void executeApprovedResumedTool(ResumedApprovalInvocation invocation,
-                                            ApprovalDecision decision,
-                                            AgentTool tool,
-                                            ParsedResumedArguments parsed,
-                                            AgentSession.PolicyState currentPolicy,
-                                            EffectiveRunConfig runConfig,
-                                            AbortSignal.Controller controller,
-                                            Map<String, Object> inheritedAttributes) {
+    private ContentBlock.ToolResultBlock executeApprovedResumedTool(ResumedApprovalInvocation invocation,
+                                                                    ApprovalDecision decision,
+                                                                    AgentTool tool,
+                                                                    ParsedResumedArguments parsed,
+                                                                    AgentSession.PolicyState currentPolicy,
+                                                                    EffectiveRunConfig runConfig,
+                                                                    AbortSignal.Controller controller,
+                                                                    Map<String, Object> inheritedAttributes,
+                                                                    String activeProfileId,
+                                                                    int handoffCount) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
         appendPendingApprovalTransition(
                 invocation.windowState(), pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
@@ -303,10 +356,11 @@ final class ApprovalCheckpointRecovery {
         controlPlane.pollAbort(invocation.runId(), controller);
         AbortSignal signal = controller.signal();
         signal.throwIfAborted();
-        toolRunner.executeValidatedTool(
+        return toolRunner.executeValidatedTool(
                 invocation.runId(), invocation.pendingCall(), tool, parsed.effectiveArgs(), modifiedCanonicalJson,
                 currentPolicy, true, runConfig, signal, inheritedAttributes,
-                invocation.emitter(), invocation.ledger(), invocation.toolStartNanos(), invocation.approvalWaitMs());
+                invocation.emitter(), invocation.ledger(), invocation.toolStartNanos(), invocation.approvalWaitMs(),
+                activeProfileId, handoffCount);
     }
 
     static List<ContentBlock.ToolCallBlock> resolveOriginalToolCalls(List<SessionEntry> branch,

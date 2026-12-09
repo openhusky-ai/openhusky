@@ -21,6 +21,7 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
+import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -150,6 +151,9 @@ public final class AgentRuntime implements AutoCloseable {
     private final List<OutputStreamGuardrail> outputStreamGuardrails;
     private final boolean bufferOutputUntilParallelGuardrailsPass;
     private final QuotaPolicy quotaPolicy;
+    private final Map<String, AgentProfile> profiles;
+    private final String defaultProfileId;
+    private final int maxHandoffsPerRun;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<BiConsumer<EventContext, AgentEvent>> dynamicEventListeners =
@@ -234,6 +238,71 @@ public final class AgentRuntime implements AutoCloseable {
         this.outputStreamGuardrails = List.copyOf(builder.outputStreamGuardrails);
         this.bufferOutputUntilParallelGuardrailsPass = builder.bufferOutputUntilParallelGuardrailsPass;
         this.quotaPolicy = builder.quotaPolicy;
+        this.profiles = builder.profiles.isEmpty()
+                ? Map.of()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(builder.profiles));
+        this.defaultProfileId = builder.defaultProfileId;
+        this.maxHandoffsPerRun = builder.maxHandoffsPerRun;
+        validateProfiles(this.profiles, this.defaultProfileId, this.tools, this.modelSpec, this.modelBindingResolver);
+    }
+
+    private static void validateProfiles(Map<String, AgentProfile> profiles,
+                                         String defaultProfileId,
+                                         Map<String, AgentTool> runtimeTools,
+                                         ModelSpec runtimeModel,
+                                         ModelBindingResolver resolver) {
+        if (defaultProfileId != null && !profiles.containsKey(defaultProfileId)) {
+            throw new IllegalStateException(
+                    "defaultProfileId '" + defaultProfileId + "' is not registered in AgentRuntime.profiles()");
+        }
+        if (profiles.isEmpty()) {
+            return;
+        }
+        for (AgentProfile profile : profiles.values()) {
+            if (profile.inheritRuntimeTools()) {
+                for (String toolName : profile.tools().keySet()) {
+                    if (runtimeTools.containsKey(toolName)) {
+                        throw new IllegalStateException(
+                                "Profile '" + profile.id() + "' with inheritRuntimeTools=true defines duplicate tool '"
+                                        + toolName + "' already present on AgentRuntime");
+                    }
+                }
+            }
+            for (String targetId : profile.handoffTargets()) {
+                if (profile.id().equals(targetId)) {
+                    throw new IllegalArgumentException(
+                            "Profile '" + profile.id() + "' cannot declare self-handoff target '" + targetId + "'");
+                }
+                if (!profiles.containsKey(targetId)) {
+                    throw new IllegalStateException(
+                            "Profile '" + profile.id() + "' declares handoff target '" + targetId
+                                    + "' which is not registered in AgentRuntime.profiles()");
+                }
+                String transferToolName = AgentProfile.TRANSFER_TOOL_PREFIX + targetId;
+                if (profile.tools().containsKey(transferToolName)) {
+                    throw new IllegalStateException(
+                            "Profile '" + profile.id() + "' static tool '" + transferToolName
+                                    + "' collides with generated handoff tool");
+                }
+                if (runtimeTools.containsKey(transferToolName)) {
+                    throw new IllegalStateException(
+                            "Runtime static tool '" + transferToolName
+                                    + "' collides with generated handoff tool for target '" + targetId + "'");
+                }
+            }
+            if (profile.modelSpec() != null && profile.llmClient() == null
+                    && runtimeModel != null
+                    && (!Objects.equals(profile.modelSpec().provider(), runtimeModel.provider())
+                            || profile.modelSpec().protocol() != runtimeModel.protocol())
+                    && resolver == null) {
+                throw new IllegalStateException(
+                        "Profile '" + profile.id() + "' specifies model '" + profile.modelSpec().id()
+                                + "' (" + profile.modelSpec().provider() + "/" + profile.modelSpec().protocol()
+                                + ") which differs from runtime model (" + runtimeModel.provider() + "/"
+                                + runtimeModel.protocol()
+                                + "); configure .model(spec, client) on the profile or runtime.modelBindingResolver(...)");
+            }
+        }
     }
 
     public static Builder builder() {
@@ -288,6 +357,9 @@ public final class AgentRuntime implements AutoCloseable {
         eventListeners.forEach(builder::eventListener);
         inputGuardrails.forEach(builder::inputGuardrail);
         outputStreamGuardrails.forEach(builder::outputStreamGuardrail);
+        profiles.values().forEach(builder::profile);
+        builder.defaultProfileId(defaultProfileId);
+        builder.maxHandoffsPerRun(maxHandoffsPerRun);
         return builder;
     }
 
@@ -817,6 +889,12 @@ public final class AgentRuntime implements AutoCloseable {
     public List<OutputStreamGuardrail> outputStreamGuardrails() { return outputStreamGuardrails; }
     public boolean bufferOutputUntilParallelGuardrailsPass() { return bufferOutputUntilParallelGuardrailsPass; }
     public QuotaPolicy quotaPolicy() { return quotaPolicy; }
+    public Map<String, AgentProfile> profiles() { return profiles; }
+    public Optional<AgentProfile> profile(String id) {
+        return id != null ? Optional.ofNullable(profiles.get(id)) : Optional.empty();
+    }
+    public String defaultProfileId() { return defaultProfileId; }
+    public int maxHandoffsPerRun() { return maxHandoffsPerRun; }
 
     public static final class Builder {
         private String instanceId;
@@ -860,6 +938,9 @@ public final class AgentRuntime implements AutoCloseable {
         private final List<OutputStreamGuardrail> outputStreamGuardrails = new ArrayList<>();
         private boolean bufferOutputUntilParallelGuardrailsPass = true;
         private QuotaPolicy quotaPolicy;
+        private final Map<String, AgentProfile> profiles = new LinkedHashMap<>();
+        private String defaultProfileId;
+        private int maxHandoffsPerRun = 5;
 
         public Builder instanceId(String instanceId) {
             this.instanceId = instanceId;
@@ -1223,6 +1304,37 @@ public final class AgentRuntime implements AutoCloseable {
          */
         public Builder quotaPolicy(QuotaPolicy quotaPolicy) {
             this.quotaPolicy = quotaPolicy;
+            return this;
+        }
+
+        public Builder profile(AgentProfile profile) {
+            Objects.requireNonNull(profile, "profile");
+            if (this.profiles.containsKey(profile.id())) {
+                throw new IllegalArgumentException("Duplicate AgentProfile id: " + profile.id());
+            }
+            this.profiles.put(profile.id(), profile);
+            return this;
+        }
+
+        public Builder profiles(Collection<AgentProfile> profiles) {
+            if (profiles != null) {
+                for (AgentProfile profile : profiles) {
+                    profile(profile);
+                }
+            }
+            return this;
+        }
+
+        public Builder defaultProfileId(String profileId) {
+            this.defaultProfileId = (profileId == null || profileId.isBlank()) ? null : profileId.trim();
+            return this;
+        }
+
+        public Builder maxHandoffsPerRun(int maxHandoffsPerRun) {
+            if (maxHandoffsPerRun <= 0) {
+                throw new IllegalArgumentException("maxHandoffsPerRun must be positive: " + maxHandoffsPerRun);
+            }
+            this.maxHandoffsPerRun = maxHandoffsPerRun;
             return this;
         }
 

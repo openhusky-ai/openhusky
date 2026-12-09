@@ -56,6 +56,12 @@ public record ToolContext(
     /** Internal runtime-populated attribute key storing the trigger source ({@link String}). */
     public static final String ATTR_INTERNAL_TRIGGER_SOURCE = "openhusky.internal.triggerSource";
 
+    /** Internal runtime-populated attribute key storing the active profile ID ({@link String}) during handoff. */
+    public static final String ATTR_INTERNAL_ACTIVE_PROFILE_ID = "openhusky.internal.activeProfileId";
+
+    /** Internal runtime-populated attribute key storing the 1-based handoff count ({@link Integer}) during handoff. */
+    public static final String ATTR_INTERNAL_HANDOFF_COUNT = "openhusky.internal.handoffCount";
+
     /** Exact attribute keys reserved by the runtime and forbidden in user-supplied RunOptions / ToolContextKey. */
     public static final Set<String> RESERVED_ATTRIBUTE_KEYS = Set.of(
             ATTR_APPROVAL_WAIT_MS,

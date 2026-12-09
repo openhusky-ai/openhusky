@@ -19,6 +19,7 @@ public sealed interface SessionEntry permits
         SessionEntry.CompactionEntry,
         SessionEntry.StatePatchEntry,
         SessionEntry.ModelChangeEntry,
+        SessionEntry.ProfileChangeEntry,
         SessionEntry.SessionInfoEntry,
         SessionEntry.CustomEntry,
         SessionEntry.ApprovalGrantEntry,
@@ -131,6 +132,34 @@ public sealed interface SessionEntry permits
             id = Objects.requireNonNull(id, "id");
             timestamp = timestamp == null ? Instant.now() : timestamp;
             modelId = Objects.requireNonNull(modelId, "modelId");
+        }
+    }
+
+    /**
+     * Records an active {@code AgentProfile} transition on the session branch so restarts,
+     * branch rewinds, and multi-Pod HITL resumes restore the exact active persona.
+     *
+     * <p>{@code profileId} is non-blank for transfers to a named profile, or {@code null}
+     * strictly when explicitly resetting back to the runtime's unnamed root configuration
+     * (e.g., when a non-sticky profile expires on the next user turn and no
+     * {@code defaultProfileId} is configured).</p>
+     */
+    record ProfileChangeEntry(
+            String id,
+            String parentId,
+            Instant timestamp,
+            String profileId,
+            String previousProfileId,
+            String reason,
+            boolean sticky
+    ) implements SessionEntry {
+        public ProfileChangeEntry {
+            id = Objects.requireNonNull(id, "id");
+            timestamp = timestamp == null ? Instant.now() : timestamp;
+            profileId = (profileId == null || profileId.isBlank()) ? null : profileId.trim();
+            previousProfileId = (previousProfileId == null || previousProfileId.isBlank())
+                    ? null : previousProfileId.trim();
+            reason = (reason == null || reason.isBlank()) ? null : reason;
         }
     }
 

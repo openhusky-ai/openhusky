@@ -68,7 +68,8 @@ public final class SessionProjector {
                 folded.title(),
                 folded.activeModel(),
                 folded.approvedToolsByPolicy(),
-                folded.pendingApproval()
+                folded.pendingApproval(),
+                folded.activeProfile()
         );
     }
 
@@ -165,6 +166,7 @@ public final class SessionProjector {
         SessionEntry.ModelChangeEntry activeModel = null;
         Map<String, Set<String>> approvedToolsByPolicy = new LinkedHashMap<>();
         SessionEntry.PendingApprovalEntry activePending = null;
+        SessionEntry.ProfileChangeEntry activeProfile = null;
 
         int foldStart = 0;
         if (seedCompactionIdx >= 0) {
@@ -179,6 +181,7 @@ public final class SessionProjector {
                 approvedToolsByPolicy.put(grantEntry.getKey(), new LinkedHashSet<>(grantEntry.getValue()));
             }
             activePending = seed.pendingApproval();
+            activeProfile = seed.activeProfile();
             int firstKeptIdx = findEntryIndex(entries, compaction.firstKeptEntryId(), seedCompactionIdx);
             foldStart = firstKeptIdx >= 0 ? firstKeptIdx : seedCompactionIdx + 1;
         }
@@ -195,6 +198,8 @@ public final class SessionProjector {
                 }
             } else if (entry instanceof SessionEntry.ModelChangeEntry mc) {
                 activeModel = mc;
+            } else if (entry instanceof SessionEntry.ProfileChangeEntry pc) {
+                activeProfile = pc;
             } else if (entry instanceof SessionEntry.ApprovalGrantEntry ag) {
                 if (ag.cleared()) {
                     if (ag.policyFingerprint().isEmpty()) {
@@ -220,7 +225,7 @@ public final class SessionProjector {
             }
         }
 
-        return new BranchSnapshot(state, title, activeModel, approvedToolsByPolicy, activePending);
+        return new BranchSnapshot(state, title, activeModel, approvedToolsByPolicy, activePending, activeProfile);
     }
 
     /**
@@ -252,6 +257,12 @@ public final class SessionProjector {
             if (mc.reasoningEffort() != null) {
                 sb.append(' ').append(mc.reasoningEffort());
             }
+            return sb.toString();
+        } else if (entry instanceof SessionEntry.ProfileChangeEntry pc) {
+            StringBuilder sb = new StringBuilder();
+            appendToken(sb, pc.profileId());
+            appendToken(sb, pc.previousProfileId());
+            appendToken(sb, pc.reason());
             return sb.toString();
         } else if (entry instanceof SessionEntry.SessionInfoEntry si) {
             return si.title() != null ? si.title() : "";

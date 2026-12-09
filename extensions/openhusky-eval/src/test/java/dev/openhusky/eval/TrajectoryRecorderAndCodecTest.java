@@ -372,6 +372,60 @@ class TrajectoryRecorderAndCodecTest {
         assertEquals("transferred:100", replayed.plainText());
     }
 
+    @Test
+    void recordsAndImportsAgentHandoffLifecycleEvents() {
+        AtomicInteger step = new AtomicInteger();
+        LlmProvider provider = (req, sig, onEvent) -> {
+            if (step.incrementAndGet() == 1) {
+                return new ChatResponse(new Message.AssistantMessage(
+                        List.of(new ContentBlock.ToolCallBlock("h1", "transfer_to_billing", "{\"reason\":\"invoice\"}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("billed"),
+                    StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+
+        var triage = dev.openhusky.core.handoff.AgentProfile.builder("triage")
+                .description("Triage")
+                .handoffTarget("billing")
+                .build();
+        var billing = dev.openhusky.core.handoff.AgentProfile.builder("billing")
+                .description("Billing")
+                .build();
+
+        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryTrajectorySink sink = new InMemoryTrajectorySink();
+        AgentRuntime.Builder builder = AgentRuntime.builder()
+                .provider(provider)
+                .model(MODEL)
+                .sessionStore(store)
+                .profile(triage)
+                .profile(billing)
+                .defaultProfileId("triage");
+        OpenHuskyEval.installRecorder(builder, sink);
+
+        try (AgentRuntime rt = builder.build()) {
+            assertEquals("billed", rt.openSession("eval-handoff-1", Principal.anonymous()).prompt("refund").finalText());
+        }
+
+        TrajectoryCassette recorded = sink.last().orElseThrow();
+        RecordedLifecycleEvent recordedHandoff = recorded.lifecycleEvents().stream()
+                .filter(e -> "AgentHandoff".equals(e.type()))
+                .findFirst().orElseThrow();
+        assertEquals("triage", recordedHandoff.attributes().get("fromProfileId"));
+        assertEquals("billing", recordedHandoff.attributes().get("toProfileId"));
+        assertEquals("invoice", recordedHandoff.attributes().get("reason"));
+        assertEquals(1, recordedHandoff.attributes().get("handoffCount"));
+
+        TrajectoryCassette imported = SessionTrajectoryImporter.fromSessionStore(store, "eval-handoff-1");
+        RecordedLifecycleEvent importedHandoff = imported.lifecycleEvents().stream()
+                .filter(e -> "AgentHandoff".equals(e.type()))
+                .findFirst().orElseThrow();
+        assertEquals("triage", importedHandoff.attributes().get("fromProfileId"));
+        assertEquals("billing", importedHandoff.attributes().get("toProfileId"));
+        assertEquals("invoice", importedHandoff.attributes().get("reason"));
+    }
+
     private static AgentTool simpleTool(
             String name,
             ToolExecutionMode mode,

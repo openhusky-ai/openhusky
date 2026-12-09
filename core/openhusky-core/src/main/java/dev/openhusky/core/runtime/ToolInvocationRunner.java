@@ -7,6 +7,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -70,6 +71,20 @@ final class ToolInvocationRunner {
         approvalGate.recordLocalSessionApproval(toolName, policyGeneration);
     }
 
+    static PermissionPolicy.Decision evaluatePermission(PermissionPolicy policy, AgentTool tool) {
+        if (policy == null) {
+            return PermissionPolicy.Decision.ALLOW;
+        }
+        if (tool == null) {
+            return PermissionPolicy.Decision.DENY;
+        }
+        if (tool instanceof HandoffTool) {
+            return policy.evaluateExplicitRule(tool.spec().name())
+                    .orElse(PermissionPolicy.Decision.ALLOW);
+        }
+        return policy.evaluate(tool);
+    }
+
     SingleToolOutcome executeSingleTool(String runId,
                                         RunWindowState windowState,
                                         ContentBlock.ToolCallBlock call,
@@ -81,6 +96,23 @@ final class ToolInvocationRunner {
                                         Consumer<AgentEvent> emitter,
                                         BatchResultLedger ledger,
                                         long fencingToken) {
+        return executeSingleTool(runId, windowState, call, stepSnapshot, toolCatalog, runConfig,
+                signal, inheritedAttributes, emitter, ledger, fencingToken, null, 0);
+    }
+
+    SingleToolOutcome executeSingleTool(String runId,
+                                        RunWindowState windowState,
+                                        ContentBlock.ToolCallBlock call,
+                                        StepProjectionSnapshot stepSnapshot,
+                                        ResolvedToolCatalog toolCatalog,
+                                        EffectiveRunConfig runConfig,
+                                        AbortSignal signal,
+                                        Map<String, Object> inheritedAttributes,
+                                        Consumer<AgentEvent> emitter,
+                                        BatchResultLedger ledger,
+                                        long fencingToken,
+                                        String activeProfileId,
+                                        int handoffCount) {
         signal.throwIfAborted();
         long startNanos = System.nanoTime();
         String toolName = call.name();
@@ -98,7 +130,7 @@ final class ToolInvocationRunner {
 
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
-        PermissionPolicy.Decision decision = beforePolicy.policy().evaluate(tool);
+        PermissionPolicy.Decision decision = evaluatePermission(beforePolicy.policy(), tool);
         if (decision == PermissionPolicy.Decision.DENY) {
             return new SingleToolOutcome(
                     ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName),
@@ -113,6 +145,17 @@ final class ToolInvocationRunner {
             return new SingleToolOutcome(
                     ledger.commitAndEmit(runId, call,
                             ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
+                    null);
+        }
+
+        if (tool instanceof HandoffTool && handoffCount >= runtime.maxHandoffsPerRun()) {
+            return new SingleToolOutcome(
+                    ledger.commitAndEmit(
+                            runId,
+                            call,
+                            ToolResult.error("Handoff limit reached (" + runtime.maxHandoffsPerRun()
+                                    + " handoffs in this run). Continue answering directly without transferring."),
                             AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
                     null);
         }
@@ -136,7 +179,8 @@ final class ToolInvocationRunner {
 
         ContentBlock.ToolResultBlock resultBlock = executeValidatedTool(
                 runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
-                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger, startNanos, approvalWaitMs);
+                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
+                startNanos, approvalWaitMs, activeProfileId, handoffCount);
         return new SingleToolOutcome(resultBlock, null);
     }
 
@@ -154,6 +198,27 @@ final class ToolInvocationRunner {
                                                       BatchResultLedger ledger,
                                                       long startNanos,
                                                       long approvalWaitMs) {
+        return executeValidatedTool(runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
+                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
+                startNanos, approvalWaitMs, null, 0);
+    }
+
+    ContentBlock.ToolResultBlock executeValidatedTool(String runId,
+                                                      ContentBlock.ToolCallBlock call,
+                                                      AgentTool tool,
+                                                      Map<String, Object> effectiveArgs,
+                                                      String modifiedCanonicalJson,
+                                                      AgentSession.PolicyState beforePolicy,
+                                                      boolean requiresApproval,
+                                                      EffectiveRunConfig runConfig,
+                                                      AbortSignal signal,
+                                                      Map<String, Object> inheritedAttributes,
+                                                      Consumer<AgentEvent> emitter,
+                                                      BatchResultLedger ledger,
+                                                      long startNanos,
+                                                      long approvalWaitMs,
+                                                      String activeProfileId,
+                                                      int handoffCount) {
         long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
         String toolName = call.name();
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
@@ -169,6 +234,12 @@ final class ToolInvocationRunner {
 
         Map<String, Object> attrs = buildToolAttributes(
                 inheritedAttributes, runConfig.toolAttributes(), projectedState, safeApprovalWaitMs, false);
+        if (tool instanceof HandoffTool) {
+            if (activeProfileId != null) {
+                attrs.put(ToolContext.ATTR_INTERNAL_ACTIVE_PROFILE_ID, activeProfileId);
+            }
+            attrs.put(ToolContext.ATTR_INTERNAL_HANDOFF_COUNT, handoffCount + 1);
+        }
 
         Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
         long execStartNanos = System.nanoTime();
@@ -301,7 +372,7 @@ final class ToolInvocationRunner {
         if (approvedForInitialGeneration) {
             return "Permission policy changed before tool execution; tool '" + tool.spec().name() + "' blocked.";
         }
-        if (current.policy().evaluate(tool) == PermissionPolicy.Decision.ALLOW) {
+        if (evaluatePermission(current.policy(), tool) == PermissionPolicy.Decision.ALLOW) {
             return null;
         }
         return "Permission policy changed before tool execution; tool '" + tool.spec().name() + "' blocked.";

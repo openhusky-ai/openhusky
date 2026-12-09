@@ -19,10 +19,25 @@ public record SessionProjection(
         String title,
         SessionEntry.ModelChangeEntry activeModel,
         Map<String, Set<String>> approvedToolsByPolicy,
-        SessionEntry.PendingApprovalEntry pendingApproval
+        SessionEntry.PendingApprovalEntry pendingApproval,
+        SessionEntry.ProfileChangeEntry activeProfile
 ) {
     public static final SessionProjection EMPTY =
-            new SessionProjection(List.of(), Map.of(), null, null, Map.of(), null);
+            new SessionProjection(List.of(), Map.of(), null, null, Map.of(), null, null);
+
+    /**
+     * Backward-compatible 6-arg constructor delegating {@code null} {@code activeProfile}.
+     */
+    public SessionProjection(
+            List<Message> messages,
+            Map<String, Map<String, Object>> state,
+            String title,
+            SessionEntry.ModelChangeEntry activeModel,
+            Map<String, Set<String>> approvedToolsByPolicy,
+            SessionEntry.PendingApprovalEntry pendingApproval
+    ) {
+        this(messages, state, title, activeModel, approvedToolsByPolicy, pendingApproval, null);
+    }
 
     public SessionProjection {
         messages = messages == null ? List.of() : List.copyOf(messages);
@@ -46,5 +61,12 @@ public record SessionProjection(
      */
     public Optional<SessionEntry.PendingApprovalEntry> activePendingApproval() {
         return Optional.ofNullable(pendingApproval);
+    }
+
+    /**
+     * Convenience accessor returning the active profile ID, or {@code null} if none/root.
+     */
+    public String activeProfileId() {
+        return activeProfile != null ? activeProfile.profileId() : null;
     }
 }

@@ -3,6 +3,7 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -53,6 +54,7 @@ final class EagerToolDispatcher {
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<String, EagerTask> tasksByCallId = new LinkedHashMap<>();
     private boolean discarded;
+    private boolean seenHandoffCall;
 
     EagerToolDispatcher(AgentRuntime runtime,
                         String sessionId,
@@ -88,13 +90,22 @@ final class EagerToolDispatcher {
         }
 
         AgentTool tool = toolCatalog.get(call.name());
+        if (tool instanceof HandoffTool) {
+            lock.lock();
+            try {
+                seenHandoffCall = true;
+            } finally {
+                lock.unlock();
+            }
+            return;
+        }
         if (tool == null || tool.executionMode() != ToolExecutionMode.PARALLEL_SAFE) {
             return;
         }
 
         AgentSession.PolicyState policyState = AgentLoop.effectivePolicyState(
                 runtime, runConfig.policyStateSupplier());
-        if (policyState.policy().evaluate(tool) != PermissionPolicy.Decision.ALLOW) {
+        if (ToolInvocationRunner.evaluatePermission(policyState.policy(), tool) != PermissionPolicy.Decision.ALLOW) {
             return;
         }
 
@@ -109,7 +120,7 @@ final class EagerToolDispatcher {
         EagerTask task;
         lock.lock();
         try {
-            if (discarded || tasksByCallId.containsKey(call.id()) || runSignal.isAborted()) {
+            if (discarded || seenHandoffCall || tasksByCallId.containsKey(call.id()) || runSignal.isAborted()) {
                 return;
             }
             task = new EagerTask(call, tool, policyState, parsedArgs);
@@ -129,6 +140,7 @@ final class EagerToolDispatcher {
         List<EagerTask> toCancel;
         lock.lock();
         try {
+            seenHandoffCall = false;
             if (tasksByCallId.isEmpty()) {
                 return;
             }
@@ -191,7 +203,7 @@ final class EagerToolDispatcher {
             return null;
         }
         AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
-        if (currentPolicy.policy().evaluate(task.tool()) != PermissionPolicy.Decision.ALLOW) {
+        if (ToolInvocationRunner.evaluatePermission(currentPolicy.policy(), task.tool()) != PermissionPolicy.Decision.ALLOW) {
             task.cancel("Permission policy changed before reconciliation");
             return null;
         }

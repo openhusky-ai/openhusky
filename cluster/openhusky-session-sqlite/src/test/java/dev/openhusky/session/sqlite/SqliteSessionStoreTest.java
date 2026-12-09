@@ -160,4 +160,26 @@ class SqliteSessionStoreTest extends SessionStoreContractTest {
             assertEquals(9, store.list(SessionQuery.all()).size());
         }
     }
+
+    @Test
+    void persistsAndReloadsProfileChangeAndActiveWindowWithZeroDdlChanges(@TempDir Path tempDir) {
+        Path dbPath = tempDir.resolve("profile-sessions.db");
+        Instant t0 = Instant.parse("2026-12-09T11:00:00Z");
+
+        try (SqliteSessionStore store = SqliteSessionStore.open(dbPath)) {
+            store.create(SessionHeader.builder("s-prof").createdAt(t0).tenantId("t1").build());
+            store.appendToLeaf("s-prof", p -> new SessionEntry.MessageEntry("m1", p, t0.plusSeconds(1), Message.UserMessage.of("hi")));
+            store.appendToLeaf("s-prof", p -> new SessionEntry.ProfileChangeEntry("pc1", p, t0.plusSeconds(2), "billing", "triage", "refund", true));
+            store.appendToLeaf("s-prof", p -> new SessionEntry.MessageEntry("m2", p, t0.plusSeconds(3), Message.UserMessage.of("invoice")));
+            var base = SessionProjector.computeBaseSnapshot(store.getActiveBranch("s-prof"), "m2");
+            store.appendToLeaf("s-prof", p -> new SessionEntry.CompactionEntry("c1", p, t0.plusSeconds(4), "sum", "m2", 100, Map.of(), base));
+
+            var head = store.loadHead("s-prof").orElseThrow();
+            assertEquals("billing", head.snapshot().activeProfileId());
+            var window = store.loadActiveWindow("s-prof").orElseThrow();
+            assertEquals("billing", SessionProjector.project(window.entries()).activeProfileId());
+            assertEquals(List.of("s-prof"), store.list(SessionQuery.builder().tenantId("t1").textQuery("billing").build())
+                    .stream().map(SessionSummary::id).toList());
+        }
+    }
 }

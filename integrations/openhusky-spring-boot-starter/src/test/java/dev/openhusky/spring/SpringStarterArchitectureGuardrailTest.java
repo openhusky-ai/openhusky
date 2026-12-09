@@ -29,7 +29,8 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.harness..",
                         "dev.openhusky.examples..",
                         "dev.openhusky.sandbox..",
-                        "dev.openhusky.eval..")
+                        "dev.openhusky.eval..",
+                        "dev.openhusky.flow..")
                 .check(classes);
     }
 
@@ -66,6 +67,7 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.skills..",
                         "dev.openhusky.sandbox..",
                         "dev.openhusky.eval..",
+                        "dev.openhusky.flow..",
                         "io.micrometer..",
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.session.jdbc..",

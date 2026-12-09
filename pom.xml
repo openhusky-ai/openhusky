@@ -53,6 +53,7 @@
         <module>sandbox/openhusky-sandbox</module>
         <module>sandbox/openhusky-sandbox-instabox</module>
         <module>extensions/openhusky-eval</module>
+        <module>extensions/openhusky-flow</module>
         <module>openhusky-harness</module>
         <module>integrations/openhusky-spring-boot-starter</module>
         <module>openhusky-examples</module>

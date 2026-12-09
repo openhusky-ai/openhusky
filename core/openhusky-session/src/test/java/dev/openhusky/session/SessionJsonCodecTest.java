@@ -119,12 +119,23 @@ class SessionJsonCodecTest {
                 Map.of("ticket", "T-7")
         );
 
-        List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11);
+        // 9. ProfileChangeEntry
+        SessionEntry.ProfileChangeEntry e12 = new SessionEntry.ProfileChangeEntry(
+                "e12", "e11", t0.plusSeconds(12),
+                "billing", "triage", "Customer asked for invoice refund", true
+        );
+        SessionEntry.ProfileChangeEntry e13 = new SessionEntry.ProfileChangeEntry(
+                "e13", "e12", t0.plusSeconds(13),
+                null, "billing", "non_sticky_turn_reset", false
+        );
+
+        List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13);
         for (SessionEntry entry : entries) {
             String json = SessionJsonCodec.encodeEntry(entry);
             SessionEntry decoded = SessionJsonCodec.decodeEntry(json);
             assertEquals(entry, decoded, "Lossless round-trip failed for " + entry.getClass().getSimpleName());
         }
+        assertTrue(SessionJsonCodec.encodeEntry(e12).contains("\"entryType\":\"profile_change\""));
 
         // Verify SystemMessage & UserMessage round-trip
         Message sys = Message.SystemMessage.of("You are helpful.");
@@ -155,14 +166,25 @@ class SessionJsonCodecTest {
                 "Checkout Flow",
                 model,
                 Map.of("fp-1", java.util.Set.of("refund", "write_file")),
-                pending
+                pending,
+                new SessionEntry.ProfileChangeEntry("pc1", "p1", t0.plusSeconds(1), "billing", "triage", "refund", true)
         );
 
         String snapJson = SessionJsonCodec.encodeBranchSnapshot(snapshot);
         BranchSnapshot decodedSnap = SessionJsonCodec.decodeBranchSnapshot(snapJson);
         assertEquals(snapshot, decodedSnap);
+        assertEquals("billing", decodedSnap.activeProfileId());
         assertEquals(BranchSnapshot.EMPTY, SessionJsonCodec.decodeBranchSnapshot(null));
         assertEquals(BranchSnapshot.EMPTY, SessionJsonCodec.decodeBranchSnapshot("   "));
+
+        // Pre-RFC-025 BranchSnapshot JSON without activeProfile deserializes cleanly with activeProfile == null
+        String preRfc025SnapshotJson = "{\"state\":{\"cart\":{\"qty\":2}},\"title\":\"Legacy\","
+                + "\"activeModel\":null,\"approvedToolsByPolicy\":{},\"pendingApproval\":null}";
+        BranchSnapshot decodedLegacySnap = SessionJsonCodec.decodeBranchSnapshot(preRfc025SnapshotJson);
+        assertNull(decodedLegacySnap.activeProfile());
+        assertNull(decodedLegacySnap.activeProfileId());
+        assertEquals("Legacy", decodedLegacySnap.title());
+        assertEquals(Map.of("qty", 2), decodedLegacySnap.state().get("cart"));
 
         SessionEntry.CompactionEntry selfContained = new SessionEntry.CompactionEntry(
                 "comp-1", "p1", t0.plusSeconds(2), "Compacted", "e-kept", 8000,

@@ -40,6 +40,7 @@ public sealed interface AgentEvent permits
         AgentEvent.ScheduleUpdated,
         AgentEvent.CompactionApplied,
         AgentEvent.ModelChanged,
+        AgentEvent.AgentHandoff,
         AgentEvent.PermissionPolicyChanged,
         AgentEvent.DoomLoopDetected,
         AgentEvent.ModelRetryScheduled,
@@ -186,6 +187,26 @@ public sealed interface AgentEvent permits
     record CompactionApplied(String sessionId, String runId, int messagesBefore, int messagesAfter, Instant timestamp) implements AgentEvent {}
 
     record ModelChanged(String sessionId, String runId, String providerId, String modelId, String reasoningEffort, Instant timestamp) implements AgentEvent {}
+
+    /**
+     * Emitted when active control transfers between {@link dev.openhusky.core.handoff.AgentProfile}s
+     * within the same session (or resets to the default/root profile on a new turn after a non-sticky profile).
+     */
+    record AgentHandoff(
+            String sessionId,
+            String runId,
+            String fromProfileId,
+            String toProfileId,
+            String reason,
+            boolean sticky,
+            int handoffCount,
+            Instant timestamp
+    ) implements AgentEvent {
+        public AgentHandoff {
+            handoffCount = Math.max(0, handoffCount);
+            timestamp = timestamp != null ? timestamp : Instant.now();
+        }
+    }
 
     record PermissionPolicyChanged(String sessionId, String runId, String modeName, Instant timestamp) implements AgentEvent {}
 

@@ -16,6 +16,7 @@ import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.guardrail.GuardrailAction;
 import dev.openhusky.core.guardrail.GuardrailDirection;
 import dev.openhusky.core.guardrail.InputGuardrail;
+import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -156,8 +158,11 @@ final class AgentLoop {
                 drainRequested, fencingToken, inheritedAttributes, emitter);
         InputGuardrail.Source initialSource = resolveInitialInputSource(initialUserMessage, inheritedAttributes);
         TurnInput initialTurn = new TurnInput(initialUserMessage, initialSource);
-        return executeRunEnvelope(ctx, structuredTask, "USER_PROMPT", (state, signal) ->
-                drainFollowUpTurns(state, initialTurn, ctx));
+        return executeRunEnvelope(ctx, structuredTask, "USER_PROMPT", (state, signal) -> {
+            state.activeProfileId = ProfileResolver.resolveActiveProfileId(
+                    runtime, ctx.windowState().projection().activeProfile());
+            drainFollowUpTurns(state, initialTurn, ctx);
+        });
     }
 
     RunResult resumeApproval(RunWindowState windowState,
@@ -179,19 +184,42 @@ final class AgentLoop {
         return executeRunEnvelope(ctx, (StructuredOutputTask<Void>) null, "RESUME_APPROVAL", (state, signal) -> {
             state.turnsExecuted = 1;
             int turnIndex = Math.max(1, pending.turnIndex());
+            state.activeProfileId = ProfileResolver.resolveActiveProfileId(
+                    runtime, ctx.windowState().projection().activeProfile());
+            Object hc = pending.metadata().get("handoffCount");
+            state.handoffCount = (hc instanceof Number num) ? Math.max(0, num.intValue()) : 0;
+
             controlPlane.pollAbort(state.runId, ctx.controller());
             signal.throwIfAborted();
 
             ApprovalCheckpointRecovery.ResumedPendingContext resumed =
                     approvalRecovery.executeResumedPendingTool(
                             state.runId, ctx.windowState(), branch, stepSnapshot, pending, decision,
-                            ctx.runConfig(), ctx.controller(), ctx.fencingToken(), ctx.inheritedAttributes(), ctx.emitter());
+                            ctx.runConfig(), ctx.controller(), ctx.fencingToken(), ctx.inheritedAttributes(),
+                            ctx.emitter(), state.activeProfileId, state.handoffCount);
 
-            ToolBatchExecutor.ToolBatchOutcome remainingOutcome = toolBatchExecutor.continueRemainingBatch(
-                    state.runId, ctx.windowState(), turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
-                    resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(), stepSnapshot,
-                    resumed.toolCatalog(), ctx.runConfig(), resumed.binding(), controlPlane::drainSteeringMerged,
-                    signal, ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken());
+            ToolBatchExecutor.ToolBatchOutcome remainingOutcome;
+            if (resumed.handoffTargetProfileId() != null) {
+                List<ContentBlock.ToolCallBlock> remaining = pending.remainingToolCalls();
+                for (ContentBlock.ToolCallBlock rem : remaining) {
+                    resumed.ledger().recordHandoffSkipped(rem, resumed.handoffTargetProfileId());
+                }
+                remainingOutcome = new ToolBatchExecutor.ToolBatchOutcome(
+                        resumed.ledger().snapshotOrdered(resumed.allOriginalCalls()),
+                        resumed.ledger().snapshotMetadata(),
+                        null,
+                        remaining.size(),
+                        null,
+                        resumed.handoffTargetProfileId(),
+                        resumed.handoffCount());
+            } else {
+                remainingOutcome = toolBatchExecutor.continueRemainingBatch(
+                        state.runId, ctx.windowState(), turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
+                        resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(), stepSnapshot,
+                        resumed.toolCatalog(), resumed.effectiveRunConfig(), resumed.binding(),
+                        controlPlane::drainSteeringMerged, signal, ctx.inheritedAttributes(), ctx.emitter(),
+                        ctx.fencingToken(), state.activeProfileId, state.handoffCount);
+            }
 
             BatchCommitOutcome commitOutcome = commitToolBatchOutcome(
                     state, turnIndex, resumed.allOriginalCalls(), remainingOutcome, resumed.toolCatalog(), 0, ctx);
@@ -375,6 +403,36 @@ final class AgentLoop {
             }
             Message.UserMessage effectiveMessage = blockingOutcome.message();
 
+            if (!runtime.profiles().isEmpty()) {
+                SessionEntry.ProfileChangeEntry latest = ctx.windowState().projection().activeProfile();
+                if ((nextTurn.source() == InputGuardrail.Source.USER_PROMPT
+                        || nextTurn.source() == InputGuardrail.Source.FOLLOW_UP)
+                        && latest != null && !latest.sticky()) {
+                    String resetTarget = runtime.defaultProfileId();
+                    if (!Objects.equals(latest.profileId(), resetTarget)) {
+                        boolean resetSticky = resetTarget == null
+                                || runtime.profile(resetTarget).map(AgentProfile::sticky).orElse(true);
+                        ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
+                                new SessionEntry.ProfileChangeEntry(
+                                        UUID.randomUUID().toString(),
+                                        parentId,
+                                        Instant.now(),
+                                        resetTarget,
+                                        latest.profileId(),
+                                        "non_sticky_turn_reset",
+                                        resetSticky));
+                        state.activeProfileId = resetTarget;
+                        emit(ctx.emitter(), new AgentEvent.AgentHandoff(
+                                sessionId, state.runId, latest.profileId(), resetTarget,
+                                "non_sticky_turn_reset", resetSticky, 0, Instant.now()));
+                    } else {
+                        state.activeProfileId = ProfileResolver.resolveActiveProfileId(runtime, latest);
+                    }
+                } else {
+                    state.activeProfileId = ProfileResolver.resolveActiveProfileId(runtime, latest);
+                }
+            }
+
             state.turnsExecuted++;
             int turnIndex = state.turnsExecuted;
             if (isGenuineHumanUserTurn(effectiveMessage)) {
@@ -428,7 +486,12 @@ final class AgentLoop {
                 }
 
                 // Snapshot (model, client, effort) atomically once for the entire step.
-                AgentSession.ModelBinding binding = ctx.runConfig().modelBindingSupplier().get();
+                AgentProfile activeProfile = ProfileResolver.resolveActiveProfile(runtime, state.activeProfileId);
+                AgentSession.ModelBinding binding = activeProfile != null
+                        ? ProfileResolver.resolveModelBinding(
+                                runtime, activeProfile, ctx.runConfig(), principal,
+                                ctx.runConfig().sessionModelBindingSupplier().get())
+                        : ctx.runConfig().modelBindingSupplier().get();
 
                 // Per-step QuotaPolicy check (Allow / Abortable Throttle / Deny) BEFORE StepStarted.
                 if (state.quotaLease != null) {
@@ -460,7 +523,8 @@ final class AgentLoop {
                     stepResult = modelStepExecutor.executeModelStep(
                             state.runId, turnIndex, currentStepIndex, ctx.windowState(), binding, ctx.runConfig(),
                             forceFinalizationNoTools, responseFormat, ctx.signal(), controlPlane::hasPendingSteering,
-                            ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), stepGate, usageRecorder);
+                            ctx.inheritedAttributes(), ctx.emitter(), ctx.fencingToken(), stepGate, usageRecorder,
+                            state.activeProfileId);
                 } finally {
                     if (stepGate != null) {
                         stepGate.close();
@@ -540,9 +604,11 @@ final class AgentLoop {
 
                     ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
                             state.runId, ctx.windowState(), turnIndex, currentStepIndex, assistantEntry.id(), toolCalls,
-                            stepResult.projectionSnapshot(), stepResult.toolCatalog(), ctx.runConfig(), binding,
+                            stepResult.projectionSnapshot(), stepResult.toolCatalog(),
+                            stepResult.effectiveRunConfig(), stepResult.effectiveBinding(),
                             controlPlane::drainSteeringMerged, ctx.signal(), ctx.inheritedAttributes(),
-                            ctx.emitter(), ctx.fencingToken(), eagerDispatcher);
+                            ctx.emitter(), ctx.fencingToken(), eagerDispatcher,
+                            state.activeProfileId, state.handoffCount);
                     eagerDispatcher = null;
                     BatchCommitOutcome commitOutcome = commitToolBatchOutcome(
                             state, turnIndex, toolCalls, batchOutcome, stepResult.toolCatalog(), stepInTurn, ctx);
@@ -983,6 +1049,10 @@ final class AgentLoop {
         appendMessage(
                 new Message.ToolMessage(List.copyOf(batchOutcome.results()), batchOutcome.metadata()),
                 ctx);
+        if (batchOutcome.handoffTargetProfileId() != null) {
+            state.activeProfileId = batchOutcome.handoffTargetProfileId();
+            state.handoffCount = batchOutcome.handoffCount();
+        }
         controlPlane.pollAbort(state.runId, ctx.controller());
         ctx.signal().throwIfAborted();
 
@@ -1222,6 +1292,8 @@ final class AgentLoop {
         Throwable structuredError;
         PendingApprovalInfo pendingApprovalInfo;
         Instant abortOutputStoppedAt;
+        String activeProfileId;
+        int handoffCount;
 
         RunLoopState(String runId,
                      Instant runStartedAt,

@@ -37,7 +37,7 @@
 | **P0** | **RFC-022** | **内容安全护栏（同步 / 并行 / 流式拦截）与跨 Run 租户配额** | `openhusky-core`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-022](rfc/022-guardrails-and-tenant-quotas.md)）：补齐内核级 `InputGuardrail`（`BLOCKING` + `PARALLEL_TRIPWIRE`）、`OutputStreamGuardrail`（流式滑窗实时掐断与一致落盘）、`QuotaPolicy`（跨 Run/子代理/唤醒统一账本 + HTTP 429）；防 BYOK 旁路 |
 | **P0** | **RFC-023** | **OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放** | `openhusky-otel`, `openhusky-spring-boot-starter`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc` | ✅ **已实现**（[RFC-023](rfc/023-otel-metrics-spring-multiagent-and-sql-dialect.md)）：补齐 OTel `Meter` 指标（TTFT/Token/Tool/HITL/DoomLoop/Guardrail/Quota/Run/Retry）；Starter 打破单模型/单 Agent 假设并解耦单机 JDBC SessionStore；补齐 MySQL/PG 独立迁移脚本与可扩展 `SqlDialect` SPI |
 | **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-024](rfc/024-artifacts-memory-and-knowledge-citation.md)）：根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit` / `AsyncMemoryIngestionListener`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
-| **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | 补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
+| **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-025](rfc/025-handoff-flow-and-plan-toolkit.md)）：补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
 | **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | `openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet） |
 | **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | `McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + Prompts 轻量转换；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server） |
 | **P2** | **RFC-028+** | **多云 / 高并发 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `cluster/openhusky-cluster-redis`, `extensions/*`, `protocols/openhusky-agui` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；`cluster-redis`（Jedis 加速热路径）；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
@@ -138,7 +138,7 @@
      - `@FunctionalInterface KnowledgeRetriever`（强透传 `Principal` 防租户越权）+ `KnowledgeChunk` + `Citation` + `KnowledgeToolkit`（自动将结构化 `List<Citation>` 写入 `ToolResult.details`，零改动打通 AG-UI 溯源卡片与 `openhusky-eval` 离线回放）；
      - 提供 Spring AI `VectorStore` / LangChain4j `ContentRetriever` / Elasticsearch 20 行桥接文档与示例。
 
-#### RFC-025 · 同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）
+#### RFC-025 · 同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）（✅ 已实现，详见 [RFC-025](rfc/025-handoff-flow-and-plan-toolkit.md)）
 - **核心设计**：
   1. **同 Session `Handoff`（不打破单 `AgentSession` / 单 Lease / 单 AG-UI SSE 流）**：
      - `core/openhusky-session` 新增 `SessionEntry.ProfileChangeEntry`（与 `ModelChangeEntry` 对称，纳入 `BranchSnapshot`，**0 DDL 变更**）；
@@ -211,7 +211,7 @@ Wave 1 (P0 · 企业准入与内核补盲 — 建议 0.7.0)
 
 Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
   ├── ✅ RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
-  ├── RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
+  ├── ✅ RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
   ├── RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
   └── RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
 

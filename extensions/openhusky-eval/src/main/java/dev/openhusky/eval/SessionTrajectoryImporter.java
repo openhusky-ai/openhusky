@@ -78,6 +78,19 @@ public final class SessionTrajectoryImporter {
                     attrs.put("reasoningEffort", mc.reasoningEffort());
                 }
                 lifecycleEvents.add(new RecordedLifecycleEvent("ModelChanged", mc.timestamp(), attrs));
+            } else if (entry instanceof SessionEntry.ProfileChangeEntry pc) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                if (pc.previousProfileId() != null) {
+                    attrs.put("fromProfileId", pc.previousProfileId());
+                }
+                if (pc.profileId() != null) {
+                    attrs.put("toProfileId", pc.profileId());
+                }
+                if (pc.reason() != null) {
+                    attrs.put("reason", pc.reason());
+                }
+                attrs.put("sticky", pc.sticky());
+                lifecycleEvents.add(new RecordedLifecycleEvent("AgentHandoff", pc.timestamp(), attrs));
             } else if (entry instanceof SessionEntry.CompactionEntry ce) {
                 runningMessages.clear();
                 runningMessages.add(Message.UserMessage.of(

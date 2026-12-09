@@ -367,6 +367,23 @@ public final class TrajectoryRecorder {
                 }
                 active.addLifecycleEvent("QuotaExceeded", qe.timestamp(), attrs);
             }
+        } else if (event instanceof AgentEvent.AgentHandoff ah) {
+            ActiveTrajectory active = ah.runId() != null ? activeRuns.get(ah.runId()) : null;
+            if (active != null) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                if (ah.fromProfileId() != null) {
+                    attrs.put("fromProfileId", ah.fromProfileId());
+                }
+                if (ah.toProfileId() != null) {
+                    attrs.put("toProfileId", ah.toProfileId());
+                }
+                if (ah.reason() != null) {
+                    attrs.put("reason", ah.reason());
+                }
+                attrs.put("sticky", ah.sticky());
+                attrs.put("handoffCount", ah.handoffCount());
+                active.addLifecycleEvent("AgentHandoff", ah.timestamp(), attrs);
+            }
         } else if (event instanceof AgentEvent.RunError re) {
             ActiveTrajectory active = activeRuns.get(re.runId());
             if (active != null) {

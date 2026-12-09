@@ -150,6 +150,18 @@ class OpenHuskyMicrometerAutoConfigurationTest {
                     assertThat(completed).isNotNull();
                     assertThat(completed.count()).isEqualTo(1.0);
 
+                    runtime.emitRuntimeEvent("sess-high-card", Principal.anonymous(),
+                            new dev.openhusky.core.event.AgentEvent.AgentHandoff(
+                                    "sess-high-card", "run-1", "triage", "billing",
+                                    "sensitive user reason", true, 1, java.time.Instant.now()));
+                    Counter handoffs = meterRegistry.find("openhusky.agent.handoffs")
+                            .tag("openhusky.handoff.from_profile", "triage")
+                            .tag("openhusky.handoff.to_profile", "billing")
+                            .tag("gen_ai.agent.name", "ops")
+                            .counter();
+                    assertThat(handoffs).isNotNull();
+                    assertThat(handoffs.count()).isEqualTo(1.0);
+
                     // Strict low-cardinality verification
                     for (Meter meter : meterRegistry.getMeters()) {
                         for (Tag tag : meter.getId().getTags()) {

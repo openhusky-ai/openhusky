@@ -4,6 +4,7 @@ import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -79,28 +80,76 @@ final class ToolBatchExecutor {
                                       Consumer<AgentEvent> emitter,
                                       long fencingToken,
                                       EagerToolDispatcher eagerDispatcher) {
+        return executeToolBatch(runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls,
+                stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes,
+                emitter, fencingToken, eagerDispatcher, null, 0);
+    }
+
+    ToolBatchOutcome executeToolBatch(String runId,
+                                      RunWindowState windowState,
+                                      int turnIndex,
+                                      int stepIndex,
+                                      String assistantMessageEntryId,
+                                      List<ContentBlock.ToolCallBlock> calls,
+                                      StepProjectionSnapshot stepSnapshot,
+                                      ResolvedToolCatalog toolCatalog,
+                                      EffectiveRunConfig runConfig,
+                                      AgentSession.ModelBinding binding,
+                                      Supplier<String> steeringDrainer,
+                                      AbortSignal signal,
+                                      Map<String, Object> inheritedAttributes,
+                                      Consumer<AgentEvent> emitter,
+                                      long fencingToken,
+                                      EagerToolDispatcher eagerDispatcher,
+                                      String activeProfileId,
+                                      int handoffCount) {
         Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchResultLedger ledger = newLedger(windowState, fencingToken, stepSnapshot.state());
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
-                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter,
+                fencingToken, activeProfileId, handoffCount);
         try {
             ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
             if (earlySteered != null) {
                 return earlySteered;
             }
-            EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher);
-            CallPartition partition = partitionRemainingCalls(ctx, claimed.remainingCalls());
+            int firstHandoffIdx = findFirstHandoffIndex(calls, toolCatalog);
+            if (firstHandoffIdx < 0) {
+                EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, calls);
+                CallPartition partition = partitionRemainingCalls(ctx, claimed.remainingCalls());
 
+                if (!claimed.matchedEager().isEmpty()) {
+                    reconcileMatchedEagerTasks(ctx, claimed.matchedEager());
+                }
+                if (partition.parallelSafe().size() > 1) {
+                    prepareAndDispatchParallelCalls(ctx, partition.parallelSafe(), partition.sequential());
+                }
+                return executeSequentialCalls(ctx, partition.sequential());
+            }
+
+            List<ContentBlock.ToolCallBlock> prefixCalls = firstHandoffIdx > 0
+                    ? calls.subList(0, firstHandoffIdx)
+                    : List.of();
+            List<ContentBlock.ToolCallBlock> suffixCalls = calls.subList(firstHandoffIdx, calls.size());
+
+            EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, prefixCalls);
+            CallPartition prefixPartition = partitionRemainingCalls(ctx, claimed.remainingCalls());
             if (!claimed.matchedEager().isEmpty()) {
                 reconcileMatchedEagerTasks(ctx, claimed.matchedEager());
             }
-            if (partition.parallelSafe().size() > 1) {
-                prepareAndDispatchParallelCalls(ctx, partition.parallelSafe(), partition.sequential());
+            List<ContentBlock.ToolCallBlock> combinedSequential = new ArrayList<>(
+                    prefixPartition.sequential().size() + suffixCalls.size());
+            if (prefixPartition.parallelSafe().size() > 1) {
+                prepareAndDispatchParallelCalls(ctx, prefixPartition.parallelSafe(), combinedSequential);
+            } else if (prefixPartition.parallelSafe().size() == 1) {
+                combinedSequential.addAll(prefixPartition.parallelSafe());
             }
-            return executeSequentialCalls(ctx, partition.sequential());
+            combinedSequential.addAll(prefixPartition.sequential());
+            combinedSequential.addAll(suffixCalls);
+            return executeSequentialCalls(ctx, combinedSequential);
         } catch (StaleSessionWriteException stale) {
             ledger.closeWithoutPersisting();
             throw stale;
@@ -137,13 +186,16 @@ final class ToolBatchExecutor {
                                             AbortSignal signal,
                                             Map<String, Object> inheritedAttributes,
                                             Consumer<AgentEvent> emitter,
-                                            long fencingToken) {
+                                            long fencingToken,
+                                            String activeProfileId,
+                                            int handoffCount) {
         Objects.requireNonNull(windowState, "windowState");
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
-                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter, fencingToken);
+                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter,
+                fencingToken, activeProfileId, handoffCount);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
         } catch (StaleSessionWriteException stale) {
@@ -156,6 +208,16 @@ final class ToolBatchExecutor {
             ledger.closeAndPersistAborted(allOriginalCalls);
             throw ex;
         }
+    }
+
+    private static int findFirstHandoffIndex(List<ContentBlock.ToolCallBlock> calls,
+                                             ResolvedToolCatalog toolCatalog) {
+        for (int i = 0; i < calls.size(); i++) {
+            if (toolCatalog.get(calls.get(i).name()) instanceof HandoffTool) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private ToolBatchOutcome trySkipBatchOnEarlySteering(BatchContext ctx, EagerToolDispatcher eagerDispatcher) {
@@ -175,14 +237,18 @@ final class ToolBatchExecutor {
                 ctx.ledger().snapshotMetadata(),
                 earlySteering,
                 ctx.allCalls().size(),
-                null);
+                null,
+                null,
+                ctx.handoffCount());
     }
 
-    private EagerClaimResult claimEagerTasks(BatchContext ctx, EagerToolDispatcher eagerDispatcher) {
+    private EagerClaimResult claimEagerTasks(BatchContext ctx,
+                                             EagerToolDispatcher eagerDispatcher,
+                                             List<ContentBlock.ToolCallBlock> eligibleCalls) {
         List<EagerToolDispatcher.EagerTask> matchedEager = new ArrayList<>();
-        List<ContentBlock.ToolCallBlock> remainingCalls = new ArrayList<>(ctx.allCalls().size());
+        List<ContentBlock.ToolCallBlock> remainingCalls = new ArrayList<>(eligibleCalls.size());
         if (eagerDispatcher != null) {
-            for (ContentBlock.ToolCallBlock call : ctx.allCalls()) {
+            for (ContentBlock.ToolCallBlock call : eligibleCalls) {
                 EagerToolDispatcher.EagerTask claimed = eagerDispatcher.claimMatched(call, ctx.policyStateSupplier());
                 if (claimed != null) {
                     matchedEager.add(claimed);
@@ -192,7 +258,7 @@ final class ToolBatchExecutor {
             }
             eagerDispatcher.cancelRemaining();
         } else {
-            remainingCalls.addAll(ctx.allCalls());
+            remainingCalls.addAll(eligibleCalls);
         }
         return new EagerClaimResult(matchedEager, remainingCalls);
     }
@@ -203,7 +269,9 @@ final class ToolBatchExecutor {
         List<ContentBlock.ToolCallBlock> sequential = new ArrayList<>();
         for (ContentBlock.ToolCallBlock call : remainingCalls) {
             AgentTool tool = ctx.toolCatalog().get(call.name());
-            PermissionPolicy.Decision perm = tool != null ? batchPolicy.evaluate(tool) : batchPolicy.evaluate(call.name());
+            PermissionPolicy.Decision perm = tool != null
+                    ? ToolInvocationRunner.evaluatePermission(batchPolicy, tool)
+                    : batchPolicy.evaluate(call.name());
             if (tool != null
                     && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
                     && perm == PermissionPolicy.Decision.ALLOW) {
@@ -274,7 +342,7 @@ final class ToolBatchExecutor {
         AgentTool tool = ctx.toolCatalog().get(toolName);
         AgentSession.PolicyState beforePolicy = AgentLoop.effectivePolicyState(runtime, ctx.policyStateSupplier());
         PermissionPolicy.Decision decision = tool != null
-                ? beforePolicy.policy().evaluate(tool)
+                ? ToolInvocationRunner.evaluatePermission(beforePolicy.policy(), tool)
                 : PermissionPolicy.Decision.DENY;
 
         if (tool != null && decision == PermissionPolicy.Decision.REQUIRE_APPROVAL) {
@@ -326,7 +394,8 @@ final class ToolBatchExecutor {
                 skipped++;
             }
             return new ToolBatchOutcome(
-                    ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(), steering, skipped, null);
+                    ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(),
+                    steering, skipped, null, null, ctx.handoffCount());
         }
 
         for (int i = 0; i < sequential.size(); i++) {
@@ -339,17 +408,56 @@ final class ToolBatchExecutor {
                         skipped++;
                     }
                     return new ToolBatchOutcome(
-                            ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(), midSteering, skipped, null);
+                            ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(),
+                            midSteering, skipped, null, null, ctx.handoffCount());
                 }
             }
             ContentBlock.ToolCallBlock call = sequential.get(i);
             ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
                     ctx.runId(), ctx.windowState(), call, ctx.stepSnapshot(), ctx.toolCatalog(), ctx.runConfig(),
-                    ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken());
+                    ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken(),
+                    ctx.activeProfileId(), ctx.handoffCount());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
             }
             ctx.signal().throwIfAborted();
+
+            AgentTool executedTool = ctx.toolCatalog().get(call.name());
+            if (executedTool instanceof HandoffTool ht
+                    && outcome.resultBlock() != null
+                    && !outcome.resultBlock().isError()) {
+                int nextHandoffCount = ctx.handoffCount() + 1;
+                String fromProfileId = ctx.activeProfileId();
+                String targetProfileId = ht.targetProfileId();
+                String reason = extractReasonFromLedgerOrCall(ctx.ledger(), call);
+                boolean sticky = ht.targetProfile().sticky();
+
+                ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
+                        new SessionEntry.ProfileChangeEntry(
+                                UUID.randomUUID().toString(),
+                                parentId,
+                                Instant.now(),
+                                targetProfileId,
+                                fromProfileId,
+                                reason,
+                                sticky));
+                AgentLoop.emit(ctx.emitter(), new AgentEvent.AgentHandoff(
+                        sessionId, ctx.runId(), fromProfileId, targetProfileId,
+                        reason, sticky, nextHandoffCount, Instant.now()));
+
+                for (int j = i + 1; j < sequential.size(); j++) {
+                    ctx.ledger().recordHandoffSkipped(sequential.get(j), targetProfileId);
+                    skipped++;
+                }
+                return new ToolBatchOutcome(
+                        ctx.ledger().snapshotOrdered(ctx.allCalls()),
+                        ctx.ledger().snapshotMetadata(),
+                        null,
+                        skipped,
+                        null,
+                        targetProfileId,
+                        nextHandoffCount);
+            }
         }
 
         ctx.signal().throwIfAborted();
@@ -357,7 +465,25 @@ final class ToolBatchExecutor {
             steering = ctx.steeringDrainer().get();
         }
         return new ToolBatchOutcome(
-                ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(), steering, skipped, null);
+                ctx.ledger().snapshotOrdered(ctx.allCalls()), ctx.ledger().snapshotMetadata(),
+                steering, skipped, null, null, ctx.handoffCount());
+    }
+
+    private static String extractReasonFromLedgerOrCall(BatchResultLedger ledger,
+                                                        ContentBlock.ToolCallBlock call) {
+        Map<String, Object> callDetails = ledger.snapshotToolDetails().get(call.id());
+        if (callDetails != null) {
+            Object r = callDetails.get("reason");
+            if (r instanceof String s && !s.isBlank()) {
+                return s.trim();
+            }
+            return null;
+        }
+        try {
+            return HandoffTool.extractReason(ToolInvocationRunner.parseArgsStrict(call.argumentsJson()));
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private ToolBatchOutcome persistSuspendedApproval(BatchContext ctx,
@@ -373,6 +499,10 @@ final class ToolBatchExecutor {
         Map<String, String> completedMods = ctx.ledger().snapshotApprovalModifications();
         String modelId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().id() : null;
         String providerId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().provider() : null;
+
+        Map<String, Object> pendingMeta = (ctx.handoffCount() > 0 || !runtime.profiles().isEmpty())
+                ? Map.of("handoffCount", ctx.handoffCount())
+                : Map.of();
 
         ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.PendingApprovalEntry(
@@ -396,7 +526,7 @@ final class ToolBatchExecutor {
                         modelId,
                         providerId,
                         sr.policyFingerprint(),
-                        Map.of()
+                        pendingMeta
                 ));
         ctx.ledger().closeWithoutPersisting();
         AgentLoop.emit(ctx.emitter(), new AgentEvent.ApprovalRequested(
@@ -404,7 +534,7 @@ final class ToolBatchExecutor {
                 sr.call().argumentsJson(), sr.reason(), Instant.now()));
         PendingApprovalInfo info = new PendingApprovalInfo(
                 approvalId, ctx.runId(), sr.call().id(), sr.call().name(), sr.call().argumentsJson(), sr.reason());
-        return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info);
+        return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info, null, ctx.handoffCount());
     }
 
     private void dispatchParallelCalls(BatchContext ctx,
@@ -576,7 +706,9 @@ final class ToolBatchExecutor {
             Map<String, Object> metadata,
             String steeringText,
             int skippedCount,
-            PendingApprovalInfo suspendedApproval
+            PendingApprovalInfo suspendedApproval,
+            String handoffTargetProfileId,
+            int handoffCount
     ) {}
 
     private record BatchContext(
@@ -595,7 +727,9 @@ final class ToolBatchExecutor {
             AbortSignal signal,
             Map<String, Object> inheritedAttributes,
             Consumer<AgentEvent> emitter,
-            long fencingToken
+            long fencingToken,
+            String activeProfileId,
+            int handoffCount
     ) {
         Supplier<AgentSession.PolicyState> policyStateSupplier() {
             return runConfig.policyStateSupplier();

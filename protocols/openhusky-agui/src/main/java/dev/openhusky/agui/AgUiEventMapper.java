@@ -256,6 +256,16 @@ public final class AgUiEventMapper {
                 v.put("modelId", mc.modelId());
                 v.put("reasoningEffort", mc.reasoningEffort());
                 out.add(new AgUiEvent.Custom("openhusky:model_changed", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.AgentHandoff ah) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("fromProfile", ah.fromProfileId());
+                v.put("toProfile", ah.toProfileId());
+                if (ah.reason() != null) {
+                    v.put("reason", ah.reason());
+                }
+                v.put("sticky", ah.sticky());
+                v.put("handoffCount", ah.handoffCount());
+                out.add(new AgUiEvent.Custom("openhusky:agent_handoff", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.PermissionPolicyChanged ppc) {
                 Map<String, Object> v = new LinkedHashMap<>();
                 v.put("modeName", ppc.modeName());

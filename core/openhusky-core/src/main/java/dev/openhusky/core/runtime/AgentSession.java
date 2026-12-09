@@ -13,6 +13,7 @@ import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
+import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.Principal;
@@ -250,6 +251,49 @@ public final class AgentSession {
 
     public PermissionPolicy activePermissionPolicy() {
         return policyState.get().policy();
+    }
+
+    public Optional<String> activeProfileId() {
+        if (runtime.profiles().isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<SessionHead> head = runtime.sessionStore().loadHead(sessionId);
+        if (head.isPresent()) {
+            verifyAccess(head.get().header());
+            return Optional.ofNullable(ProfileResolver.resolveActiveProfileId(
+                    runtime, head.get().snapshot().activeProfile()));
+        }
+        return Optional.ofNullable(runtime.defaultProfileId());
+    }
+
+    public void setActiveProfile(String profileId) {
+        String normalized = (profileId == null || profileId.isBlank()) ? null : profileId.trim();
+        if (normalized == null) {
+            if (runtime.defaultProfileId() != null) {
+                throw new IllegalArgumentException(
+                        "Cannot set activeProfile to null when runtime.defaultProfileId() is '"
+                                + runtime.defaultProfileId() + "'");
+            }
+        } else if (runtime.profile(normalized).isEmpty()) {
+            throw new IllegalArgumentException("Unknown AgentProfile id: " + normalized);
+        }
+        ensureSessionAuthorizedAndCreated();
+        String previousProfileId = activeProfileId().orElse(null);
+        boolean sticky = normalized == null
+                || runtime.profile(normalized).map(AgentProfile::sticky).orElse(true);
+        runtime.sessionStore().appendToLeaf(sessionId, parentId -> new SessionEntry.ProfileChangeEntry(
+                UUID.randomUUID().toString(),
+                parentId,
+                Instant.now(),
+                normalized,
+                previousProfileId,
+                "manual",
+                sticky
+        ));
+        externalMutationVersion.incrementAndGet();
+        AgentEvent.AgentHandoff event = new AgentEvent.AgentHandoff(
+                sessionId, null, previousProfileId, normalized, "manual", sticky, 0, Instant.now());
+        broadcastToSubscribers(event);
     }
 
     PolicyState currentPolicyState() {
@@ -655,31 +699,40 @@ public final class AgentSession {
             SessionProjection projection = windowOpt.map(ActiveSessionWindow::project)
                     .orElseGet(() -> SessionProjector.project(List.of()));
             EffectiveRunConfig compactConfig = resolveEffectiveRunConfig(opts);
-            PermissionPolicy policy = compactConfig.policyStateSupplier().get().policy();
+            AgentProfile activeProfile = runtime.profiles().isEmpty()
+                    ? null
+                    : ProfileResolver.resolveActiveProfile(
+                            runtime,
+                            ProfileResolver.resolveActiveProfileId(runtime, projection.activeProfile()));
+            ModelBinding compactBinding = activeProfile != null
+                    ? ProfileResolver.resolveModelBinding(runtime, activeProfile, compactConfig, principal, binding)
+                    : binding;
+            PermissionPolicy policy = ProfileResolver.resolvePolicyStateSupplier(activeProfile, compactConfig)
+                    .get().policy();
             ResolvedToolCatalog catalog;
             try {
                 Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
                         Map.of(), compactConfig.toolAttributes());
                 ToolResolutionContext resolutionContext = new ToolResolutionContext(
-                        sessionId, principal, binding.model(), projection.state(), resolutionAttrs);
-                catalog = ResolvedToolCatalog.resolve(runtime, compactConfig, resolutionContext);
+                        sessionId, principal, compactBinding.model(), projection.state(), resolutionAttrs);
+                catalog = ResolvedToolCatalog.resolve(runtime, activeProfile, compactConfig, resolutionContext);
             } catch (RuntimeException ex) {
                 LOG.warn("ToolProvider resolution failed during manual compactNow for session '{}'; "
                         + "falling back to static tools: {}", sessionId, ex.getMessage(), ex);
                 catalog = runtime.staticToolCatalog();
             }
             List<ToolSpec> visibleTools = catalog.visibleSpecs(policy);
-            String systemPrompt = compactConfig.resolveSystemPrompt(
-                    runtime,
-                    new AgentRuntime.SessionContext(sessionId, principal, binding.model(), projection.state()));
+            String systemPrompt = ProfileResolver.resolveSystemPrompt(
+                    runtime, activeProfile, compactConfig,
+                    new AgentRuntime.SessionContext(sessionId, principal, compactBinding.model(), projection.state()));
             ContextStrategy strategy = compactConfig.contextStrategy();
             ContextPipeline.PreparedContext prepared = strategy.prepare(new ContextStrategy.Request(
                     sessionId,
                     principal,
                     branch,
                     projection,
-                    binding.model(),
-                    binding.client(),
+                    compactBinding.model(),
+                    compactBinding.client(),
                     systemPrompt,
                     visibleTools,
                     ContextPipeline.CompactionMode.MANUAL,
@@ -708,14 +761,33 @@ public final class AgentSession {
 
     private ModelBinding resolveEffectiveModelBinding(RunOptions opts) {
         ModelBinding base = bindingState.get().binding();
-        if (opts == null || (opts.model() == null && opts.llmClient() == null && opts.reasoningEffort() == null)) {
-            return base;
+        ModelBinding effective = base;
+        if (opts != null && (opts.model() != null || opts.llmClient() != null || opts.reasoningEffort() != null)) {
+            effective = new ModelBinding(
+                    opts.model() != null ? opts.model() : base.model(),
+                    opts.llmClient() != null ? opts.llmClient() : base.client(),
+                    opts.reasoningEffort() != null ? opts.reasoningEffort() : base.reasoningEffort()
+            );
         }
-        return new ModelBinding(
-                opts.model() != null ? opts.model() : base.model(),
-                opts.llmClient() != null ? opts.llmClient() : base.client(),
-                opts.reasoningEffort() != null ? opts.reasoningEffort() : base.reasoningEffort()
-        );
+        if ((effective.model() == null || effective.client() == null) && !runtime.profiles().isEmpty()) {
+            AgentProfile active = activeProfileId().flatMap(runtime::profile).orElse(null);
+            if (active != null && active.modelSpec() != null) {
+                ModelSpec m = opts != null && opts.model() != null ? opts.model() : active.modelSpec();
+                ReasoningEffort e = opts != null && opts.reasoningEffort() != null
+                        ? opts.reasoningEffort()
+                        : (active.reasoningEffort() != null ? active.reasoningEffort() : effective.reasoningEffort());
+                LlmClient c = opts != null && opts.llmClient() != null ? opts.llmClient() : active.llmClient();
+                if (c == null && runtime.modelBindingResolver() != null) {
+                    c = runtime.modelBindingResolver().resolve(m.provider(), m.id(), e, principal)
+                            .map(ModelBinding::client)
+                            .orElse(null);
+                }
+                if (m != null && c != null) {
+                    effective = new ModelBinding(m, c, e);
+                }
+            }
+        }
+        return effective;
     }
 
     /**
@@ -831,10 +903,33 @@ public final class AgentSession {
         ModelBinding sessionBinding = bindingState.get().binding();
         ModelSpec initialModel = opts.model() != null ? opts.model() : sessionBinding.model();
         LlmClient initialClient = opts.llmClient() != null ? opts.llmClient() : sessionBinding.client();
+        if ((initialModel == null || initialClient == null) && !runtime.profiles().isEmpty()) {
+            AgentProfile initialProfile = activeProfileId().flatMap(runtime::profile).orElse(null);
+            if (initialProfile != null) {
+                if (initialModel == null) {
+                    initialModel = initialProfile.modelSpec();
+                }
+                if (initialClient == null) {
+                    initialClient = initialProfile.llmClient();
+                }
+                if (initialClient == null && initialModel != null && runtime.modelBindingResolver() != null) {
+                    ReasoningEffort effort = opts.reasoningEffort() != null
+                            ? opts.reasoningEffort()
+                            : (initialProfile.reasoningEffort() != null
+                                    ? initialProfile.reasoningEffort()
+                                    : sessionBinding.reasoningEffort());
+                    initialClient = runtime.modelBindingResolver()
+                            .resolve(initialModel.provider(), initialModel.id(), effort, principal)
+                            .map(ModelBinding::client)
+                            .orElse(null);
+                }
+            }
+        }
         if (initialModel == null || initialClient == null) {
             throw new IllegalStateException(
                     "Both LlmClient and ModelSpec must be configured on AgentRuntime, bound via AgentSession.setModel(), or supplied via RunOptions");
         }
+        Supplier<ModelBinding> sessionBindingSupplier = () -> bindingState.get().binding();
         Supplier<ModelBinding> bindingSupplier = () -> {
             ModelBinding current = bindingState.get().binding();
             ModelSpec m = opts.model() != null ? opts.model() : current.model();
@@ -853,7 +948,8 @@ public final class AgentSession {
         } else {
             policySupplier = this::currentPolicyState;
         }
-        return EffectiveRunConfig.resolve(runtime, opts, bindingSupplier, policySupplier);
+        return EffectiveRunConfig.resolve(
+                runtime, opts, bindingSupplier, policySupplier, sessionBindingSupplier, this::currentPolicyState);
     }
 
     private static ReasoningEffort parseReasoningEffort(String raw) {

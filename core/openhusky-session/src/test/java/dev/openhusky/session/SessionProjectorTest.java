@@ -126,5 +126,50 @@ class SessionProjectorTest {
         // Canonical SessionProjection.EMPTY constant has empty grants and no pending approval
         assertTrue(SessionProjection.EMPTY.approvedToolsByPolicy().isEmpty());
         assertTrue(SessionProjection.EMPTY.activePendingApproval().isEmpty());
+        assertNull(SessionProjection.EMPTY.activeProfile());
+        assertNull(SessionProjection.EMPTY.activeProfileId());
+    }
+
+    @Test
+    void foldsProfileChangeAcrossCompactionAndExtractsSearchableText() {
+        Instant t0 = Instant.parse("2026-12-09T10:00:00Z");
+        SessionEntry.ProfileChangeEntry pc1 = new SessionEntry.ProfileChangeEntry(
+                "pc1", null, t0, "triage", null, "initial", true);
+        SessionEntry.MessageEntry m1 = new SessionEntry.MessageEntry(
+                "m1", "pc1", t0.plusSeconds(1), Message.UserMessage.of("refund please"));
+        SessionEntry.ProfileChangeEntry pc2 = new SessionEntry.ProfileChangeEntry(
+                "pc2", "m1", t0.plusSeconds(2), "billing", "triage", "customer requested refund", true);
+        SessionEntry.MessageEntry m2 = new SessionEntry.MessageEntry(
+                "m2", "pc2", t0.plusSeconds(3), Message.UserMessage.of("kept turn"));
+
+        assertTrue(BranchSnapshot.isSnapshotMutating(pc1));
+        BranchSnapshot applied = BranchSnapshot.EMPTY.apply(pc1).apply(pc2);
+        assertEquals("billing", applied.activeProfileId());
+        assertEquals(pc2, applied.activeProfile());
+
+        List<SessionEntry> preCompaction = List.of(pc1, m1, pc2, m2);
+        BranchSnapshot baseSnapshot = SessionProjector.computeBaseSnapshot(preCompaction, "m2");
+        assertEquals("billing", baseSnapshot.activeProfileId());
+
+        SessionEntry.CompactionEntry comp = new SessionEntry.CompactionEntry(
+                "comp1", "m2", t0.plusSeconds(4), "Summary", "m2", 500, Map.of(), baseSnapshot);
+        List<SessionEntry> activeWindow = SessionProjector.sliceActiveWindow(
+                List.of(pc1, m1, pc2, m2, comp));
+        SessionProjection windowProjection = SessionProjector.project(activeWindow);
+        assertEquals("billing", windowProjection.activeProfileId());
+        assertEquals(pc2, windowProjection.activeProfile());
+
+        // Reset to root (profileId = null) updates activeProfile to non-null entry with null profileId
+        SessionEntry.ProfileChangeEntry pcReset = new SessionEntry.ProfileChangeEntry(
+                "pc3", "comp1", t0.plusSeconds(5), null, "billing", "non_sticky_turn_reset", false);
+        SessionProjection afterReset = SessionProjector.project(List.of(pc1, m1, pc2, m2, comp, pcReset));
+        assertNotNull(afterReset.activeProfile());
+        assertNull(afterReset.activeProfileId());
+        assertFalse(afterReset.activeProfile().sticky());
+
+        String searchable = SessionProjector.searchableText(pc2);
+        assertTrue(searchable.contains("billing"));
+        assertTrue(searchable.contains("triage"));
+        assertTrue(searchable.contains("customer requested refund"));
     }
 }
