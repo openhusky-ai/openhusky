@@ -1,6 +1,7 @@
 dev.openhusky.spring.OpenHuskySqliteAutoConfiguration
 dev.openhusky.spring.OpenHuskyJdbcSessionAutoConfiguration
 dev.openhusky.spring.OpenHuskyClusterAutoConfiguration
+dev.openhusky.spring.OpenHuskyJdbcArtifactMemoryAutoConfiguration
 dev.openhusky.spring.OpenHuskyOtelAutoConfiguration
 dev.openhusky.spring.OpenHuskyMicrometerAutoConfiguration
 dev.openhusky.spring.OpenHuskyMcpAutoConfiguration

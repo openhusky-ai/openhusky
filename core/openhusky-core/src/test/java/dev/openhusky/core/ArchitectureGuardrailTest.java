@@ -81,4 +81,15 @@ class ArchitectureGuardrailTest {
                 .should().dependOnClassesThat().resideInAnyPackage("io.opentelemetry..")
                 .check(classes);
     }
+
+    @Test
+    void coreLayerMustNeverDependOnJdbcOrSqlite() {
+        noClasses()
+                .that().resideInAPackage("dev.openhusky.core..")
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        "java.sql..",
+                        "javax.sql..",
+                        "org.sqlite..")
+                .check(classes);
+    }
 }

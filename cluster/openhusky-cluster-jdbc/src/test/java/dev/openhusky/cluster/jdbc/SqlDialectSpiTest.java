@@ -8,8 +8,12 @@ import dev.openhusky.a2a.model.A2aTaskStatus;
 import dev.openhusky.agui.AgUiEvent;
 import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.artifact.ArtifactPutRequest;
+import dev.openhusky.core.artifact.ArtifactScope;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
+import dev.openhusky.core.memory.MemoryPutRequest;
+import dev.openhusky.core.memory.MemoryScope;
 import dev.openhusky.core.schedule.OverlapPolicy;
 import dev.openhusky.core.schedule.ScheduleDeliveryMode;
 import dev.openhusky.core.schedule.ScheduleKind;
@@ -133,5 +137,25 @@ class SqlDialectSpiTest {
                 .build();
         assertEquals(JdbcDialect.H2, legacyLeases.dialect());
         assertEquals(JdbcDialect.H2, legacyLeases.sqlDialect());
+
+        // Verify SqlDialect.binaryTypeSql() default and JdbcDialect overrides
+        assertEquals("BLOB", detected.binaryTypeSql());
+        assertEquals("BYTEA", JdbcDialect.POSTGRESQL.binaryTypeSql());
+        assertEquals("LONGBLOB", JdbcDialect.MYSQL.binaryTypeSql());
+        assertEquals("BLOB", JdbcDialect.H2.binaryTypeSql());
+
+        JdbcArtifactStore customArt = JdbcArtifactStore.builder(ds).clock(fixedClock).build();
+        assertNull(customArt.dialect());
+        assertInstanceOf(TestClusterSpiSqlDialect.class, customArt.sqlDialect());
+        ArtifactScope artScope = ArtifactScope.forSession(Principal.of("u1", "t1"), "s1");
+        assertTrue(customArt.getMetadata(artScope, customArt.putText(
+                ArtifactPutRequest.builder(artScope, "spi.txt").build(), "ok").id()).isPresent());
+
+        JdbcMemoryStore customMem = JdbcMemoryStore.builder(ds).clock(fixedClock).build();
+        assertNull(customMem.dialect());
+        assertInstanceOf(TestClusterSpiSqlDialect.class, customMem.sqlDialect());
+        MemoryScope memScope = MemoryScope.forPrincipal(Principal.of("u1", "t1"));
+        customMem.upsert(memScope, MemoryPutRequest.builder("k", "spi").build());
+        assertEquals(1, customMem.list(memScope, 5).size());
     }
 }

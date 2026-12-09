@@ -269,6 +269,40 @@ class AgUiEventMapperTest {
         ), types(finished));
     }
 
+    @Test
+    void toolCallFinishedPropagatesKnowledgeCitationsInToolCallResultMetadata() {
+        AgUiEventMapper mapper = new AgUiEventMapper("t1", "r1");
+        mapper.map(new AgentEvent.RunStarted("t1", "r1", T0, Map.of()));
+        mapper.map(new AgentEvent.StepStarted("t1", "r1", 1, T0));
+        mapper.map(new AgentEvent.ToolCallStarted("t1", "r1", "c1", "search_knowledge", "{\"query\":\"refund\"}", T0));
+
+        Map<String, Object> citation = Map.of(
+                "id", "doc-1#p2",
+                "title", "Refund Policy",
+                "sourceUri", "https://docs.example.com/refunds",
+                "snippet", "Full refund within 30 days",
+                "score", 0.92
+        );
+        List<AgUiEvent> mapped = mapper.map(new AgentEvent.ToolCallFinished(
+                "t1", "r1", "c1", "search_knowledge", "[1] Refund Policy",
+                false, 12L, Map.of("query", "refund", "resultCount", 1, "citations", List.of(citation)),
+                0L, 12L, false, T0));
+
+        AgUiEvent.ToolCallResult tcr = mapped.stream()
+                .filter(AgUiEvent.ToolCallResult.class::isInstance)
+                .map(AgUiEvent.ToolCallResult.class::cast)
+                .findFirst()
+                .orElseThrow();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> details = (Map<String, Object>) tcr.metadata().get("details");
+        assertNotNull(details);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> citations = (List<Map<String, Object>>) details.get("citations");
+        assertEquals(1, citations.size());
+        assertEquals("doc-1#p2", citations.get(0).get("id"));
+        assertEquals("Refund Policy", citations.get(0).get("title"));
+    }
+
     private static void assertCustom(List<AgUiEvent> events, String expectedName) {
         assertEquals(1, events.size());
         AgUiEvent.Custom custom = assertInstanceOf(AgUiEvent.Custom.class, events.get(0));

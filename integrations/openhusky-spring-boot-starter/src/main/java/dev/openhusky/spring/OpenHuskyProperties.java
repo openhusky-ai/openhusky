@@ -52,6 +52,9 @@ public class OpenHuskyProperties {
     private final A2a a2a = new A2a();
     private final Cluster cluster = new Cluster();
     private final Wakeup wakeup = new Wakeup();
+    private final Artifact artifact = new Artifact();
+    private final Memory memory = new Memory();
+    private final Knowledge knowledge = new Knowledge();
 
     public boolean isEnabled() {
         return enabled;
@@ -151,6 +154,18 @@ public class OpenHuskyProperties {
 
     public Wakeup getWakeup() {
         return wakeup;
+    }
+
+    public Artifact getArtifact() {
+        return artifact;
+    }
+
+    public Memory getMemory() {
+        return memory;
+    }
+
+    public Knowledge getKnowledge() {
+        return knowledge;
     }
 
     public static class Provider {
@@ -2238,6 +2253,323 @@ public class OpenHuskyProperties {
 
         public void setAppendToSystemPrompt(boolean appendToSystemPrompt) {
             this.appendToSystemPrompt = appendToSystemPrompt;
+        }
+    }
+
+    public static class Artifact {
+        public enum Store {
+            NONE,
+            MEMORY,
+            LOCAL,
+            JDBC
+        }
+
+        private Store store = Store.NONE;
+        private String localDir;
+        private Integer maxInlineChars;
+        private long maxObjectBytes = 10L * 1024L * 1024L;
+        private long maxTotalBytes = 64L * 1024L * 1024L;
+        private int maxEntries = 1024;
+        private Duration ttl = Duration.ofHours(24);
+        private boolean registerToolkit = true;
+        private boolean allowUserScope = true;
+        private boolean allowTenantScope = false;
+        private final Jdbc jdbc = new Jdbc();
+
+        public Store getStore() {
+            return store;
+        }
+
+        public void setStore(Store store) {
+            this.store = store != null ? store : Store.NONE;
+        }
+
+        public String getLocalDir() {
+            return localDir;
+        }
+
+        public void setLocalDir(String localDir) {
+            this.localDir = localDir;
+        }
+
+        public Integer getMaxInlineChars() {
+            return maxInlineChars;
+        }
+
+        public void setMaxInlineChars(Integer maxInlineChars) {
+            this.maxInlineChars = maxInlineChars;
+        }
+
+        public long getMaxObjectBytes() {
+            return maxObjectBytes;
+        }
+
+        public void setMaxObjectBytes(long maxObjectBytes) {
+            this.maxObjectBytes = maxObjectBytes;
+        }
+
+        public long getMaxTotalBytes() {
+            return maxTotalBytes;
+        }
+
+        public void setMaxTotalBytes(long maxTotalBytes) {
+            this.maxTotalBytes = maxTotalBytes;
+        }
+
+        public int getMaxEntries() {
+            return maxEntries;
+        }
+
+        public void setMaxEntries(int maxEntries) {
+            this.maxEntries = maxEntries;
+        }
+
+        public Duration getTtl() {
+            return ttl;
+        }
+
+        public void setTtl(Duration ttl) {
+            this.ttl = ttl;
+        }
+
+        public boolean isRegisterToolkit() {
+            return registerToolkit;
+        }
+
+        public void setRegisterToolkit(boolean registerToolkit) {
+            this.registerToolkit = registerToolkit;
+        }
+
+        public boolean isAllowUserScope() {
+            return allowUserScope;
+        }
+
+        public void setAllowUserScope(boolean allowUserScope) {
+            this.allowUserScope = allowUserScope;
+        }
+
+        public boolean isAllowTenantScope() {
+            return allowTenantScope;
+        }
+
+        public void setAllowTenantScope(boolean allowTenantScope) {
+            this.allowTenantScope = allowTenantScope;
+        }
+
+        public Jdbc getJdbc() {
+            return jdbc;
+        }
+
+        public static class Jdbc {
+            private Boolean schemaAutoInit;
+            private String tablePrefix;
+
+            public Boolean getSchemaAutoInit() {
+                return schemaAutoInit;
+            }
+
+            public void setSchemaAutoInit(Boolean schemaAutoInit) {
+                this.schemaAutoInit = schemaAutoInit;
+            }
+
+            public String getTablePrefix() {
+                return tablePrefix;
+            }
+
+            public void setTablePrefix(String tablePrefix) {
+                this.tablePrefix = tablePrefix;
+            }
+        }
+    }
+
+    public static class Memory {
+        public enum Store {
+            NONE,
+            MEMORY,
+            JDBC
+        }
+
+        private Store store = Store.NONE;
+        private String namespace = "default";
+        private boolean shareAcrossAgents = false;
+        private int maxEntries = 10_000;
+        private int defaultRecallLimit = 10;
+        private int maxContentChars = 4_096;
+        private Duration defaultTtl;
+        private boolean registerToolkit = true;
+        private boolean asyncIngestionEnabled = true;
+        private final Jdbc jdbc = new Jdbc();
+
+        public Store getStore() {
+            return store;
+        }
+
+        public void setStore(Store store) {
+            this.store = store != null ? store : Store.NONE;
+        }
+
+        public String getNamespace() {
+            return namespace;
+        }
+
+        public void setNamespace(String namespace) {
+            this.namespace = (namespace == null || namespace.isBlank()) ? "default" : namespace.trim();
+        }
+
+        public boolean isShareAcrossAgents() {
+            return shareAcrossAgents;
+        }
+
+        public void setShareAcrossAgents(boolean shareAcrossAgents) {
+            this.shareAcrossAgents = shareAcrossAgents;
+        }
+
+        public int getMaxEntries() {
+            return maxEntries;
+        }
+
+        public void setMaxEntries(int maxEntries) {
+            this.maxEntries = maxEntries;
+        }
+
+        public int getDefaultRecallLimit() {
+            return defaultRecallLimit;
+        }
+
+        public void setDefaultRecallLimit(int defaultRecallLimit) {
+            this.defaultRecallLimit = defaultRecallLimit;
+        }
+
+        public int getMaxContentChars() {
+            return maxContentChars;
+        }
+
+        public void setMaxContentChars(int maxContentChars) {
+            this.maxContentChars = maxContentChars;
+        }
+
+        public Duration getDefaultTtl() {
+            return defaultTtl;
+        }
+
+        public void setDefaultTtl(Duration defaultTtl) {
+            this.defaultTtl = defaultTtl;
+        }
+
+        public boolean isRegisterToolkit() {
+            return registerToolkit;
+        }
+
+        public void setRegisterToolkit(boolean registerToolkit) {
+            this.registerToolkit = registerToolkit;
+        }
+
+        public boolean isAsyncIngestionEnabled() {
+            return asyncIngestionEnabled;
+        }
+
+        public void setAsyncIngestionEnabled(boolean asyncIngestionEnabled) {
+            this.asyncIngestionEnabled = asyncIngestionEnabled;
+        }
+
+        public Jdbc getJdbc() {
+            return jdbc;
+        }
+
+        public static class Jdbc {
+            private Boolean schemaAutoInit;
+            private String tablePrefix;
+
+            public Boolean getSchemaAutoInit() {
+                return schemaAutoInit;
+            }
+
+            public void setSchemaAutoInit(Boolean schemaAutoInit) {
+                this.schemaAutoInit = schemaAutoInit;
+            }
+
+            public String getTablePrefix() {
+                return tablePrefix;
+            }
+
+            public void setTablePrefix(String tablePrefix) {
+                this.tablePrefix = tablePrefix;
+            }
+        }
+    }
+
+    public static class Knowledge {
+        private boolean registerToolkit = true;
+        private String toolName = "search_knowledge";
+        private String toolDescription;
+        private int defaultTopK = 5;
+        private int maxTopK = 20;
+        private int maxSnippetChars = 300;
+        private int maxChunkChars = 2_000;
+        private List<String> allowedFilterKeys = new ArrayList<>();
+
+        public boolean isRegisterToolkit() {
+            return registerToolkit;
+        }
+
+        public void setRegisterToolkit(boolean registerToolkit) {
+            this.registerToolkit = registerToolkit;
+        }
+
+        public String getToolName() {
+            return toolName;
+        }
+
+        public void setToolName(String toolName) {
+            this.toolName = (toolName == null || toolName.isBlank()) ? "search_knowledge" : toolName.trim();
+        }
+
+        public String getToolDescription() {
+            return toolDescription;
+        }
+
+        public void setToolDescription(String toolDescription) {
+            this.toolDescription = toolDescription;
+        }
+
+        public int getDefaultTopK() {
+            return defaultTopK;
+        }
+
+        public void setDefaultTopK(int defaultTopK) {
+            this.defaultTopK = defaultTopK;
+        }
+
+        public int getMaxTopK() {
+            return maxTopK;
+        }
+
+        public void setMaxTopK(int maxTopK) {
+            this.maxTopK = maxTopK;
+        }
+
+        public int getMaxSnippetChars() {
+            return maxSnippetChars;
+        }
+
+        public void setMaxSnippetChars(int maxSnippetChars) {
+            this.maxSnippetChars = maxSnippetChars;
+        }
+
+        public int getMaxChunkChars() {
+            return maxChunkChars;
+        }
+
+        public void setMaxChunkChars(int maxChunkChars) {
+            this.maxChunkChars = maxChunkChars;
+        }
+
+        public List<String> getAllowedFilterKeys() {
+            return allowedFilterKeys;
+        }
+
+        public void setAllowedFilterKeys(List<String> allowedFilterKeys) {
+            this.allowedFilterKeys = allowedFilterKeys == null ? new ArrayList<>() : allowedFilterKeys;
         }
     }
 }

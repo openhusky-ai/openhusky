@@ -8,8 +8,13 @@ import dev.openhusky.a2a.model.A2aTaskStatus;
 import dev.openhusky.agui.AgUiEvent;
 import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.artifact.ArtifactMetadata;
+import dev.openhusky.core.artifact.ArtifactPutRequest;
+import dev.openhusky.core.artifact.ArtifactScope;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
+import dev.openhusky.core.memory.MemoryPutRequest;
+import dev.openhusky.core.memory.MemoryScope;
 import dev.openhusky.core.schedule.OverlapPolicy;
 import dev.openhusky.core.schedule.ScheduleDeliveryMode;
 import dev.openhusky.core.schedule.ScheduleKind;
@@ -47,6 +52,7 @@ class JdbcMigrationScriptsTest {
         executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V1__openhusky_cluster.sql");
         executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V2__openhusky_wakeup.sql");
         executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V3__openhusky_wakeup_counters.sql");
+        executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V4__openhusky_artifacts_and_memory.sql");
         verifyAllClusterStores(ds, JdbcDialect.POSTGRESQL);
     }
 
@@ -56,6 +62,7 @@ class JdbcMigrationScriptsTest {
         executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V1__openhusky_cluster.sql");
         executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V2__openhusky_wakeup.sql");
         executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V3__openhusky_wakeup_counters.sql");
+        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V4__openhusky_artifacts_and_memory.sql");
         verifyAllClusterStores(ds, JdbcDialect.MYSQL);
     }
 
@@ -133,6 +140,25 @@ class JdbcMigrationScriptsTest {
         assertTrue(scheduleStore.completeFire("sch-1", "pod-1", ScheduleStatus.COMPLETED, now, null, 1, now));
         assertTrue(scheduleStore.tryIncrementAutonomousWakeup("s1", 2, now));
         assertEquals(1, scheduleStore.getAutonomousWakeupCount("s1"));
+
+        JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(ds)
+                .schemaAutoInit(false)
+                .clock(fixedClock)
+                .build();
+        assertEquals(expectedDialect, artifactStore.dialect());
+        ArtifactScope artScope = ArtifactScope.forSession(Principal.of("u1", "t1"), "s1");
+        ArtifactMetadata art = artifactStore.putText(
+                ArtifactPutRequest.builder(artScope, "v4.txt").idempotencyKey("k1").build(), "hello v4");
+        assertTrue(artifactStore.getMetadata(artScope, art.id()).isPresent());
+
+        JdbcMemoryStore memoryStore = JdbcMemoryStore.builder(ds)
+                .schemaAutoInit(false)
+                .clock(fixedClock)
+                .build();
+        assertEquals(expectedDialect, memoryStore.dialect());
+        MemoryScope memScope = MemoryScope.forPrincipal(Principal.of("u1", "t1"));
+        memoryStore.upsert(memScope, MemoryPutRequest.builder("k", "v4 memory").tag("v4").build());
+        assertEquals(1, memoryStore.list(memScope, 10).size());
     }
 
     private static void executeSqlScript(DataSource ds, String resourcePath) throws Exception {

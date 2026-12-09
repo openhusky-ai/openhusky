@@ -145,6 +145,20 @@ public enum JdbcDialect implements SqlDialect {
     }
 
     /**
+     * Returns the dialect-appropriate binary large object column type for artifact payloads.
+     */
+    @Override
+    public String binaryTypeSql() {
+        if (this == POSTGRESQL) {
+            return "BYTEA";
+        }
+        if (this == MYSQL) {
+            return "LONGBLOB";
+        }
+        return "BLOB";
+    }
+
+    /**
      * Returns the dialect-appropriate timestamp column type preserving sub-second precision.
      */
     @Override

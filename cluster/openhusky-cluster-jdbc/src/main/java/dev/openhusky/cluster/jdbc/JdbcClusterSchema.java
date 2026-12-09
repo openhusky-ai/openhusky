@@ -36,6 +36,7 @@ public final class JdbcClusterSchema {
         initEventStreamTables(dataSource, dialect, tablePrefix);
         initA2aTaskTable(dataSource, dialect, tablePrefix);
         initWakeupTables(dataSource, dialect, tablePrefix);
+        initArtifactsAndMemoryTables(dataSource, dialect, tablePrefix);
     }
 
     public static void initLeaseTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
@@ -350,6 +351,111 @@ public final class JdbcClusterSchema {
                     + ")");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC wakeup counter schema", e);
+        }
+    }
+
+    public static void initArtifactsAndMemoryTables(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initArtifactsAndMemoryTables(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initArtifactsAndMemoryTables(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        initArtifactTable(dataSource, dialect, tablePrefix);
+        initMemoryTable(dataSource, dialect, tablePrefix);
+    }
+
+    public static void initArtifactTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initArtifactTable(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initArtifactTable(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String textType = effectiveDialect.longTextTypeSql();
+        String binaryType = effectiveDialect.binaryTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String artifactsTable = prefix + "artifacts";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + artifactsTable + " ("
+                    + "artifact_id VARCHAR(128) PRIMARY KEY, "
+                    + "tenant_id VARCHAR(128) NOT NULL, "
+                    + "principal_id VARCHAR(128) NOT NULL, "
+                    + "session_id VARCHAR(128) NOT NULL, "
+                    + "visibility VARCHAR(16) NOT NULL, "
+                    + "idempotency_key VARCHAR(191) NULL, "
+                    + "name VARCHAR(255) NOT NULL, "
+                    + "content_type VARCHAR(128) NOT NULL, "
+                    + "byte_size BIGINT NOT NULL, "
+                    + "sha256 VARCHAR(64) NULL, "
+                    + "attributes_json " + textType + " NULL, "
+                    + "content_bytes " + binaryType + " NOT NULL, "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "expires_at " + tsType + " NULL, "
+                    + "CONSTRAINT uq_" + prefix + "artifacts_idem "
+                    + "UNIQUE (tenant_id, principal_id, session_id, visibility, idempotency_key)"
+                    + ")");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "artifacts_scope",
+                    artifactsTable,
+                    "tenant_id, visibility, principal_id, session_id, created_at DESC");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "artifacts_expires",
+                    artifactsTable,
+                    "expires_at");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC artifact schema", e);
+        }
+    }
+
+    public static void initMemoryTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initMemoryTable(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initMemoryTable(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String textType = effectiveDialect.longTextTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String memoriesTable = prefix + "memories";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + memoriesTable + " ("
+                    + "memory_id VARCHAR(128) PRIMARY KEY, "
+                    + "tenant_id VARCHAR(128) NOT NULL, "
+                    + "principal_id VARCHAR(128) NOT NULL, "
+                    + "agent_id VARCHAR(128) NOT NULL, "
+                    + "namespace VARCHAR(64) NOT NULL, "
+                    + "memory_key VARCHAR(128) NOT NULL, "
+                    + "content " + textType + " NOT NULL, "
+                    + "tags_json " + textType + " NULL, "
+                    + "tags_search VARCHAR(1024) NOT NULL DEFAULT '', "
+                    + "metadata_json " + textType + " NULL, "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "expires_at " + tsType + " NULL, "
+                    + "CONSTRAINT uq_" + prefix + "memories_scope_key "
+                    + "UNIQUE (tenant_id, principal_id, agent_id, namespace, memory_key)"
+                    + ")");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "memories_scope_upd",
+                    memoriesTable,
+                    "tenant_id, principal_id, agent_id, namespace, updated_at DESC");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "memories_principal",
+                    memoriesTable,
+                    "tenant_id, principal_id");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "memories_expires",
+                    memoriesTable,
+                    "expires_at");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC memory schema", e);
         }
     }
 }

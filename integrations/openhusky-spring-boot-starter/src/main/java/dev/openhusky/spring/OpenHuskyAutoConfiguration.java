@@ -8,6 +8,10 @@ import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmInterceptor;
 import dev.openhusky.ai.provider.LlmProvider;
+import dev.openhusky.core.artifact.ArtifactStore;
+import dev.openhusky.core.artifact.ArtifactToolkit;
+import dev.openhusky.core.artifact.InMemoryArtifactStore;
+import dev.openhusky.core.artifact.LocalFileArtifactStore;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextStrategy;
@@ -17,6 +21,14 @@ import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
+import dev.openhusky.core.knowledge.KnowledgeRetriever;
+import dev.openhusky.core.knowledge.KnowledgeToolkit;
+import dev.openhusky.core.memory.AsyncMemoryIngestionListener;
+import dev.openhusky.core.memory.InMemoryMemoryStore;
+import dev.openhusky.core.memory.MemoryExtractor;
+import dev.openhusky.core.memory.MemoryScope;
+import dev.openhusky.core.memory.MemoryStore;
+import dev.openhusky.core.memory.MemoryToolkit;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaPolicy;
@@ -67,7 +79,9 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
@@ -239,6 +253,54 @@ public class OpenHuskyAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(ArtifactStore.class)
+    @Conditional(ArtifactStoreEnabledCondition.class)
+    public ArtifactStore openHuskyArtifactStore(OpenHuskyProperties properties) {
+        OpenHuskyProperties.Artifact artifact = properties.getArtifact();
+        return switch (artifact.getStore()) {
+            case MEMORY -> InMemoryArtifactStore.builder()
+                    .maxObjectBytes(artifact.getMaxObjectBytes())
+                    .maxTotalBytes(artifact.getMaxTotalBytes())
+                    .maxEntries(artifact.getMaxEntries())
+                    .build();
+            case LOCAL -> {
+                String dir = artifact.getLocalDir();
+                if (dir == null || dir.isBlank()) {
+                    throw new IllegalStateException(
+                            "openhusky.artifact.local-dir must be configured when openhusky.artifact.store=local");
+                }
+                yield LocalFileArtifactStore.builder(Path.of(dir.trim()))
+                        .maxObjectBytes(artifact.getMaxObjectBytes())
+                        .build();
+            }
+            case JDBC -> throw new IllegalStateException(
+                    "openhusky.artifact.store=jdbc requires dev.openhusky:openhusky-cluster-jdbc and a DataSource bean");
+            case NONE -> throw new IllegalStateException("Unexpected Artifact.Store.NONE");
+        };
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(MemoryStore.class)
+    @Conditional(MemoryStoreEnabledCondition.class)
+    public MemoryStore openHuskyMemoryStore(OpenHuskyProperties properties) {
+        OpenHuskyProperties.Memory memory = properties.getMemory();
+        return switch (memory.getStore()) {
+            case MEMORY -> InMemoryMemoryStore.builder()
+                    .maxEntries(memory.getMaxEntries())
+                    .build();
+            case JDBC -> throw new IllegalStateException(
+                    "openhusky.memory.store=jdbc requires dev.openhusky:openhusky-cluster-jdbc and a DataSource bean");
+            case NONE -> throw new IllegalStateException("Unexpected Memory.Store.NONE");
+        };
+    }
+
+    @Bean
+    @ConditionalOnBean({MemoryStore.class, MemoryExtractor.class})
+    public MemoryIngestionListenerRegistry openHuskyMemoryIngestionListenerRegistry() {
+        return new MemoryIngestionListenerRegistry();
+    }
+
+    @Bean
     @ConditionalOnMissingBean(PermissionPolicy.class)
     public PermissionPolicy openHuskyPermissionPolicy(OpenHuskyProperties properties) {
         return buildPermissionPolicy(properties.getPermissions());
@@ -293,6 +355,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<QuotaPolicy> quotaPolicyProvider,
             ObjectProvider<AgentTool> agentTools,
             ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<ArtifactStore> artifactStoreProvider,
+            ObjectProvider<MemoryStore> memoryStoreProvider,
+            ObjectProvider<MemoryExtractor> memoryExtractorProvider,
+            ObjectProvider<MemoryIngestionListenerRegistry> memoryIngestionRegistryProvider,
+            ObjectProvider<KnowledgeRetriever> knowledgeRetrieverProvider,
             ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
@@ -323,6 +390,11 @@ public class OpenHuskyAutoConfiguration {
                 quotaPolicyProvider,
                 agentTools,
                 toolProviders,
+                artifactStoreProvider,
+                memoryStoreProvider,
+                memoryExtractorProvider,
+                memoryIngestionRegistryProvider,
+                knowledgeRetrieverProvider,
                 systemPromptDecorators,
                 customizers,
                 namedCustomizers,
@@ -361,6 +433,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<QuotaPolicy> quotaPolicyProvider,
             ObjectProvider<AgentTool> agentTools,
             ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<ArtifactStore> artifactStoreProvider,
+            ObjectProvider<MemoryStore> memoryStoreProvider,
+            ObjectProvider<MemoryExtractor> memoryExtractorProvider,
+            ObjectProvider<MemoryIngestionListenerRegistry> memoryIngestionRegistryProvider,
+            ObjectProvider<KnowledgeRetriever> knowledgeRetrieverProvider,
             ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
@@ -414,6 +491,11 @@ public class OpenHuskyAutoConfiguration {
                         quotaPolicyProvider,
                         agentTools,
                         toolProviders,
+                        artifactStoreProvider,
+                        memoryStoreProvider,
+                        memoryExtractorProvider,
+                        memoryIngestionRegistryProvider,
+                        knowledgeRetrieverProvider,
                         systemPromptDecorators,
                         customizers,
                         namedCustomizers,
@@ -467,6 +549,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<QuotaPolicy> quotaPolicyProvider,
             ObjectProvider<AgentTool> agentTools,
             ObjectProvider<ToolProvider> toolProviders,
+            ObjectProvider<ArtifactStore> artifactStoreProvider,
+            ObjectProvider<MemoryStore> memoryStoreProvider,
+            ObjectProvider<MemoryExtractor> memoryExtractorProvider,
+            ObjectProvider<MemoryIngestionListenerRegistry> memoryIngestionRegistryProvider,
+            ObjectProvider<KnowledgeRetriever> knowledgeRetrieverProvider,
             ObjectProvider<SystemPromptDecorator> systemPromptDecorators,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             ObjectProvider<NamedAgentRuntimeCustomizer> namedCustomizers,
@@ -474,6 +561,9 @@ public class OpenHuskyAutoConfiguration {
     ) {
         OpenHuskyProperties.Runtime rt = properties.getRuntime();
         OpenHuskyProperties.Cluster cluster = properties.getCluster();
+        OpenHuskyProperties.Artifact artifactProps = properties.getArtifact();
+        OpenHuskyProperties.Memory memoryProps = properties.getMemory();
+        OpenHuskyProperties.Knowledge knowledgeProps = properties.getKnowledge();
 
         String systemPrompt = (agentProps != null && agentProps.getSystemPrompt() != null)
                 ? agentProps.getSystemPrompt()
@@ -592,8 +682,22 @@ public class OpenHuskyAutoConfiguration {
         if (doomLoopGuardEnabled) {
             builder.stepInterceptor(DoomLoopGuardInterceptor.defaults());
         }
-        if (outputOffloadMaxBytes > 0) {
-            builder.toolInterceptor(OutputOffloadToolInterceptor.inMemory(outputOffloadMaxBytes));
+        int effectiveOffloadChars = (agentProps != null && agentProps.getOutputOffloadMaxBytes() != null)
+                ? agentProps.getOutputOffloadMaxBytes()
+                : (artifactProps.getMaxInlineChars() != null
+                        ? artifactProps.getMaxInlineChars()
+                        : outputOffloadMaxBytes);
+        ArtifactStore artifactStore = artifactStoreProvider.getIfUnique();
+        if (effectiveOffloadChars > 0) {
+            if (artifactStore != null) {
+                builder.toolInterceptor(OutputOffloadToolInterceptor.builder()
+                        .artifactStore(artifactStore)
+                        .maxInlineChars(effectiveOffloadChars)
+                        .artifactTtl(artifactProps.getTtl())
+                        .build());
+            } else {
+                builder.toolInterceptor(OutputOffloadToolInterceptor.inMemory(effectiveOffloadChars));
+            }
         }
 
         stepInterceptors.orderedStream().forEach(builder::stepInterceptor);
@@ -601,6 +705,61 @@ public class OpenHuskyAutoConfiguration {
         inputGuardrails.orderedStream().forEach(builder::inputGuardrail);
         outputStreamGuardrails.orderedStream().forEach(builder::outputStreamGuardrail);
         quotaPolicyProvider.ifUnique(builder::quotaPolicy);
+
+        if (artifactStore != null && artifactProps.isRegisterToolkit()) {
+            builder.tools(ArtifactToolkit.builder(artifactStore)
+                    .allowUserScope(artifactProps.isAllowUserScope())
+                    .allowTenantScope(artifactProps.isAllowTenantScope())
+                    .build()
+                    .tools());
+        }
+
+        MemoryStore memoryStore = memoryStoreProvider.getIfUnique();
+        String memoryAgentId = memoryProps.isShareAcrossAgents()
+                ? MemoryScope.DEFAULT_AGENT_ID
+                : agentName;
+        if (memoryStore != null && memoryProps.isRegisterToolkit()) {
+            MemoryToolkit.Builder memBuilder = MemoryToolkit.builder(memoryStore)
+                    .agentId(memoryAgentId)
+                    .namespace(memoryProps.getNamespace())
+                    .defaultRecallLimit(memoryProps.getDefaultRecallLimit())
+                    .maxContentChars(memoryProps.getMaxContentChars());
+            if (memoryProps.getDefaultTtl() != null) {
+                memBuilder.defaultTtl(memoryProps.getDefaultTtl());
+            }
+            builder.tools(memBuilder.build().tools());
+        }
+
+        MemoryExtractor memoryExtractor = memoryExtractorProvider.getIfUnique();
+        if (memoryStore != null && memoryExtractor != null && memoryProps.isAsyncIngestionEnabled()) {
+            AsyncMemoryIngestionListener listener = AsyncMemoryIngestionListener
+                    .builder(sessionStore, memoryStore, memoryExtractor)
+                    .agentId(memoryAgentId)
+                    .namespace(memoryProps.getNamespace())
+                    .build();
+            MemoryIngestionListenerRegistry registry = memoryIngestionRegistryProvider.getIfUnique();
+            if (registry != null) {
+                registry.register(listener);
+            }
+            builder.eventListener(listener);
+        }
+
+        KnowledgeRetriever knowledgeRetriever = knowledgeRetrieverProvider.getIfUnique();
+        if (knowledgeRetriever != null && knowledgeProps.isRegisterToolkit()) {
+            KnowledgeToolkit.Builder kbBuilder = KnowledgeToolkit.builder(knowledgeRetriever)
+                    .toolName(knowledgeProps.getToolName())
+                    .defaultTopK(knowledgeProps.getDefaultTopK())
+                    .maxTopK(knowledgeProps.getMaxTopK())
+                    .maxSnippetChars(knowledgeProps.getMaxSnippetChars())
+                    .maxChunkChars(knowledgeProps.getMaxChunkChars())
+                    .allowedFilterKeys(knowledgeProps.getAllowedFilterKeys() == null
+                            ? Set.of()
+                            : Set.copyOf(knowledgeProps.getAllowedFilterKeys()));
+            if (knowledgeProps.getToolDescription() != null && !knowledgeProps.getToolDescription().isBlank()) {
+                kbBuilder.description(knowledgeProps.getToolDescription());
+            }
+            builder.tool(kbBuilder.build());
+        }
 
         OpenHuskyProperties.Wakeup wakeup = properties.getWakeup();
         if (wakeup.isEnabled() && includeWakeupTools) {
@@ -976,6 +1135,58 @@ public class OpenHuskyAutoConfiguration {
                 return false;
             }
             return OpenHuskyModelRegistry.resolveDefaultAlias(props) != null;
+        }
+    }
+
+    static final class MemoryIngestionListenerRegistry implements DisposableBean {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final List<AsyncMemoryIngestionListener> listeners = new ArrayList<>();
+
+        void register(AsyncMemoryIngestionListener listener) {
+            if (listener == null) {
+                return;
+            }
+            lock.lock();
+            try {
+                listeners.add(listener);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public void destroy() {
+            List<AsyncMemoryIngestionListener> toClose;
+            lock.lock();
+            try {
+                toClose = List.copyOf(listeners);
+                listeners.clear();
+            } finally {
+                lock.unlock();
+            }
+            for (AsyncMemoryIngestionListener listener : toClose) {
+                try {
+                    listener.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup during context shutdown
+                }
+            }
+        }
+    }
+
+    static final class ArtifactStoreEnabledCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props != null && props.getArtifact().getStore() != OpenHuskyProperties.Artifact.Store.NONE;
+        }
+    }
+
+    static final class MemoryStoreEnabledCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            OpenHuskyProperties props = bindProperties(context);
+            return props != null && props.getMemory().getStore() != OpenHuskyProperties.Memory.Store.NONE;
         }
     }
 

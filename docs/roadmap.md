@@ -36,7 +36,7 @@
 | **P0** | **RFC-021** | **企业云模型网关基座、多模态文档与 `ModelCatalog` 外置化** | `openhusky-ai` (+ 下游序列化/投影/OTel/A2A 联动) | ✅ **已实现**（[RFC-021](rfc/021-cloud-gateway-multimodal-and-catalog.md)）：`RequestAuth` 动态鉴权/签名 SPI；纯 JDK 零依赖支持 Azure OpenAI、Vertex AI Gemini、火山方舟 Ark；新增 `DocumentBlock`（PDF/文档）；`ChatRequest.serverTools` + `AgentRuntime`/`RunOptions` 透传；`ModelCatalog` JSON 外置化与前缀匹配 |
 | **P0** | **RFC-022** | **内容安全护栏（同步 / 并行 / 流式拦截）与跨 Run 租户配额** | `openhusky-core`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-022](rfc/022-guardrails-and-tenant-quotas.md)）：补齐内核级 `InputGuardrail`（`BLOCKING` + `PARALLEL_TRIPWIRE`）、`OutputStreamGuardrail`（流式滑窗实时掐断与一致落盘）、`QuotaPolicy`（跨 Run/子代理/唤醒统一账本 + HTTP 429）；防 BYOK 旁路 |
 | **P0** | **RFC-023** | **OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放** | `openhusky-otel`, `openhusky-spring-boot-starter`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc` | ✅ **已实现**（[RFC-023](rfc/023-otel-metrics-spring-multiagent-and-sql-dialect.md)）：补齐 OTel `Meter` 指标（TTFT/Token/Tool/HITL/DoomLoop/Guardrail/Quota/Run/Retry）；Starter 打破单模型/单 Agent 假设并解耦单机 JDBC SessionStore；补齐 MySQL/PG 独立迁移脚本与可扩展 `SqlDialect` SPI |
-| **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | 根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
+| **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-024](rfc/024-artifacts-memory-and-knowledge-citation.md)）：根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit` / `AsyncMemoryIngestionListener`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
 | **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | 补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
 | **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | `openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet） |
 | **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | `McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + Prompts 轻量转换；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server） |
@@ -122,7 +122,7 @@
 
 ### 第二梯队（P1）：核心体验跃升与生态闭环
 
-#### RFC-024 · `ArtifactStore` 产物存储、极简长期记忆与 `KnowledgeRetriever` + Citation
+#### RFC-024 · `ArtifactStore` 产物存储、极简长期记忆与 `KnowledgeRetriever` + Citation（✅ 已实现，详见 [RFC-024](rfc/024-artifacts-memory-and-knowledge-citation.md)）
 - **设计定位**：遵循 OpenHusky 既有「`openhusky-core` 极简 SPI + `cluster-jdbc` 零中间件多 Pod 实现」四件套范式，**绝不自研 VectorStore / Embedding / PDF 解析 / Chunking 生态**。
 - **关键交付**：
   1. **`ArtifactStore` SPI（`dev.openhusky.core.artifact`）与多 Pod Offload 根治**：
@@ -210,7 +210,7 @@ Wave 1 (P0 · 企业准入与内核补盲 — 建议 0.7.0)
   └── ✅ RFC-023：OTel GenAI Metrics + Spring Boot 多模型/多 Agent/单机 JDBC + SqlDialect SPI
 
 Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
-  ├── RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
+  ├── ✅ RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
   ├── RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
   ├── RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
   └── RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server

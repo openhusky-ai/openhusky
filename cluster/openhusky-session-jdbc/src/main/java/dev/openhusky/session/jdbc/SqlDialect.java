@@ -70,6 +70,15 @@ public interface SqlDialect {
     }
 
     /**
+     * Binary large object column type for artifact payloads
+     * (PostgreSQL: {@code BYTEA}, MySQL: {@code LONGBLOB}, H2/Oracle: {@code BLOB},
+     * SQL Server: {@code VARBINARY(MAX)}).
+     */
+    default String binaryTypeSql() {
+        return "BLOB";
+    }
+
+    /**
      * Timestamp column type preserving sub-second precision (PostgreSQL/H2: {@code TIMESTAMP}, MySQL: {@code TIMESTAMP(6)}).
      */
     String timestampTypeSql();
