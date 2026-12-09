@@ -54,6 +54,7 @@
         <module>sandbox/openhusky-sandbox-instabox</module>
         <module>extensions/openhusky-eval</module>
         <module>extensions/openhusky-flow</module>
+        <module>extensions/openhusky-devui</module>
         <module>openhusky-harness</module>
         <module>integrations/openhusky-spring-boot-starter</module>
         <module>openhusky-examples</module>
@@ -217,6 +218,16 @@
             <dependency>
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-eval</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-flow</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.openhusky</groupId>
+                <artifactId>openhusky-devui</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

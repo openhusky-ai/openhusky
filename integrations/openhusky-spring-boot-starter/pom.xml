@@ -59,6 +59,11 @@
         </dependency>
         <dependency>
             <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-devui</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-a2a</artifactId>
             <optional>true</optional>
         </dependency>

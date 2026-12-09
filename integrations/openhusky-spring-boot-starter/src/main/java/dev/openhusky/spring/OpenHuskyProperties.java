@@ -55,6 +55,7 @@ public class OpenHuskyProperties {
     private final Artifact artifact = new Artifact();
     private final Memory memory = new Memory();
     private final Knowledge knowledge = new Knowledge();
+    private final DevUi devui = new DevUi();
 
     public boolean isEnabled() {
         return enabled;
@@ -166,6 +167,10 @@ public class OpenHuskyProperties {
 
     public Knowledge getKnowledge() {
         return knowledge;
+    }
+
+    public DevUi getDevui() {
+        return devui;
     }
 
     public static class Provider {
@@ -2570,6 +2575,126 @@ public class OpenHuskyProperties {
 
         public void setAllowedFilterKeys(List<String> allowedFilterKeys) {
             this.allowedFilterKeys = allowedFilterKeys == null ? new ArrayList<>() : allowedFilterKeys;
+        }
+    }
+
+    public static class DevUi {
+        /**
+         * Fail-closed by default: DevUI auto-configuration NEVER activates unless explicitly set to true.
+         */
+        private boolean enabled = false;
+
+        /**
+         * Mount path under Spring MVC DispatcherServlet (normalized with leading '/' and no trailing '/').
+         */
+        private String path = "/openhusky-ui";
+
+        /**
+         * Fail-closed by default: rejects non-loopback peers and proxy-forwarded requests with HTTP 403.
+         */
+        private boolean allowRemote = false;
+
+        /**
+         * Fail-closed by default: when allowRemote=true and no principal resolver is registered, startup fails
+         * unless allowAnonymousRemote=true is explicitly set.
+         */
+        private boolean allowAnonymousRemote = false;
+
+        /**
+         * When true, disables all mutating DevUI routes (runs, steer, follow-up, abort, approvals, rewind, fork, compact, create/delete) with HTTP 403.
+         */
+        private boolean readOnly = false;
+
+        /**
+         * Periodic SSE keepalive comment interval for DevUI AG-UI runs.
+         */
+        private Duration heartbeatInterval = Duration.ofSeconds(15);
+
+        /**
+         * Startup handshake timeout before returning HTTP 504.
+         */
+        private Duration startupTimeout = Duration.ofSeconds(30);
+
+        /**
+         * Spring MVC SseEmitter timeout (Duration.ZERO disables timeout).
+         */
+        private Duration sseTimeout = Duration.ofMinutes(30);
+
+        /**
+         * Maximum allowed HTTP request body size in bytes (default 4 MiB; excess returns HTTP 413).
+         */
+        private int maxRequestBodyBytes = 4 * 1024 * 1024;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getPath() {
+            return path;
+        }
+
+        public void setPath(String path) {
+            this.path = path;
+        }
+
+        public boolean isAllowRemote() {
+            return allowRemote;
+        }
+
+        public void setAllowRemote(boolean allowRemote) {
+            this.allowRemote = allowRemote;
+        }
+
+        public boolean isAllowAnonymousRemote() {
+            return allowAnonymousRemote;
+        }
+
+        public void setAllowAnonymousRemote(boolean allowAnonymousRemote) {
+            this.allowAnonymousRemote = allowAnonymousRemote;
+        }
+
+        public boolean isReadOnly() {
+            return readOnly;
+        }
+
+        public void setReadOnly(boolean readOnly) {
+            this.readOnly = readOnly;
+        }
+
+        public Duration getHeartbeatInterval() {
+            return heartbeatInterval;
+        }
+
+        public void setHeartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+        }
+
+        public Duration getStartupTimeout() {
+            return startupTimeout;
+        }
+
+        public void setStartupTimeout(Duration startupTimeout) {
+            this.startupTimeout = startupTimeout;
+        }
+
+        public Duration getSseTimeout() {
+            return sseTimeout;
+        }
+
+        public void setSseTimeout(Duration sseTimeout) {
+            this.sseTimeout = sseTimeout;
+        }
+
+        public int getMaxRequestBodyBytes() {
+            return maxRequestBodyBytes;
+        }
+
+        public void setMaxRequestBodyBytes(int maxRequestBodyBytes) {
+            this.maxRequestBodyBytes = maxRequestBodyBytes;
         }
     }
 }

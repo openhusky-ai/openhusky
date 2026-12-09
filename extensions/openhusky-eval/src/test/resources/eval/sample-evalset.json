@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "openhusky-evalset-v1",
+  "name": "sample-resource-suite",
+  "defaultTrials": 1,
+  "cases": [
+    {
+      "id": "res-case-1",
+      "turns": [
+        { "userPrompt": "Hello" }
+      ],
+      "expect": {
+        "requiredSubstrings": ["Hello"]
+      }
+    }
+  ]
+}

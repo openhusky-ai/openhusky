@@ -38,7 +38,7 @@
 | **P0** | **RFC-023** | **OTel GenAI Metrics、Spring Boot 多模型/多 Agent 装配与 JDBC 方言开放** | `openhusky-otel`, `openhusky-spring-boot-starter`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc` | ✅ **已实现**（[RFC-023](rfc/023-otel-metrics-spring-multiagent-and-sql-dialect.md)）：补齐 OTel `Meter` 指标（TTFT/Token/Tool/HITL/DoomLoop/Guardrail/Quota/Run/Retry）；Starter 打破单模型/单 Agent 假设并解耦单机 JDBC SessionStore；补齐 MySQL/PG 独立迁移脚本与可扩展 `SqlDialect` SPI |
 | **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-024](rfc/024-artifacts-memory-and-knowledge-citation.md)）：根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit` / `AsyncMemoryIngestionListener`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
 | **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-025](rfc/025-handoff-flow-and-plan-toolkit.md)）：补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
-| **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | `openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet） |
+| **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | ✅ **已实现**（[RFC-026](rfc/026-eval-llm-judge-and-embedded-devui.md)）：`openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet）与 Spring Boot 默认关闭 `/openhusky-ui` 挂载 |
 | **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | `McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + Prompts 轻量转换；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server） |
 | **P2** | **RFC-028+** | **多云 / 高并发 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `cluster/openhusky-cluster-redis`, `extensions/*`, `protocols/openhusky-agui` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；`cluster-redis`（Jedis 加速热路径）；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
@@ -150,7 +150,7 @@
      - 单工具 `update_plan` 写 `StatePatchEntry(namespace="plan")`（天然跨 Pod、跨 Compaction 存活并直推 AG-UI `STATE_DELTA`）+ `planning` Skill，替代重型对象式 `PlanNotebook`。
   4. **明确不做**：重型 DAG/StateGraph 引擎、第二套 Checkpointer、群聊广播 `MsgHub`。
 
-#### RFC-026 · 通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环
+#### RFC-026 · 通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环（✅ 已实现，详见 [RFC-026](rfc/026-eval-llm-judge-and-embedded-devui.md)）
 - **关键交付**：
   1. **`extensions/openhusky-eval` 闭环升级**：
      - **`LlmJudgeGrader`**：复用 `LlmClient` + `JsonSchemaGenerator`/`ResponseFormat.JsonSchema`（0 新依赖），内置 `rubric`、`responseEquivalence`、`hallucinationCheck` 预设与多数投票，支持与确定性断言 `.and(...)` 串联（先 fast-fail 省钱）；
@@ -212,7 +212,7 @@ Wave 1 (P0 · 企业准入与内核补盲 — 建议 0.7.0)
 Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
   ├── ✅ RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
   ├── ✅ RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
-  ├── RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
+  ├── ✅ RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
   └── RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
 
 Wave 3 (P2 · 多云与超高并发外环扩展 — 建议 0.9.x ~ 1.0)

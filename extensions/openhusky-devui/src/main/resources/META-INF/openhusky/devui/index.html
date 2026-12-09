@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self';">
+  <title>OpenHusky DevUI</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="./favicon.svg" alt="OpenHusky" class="brand-icon">
+        <span class="brand-title">OpenHusky DevUI</span>
+        <span id="versionBadge" class="chip">v0.8.0</span>
+        <span id="readOnlyBadge" class="chip chip-warn hidden">READ-ONLY</span>
+      </div>
+      <div class="topbar-controls">
+        <label class="agent-select-label" for="agentSelect">Agent</label>
+        <select id="agentSelect" class="select-control" aria-label="Select Agent"></select>
+        <span id="agentMetaChips" class="meta-chips"></span>
+        <button id="newSessionBtn" type="button" class="btn btn-primary">+ New Session</button>
+        <button id="exportEvalSetBtn" type="button" class="btn btn-secondary" disabled>Export EvalSet</button>
+        <button id="exportCassetteBtn" type="button" class="btn btn-secondary" disabled>Export Cassette</button>
+      </div>
+    </header>
+
+    <main class="workbench">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <input id="sessionSearch" type="search" class="input-control" placeholder="Search sessions..." aria-label="Search sessions">
+          <button id="refreshSessionsBtn" type="button" class="btn btn-icon" title="Refresh sessions">↻</button>
+        </div>
+        <div id="sessionList" class="session-list" role="list"></div>
+      </aside>
+
+      <section class="chat-pane">
+        <div id="chatHeader" class="pane-header">
+          <div id="activeSessionTitle" class="session-title">Select or start a session</div>
+          <div class="chat-header-actions">
+            <span id="activeProfileBadge" class="chip hidden"></span>
+            <button id="compactBtn" type="button" class="btn btn-small btn-secondary" disabled>Compact Now</button>
+            <button id="refreshDetailBtn" type="button" class="btn btn-small btn-secondary" disabled>Refresh</button>
+          </div>
+        </div>
+
+        <div id="planBanner" class="plan-banner hidden"></div>
+        <div id="approvalBanner" class="approval-banner hidden"></div>
+        <div id="chatMessages" class="chat-messages"></div>
+
+        <form id="chatForm" class="chat-composer">
+          <textarea id="promptInput" class="prompt-input" rows="2" placeholder="Send a message to the agent (Enter to send, Shift+Enter for newline)..."></textarea>
+          <div class="composer-actions">
+            <button id="steerBtn" type="button" class="btn btn-secondary hidden">Steer</button>
+            <button id="abortBtn" type="button" class="btn btn-danger hidden">Abort</button>
+            <button id="sendBtn" type="submit" class="btn btn-primary">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <aside class="inspector-pane">
+        <div class="inspector-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="waterfall">Waterfall</button>
+          <button type="button" class="tab-btn" data-tab="state">State Diff</button>
+          <button type="button" class="tab-btn" data-tab="context">Context &amp; Tree</button>
+          <button type="button" class="tab-btn" data-tab="handoffs">Handoffs &amp; Tools</button>
+        </div>
+        <div id="inspectorBody" class="inspector-body"></div>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

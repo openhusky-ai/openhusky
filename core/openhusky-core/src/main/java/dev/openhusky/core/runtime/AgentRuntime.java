@@ -1330,6 +1330,11 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        public Builder clearProfiles() {
+            this.profiles.clear();
+            return this;
+        }
+
         public Builder maxHandoffsPerRun(int maxHandoffsPerRun) {
             if (maxHandoffsPerRun <= 0) {
                 throw new IllegalArgumentException("maxHandoffsPerRun must be positive: " + maxHandoffsPerRun);

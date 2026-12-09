@@ -11,3 +11,4 @@ dev.openhusky.spring.OpenHuskyAgUiAutoConfiguration
 dev.openhusky.spring.OpenHuskyAgUiMvcAutoConfiguration
 dev.openhusky.spring.OpenHuskyA2aAutoConfiguration
 dev.openhusky.spring.OpenHuskyA2aMvcAutoConfiguration
+dev.openhusky.spring.OpenHuskyDevUiMvcAutoConfiguration

@@ -48,6 +48,7 @@ class FlowArchitectureGuardrailTest {
                         "dev.openhusky.session.jdbc..",
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.eval..",
+                        "dev.openhusky.devui..",
                         "dev.openhusky.spring..",
                         "dev.openhusky.harness..")
                 .check(classes);

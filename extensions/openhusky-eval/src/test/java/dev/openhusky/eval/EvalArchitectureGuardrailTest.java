@@ -45,6 +45,7 @@ class EvalArchitectureGuardrailTest {
                         "dev.openhusky.session.jdbc..",
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.flow..",
+                        "dev.openhusky.devui..",
                         "dev.openhusky.spring..",
                         "dev.openhusky.harness..")
                 .check(classes);

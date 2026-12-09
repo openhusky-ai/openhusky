@@ -4,6 +4,8 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.policy.ApprovalDecision;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -20,7 +22,7 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
 
     private static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(5);
 
-    private record PendingApproval(String sessionId, CompletableFuture<ApprovalDecision> future) {}
+    private record PendingApproval(String sessionId, ApprovalDecision.Request request, CompletableFuture<ApprovalDecision> future) {}
 
     private final Duration approvalTimeout;
     private final ConcurrentHashMap<String, PendingApproval> pending = new ConcurrentHashMap<>();
@@ -41,7 +43,7 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
     public void prepareApproval(ApprovalDecision.Request request) {
         Objects.requireNonNull(request, "request");
         String approvalId = Objects.requireNonNull(request.approvalId(), "approvalId");
-        pending.computeIfAbsent(approvalId, id -> new PendingApproval(request.sessionId(), new CompletableFuture<>()));
+        pending.computeIfAbsent(approvalId, id -> new PendingApproval(request.sessionId(), request, new CompletableFuture<>()));
     }
 
     @Override
@@ -62,7 +64,7 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         String approvalId = Objects.requireNonNull(request.approvalId(), "approvalId");
         PendingApproval entry = pending.computeIfAbsent(
-                approvalId, id -> new PendingApproval(request.sessionId(), new CompletableFuture<>()));
+                approvalId, id -> new PendingApproval(request.sessionId(), request, new CompletableFuture<>()));
         CompletableFuture<ApprovalDecision> future = entry.future();
         try {
             effectiveSignal.throwIfAborted();
@@ -184,5 +186,21 @@ public final class AgUiApprovalBroker implements ApprovalDecision.Handler {
             }
         }
         return count;
+    }
+
+    /**
+     * Returns snapshots of all unresolved pending approval requests belonging to {@code sessionId}.
+     */
+    public List<ApprovalDecision.Request> pendingForSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return List.of();
+        }
+        List<ApprovalDecision.Request> out = new ArrayList<>();
+        for (PendingApproval entry : pending.values()) {
+            if (sessionId.equals(entry.sessionId()) && !entry.future().isDone() && entry.request() != null) {
+                out.add(entry.request());
+            }
+        }
+        return List.copyOf(out);
     }
 }
