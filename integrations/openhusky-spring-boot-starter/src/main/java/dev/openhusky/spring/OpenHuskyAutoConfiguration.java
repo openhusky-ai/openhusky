@@ -625,9 +625,16 @@ public class OpenHuskyAutoConfiguration {
                 .eagerToolExecution(eagerToolExecution)
                 .bufferOutputUntilParallelGuardrailsPass(bufferOutput);
 
-        SystemPromptDecorator decorator = systemPromptDecorators.orderedStream().findFirst().orElse(null);
-        if (decorator != null) {
-            Function<AgentRuntime.SessionContext, String> supplier = decorator.decorate(agentName, systemPrompt);
+        List<SystemPromptDecorator> decorators = systemPromptDecorators.orderedStream().toList();
+        if (!decorators.isEmpty()) {
+            Function<AgentRuntime.SessionContext, String> supplier = null;
+            for (SystemPromptDecorator decorator : decorators) {
+                if (supplier == null) {
+                    supplier = decorator.decorate(agentName, systemPrompt);
+                } else {
+                    supplier = decorator.compose(agentName, supplier);
+                }
+            }
             if (supplier != null) {
                 builder.systemPromptSupplier(supplier);
             }

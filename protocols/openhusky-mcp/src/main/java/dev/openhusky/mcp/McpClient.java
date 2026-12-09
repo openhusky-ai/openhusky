@@ -122,7 +122,7 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.ToolDefinition> listTools(McpRequestContext requestContext) {
-        return paginate("tools/list", "tools", McpClient::parseToolDefinition, effectiveContext(requestContext));
+        return paginate("tools/list", "tools", McpClient::parseToolDefinition, AbortSignal.none(), effectiveContext(requestContext));
     }
 
     public McpModels.CallToolResult callTool(String toolName, Map<String, Object> arguments) {
@@ -182,28 +182,71 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.ResourceInfo> listResources() {
-        return paginate("resources/list", "resources", item -> new McpModels.ResourceInfo(
-                textOrNull(item.get("uri")),
-                textOrNull(item.get("name")),
-                textOrNull(item.get("description")),
-                textOrNull(item.get("mimeType"))
-        ));
+        return listResources(AbortSignal.none(), McpRequestContext.forServer(serverName));
+    }
+
+    public List<McpModels.ResourceInfo> listResources(McpRequestContext requestContext) {
+        return listResources(AbortSignal.none(), requestContext);
+    }
+
+    public List<McpModels.ResourceInfo> listResources(AbortSignal signal, McpRequestContext requestContext) {
+        return paginate("resources/list", "resources", McpClient::parseResourceInfo, signal, effectiveContext(requestContext));
+    }
+
+    /** Fetches a single page from {@code resources/list} using an optional opaque cursor. */
+    public McpModels.ResourceListPage listResourcesPage(String cursor,
+                                                        AbortSignal signal,
+                                                        McpRequestContext requestContext) {
+        ensureInitialized();
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
+        ObjectNode params = (cursor == null || cursor.isBlank())
+                ? null
+                : McpProtocol.objectNode().put("cursor", cursor);
+        JsonNode result = executeRequest("resources/list", params, defaultTimeout, effectiveSignal, null, effectiveCtx);
+        List<McpModels.ResourceInfo> resources = new ArrayList<>();
+        JsonNode arr = result.path("resources");
+        if (arr.isArray()) {
+            for (JsonNode item : arr) {
+                resources.add(parseResourceInfo(item));
+            }
+        }
+        String nextCursor = nonBlankText(result.get("nextCursor"));
+        return new McpModels.ResourceListPage(resources, nextCursor);
     }
 
     public List<McpModels.ResourceTemplate> listResourceTemplates() {
-        return paginate("resources/templates/list", "resourceTemplates", item -> new McpModels.ResourceTemplate(
-                textOrNull(item.get("uriTemplate")),
-                textOrNull(item.get("name")),
-                textOrNull(item.get("description")),
-                textOrNull(item.get("mimeType"))
-        ));
+        return listResourceTemplates(AbortSignal.none(), McpRequestContext.forServer(serverName));
+    }
+
+    public List<McpModels.ResourceTemplate> listResourceTemplates(McpRequestContext requestContext) {
+        return listResourceTemplates(AbortSignal.none(), requestContext);
+    }
+
+    public List<McpModels.ResourceTemplate> listResourceTemplates(AbortSignal signal, McpRequestContext requestContext) {
+        return paginate("resources/templates/list", "resourceTemplates",
+                McpClient::parseResourceTemplate, signal, effectiveContext(requestContext));
     }
 
     public List<McpModels.ResourceContent> readResource(String uri) {
+        return readResource(uri, AbortSignal.none(), McpRequestContext.forServer(serverName));
+    }
+
+    public List<McpModels.ResourceContent> readResource(String uri, McpRequestContext requestContext) {
+        return readResource(uri, AbortSignal.none(), requestContext);
+    }
+
+    public List<McpModels.ResourceContent> readResource(String uri,
+                                                        AbortSignal signal,
+                                                        McpRequestContext requestContext) {
         Objects.requireNonNull(uri, "uri");
         ensureInitialized();
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
         ObjectNode params = McpProtocol.objectNode().put("uri", uri);
-        JsonNode result = executeRequest("resources/read", params, defaultTimeout, AbortSignal.none(), null);
+        JsonNode result = executeRequest("resources/read", params, defaultTimeout, effectiveSignal, null, effectiveCtx);
         JsonNode contents = result.path("contents");
         List<McpModels.ResourceContent> items = new ArrayList<>();
         if (contents.isArray()) {
@@ -220,17 +263,41 @@ public final class McpClient implements AutoCloseable {
     }
 
     public List<McpModels.PromptInfo> listPrompts() {
-        return paginate("prompts/list", "prompts", McpClient::parsePromptInfo);
+        return listPrompts(AbortSignal.none(), McpRequestContext.forServer(serverName));
+    }
+
+    public List<McpModels.PromptInfo> listPrompts(McpRequestContext requestContext) {
+        return listPrompts(AbortSignal.none(), requestContext);
+    }
+
+    public List<McpModels.PromptInfo> listPrompts(AbortSignal signal, McpRequestContext requestContext) {
+        return paginate("prompts/list", "prompts", McpClient::parsePromptInfo, signal, effectiveContext(requestContext));
     }
 
     public McpModels.PromptResult getPrompt(String name, Map<String, String> arguments) {
+        return getPrompt(name, arguments, AbortSignal.none(), McpRequestContext.forServer(serverName));
+    }
+
+    public McpModels.PromptResult getPrompt(String name,
+                                            Map<String, String> arguments,
+                                            McpRequestContext requestContext) {
+        return getPrompt(name, arguments, AbortSignal.none(), requestContext);
+    }
+
+    public McpModels.PromptResult getPrompt(String name,
+                                            Map<String, String> arguments,
+                                            AbortSignal signal,
+                                            McpRequestContext requestContext) {
         Objects.requireNonNull(name, "name");
         ensureInitialized();
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        effectiveSignal.throwIfAborted();
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
         ObjectNode params = McpProtocol.objectNode().put("name", name);
         if (arguments != null && !arguments.isEmpty()) {
             params.set("arguments", McpProtocol.mapper().valueToTree(arguments));
         }
-        JsonNode result = executeRequest("prompts/get", params, defaultTimeout, AbortSignal.none(), null);
+        JsonNode result = executeRequest("prompts/get", params, defaultTimeout, effectiveSignal, null, effectiveCtx);
         String description = textOrNull(result.get("description"));
         List<McpModels.PromptMessage> messages = new ArrayList<>();
         JsonNode msgArr = result.path("messages");
@@ -299,20 +366,20 @@ public final class McpClient implements AutoCloseable {
         transport.sendNotification("notifications/initialized", null, requestContext);
     }
 
-    private <T> List<T> paginate(String method, String arrayField, Function<JsonNode, T> itemMapper) {
-        return paginate(method, arrayField, itemMapper, McpRequestContext.forServer(serverName));
-    }
-
     private <T> List<T> paginate(String method,
                                  String arrayField,
                                  Function<JsonNode, T> itemMapper,
+                                 AbortSignal signal,
                                  McpRequestContext requestContext) {
         ensureInitialized();
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
         List<T> all = new ArrayList<>();
         String cursor = null;
         for (int page = 0; page < MAX_PAGINATION_PAGES; page++) {
+            effectiveSignal.throwIfAborted();
             ObjectNode params = cursor == null ? null : McpProtocol.objectNode().put("cursor", cursor);
-            JsonNode result = executeRequest(method, params, defaultTimeout, AbortSignal.none(), null, requestContext);
+            JsonNode result = executeRequest(method, params, defaultTimeout, effectiveSignal, null, effectiveCtx);
             JsonNode arr = result.path(arrayField);
             if (arr.isArray()) {
                 for (JsonNode item : arr) {
@@ -331,20 +398,22 @@ public final class McpClient implements AutoCloseable {
                                     JsonNode params,
                                     Duration timeout,
                                     AbortSignal signal,
-                                    Consumer<JsonNode> onNotification) {
-        return executeRequest(method, params, timeout, signal, onNotification, McpRequestContext.forServer(serverName));
-    }
-
-    private JsonNode executeRequest(String method,
-                                    JsonNode params,
-                                    Duration timeout,
-                                    AbortSignal signal,
                                     Consumer<JsonNode> onNotification,
                                     McpRequestContext requestContext) {
+        AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
+        McpRequestContext effectiveCtx = effectiveContext(requestContext);
         long requestId = nextRequestId.getAndIncrement();
-        McpTransport.Response response = transport.sendRequest(
-                requestId, method, params, timeout, signal, onNotification, effectiveContext(requestContext));
-        return unwrapResponse(method, response);
+        AutoCloseable abortReg = effectiveSignal == AbortSignal.none()
+                ? null
+                : effectiveSignal.onAbort(() ->
+                        HuskyExecutors.startThread(() -> sendCancelledBestEffort(requestId, effectiveSignal.reason(), effectiveCtx)));
+        try {
+            McpTransport.Response response = transport.sendRequest(
+                    requestId, method, params, timeout, effectiveSignal, onNotification, effectiveCtx);
+            return unwrapResponse(method, response);
+        } finally {
+            closeQuietly(abortReg);
+        }
     }
 
     private McpRequestContext effectiveContext(McpRequestContext requestContext) {
@@ -419,6 +488,24 @@ public final class McpClient implements AutoCloseable {
         JsonNode inputSchema = item.get("inputSchema");
         McpModels.ToolAnnotations annotations = parseAnnotations(item.get("annotations"));
         return new McpModels.ToolDefinition(name, description, inputSchema, annotations);
+    }
+
+    private static McpModels.ResourceInfo parseResourceInfo(JsonNode item) {
+        return new McpModels.ResourceInfo(
+                textOrNull(item.get("uri")),
+                textOrNull(item.get("name")),
+                textOrNull(item.get("description")),
+                textOrNull(item.get("mimeType"))
+        );
+    }
+
+    private static McpModels.ResourceTemplate parseResourceTemplate(JsonNode item) {
+        return new McpModels.ResourceTemplate(
+                textOrNull(item.get("uriTemplate")),
+                textOrNull(item.get("name")),
+                textOrNull(item.get("description")),
+                textOrNull(item.get("mimeType"))
+        );
     }
 
     private static McpModels.PromptInfo parsePromptInfo(JsonNode item) {

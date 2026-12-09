@@ -16,8 +16,13 @@ import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.mcp.McpAuthProvider;
+import dev.openhusky.mcp.McpResourceToolkit;
 import dev.openhusky.mcp.McpToolkit;
+import dev.openhusky.mcp.server.McpHttpServer;
+import dev.openhusky.mcp.server.McpServer;
+import dev.openhusky.mcp.server.McpServerResource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -25,6 +30,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -128,6 +135,96 @@ class OpenHuskyMcpAutoConfigurationTest {
             assertThat(deleteCount.get()).isGreaterThanOrEqualTo(1);
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void registersResourceToolsIncludesServerInstructionsWithAgentScopingAndComposesWithSkills(@TempDir Path tempDir)
+            throws Exception {
+        Path skillDir = tempDir.resolve("refund-policy");
+        Files.createDirectories(skillDir);
+        Files.writeString(skillDir.resolve("SKILL.md"), """
+                ---
+                name: refund-policy
+                description: Handle order refunds cleanly.
+                ---
+                # Refund Policy
+                Follow policy.
+                """, StandardCharsets.UTF_8);
+
+        McpServer docsServer = McpServer.builder()
+                .serverInfo("docs", "1.0.0")
+                .instructions("Always cite docs://guide before answering.")
+                .resource(McpServerResource.text("docs://guide", "guide", "Guide", "text/plain", () -> "Guide body"))
+                .build();
+
+        try (McpHttpServer docsHttp = McpHttpServer.start(docsServer, 0)) {
+            List<ChatRequest> captured = new CopyOnWriteArrayList<>();
+            LlmProvider provider = (req, sig, onEvent) -> {
+                captured.add(req);
+                return new ChatResponse(
+                        Message.AssistantMessage.text("done"),
+                        StopReason.END_TURN,
+                        TokenUsage.ZERO,
+                        req.model().id()
+                );
+            };
+
+            new ApplicationContextRunner()
+                    .withConfiguration(AutoConfigurations.of(
+                            OpenHuskySkillsAutoConfiguration.class,
+                            OpenHuskyMcpAutoConfiguration.class,
+                            OpenHuskyAutoConfiguration.class
+                    ))
+                    .withBean("stubProv", LlmProvider.class, () -> provider)
+                    .withPropertyValues(
+                            "openhusky.permissions.mode=allow-all",
+                            "openhusky.models.m1.provider=stubProv",
+                            "openhusky.models.m1.model=gpt-4.1",
+                            "openhusky.default-agent=shop",
+                            "openhusky.agents.shop.model=m1",
+                            "openhusky.agents.shop.system-prompt=Shop Assistant",
+                            "openhusky.agents.support.model=m1",
+                            "openhusky.agents.support.system-prompt=Support Assistant",
+                            "openhusky.skills.locations=" + tempDir.toAbsolutePath(),
+                            "openhusky.mcp.register-resource-tools=true",
+                            "openhusky.mcp.resource-max-chars=16000",
+                            "openhusky.mcp.resource-max-bytes=32768",
+                            "openhusky.mcp.include-server-instructions=true",
+                            "openhusky.mcp.servers.docs.transport=http",
+                            "openhusky.mcp.servers.docs.url=" + docsHttp.endpointUrl(),
+                            "openhusky.mcp.servers.docs.agents=shop"
+                    )
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        OpenHuskyAgentRegistry registry = context.getBean(OpenHuskyAgentRegistry.class);
+
+                        registry.require("shop").openSession("s-shop", Principal.of("u1")).prompt("hi");
+                        registry.require("support").openSession("s-sup", Principal.of("u1")).prompt("hi");
+
+                        assertThat(captured).hasSize(2);
+                        ChatRequest shopReq = captured.get(0);
+                        ChatRequest supportReq = captured.get(1);
+
+                        // Shop gets resource tools + Skills + MCP server instructions
+                        assertThat(shopReq.tools()).extracting(t -> t.name())
+                                .contains(McpResourceToolkit.TOOL_LIST_RESOURCES, McpResourceToolkit.TOOL_READ_RESOURCE);
+                        assertThat(shopReq.systemPrompt())
+                                .contains("Shop Assistant")
+                                .contains("<available_skills>")
+                                .contains("<name>refund-policy</name>")
+                                .contains("## Connected MCP Server Instructions")
+                                .contains("### MCP Server: docs")
+                                .contains("Always cite docs://guide before answering.");
+
+                        // Support gets Skills, but NOT docs resource tools or docs server instructions
+                        assertThat(supportReq.tools()).extracting(t -> t.name())
+                                .doesNotContain(McpResourceToolkit.TOOL_LIST_RESOURCES, McpResourceToolkit.TOOL_READ_RESOURCE);
+                        assertThat(supportReq.systemPrompt())
+                                .contains("Support Assistant")
+                                .contains("<available_skills>")
+                                .doesNotContain("Always cite docs://guide before answering.");
+                    });
         }
     }
 

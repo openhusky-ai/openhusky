@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Multi-server MCP lifecycle manager and {@link ToolProvider} that initializes configured servers,
@@ -71,7 +72,7 @@ public final class McpToolkit implements AutoCloseable, ToolProvider {
             String name = client.serverName();
             try {
                 client.initialize();
-                List<AgentTool> serverTools = client.toAgentTools(naming);
+                List<AgentTool> serverTools = supportsTools(client) ? client.toAgentTools(naming) : List.of();
                 activeClients.put(name, client);
                 toolsByServer.put(name, serverTools);
             } catch (Throwable ex) {
@@ -165,23 +166,186 @@ public final class McpToolkit implements AutoCloseable, ToolProvider {
 
     /** Refreshes a single server's tool snapshot without touching other servers. */
     public void refreshServer(String serverName) {
-        Objects.requireNonNull(serverName, "serverName");
-        McpClient client = clients.get(serverName);
-        if (client == null) {
-            throw new IllegalArgumentException("Unknown MCP server: " + serverName);
-        }
-        List<AgentTool> fresh = client.toAgentTools(naming);
+        McpClient client = requireClient(serverName);
+        List<AgentTool> fresh = supportsTools(client) ? client.toAgentTools(naming) : List.of();
         toolsByServer.put(serverName, fresh);
         rebuildCachedTools();
     }
 
     public void refreshAllTools() {
         for (Map.Entry<String, McpClient> entry : clients.entrySet()) {
-            List<AgentTool> fresh = entry.getValue().toAgentTools(naming);
+            McpClient client = entry.getValue();
+            List<AgentTool> fresh = supportsTools(client) ? client.toAgentTools(naming) : List.of();
             toolsByServer.put(entry.getKey(), fresh);
         }
         lastGlobalRefreshNanos = System.nanoTime();
         rebuildCachedTools();
+    }
+
+    /**
+     * Returns connected servers' non-blank {@code initialize.instructions} in deterministic
+     * server registration order.
+     */
+    public Map<String, String> serverInstructionsByName() {
+        Map<String, String> result = new LinkedHashMap<>();
+        for (Map.Entry<String, McpClient> entry : clients.entrySet()) {
+            McpModels.ServerInfo info = entry.getValue().serverInfo();
+            if (info != null && info.instructions() != null && !info.instructions().isBlank()) {
+                result.put(entry.getKey(), info.instructions().trim());
+            }
+        }
+        return result.isEmpty() ? Map.of() : Collections.unmodifiableMap(result);
+    }
+
+    /**
+     * Returns formatted aggregated instructions from all connected servers that declared
+     * non-blank {@code instructions}, or {@code ""} if none did.
+     */
+    public String serverInstructions() {
+        return serverInstructions(null);
+    }
+
+    /**
+     * Filtered variant aggregating instructions only for servers matching {@code serverFilter}.
+     */
+    public String serverInstructions(Predicate<String> serverFilter) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, McpClient> entry : clients.entrySet()) {
+            String serverName = entry.getKey();
+            if (serverFilter != null && !serverFilter.test(serverName)) {
+                continue;
+            }
+            McpModels.ServerInfo info = entry.getValue().serverInfo();
+            if (info == null || info.instructions() == null || info.instructions().isBlank()) {
+                continue;
+            }
+            if (sb.isEmpty()) {
+                sb.append("## Connected MCP Server Instructions\n\n");
+            } else {
+                sb.append("\n\n");
+            }
+            sb.append("### MCP Server: ").append(serverName).append('\n')
+                    .append(info.instructions().trim());
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Convenience helper appending {@link #serverInstructions()} to {@code baseSystemPrompt}
+     * (returning {@code baseSystemPrompt} unchanged if no server provided instructions).
+     */
+    public String appendServerInstructions(String baseSystemPrompt) {
+        String instructions = serverInstructions();
+        if (instructions.isEmpty()) {
+            return baseSystemPrompt;
+        }
+        if (baseSystemPrompt == null || baseSystemPrompt.isBlank()) {
+            return instructions;
+        }
+        return baseSystemPrompt.stripTrailing() + "\n\n" + instructions;
+    }
+
+    public McpResourceToolkit resourceToolkit() {
+        return McpResourceToolkit.of(this);
+    }
+
+    public McpResourceToolkit.Builder resourceToolkitBuilder() {
+        return McpResourceToolkit.builder(this);
+    }
+
+    public List<AgentTool> resourceTools() {
+        return resourceToolkit().tools();
+    }
+
+    public ToolProvider resourceToolProvider() {
+        return resourceToolkit();
+    }
+
+    public List<McpModels.ResourceInfo> listResources(String serverName) {
+        return requireClient(serverName).listResources();
+    }
+
+    public List<McpModels.ResourceInfo> listResources(String serverName, McpRequestContext requestContext) {
+        return requireClient(serverName).listResources(scopedContext(serverName, requestContext));
+    }
+
+    public List<McpModels.ResourceTemplate> listResourceTemplates(String serverName) {
+        return requireClient(serverName).listResourceTemplates();
+    }
+
+    public List<McpModels.ResourceTemplate> listResourceTemplates(String serverName, McpRequestContext requestContext) {
+        return requireClient(serverName).listResourceTemplates(scopedContext(serverName, requestContext));
+    }
+
+    public List<McpModels.ResourceContent> readResource(String serverName, String uri) {
+        return requireClient(serverName).readResource(uri);
+    }
+
+    public List<McpModels.ResourceContent> readResource(String serverName,
+                                                        String uri,
+                                                        McpRequestContext requestContext) {
+        return requireClient(serverName).readResource(uri, scopedContext(serverName, requestContext));
+    }
+
+    public List<McpModels.PromptInfo> listPrompts(String serverName) {
+        return requireClient(serverName).listPrompts();
+    }
+
+    public List<McpModels.PromptInfo> listPrompts(String serverName, McpRequestContext requestContext) {
+        return requireClient(serverName).listPrompts(scopedContext(serverName, requestContext));
+    }
+
+    public Map<String, List<McpModels.PromptInfo>> listAllPrompts() {
+        return listAllPrompts(McpRequestContext.SYSTEM);
+    }
+
+    public Map<String, List<McpModels.PromptInfo>> listAllPrompts(McpRequestContext requestContext) {
+        McpRequestContext baseCtx = requestContext == null ? McpRequestContext.SYSTEM : requestContext;
+        Map<String, List<McpModels.PromptInfo>> all = new LinkedHashMap<>();
+        for (Map.Entry<String, McpClient> entry : clients.entrySet()) {
+            String serverName = entry.getKey();
+            McpClient client = entry.getValue();
+            McpModels.ServerInfo info = client.serverInfo();
+            if (info != null && info.capabilities().prompts()) {
+                McpRequestContext scoped = new McpRequestContext(
+                        serverName, baseCtx.principal(), baseCtx.toolAttributes());
+                all.put(serverName, client.listPrompts(scoped));
+            }
+        }
+        return all.isEmpty() ? Map.of() : Collections.unmodifiableMap(all);
+    }
+
+    public McpModels.PromptResult getPrompt(String serverName, String promptName, Map<String, String> arguments) {
+        return requireClient(serverName).getPrompt(promptName, arguments);
+    }
+
+    public McpModels.PromptResult getPrompt(String serverName,
+                                            String promptName,
+                                            Map<String, String> arguments,
+                                            McpRequestContext requestContext) {
+        return requireClient(serverName).getPrompt(
+                promptName, arguments, scopedContext(serverName, requestContext));
+    }
+
+    private McpClient requireClient(String serverName) {
+        Objects.requireNonNull(serverName, "serverName");
+        McpClient client = clients.get(serverName);
+        if (client == null) {
+            throw new IllegalArgumentException("Unknown MCP server: " + serverName);
+        }
+        return client;
+    }
+
+    private static McpRequestContext scopedContext(String serverName, McpRequestContext requestContext) {
+        if (requestContext == null) {
+            return McpRequestContext.forServer(serverName);
+        }
+        return new McpRequestContext(serverName, requestContext.principal(), requestContext.toolAttributes());
+    }
+
+    private static boolean supportsTools(McpClient client) {
+        McpModels.ServerInfo info = client.serverInfo();
+        return info == null || info.capabilities().tools();
     }
 
     @Override
@@ -239,7 +403,8 @@ public final class McpToolkit implements AutoCloseable, ToolProvider {
                     }
                     String serverName = entry.getKey();
                     try {
-                        List<AgentTool> fresh = entry.getValue().toAgentTools(naming);
+                        McpClient client = entry.getValue();
+                        List<AgentTool> fresh = supportsTools(client) ? client.toAgentTools(naming) : List.of();
                         toolsByServer.put(serverName, fresh);
                         anyUpdated = true;
                     } catch (Exception ex) {
@@ -333,7 +498,7 @@ public final class McpToolkit implements AutoCloseable, ToolProvider {
 
                 // Perform RPC strictly outside lock so stdout reader / callers never block.
                 try {
-                    List<AgentTool> fresh = client.toAgentTools(naming);
+                    List<AgentTool> fresh = supportsTools(client) ? client.toAgentTools(naming) : List.of();
                     if (!closed.get()) {
                         toolsByServer.put(serverName, fresh);
                         rebuildCachedTools();

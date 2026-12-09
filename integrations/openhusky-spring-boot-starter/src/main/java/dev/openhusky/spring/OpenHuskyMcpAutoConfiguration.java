@@ -5,6 +5,7 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.mcp.McpAuthProvider;
 import dev.openhusky.mcp.McpClient;
+import dev.openhusky.mcp.McpResourceToolkit;
 import dev.openhusky.mcp.McpServerConfig;
 import dev.openhusky.mcp.McpToolAdapter;
 import dev.openhusky.mcp.McpToolNaming;
@@ -26,6 +27,7 @@ import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.core.type.AnnotatedTypeMetadata;
@@ -42,6 +44,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Optional Spring Boot auto-configuration for {@link McpToolkit} when {@code openhusky-mcp}
@@ -119,6 +122,105 @@ public class OpenHuskyMcpAutoConfiguration {
             McpToolkit toolkit,
             OpenHuskyProperties properties
     ) {
+        Map<String, Set<String>> allowlists = extractServerAgentAllowlists(properties);
+
+        if (allowlists.isEmpty()) {
+            return (agentName, builder) -> builder.toolProvider(toolkit);
+        }
+
+        return (agentName, builder) -> {
+            ToolProvider scoped = ctx -> {
+                List<AgentTool> resolved = toolkit.resolve(ctx);
+                if (resolved == null || resolved.isEmpty()) {
+                    return List.of();
+                }
+                List<AgentTool> visible = new ArrayList<>(resolved.size());
+                for (AgentTool tool : resolved) {
+                    if (tool instanceof McpToolAdapter adapter) {
+                        if (!isServerAllowedForAgent(adapter.client().serverName(), agentName, allowlists)) {
+                            continue;
+                        }
+                    }
+                    visible.add(tool);
+                }
+                return visible.isEmpty() ? List.of() : List.copyOf(visible);
+            };
+            builder.toolProvider(scoped);
+        };
+    }
+
+    @Bean
+    @ConditionalOnBean(McpToolkit.class)
+    @ConditionalOnProperty(prefix = "openhusky.mcp", name = "register-resource-tools", havingValue = "true")
+    public NamedAgentRuntimeCustomizer openHuskyMcpResourceToolsCustomizer(
+            McpToolkit toolkit,
+            OpenHuskyProperties properties
+    ) {
+        Map<String, Set<String>> allowlists = extractServerAgentAllowlists(properties);
+        OpenHuskyProperties.Mcp mcp = properties.getMcp();
+        int maxChars = mcp.getResourceMaxChars() > 0
+                ? mcp.getResourceMaxChars()
+                : McpResourceToolkit.DEFAULT_MAX_CHARS;
+        int maxBytes = mcp.getResourceMaxBytes() > 0
+                ? mcp.getResourceMaxBytes()
+                : McpResourceToolkit.DEFAULT_MAX_BYTES;
+
+        return (agentName, builder) -> {
+            McpResourceToolkit resourceToolkit = toolkit.resourceToolkitBuilder()
+                    .maxChars(maxChars)
+                    .maxBytes(maxBytes)
+                    .serverFilter(serverName -> isServerAllowedForAgent(serverName, agentName, allowlists))
+                    .build();
+            builder.toolProvider(resourceToolkit);
+        };
+    }
+
+    @Bean
+    @Order(100)
+    @ConditionalOnBean(McpToolkit.class)
+    @ConditionalOnProperty(prefix = "openhusky.mcp", name = "include-server-instructions", havingValue = "true")
+    public SystemPromptDecorator openHuskyMcpSystemPromptDecorator(
+            McpToolkit toolkit,
+            OpenHuskyProperties properties
+    ) {
+        Map<String, Set<String>> allowlists = extractServerAgentAllowlists(properties);
+        return new SystemPromptDecorator() {
+            @Override
+            public Function<AgentRuntime.SessionContext, String> decorate(String agentName, String baseSystemPrompt) {
+                String instructions = toolkit.serverInstructions(
+                        serverName -> isServerAllowedForAgent(serverName, agentName, allowlists));
+                if (instructions.isEmpty()) {
+                    return null;
+                }
+                return ctx -> appendInstructions(baseSystemPrompt, instructions);
+            }
+
+            @Override
+            public Function<AgentRuntime.SessionContext, String> compose(
+                    String agentName,
+                    Function<AgentRuntime.SessionContext, String> previous
+            ) {
+                String instructions = toolkit.serverInstructions(
+                        serverName -> isServerAllowedForAgent(serverName, agentName, allowlists));
+                if (instructions.isEmpty()) {
+                    return previous;
+                }
+                if (previous == null) {
+                    return ctx -> instructions;
+                }
+                return ctx -> appendInstructions(previous.apply(ctx), instructions);
+            }
+        };
+    }
+
+    private static String appendInstructions(String basePrompt, String instructions) {
+        if (basePrompt == null || basePrompt.isBlank()) {
+            return instructions;
+        }
+        return basePrompt.stripTrailing() + "\n\n" + instructions;
+    }
+
+    private static Map<String, Set<String>> extractServerAgentAllowlists(OpenHuskyProperties properties) {
         Map<String, Set<String>> allowlists = new LinkedHashMap<>();
         for (Map.Entry<String, OpenHuskyProperties.Mcp.Server> entry : properties.getMcp().getServers().entrySet()) {
             OpenHuskyProperties.Mcp.Server server = entry.getValue();
@@ -134,31 +236,16 @@ public class OpenHuskyMcpAutoConfiguration {
                 }
             }
         }
+        return allowlists;
+    }
 
-        if (allowlists.isEmpty()) {
-            return (agentName, builder) -> builder.toolProvider(toolkit);
-        }
-
-        return (agentName, builder) -> {
-            ToolProvider scoped = ctx -> {
-                List<AgentTool> resolved = toolkit.resolve(ctx);
-                if (resolved == null || resolved.isEmpty()) {
-                    return List.of();
-                }
-                List<AgentTool> visible = new ArrayList<>(resolved.size());
-                for (AgentTool tool : resolved) {
-                    if (tool instanceof McpToolAdapter adapter) {
-                        Set<String> allowed = allowlists.get(adapter.client().serverName());
-                        if (allowed != null && (agentName == null || !allowed.contains(agentName))) {
-                            continue;
-                        }
-                    }
-                    visible.add(tool);
-                }
-                return visible.isEmpty() ? List.of() : List.copyOf(visible);
-            };
-            builder.toolProvider(scoped);
-        };
+    private static boolean isServerAllowedForAgent(
+            String serverName,
+            String agentName,
+            Map<String, Set<String>> allowlists
+    ) {
+        Set<String> allowed = allowlists.get(serverName);
+        return allowed == null || (agentName != null && allowed.contains(agentName));
     }
 
     private static McpServerConfig toServerConfig(String serverName, OpenHuskyProperties.Mcp.Server s) {

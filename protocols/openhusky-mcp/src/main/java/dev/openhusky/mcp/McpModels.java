@@ -139,6 +139,16 @@ public final class McpModels {
             String blob
     ) {}
 
+    public record ResourceListPage(
+            List<ResourceInfo> resources,
+            String nextCursor
+    ) {
+        public ResourceListPage {
+            resources = resources == null ? List.of() : List.copyOf(resources);
+            nextCursor = (nextCursor == null || nextCursor.isBlank()) ? null : nextCursor;
+        }
+    }
+
     public record PromptArgument(
             String name,
             String description,

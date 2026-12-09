@@ -21,6 +21,7 @@ import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
@@ -82,8 +83,9 @@ public class OpenHuskySkillsAutoConfiguration {
     }
 
     @Bean
+    @Order(0)
     @ConditionalOnBean(SkillRegistry.class)
-    @ConditionalOnMissingBean(SystemPromptDecorator.class)
+    @ConditionalOnMissingBean(name = "openHuskySkillsSystemPromptDecorator")
     @ConditionalOnProperty(prefix = "openhusky.skills", name = "append-to-system-prompt", havingValue = "true", matchIfMissing = true)
     public SystemPromptDecorator openHuskySkillsSystemPromptDecorator(
             SkillRegistry skillRegistry,

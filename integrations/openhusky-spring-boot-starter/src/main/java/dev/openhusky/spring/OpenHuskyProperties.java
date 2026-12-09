@@ -2020,6 +2020,10 @@ public class OpenHuskyProperties {
         private Duration refreshDebounce = Duration.ofMillis(200);
         private Duration refreshTtl = Duration.ofMinutes(5);
         private boolean autoRegisterTools = true;
+        private boolean registerResourceTools = false;
+        private int resourceMaxChars = 32_000;
+        private int resourceMaxBytes = 65_536;
+        private boolean includeServerInstructions = false;
         private String configFile;
         private Map<String, Server> servers = new LinkedHashMap<>();
 
@@ -2101,6 +2105,38 @@ public class OpenHuskyProperties {
 
         public void setAutoRegisterTools(boolean autoRegisterTools) {
             this.autoRegisterTools = autoRegisterTools;
+        }
+
+        public boolean isRegisterResourceTools() {
+            return registerResourceTools;
+        }
+
+        public void setRegisterResourceTools(boolean registerResourceTools) {
+            this.registerResourceTools = registerResourceTools;
+        }
+
+        public int getResourceMaxChars() {
+            return resourceMaxChars;
+        }
+
+        public void setResourceMaxChars(int resourceMaxChars) {
+            this.resourceMaxChars = resourceMaxChars;
+        }
+
+        public int getResourceMaxBytes() {
+            return resourceMaxBytes;
+        }
+
+        public void setResourceMaxBytes(int resourceMaxBytes) {
+            this.resourceMaxBytes = resourceMaxBytes;
+        }
+
+        public boolean isIncludeServerInstructions() {
+            return includeServerInstructions;
+        }
+
+        public void setIncludeServerInstructions(boolean includeServerInstructions) {
+            this.includeServerInstructions = includeServerInstructions;
         }
 
         public String getConfigFile() {

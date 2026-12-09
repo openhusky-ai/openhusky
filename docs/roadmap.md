@@ -39,7 +39,7 @@
 | **P1** | **RFC-024** | **`ArtifactStore` 产物存储（修复多 Pod Offload）、极简长期记忆与 `KnowledgeRetriever` + Citation** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-024](rfc/024-artifacts-memory-and-knowledge-citation.md)）：根治 `OutputOffloadToolInterceptor` 默认丢原文与多 Pod 本地磁盘失效；提供零中间件多 Pod `JdbcArtifactStore` / `JdbcMemoryStore` + `ArtifactToolkit` / `MemoryToolkit` / `AsyncMemoryIngestionListener`；标准化 `KnowledgeRetriever` + AG-UI `Citation` 溯源 |
 | **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-025](rfc/025-handoff-flow-and-plan-toolkit.md)）：补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
 | **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | ✅ **已实现**（[RFC-026](rfc/026-eval-llm-judge-and-embedded-devui.md)）：`openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet）与 Spring Boot 默认关闭 `/openhusky-ui` 挂载 |
-| **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | `McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + Prompts 轻量转换；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server） |
+| **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | ✅ **已实现**（[RFC-027](rfc/027-mcp-resources-prompts-and-pure-jdk-server.md)）：`McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + `McpPromptMapper`；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server）与 Starter 装饰器组合修复 |
 | **P2** | **RFC-028+** | **多云 / 高并发 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `cluster/openhusky-cluster-redis`, `extensions/*`, `protocols/openhusky-agui` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；`cluster-redis`（Jedis 加速热路径）；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
 ---
@@ -163,7 +163,7 @@
      - 补齐业务 Agent 专属调试视图：**Event/Trace 甘特瀑布流**（无需 OTel）、**逐步 `StatePatchEntry` JSON Diff**、**Context/Compaction 透视与 Fork/Rewind**、**HITL 参数改写审批**，以及基于 `SessionTrajectoryImporter` 的**一键导出 `EvalSet` / 离线回放磁带**；
      - `openhusky-spring-boot-starter` 提供默认关闭（`openhusky.devui.enabled=false`）、本地/鉴权 Fail-Closed 的可选 `/openhusky-ui` Spring MVC 挂载。
 
-#### RFC-027 · MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）
+#### RFC-027 · MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）（✅ 已实现，详见 [RFC-027](rfc/027-mcp-resources-prompts-and-pure-jdk-server.md)）
 - **行业边界校准**：基于 MCP `2026-07-28`（SEP-2577）规范转向，**正式放弃 Sampling 与 Roots**（保持 `-32601` 礼貌拒绝）；聚焦高频生产需求：
 - **关键交付**：
   1. **Resources & Instructions & Prompts 桥接（`protocols/openhusky-mcp`）**：
@@ -213,7 +213,7 @@ Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
   ├── ✅ RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
   ├── ✅ RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
   ├── ✅ RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
-  └── RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
+  └── ✅ RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
 
 Wave 3 (P2 · 多云与超高并发外环扩展 — 建议 0.9.x ~ 1.0)
   └── RFC-028+：openhusky-ai-bedrock / Audio & Video / openhusky-cluster-redis / Vercel & OpenAI 适配 / S3 & Mem0
