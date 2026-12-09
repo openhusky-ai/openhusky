@@ -9,6 +9,7 @@ import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.transport.Providers;
 import org.junit.jupiter.api.Test;
 
@@ -100,18 +101,23 @@ class LlmClientPingTest {
         });
         server.start();
         try {
+            // Warm up lazy shared ObjectMapper & HttpClient before timing the wire ping so cold JVM
+            // SSLContext/SelectorManager init on slow CI runners cannot expire the timeout pre-connect.
+            assertNotNull(ProviderConfig.sharedObjectMapper());
+            assertNotNull(ProviderConfig.sharedHttpClient());
+
             String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
             LlmClient client = LlmClient.of(Providers.openai("sk-test-secret-key", baseUrl));
 
             long t0 = System.nanoTime();
-            LlmClient.PingResult result = client.ping(MODEL, Duration.ofMillis(350));
+            LlmClient.PingResult result = client.ping(MODEL, Duration.ofMillis(750));
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
 
             assertFalse(result.ok());
             assertEquals("", result.replyPreview());
             assertNotNull(result.error());
             assertTrue(result.error().contains("timed out"), "Expected timeout error, got: " + result.error());
-            assertTrue(elapsedMs < 3000, "Ping should abort promptly on timeout, took " + elapsedMs + " ms");
+            assertTrue(elapsedMs < 4000, "Ping should abort promptly on timeout, took " + elapsedMs + " ms");
             assertTrue(handlerEntered.await(1, TimeUnit.SECONDS));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
