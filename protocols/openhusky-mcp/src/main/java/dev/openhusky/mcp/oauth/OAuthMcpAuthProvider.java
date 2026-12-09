@@ -15,7 +15,8 @@ import java.util.function.Consumer;
 /**
  * Thread-safe, virtual-thread-friendly {@link McpAuthProvider} backed by an {@link McpOAuthToken}.
  * Uses {@link ReentrantLock} (never {@code synchronized} across network I/O) to serialize proactive
- * expiry refreshes and reactive HTTP 401 token refreshes.
+ * expiry refreshes and reactive HTTP 401 token refreshes through a unified failure-suppression
+ * and double-checked locking state machine.
  */
 public final class OAuthMcpAuthProvider implements McpAuthProvider {
 
@@ -29,7 +30,7 @@ public final class OAuthMcpAuthProvider implements McpAuthProvider {
     private volatile McpOAuthToken currentToken;
     private volatile long tokenGeneration = 0L;
     private volatile long refreshAttemptSeq = 0L;
-    private long permanentFailedGeneration = -1L;
+    private volatile long permanentFailedGeneration = -1L;
     private String permanentFailedAuthHeader;
     private long transientFailedGeneration = -1L;
     private String transientFailedAuthHeader;
@@ -65,9 +66,9 @@ public final class OAuthMcpAuthProvider implements McpAuthProvider {
     public void updateToken(McpOAuthToken token) {
         refreshLock.lock();
         try {
+            clearFailureState();
             this.currentToken = token;
             this.tokenGeneration++;
-            clearFailureState();
         } finally {
             refreshLock.unlock();
         }
@@ -75,34 +76,48 @@ public final class OAuthMcpAuthProvider implements McpAuthProvider {
 
     @Override
     public Map<String, String> authorizationHeaders() {
+        long observedGeneration = this.tokenGeneration;
+        long observedAttemptSeq = this.refreshAttemptSeq;
         McpOAuthToken token = this.currentToken;
         if (token == null) {
             return Map.of();
         }
         if (token.isExpired(Instant.now()) && token.refreshToken() != null) {
+            if (this.permanentFailedGeneration == observedGeneration) {
+                return Map.of("Authorization", token.authorizationHeaderValue());
+            }
             refreshLock.lock();
             try {
                 McpOAuthToken latest = this.currentToken;
-                if (latest != null && latest.isExpired(Instant.now()) && latest.refreshToken() != null) {
-                    try {
-                        McpOAuthToken refreshed = oauthClient.refreshToken(latest);
-                        this.currentToken = refreshed;
-                        this.tokenGeneration++;
-                        clearFailureState();
-                        notifyRefreshed(refreshed);
-                        token = refreshed;
-                    } catch (Exception e) {
-                        log.warn("Proactive MCP OAuth token refresh failed: {}", e.getMessage());
-                        token = latest;
-                    }
-                } else if (latest != null) {
-                    token = latest;
+                if (latest == null) {
+                    return Map.of();
                 }
+                String currentAuthHeader = latest.authorizationHeaderValue();
+
+                // Double-checked lock: another caller already refreshed or updated the token.
+                if (!latest.isExpired(Instant.now()) || this.tokenGeneration != observedGeneration) {
+                    return Map.of("Authorization", currentAuthHeader);
+                }
+
+                // Concurrent waiters from the same wave: another caller already attempted refresh and failed.
+                if (this.refreshAttemptSeq != observedAttemptSeq) {
+                    return Map.of("Authorization", currentAuthHeader);
+                }
+
+                // Permanent failure suppression or transient failure cooldown.
+                if (isRefreshSuppressedLocked(currentAuthHeader, currentAuthHeader)) {
+                    return Map.of("Authorization", currentAuthHeader);
+                }
+
+                McpOAuthToken refreshed = executeRefreshLocked(
+                        latest, currentAuthHeader, "Proactive MCP OAuth token refresh");
+                McpOAuthToken effective = refreshed != null ? refreshed : latest;
+                return Map.of("Authorization", effective.authorizationHeaderValue());
             } finally {
                 refreshLock.unlock();
             }
         }
-        return token == null ? Map.of() : Map.of("Authorization", token.authorizationHeaderValue());
+        return Map.of("Authorization", token.authorizationHeaderValue());
     }
 
     @Override
@@ -133,49 +148,67 @@ public final class OAuthMcpAuthProvider implements McpAuthProvider {
                 return false;
             }
 
-            // Permanent failure suppression (e.g. invalid_grant 400/401/403 or missing refresh token):
-            // do not re-storm the token endpoint until updateToken() installs a fresh token generation.
-            if (this.permanentFailedGeneration == this.tokenGeneration
-                    && matchesFailedHeader(failedAuthHeader, currentAuthHeader, this.permanentFailedAuthHeader)) {
+            // Permanent failure suppression or transient failure cooldown.
+            if (isRefreshSuppressedLocked(failedAuthHeader, currentAuthHeader)) {
                 return false;
             }
 
-            // Transient failure cooldown (e.g. 5xx / 429 / network timeout): suppress trailing 401s
-            // from the same wave while allowing recovery once the cooldown expires.
-            if (this.transientFailedGeneration == this.tokenGeneration
-                    && matchesFailedHeader(failedAuthHeader, currentAuthHeader, this.transientFailedAuthHeader)
-                    && (this.transientFailedUntilNanos - System.nanoTime()) > 0L) {
-                return false;
-            }
-
-            this.refreshAttemptSeq++;
-            if (token.refreshToken() == null || token.tokenEndpoint() == null) {
-                this.permanentFailedGeneration = this.tokenGeneration;
-                this.permanentFailedAuthHeader = currentAuthHeader;
-                return false;
-            }
-            try {
-                McpOAuthToken refreshed = oauthClient.refreshToken(token);
-                this.currentToken = refreshed;
-                this.tokenGeneration++;
-                clearFailureState();
-                notifyRefreshed(refreshed);
-                return true;
-            } catch (Exception e) {
-                if (isPermanentRefreshFailure(e)) {
-                    this.permanentFailedGeneration = this.tokenGeneration;
-                    this.permanentFailedAuthHeader = currentAuthHeader;
-                } else {
-                    this.transientFailedGeneration = this.tokenGeneration;
-                    this.transientFailedAuthHeader = currentAuthHeader;
-                    this.transientFailedUntilNanos = System.nanoTime() + transientFailureCooldownNanos;
-                }
-                log.warn("Reactive MCP OAuth 401 token refresh failed: {}", e.getMessage());
-                return false;
-            }
+            return executeRefreshLocked(
+                    token, currentAuthHeader, "Reactive MCP OAuth 401 token refresh") != null;
         } finally {
             refreshLock.unlock();
         }
+    }
+
+    private boolean isRefreshSuppressedLocked(String failedAuthHeader, String currentAuthHeader) {
+        // Permanent failure suppression (e.g. invalid_grant 400/401/403 or missing refresh token/endpoint):
+        // do not re-storm the token endpoint until updateToken() installs a fresh token generation.
+        if (this.permanentFailedGeneration == this.tokenGeneration
+                && matchesFailedHeader(failedAuthHeader, currentAuthHeader, this.permanentFailedAuthHeader)) {
+            return true;
+        }
+
+        // Transient failure cooldown (e.g. 5xx / 429 / network timeout): suppress trailing attempts
+        // from the same wave while allowing recovery once the cooldown expires.
+        return this.transientFailedGeneration == this.tokenGeneration
+                && matchesFailedHeader(failedAuthHeader, currentAuthHeader, this.transientFailedAuthHeader)
+                && (this.transientFailedUntilNanos - System.nanoTime()) > 0L;
+    }
+
+    private McpOAuthToken executeRefreshLocked(
+            McpOAuthToken token,
+            String currentAuthHeader,
+            String operationLabel
+    ) {
+        if (token.refreshToken() == null || token.tokenEndpoint() == null) {
+            this.permanentFailedAuthHeader = currentAuthHeader;
+            this.permanentFailedGeneration = this.tokenGeneration;
+            this.refreshAttemptSeq++;
+            return null;
+        }
+        McpOAuthToken refreshed = null;
+        try {
+            refreshed = Objects.requireNonNull(oauthClient.refreshToken(token), "refreshed token");
+            clearFailureState();
+            this.currentToken = refreshed;
+            this.tokenGeneration++;
+        } catch (Exception e) {
+            if (isPermanentRefreshFailure(e)) {
+                this.permanentFailedAuthHeader = currentAuthHeader;
+                this.permanentFailedGeneration = this.tokenGeneration;
+            } else {
+                this.transientFailedAuthHeader = currentAuthHeader;
+                this.transientFailedGeneration = this.tokenGeneration;
+                this.transientFailedUntilNanos = System.nanoTime() + transientFailureCooldownNanos;
+            }
+            log.warn("{} failed: {}", operationLabel, e.getMessage());
+        } finally {
+            this.refreshAttemptSeq++;
+        }
+        if (refreshed != null) {
+            notifyRefreshed(refreshed);
+        }
+        return refreshed;
     }
 
     private void clearFailureState() {

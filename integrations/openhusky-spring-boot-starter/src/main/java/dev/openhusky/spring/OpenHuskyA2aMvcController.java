@@ -229,7 +229,7 @@ public class OpenHuskyA2aMvcController {
                 threadLabel, "A2A SSE", sseTimeoutMillis, heartbeatInterval, true);
         bridge.startHeartbeat();
 
-        HuskyExecutors.startThread("openhusky-mvc-a2a-" + threadLabel, () -> {
+        ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
                 runner.streamMessage(params, principal, runOptions, controller.signal(), event -> {
                     if (!bridge.isStreamBroken()) {

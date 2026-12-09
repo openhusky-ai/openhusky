@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -299,6 +300,236 @@ class SessionLeaseRunnerTest {
                 assertNotEquals(callerThreadName, tn, "pollAbort must NOT execute on caller's nudge thread");
                 assertTrue(tn.startsWith("openhusky-nudge-"), "Expected HuskyExecutors nudge thread, got: " + tn);
             }
+        }
+    }
+
+    @Test
+    void closeWakesPermitWaiterImmediatelyWithoutAbortingOrLeakingPermits() throws Exception {
+        Duration ttl = Duration.ofSeconds(30);
+        int maxPermits = SessionLeaseRunner.MAX_CONCURRENT_RENEWS;
+        CountDownLatch blockersEntered = new CountDownLatch(maxPermits);
+        CountDownLatch releaseBlockers = new CountDownLatch(1);
+        List<SessionLeaseRunner.LeaseHeartbeat> blockerHeartbeats = new ArrayList<>(maxPermits);
+        List<AbortSignal.Controller> blockerControllers = new ArrayList<>(maxPermits);
+
+        try (AgentRuntime runtime = createRuntime(ttl, new InMemoryRunControlPlane())) {
+            try {
+                // Saturate all MAX_CONCURRENT_RENEWS (32) semaphore permits with latched renewals.
+                for (int i = 0; i < maxPermits; i++) {
+                    String sid = "sess-blocker-" + i;
+                    SessionLeaseRunner blockerRunner = new SessionLeaseRunner(
+                            runtime, sid, Principal.anonymous(),
+                            new CopyOnWriteArrayList<>(), new AtomicReference<>());
+                    AtomicBoolean enteredOnce = new AtomicBoolean(false);
+                    SessionLease blockerLease = stubLease(sid, Instant.now().plus(ttl), d -> {
+                        if (enteredOnce.compareAndSet(false, true)) {
+                            blockersEntered.countDown();
+                        }
+                        try {
+                            releaseBlockers.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return true;
+                    });
+                    AbortSignal.Controller ctrl = AbortSignal.create();
+                    blockerControllers.add(ctrl);
+                    blockerHeartbeats.add(blockerRunner.startLeaseHeartbeat(blockerLease, ctrl, 20L));
+                }
+
+                assertTrue(blockersEntered.await(5, TimeUnit.SECONDS),
+                        "All " + maxPermits + " blocker renewals must acquire permits");
+                assertEquals(0, SessionLeaseRunner.availableRenewPermits(),
+                        "All renewal concurrency permits should be saturated");
+
+                // Start a 33rd heartbeat whose renewal will block inside RENEW_CONCURRENCY.tryAcquire(~28s).
+                AtomicInteger renew33Attempts = new AtomicInteger();
+                SessionLeaseRunner runner33 = new SessionLeaseRunner(
+                        runtime, "sess-waiter-33", Principal.anonymous(),
+                        new CopyOnWriteArrayList<>(), new AtomicReference<>());
+                SessionLease lease33 = stubLease("sess-waiter-33", Instant.now().plus(ttl), d -> {
+                    renew33Attempts.incrementAndGet();
+                    return true;
+                });
+
+                try (AbortSignal.Controller controller33 = AbortSignal.create()) {
+                    SessionLeaseRunner.LeaseHeartbeat hb33 = runner33.startLeaseHeartbeat(lease33, controller33, 20L);
+                    try {
+                        // Wait until the 33rd renewal thread is actively parked waiting for a semaphore permit.
+                        long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                        boolean parkedInTryAcquire = false;
+                        while (System.nanoTime() < waitDeadline) {
+                            Thread waiter = hb33.permitWaiterThread();
+                            if (waiter != null) {
+                                Thread.State state = waiter.getState();
+                                if (state == Thread.State.TIMED_WAITING || state == Thread.State.WAITING) {
+                                    parkedInTryAcquire = true;
+                                    break;
+                                }
+                            }
+                            Thread.sleep(5);
+                        }
+                        assertTrue(parkedInTryAcquire,
+                                "33rd renewal worker must be parked inside tryAcquire waiting for a permit");
+                        assertTrue(hb33.isRenewInFlight(), "33rd renewal must be in flight before close()");
+
+                        // Closing the heartbeat must immediately wake the permit waiter (far below 30s TTL).
+                        long closeStartNanos = System.nanoTime();
+                        hb33.close();
+
+                        long exitDeadline = closeStartNanos + TimeUnit.SECONDS.toNanos(1);
+                        while (hb33.isRenewInFlight() && System.nanoTime() < exitDeadline) {
+                            Thread.sleep(5);
+                        }
+                        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+
+                        assertFalse(hb33.isRenewInFlight(),
+                                "33rd renewal must wake up and exit promptly on close(), elapsedMs=" + elapsedMs);
+                        assertTrue(elapsedMs < 1_000L,
+                                "Expected prompt wakeup within 1000ms (far below 30s TTL), actual=" + elapsedMs + "ms");
+                        assertNull(hb33.permitWaiterThread(), "permitWaiterThread must be cleared on exit");
+                        assertTrue(hb33.isCancelled(), "Heartbeat future must be cancelled after close()");
+                        assertEquals(0, renew33Attempts.get(), "33rd lease.renew() must NOT be invoked");
+                        assertFalse(controller33.signal().isAborted(),
+                                "33rd AbortSignal must NOT be aborted when closed cleanly while waiting for permit");
+                    } finally {
+                        hb33.close();
+                    }
+                }
+            } finally {
+                for (SessionLeaseRunner.LeaseHeartbeat hb : blockerHeartbeats) {
+                    hb.close();
+                }
+                releaseBlockers.countDown();
+                for (AbortSignal.Controller ctrl : blockerControllers) {
+                    ctrl.close();
+                }
+            }
+
+            // Wait for all 32 blocker tasks to release their permits cleanly.
+            long releaseDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (SessionLeaseRunner.availableRenewPermits() < maxPermits && System.nanoTime() < releaseDeadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(maxPermits, SessionLeaseRunner.availableRenewPermits(),
+                    "All " + maxPermits + " permits must be returned after releasing blockers");
+
+            // Verify a 34th renewal succeeds immediately with all permits restored.
+            CountDownLatch renew34Succeeded = new CountDownLatch(1);
+            SessionLeaseRunner runner34 = new SessionLeaseRunner(
+                    runtime, "sess-verify-34", Principal.anonymous(),
+                    new CopyOnWriteArrayList<>(), new AtomicReference<>());
+            SessionLease lease34 = stubLease("sess-verify-34", Instant.now().plus(ttl), d -> {
+                renew34Succeeded.countDown();
+                return true;
+            });
+            try (AbortSignal.Controller controller34 = AbortSignal.create();
+                 SessionLeaseRunner.LeaseHeartbeat hb34 = runner34.startLeaseHeartbeat(lease34, controller34, 20L)) {
+                assertTrue(renew34Succeeded.await(2, TimeUnit.SECONDS),
+                        "34th renewal must succeed immediately after blocker permits are released");
+                assertFalse(controller34.signal().isAborted());
+            }
+            long finalDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (SessionLeaseRunner.availableRenewPermits() < maxPermits && System.nanoTime() < finalDeadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(maxPermits, SessionLeaseRunner.availableRenewPermits(),
+                    "All permits must remain intact after 34th heartbeat closes");
+        }
+    }
+
+    @Test
+    void abortSignalWakesPermitWaiterImmediatelyWithoutInvokingRenew() throws Exception {
+        Duration ttl = Duration.ofSeconds(30);
+        int maxPermits = SessionLeaseRunner.MAX_CONCURRENT_RENEWS;
+        CountDownLatch blockersEntered = new CountDownLatch(maxPermits);
+        CountDownLatch releaseBlockers = new CountDownLatch(1);
+        List<SessionLeaseRunner.LeaseHeartbeat> blockerHeartbeats = new ArrayList<>(maxPermits);
+        List<AbortSignal.Controller> blockerControllers = new ArrayList<>(maxPermits);
+
+        try (AgentRuntime runtime = createRuntime(ttl, new InMemoryRunControlPlane())) {
+            try {
+                for (int i = 0; i < maxPermits; i++) {
+                    String sid = "sess-abort-blocker-" + i;
+                    SessionLeaseRunner blockerRunner = new SessionLeaseRunner(
+                            runtime, sid, Principal.anonymous(),
+                            new CopyOnWriteArrayList<>(), new AtomicReference<>());
+                    AtomicBoolean enteredOnce = new AtomicBoolean(false);
+                    SessionLease blockerLease = stubLease(sid, Instant.now().plus(ttl), d -> {
+                        if (enteredOnce.compareAndSet(false, true)) {
+                            blockersEntered.countDown();
+                        }
+                        try {
+                            releaseBlockers.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return true;
+                    });
+                    AbortSignal.Controller ctrl = AbortSignal.create();
+                    blockerControllers.add(ctrl);
+                    blockerHeartbeats.add(blockerRunner.startLeaseHeartbeat(blockerLease, ctrl, 20L));
+                }
+
+                assertTrue(blockersEntered.await(5, TimeUnit.SECONDS));
+
+                AtomicInteger renew33Attempts = new AtomicInteger();
+                SessionLeaseRunner runner33 = new SessionLeaseRunner(
+                        runtime, "sess-abort-waiter-33", Principal.anonymous(),
+                        new CopyOnWriteArrayList<>(), new AtomicReference<>());
+                SessionLease lease33 = stubLease("sess-abort-waiter-33", Instant.now().plus(ttl), d -> {
+                    renew33Attempts.incrementAndGet();
+                    return true;
+                });
+
+                try (AbortSignal.Controller controller33 = AbortSignal.create();
+                     SessionLeaseRunner.LeaseHeartbeat hb33 = runner33.startLeaseHeartbeat(lease33, controller33, 20L)) {
+                    long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    boolean parkedInTryAcquire = false;
+                    while (System.nanoTime() < waitDeadline) {
+                        Thread waiter = hb33.permitWaiterThread();
+                        if (waiter != null) {
+                            Thread.State state = waiter.getState();
+                            if (state == Thread.State.TIMED_WAITING || state == Thread.State.WAITING) {
+                                parkedInTryAcquire = true;
+                                break;
+                            }
+                        }
+                        Thread.sleep(5);
+                    }
+                    assertTrue(parkedInTryAcquire, "Waiter must be parked in tryAcquire");
+
+                    long abortStartNanos = System.nanoTime();
+                    controller33.abort("user cancelled");
+
+                    long exitDeadline = abortStartNanos + TimeUnit.SECONDS.toNanos(1);
+                    while (hb33.isRenewInFlight() && System.nanoTime() < exitDeadline) {
+                        Thread.sleep(5);
+                    }
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - abortStartNanos);
+
+                    assertFalse(hb33.isRenewInFlight(),
+                            "Permit waiter must wake up promptly on AbortSignal.abort(), elapsedMs=" + elapsedMs);
+                    assertTrue(elapsedMs < 1_000L);
+                    assertNull(hb33.permitWaiterThread());
+                    assertEquals(0, renew33Attempts.get(), "lease.renew() must NOT be invoked after abort");
+                    assertEquals("user cancelled", controller33.signal().reason());
+                }
+            } finally {
+                for (SessionLeaseRunner.LeaseHeartbeat hb : blockerHeartbeats) {
+                    hb.close();
+                }
+                releaseBlockers.countDown();
+                for (AbortSignal.Controller ctrl : blockerControllers) {
+                    ctrl.close();
+                }
+            }
+
+            long releaseDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (SessionLeaseRunner.availableRenewPermits() < maxPermits && System.nanoTime() < releaseDeadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(maxPermits, SessionLeaseRunner.availableRenewPermits());
         }
     }
 }

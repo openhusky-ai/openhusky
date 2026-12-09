@@ -117,7 +117,7 @@ public class OpenHuskyAgUiMvcController {
         SpringMvcSseBridge bridge = newAgUiBridge(input.effectiveThreadId(), disconnectPolicy, true);
         bridge.startHeartbeat();
 
-        HuskyExecutors.startThread("openhusky-mvc-agui-" + input.effectiveThreadId(), () -> {
+        ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
                 RunResult result = runner.runSequenced(
                         input, principal, runOptions, controller.signal(), sequencedSink(bridge));
@@ -334,7 +334,7 @@ public class OpenHuskyAgUiMvcController {
                 false);
         bridge.startHeartbeat();
 
-        HuskyExecutors.startThread("openhusky-mvc-agui-stream-" + runId, () -> {
+        ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
                 runner.streamRun(
                         runId, resolvedThreadId, principal, afterSeq, controller.signal(), sequencedSink(bridge));
@@ -431,7 +431,7 @@ public class OpenHuskyAgUiMvcController {
         SpringMvcSseBridge bridge = newAgUiBridge(threadId, disconnectPolicy, true);
         bridge.startHeartbeat();
 
-        HuskyExecutors.startThread("openhusky-mvc-agui-approve-" + threadId, () -> {
+        ASYNC_EXECUTOR.execute(() -> {
             try (AbortSignal.Controller controller = bridge.signalController()) {
                 runner.resumeApprovalSequenced(
                         threadId, approvalId, decision, principal, runOptions, controller.signal(),

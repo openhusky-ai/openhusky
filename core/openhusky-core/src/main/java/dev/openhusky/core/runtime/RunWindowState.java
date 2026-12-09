@@ -36,6 +36,7 @@ final class RunWindowState {
     private final ArrayList<SessionEntry> entries;
     private String trackedLeafId;
     private long trackedExternalVersion;
+    private long mutationSeq = 0L;
     private boolean dirty;
     private SessionProjection cachedProjection;
 
@@ -87,6 +88,7 @@ final class RunWindowState {
         SessionEntry persisted = store.appendToLeafFenced(sessionId, fencingToken, factory);
         lock.lock();
         try {
+            mutationSeq++;
             if (!dirty && Objects.equals(persisted.parentId(), trackedLeafId)) {
                 entries.add(persisted);
                 trackedLeafId = persisted.id();
@@ -106,6 +108,7 @@ final class RunWindowState {
 
     Snapshot snapshotBranchAndProjection() {
         while (true) {
+            long seqBeforeReload;
             lock.lock();
             try {
                 long currentVersion = externalMutationVersionSupplier.get();
@@ -115,6 +118,7 @@ final class RunWindowState {
                     }
                     return new Snapshot(List.copyOf(entries), cachedProjection);
                 }
+                seqBeforeReload = mutationSeq;
             } finally {
                 lock.unlock();
             }
@@ -124,6 +128,13 @@ final class RunWindowState {
             Optional<ActiveSessionWindow> winOpt = store.loadActiveWindow(sessionId);
             lock.lock();
             try {
+                if (mutationSeq != seqBeforeReload) {
+                    // Concurrent appendFenced() mutated state while loadActiveWindow() was in flight;
+                    // discard the potentially stale window and reload cleanly.
+                    dirty = true;
+                    cachedProjection = null;
+                    continue;
+                }
                 entries.clear();
                 if (winOpt.isPresent()) {
                     entries.addAll(winOpt.get().entries());

@@ -396,6 +396,86 @@ class SpringMvcAccessLayerHardeningTest {
     }
 
     @Test
+    void sseEndpointsExecuteOnSharedAsyncExecutorsForAgUiAndA2a() throws Exception {
+        String callerThread = Thread.currentThread().getName();
+
+        AtomicReference<String> agUiWorkerThread = new AtomicReference<>();
+        LlmProvider agUiProvider = (req, sig, onEvent) -> {
+            agUiWorkerThread.set(Thread.currentThread().getName());
+            return new ChatResponse(
+                    Message.AssistantMessage.text("agui-sse-ok"), StopReason.END_TURN, TokenUsage.ZERO, "gpt-4.1");
+        };
+
+        agUiRunner
+                .withPropertyValues(
+                        "openhusky.agui.mvc.allow-anonymous=true",
+                        "openhusky.agui.mvc.heartbeat-interval=0s"
+                )
+                .withBean(LlmProvider.class, () -> agUiProvider)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    MvcResult started = mockMvc.perform(post("/agui/run")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content("{\"threadId\":\"t-sse-exec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    started.getAsyncResult(5000);
+                    MvcResult completed = mockMvc.perform(asyncDispatch(started))
+                            .andExpect(status().isOk())
+                            .andReturn();
+
+                    assertThat(completed.getResponse().getContentAsString())
+                            .contains("\"type\":\"RUN_STARTED\"")
+                            .contains("\"type\":\"RUN_FINISHED\"");
+                    assertThat(agUiWorkerThread.get())
+                            .isNotNull()
+                            .isNotEqualTo(callerThread)
+                            .startsWith("openhusky-mvc-agui-async-");
+                });
+
+        AtomicReference<String> a2aWorkerThread = new AtomicReference<>();
+        LlmProvider a2aProvider = (req, sig, onEvent) -> {
+            a2aWorkerThread.set(Thread.currentThread().getName());
+            return new ChatResponse(
+                    Message.AssistantMessage.text("a2a-sse-ok"), StopReason.END_TURN, TokenUsage.ZERO, "gpt-4.1");
+        };
+
+        a2aRunner
+                .withPropertyValues(
+                        "openhusky.a2a.allow-anonymous=true",
+                        "openhusky.a2a.heartbeat-interval=0s"
+                )
+                .withBean(LlmProvider.class, () -> a2aProvider)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    String streamReq = A2aJsonRpcCodec.writeRequest(
+                            "sse-exec-1",
+                            A2aJsonRpcCodec.METHOD_MESSAGE_STREAM,
+                            A2aSendParams.of(A2aMessage.userText("stream off servlet thread", "ctx-sse-exec", null))
+                    );
+
+                    MvcResult started = mockMvc.perform(post("/a2a")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .accept(MediaType.TEXT_EVENT_STREAM)
+                                    .content(streamReq))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+                    started.getAsyncResult(5000);
+                    MvcResult completed = mockMvc.perform(asyncDispatch(started))
+                            .andExpect(status().isOk())
+                            .andReturn();
+
+                    assertThat(completed.getResponse().getContentAsString())
+                            .contains("\"state\":\"completed\"")
+                            .contains("\"final\":true");
+                    assertThat(a2aWorkerThread.get())
+                            .isNotNull()
+                            .isNotEqualTo(callerThread)
+                            .startsWith("openhusky-mvc-a2a-async-");
+                });
+    }
+
+    @Test
     void providerStreamTimeoutsBindFromOpenHuskyProperties() {
         new WebApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(OpenHuskyAutoConfiguration.class))

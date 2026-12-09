@@ -21,6 +21,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.ContextOverflowException;
 import dev.openhusky.ai.util.HuskyExecutors;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -55,6 +56,9 @@ import java.util.regex.Pattern;
 final class TransportSupport {
 
     private static final int PROMPT_CACHE_KEY_MAX_LENGTH = 64;
+    static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
+    private static final Duration MAX_ERROR_BODY_READ_TIMEOUT = Duration.ofSeconds(15);
+    private static final int ERROR_BODY_BUFFER_SIZE = 4096;
     private static final Pattern TRAILING_VERSION_PATTERN =
             Pattern.compile("/v\\d+(?:beta\\d*|alpha\\d*)?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern LEADING_VERSION_PATTERN =
@@ -460,13 +464,9 @@ final class TransportSupport {
 
             int status = response.statusCode();
             if (status < 200 || status >= 300) {
-                String errorBody = "";
-                if (body != null) {
-                    try (InputStream errIn = body) {
-                        errorBody = new String(errIn.readAllBytes(), StandardCharsets.UTF_8);
-                    } catch (IOException ignored) {
-                        // Best-effort read of error body.
-                    }
+                String errorBody = readErrorBodyBounded(body, config, effectiveSignal, streamFinished, watchdogFuture);
+                if (effectiveSignal.isAborted()) {
+                    throw new AbortSignal.AbortedException(effectiveSignal.reason());
                 }
                 throw HttpErrorClassifier.classifyHeaders(config.providerId(), status, errorBody, response.headers());
             }
@@ -525,6 +525,86 @@ final class TransportSupport {
             cancelWatchdog(watchdogFuture);
             closeQuietly(abortReg);
         }
+    }
+
+    static Duration computeErrorBodyReadTimeout(ProviderConfig config) {
+        Duration timeout = MAX_ERROR_BODY_READ_TIMEOUT;
+        timeout = minPositiveDuration(timeout, config.readTimeout());
+        timeout = minPositiveDuration(timeout, config.streamIdleTimeout());
+        timeout = minPositiveDuration(timeout, config.streamTotalTimeout());
+        return timeout;
+    }
+
+    private static Duration minPositiveDuration(Duration current, Duration candidate) {
+        if (candidate == null || candidate.isZero() || candidate.isNegative()) {
+            return current;
+        }
+        return candidate.compareTo(current) < 0 ? candidate : current;
+    }
+
+    private static String readErrorBodyBounded(
+            InputStream body,
+            ProviderConfig config,
+            AbortSignal effectiveSignal,
+            AtomicBoolean streamFinished,
+            AtomicReference<ScheduledFuture<?>> watchdogFuture
+    ) {
+        if (effectiveSignal.isAborted()) {
+            closeQuietly(body);
+            throw new AbortSignal.AbortedException(effectiveSignal.reason());
+        }
+        if (body == null) {
+            return "";
+        }
+
+        Duration timeout = computeErrorBodyReadTimeout(config);
+        long timeoutNanos = Math.max(1L, timeout.toNanos());
+        AtomicBoolean readDone = new AtomicBoolean(false);
+        ScheduledFuture<?> sf = STREAM_WATCHDOG_SCHEDULER.schedule(() -> {
+            if (readDone.get() || streamFinished.get() || effectiveSignal.isAborted()) {
+                return;
+            }
+            STREAM_CLOSE_EXECUTOR.execute(() -> closeQuietly(body));
+        }, timeoutNanos, TimeUnit.NANOSECONDS);
+        watchdogFuture.set(sf);
+        if (streamFinished.get() || effectiveSignal.isAborted()) {
+            cancelWatchdog(watchdogFuture);
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(ERROR_BODY_BUFFER_SIZE, MAX_ERROR_BODY_BYTES));
+        byte[] buf = new byte[ERROR_BODY_BUFFER_SIZE];
+        try (InputStream errIn = body) {
+            int remaining = MAX_ERROR_BODY_BYTES;
+            while (remaining > 0) {
+                if (effectiveSignal.isAborted()) {
+                    throw new AbortSignal.AbortedException(effectiveSignal.reason());
+                }
+                int toRead = Math.min(buf.length, remaining);
+                int n = errIn.read(buf, 0, toRead);
+                if (n == -1) {
+                    break;
+                }
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+            }
+        } catch (AbortSignal.AbortedException aborted) {
+            throw aborted;
+        } catch (IOException ignored) {
+            if (effectiveSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(effectiveSignal.reason());
+            }
+            // Best-effort read of error body; preserve any partial UTF-8 bytes captured so far.
+        } finally {
+            readDone.set(true);
+            cancelWatchdog(watchdogFuture);
+        }
+
+        if (effectiveSignal.isAborted()) {
+            throw new AbortSignal.AbortedException(effectiveSignal.reason());
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     private static long toPositiveNanos(Duration duration) {

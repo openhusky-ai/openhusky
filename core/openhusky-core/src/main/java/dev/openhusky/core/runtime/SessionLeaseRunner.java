@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -103,18 +104,44 @@ final class SessionLeaseRunner {
         return executeUnderLease(lease, parentSignal, runConfig, perRunListener, new AtomicBoolean(false), invocation);
     }
 
+    static int availableRenewPermits() {
+        return RENEW_CONCURRENCY.availablePermits();
+    }
+
+    private static void wakePermitWaiter(AtomicReference<Thread> permitWaiterThread,
+                                         ReentrantLock permitWaiterLock) {
+        permitWaiterLock.lock();
+        try {
+            Thread waiter = permitWaiterThread.getAndSet(null);
+            if (waiter != null) {
+                waiter.interrupt();
+            }
+        } finally {
+            permitWaiterLock.unlock();
+        }
+    }
+
     static final class LeaseHeartbeat implements AutoCloseable {
         private final AtomicBoolean stopped;
         private final CountDownLatch stopLatch;
+        private final AtomicBoolean renewInFlight;
+        private final AtomicReference<Thread> permitWaiterThread;
+        private final ReentrantLock permitWaiterLock;
         private final AutoCloseable abortStopHook;
         private final ScheduledFuture<?> future;
 
         LeaseHeartbeat(AtomicBoolean stopped,
                        CountDownLatch stopLatch,
+                       AtomicBoolean renewInFlight,
+                       AtomicReference<Thread> permitWaiterThread,
+                       ReentrantLock permitWaiterLock,
                        AutoCloseable abortStopHook,
                        ScheduledFuture<?> future) {
             this.stopped = stopped;
             this.stopLatch = stopLatch;
+            this.renewInFlight = renewInFlight;
+            this.permitWaiterThread = permitWaiterThread;
+            this.permitWaiterLock = permitWaiterLock;
             this.abortStopHook = abortStopHook;
             this.future = future;
         }
@@ -123,10 +150,19 @@ final class SessionLeaseRunner {
             return future.isCancelled();
         }
 
+        boolean isRenewInFlight() {
+            return renewInFlight.get();
+        }
+
+        Thread permitWaiterThread() {
+            return permitWaiterThread.get();
+        }
+
         @Override
         public void close() {
             stopped.set(true);
             stopLatch.countDown();
+            wakePermitWaiter(permitWaiterThread, permitWaiterLock);
             future.cancel(false);
             if (abortStopHook != null) {
                 try {
@@ -245,9 +281,19 @@ final class SessionLeaseRunner {
     }
 
     LeaseHeartbeat startLeaseHeartbeat(SessionLease lease, AbortSignal.Controller controller) {
+        long periodMs = Math.max(20L, runtime.leaseTtl().toMillis() / 3L);
+        return startLeaseHeartbeat(lease, controller, periodMs);
+    }
+
+    LeaseHeartbeat startLeaseHeartbeat(SessionLease lease, AbortSignal.Controller controller, long periodMs) {
         AtomicBoolean stopped = new AtomicBoolean(false);
         CountDownLatch stopLatch = new CountDownLatch(1);
-        AutoCloseable abortStopHook = controller.signal().onAbort(stopLatch::countDown);
+        AtomicReference<Thread> permitWaiterThread = new AtomicReference<>();
+        ReentrantLock permitWaiterLock = new ReentrantLock();
+        AutoCloseable abortStopHook = controller.signal().onAbort(() -> {
+            stopLatch.countDown();
+            wakePermitWaiter(permitWaiterThread, permitWaiterLock);
+        });
         try {
             Duration ttl = runtime.leaseTtl();
             long ttlNanos = Math.max(1L, ttl.toNanos());
@@ -262,7 +308,7 @@ final class SessionLeaseRunner {
             }
             AtomicLong lastConfirmedExpiryNanos = new AtomicLong(System.nanoTime() + initialRemainingNanos);
 
-            long periodMs = Math.max(20L, ttl.toMillis() / 3L);
+            long effectivePeriodMs = Math.max(20L, periodMs);
             AtomicBoolean renewInFlight = new AtomicBoolean(false);
             AtomicReference<ScheduledFuture<?>> selfRef = new AtomicReference<>();
             ScheduledFuture<?> future = AgentRuntime.scheduleHeartbeat(() -> {
@@ -277,7 +323,8 @@ final class SessionLeaseRunner {
                         try {
                             performRenewWithBoundedRetry(
                                     lease, ttl, ttlNanos, safetyMarginNanos,
-                                    lastConfirmedExpiryNanos, controller, stopped, stopLatch, selfRef);
+                                    lastConfirmedExpiryNanos, controller, stopped, stopLatch,
+                                    permitWaiterThread, permitWaiterLock, selfRef);
                         } finally {
                             renewInFlight.set(false);
                         }
@@ -286,12 +333,14 @@ final class SessionLeaseRunner {
                     renewInFlight.set(false);
                     LOG.warn("Failed to dispatch lease renewal for session '{}': {}", sessionId, t.getMessage(), t);
                 }
-            }, periodMs);
+            }, effectivePeriodMs);
             selfRef.set(future);
-            return new LeaseHeartbeat(stopped, stopLatch, abortStopHook, future);
+            return new LeaseHeartbeat(
+                    stopped, stopLatch, renewInFlight, permitWaiterThread, permitWaiterLock, abortStopHook, future);
         } catch (Throwable t) {
             stopped.set(true);
             stopLatch.countDown();
+            wakePermitWaiter(permitWaiterThread, permitWaiterLock);
             try {
                 abortStopHook.close();
             } catch (Exception ignored) {
@@ -313,6 +362,8 @@ final class SessionLeaseRunner {
                                               AbortSignal.Controller controller,
                                               AtomicBoolean stopped,
                                               CountDownLatch stopLatch,
+                                              AtomicReference<Thread> permitWaiterThread,
+                                              ReentrantLock permitWaiterLock,
                                               AtomicReference<ScheduledFuture<?>> selfRef) {
         long backoffNanos = Math.min(INITIAL_BACKOFF_CAP_NANOS, Math.max(MIN_BACKOFF_NANOS, ttlNanos / 12L));
         long maxBackoffNanos = Math.min(MAX_BACKOFF_CAP_NANOS, Math.max(backoffNanos, ttlNanos / 4L));
@@ -329,15 +380,37 @@ final class SessionLeaseRunner {
                 return;
             }
 
-            boolean permitAcquired;
+            boolean permitAcquired = false;
+            InterruptedException unexpectedInterrupt = null;
+            permitWaiterThread.set(Thread.currentThread());
             try {
+                if (isHeartbeatStopped(stopped, controller, selfRef)) {
+                    return;
+                }
                 permitAcquired = RENEW_CONCURRENCY.tryAcquire(remainingNanos, TimeUnit.NANOSECONDS);
             } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                if (!isHeartbeatStopped(stopped, controller, selfRef)) {
-                    abortLeaseLost(lease, controller, selfRef, stopLatch, ie,
-                            "Interrupted while waiting for lease renewal concurrency permit");
+                if (isHeartbeatStopped(stopped, controller, selfRef)) {
+                    return;
                 }
+                unexpectedInterrupt = ie;
+            } finally {
+                permitWaiterLock.lock();
+                try {
+                    permitWaiterThread.set(null);
+                    if (isHeartbeatStopped(stopped, controller, selfRef)) {
+                        Thread.interrupted();
+                    }
+                } finally {
+                    permitWaiterLock.unlock();
+                }
+            }
+            if (unexpectedInterrupt != null) {
+                if (isHeartbeatStopped(stopped, controller, selfRef)) {
+                    return;
+                }
+                Thread.currentThread().interrupt();
+                abortLeaseLost(lease, controller, selfRef, stopLatch, unexpectedInterrupt,
+                        "Interrupted while waiting for lease renewal concurrency permit");
                 return;
             }
             if (!permitAcquired) {
