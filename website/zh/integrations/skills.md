@@ -8,12 +8,12 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-skills</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-skills:0.5.1")
+implementation("dev.openhusky:openhusky-skills:0.6.0")
 ```
 
 :::

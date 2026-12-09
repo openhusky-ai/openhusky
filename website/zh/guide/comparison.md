@@ -6,7 +6,7 @@ Java 生态已有 **Spring AI**、**LangChain4j** 与 **Google ADK (Java)** 等�
 
 ## 横向架构能力对比
 
-| 能力维度 | OpenHusky (`0.5.1`) | Spring AI | LangChain4j | Google ADK (Java) |
+| 能力维度 | OpenHusky (`0.6.0`) | Spring AI | LangChain4j | Google ADK (Java) |
 |---|---|---|---|---|
 | **核心架构定位** | 生产级 **Agent Harness 与可嵌入运行时微内核**（持久循环、治理、多 Pod 集群、实时控制、HITL 审批、会话树、沙箱、协议适配、回放与 RL 评测） | Spring 生态 AI 集成层（`ChatClient`、Advisor、VectorStore、Starter） | 通用大模型 / RAG / `AiServices` 开发工具箱 | 面向多 Agent 编排与 Gemini 生态的 Java ADK |
 | **框架耦合度** | 核心、集群、评测与协议模块 **零 Spring / 零 Reactor / 零 Netty / 零 JPA**（13 套 ArchUnit 守卫）；可选超薄 `openhusky-spring-boot-starter` | 深度绑定 Spring Framework / Spring Boot | 核心模块较轻，提供独立 Spring Boot Starter | 依赖 RxJava / Jackson 等特定生态栈 |

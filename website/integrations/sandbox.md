@@ -9,21 +9,21 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- Optional: Tier L4 Firecracker remote sandbox reference adapter (InstaBox) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox-instabox</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-sandbox:0.5.1")
+implementation("dev.openhusky:openhusky-sandbox:0.6.0")
 // Optional L4 remote adapter:
-implementation("dev.openhusky:openhusky-sandbox-instabox:0.5.1")
+implementation("dev.openhusky:openhusky-sandbox-instabox:0.6.0")
 ```
 
 :::

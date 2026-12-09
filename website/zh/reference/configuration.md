@@ -1,6 +1,6 @@
 # Spring Boot 配置属性参考（`openhusky.*`）
 
-本文档列出 `openhusky-spring-boot-starter`（`0.5.1`）中 `OpenHuskyProperties` 绑定的全部配置属性、Java 类型、默认值与生效条件（均已与 `OpenHuskyProperties.java` 及各 `OpenHusky*AutoConfiguration.java` 源码核对一致）。
+本文档列出 `openhusky-spring-boot-starter`（`0.6.0`）中 `OpenHuskyProperties` 绑定的全部配置属性、Java 类型、默认值与生效条件（均已与 `OpenHuskyProperties.java` 及各 `OpenHusky*AutoConfiguration.java` 源码核对一致）。
 
 ---
 

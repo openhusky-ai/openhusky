@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-parent</artifactId>
-        <version>0.5.2-SNAPSHOT</version>
+        <version>0.6.0</version>
     </parent>
 
     <artifactId>openhusky-harness</artifactId>
@@ -83,6 +83,13 @@
                             <mainClass>dev.openhusky.harness.HarnessMain</mainClass>
                         </manifest>
                     </archive>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <skipPublishing>true</skipPublishing>
                 </configuration>
             </plugin>
         </plugins>

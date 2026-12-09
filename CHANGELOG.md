@@ -3,6 +3,31 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- **Non-Destructive Step-Boundary `Command.Inject` & Unified AgentScope-Style Async Subagents (RFC-018)**:
+  - Extended `RunControlPlane.Command` with idempotent `Command.Inject` (`drainInject`, `discardAbortableInjects`, and `publishIdempotent` across both `InMemoryRunControlPlane` and `JdbcRunControlPlane` with zero DDL changes to `openhusky_control_commands`).
+  - Integrated non-destructive step-boundary `Inject` draining in `AgentLoop` (`commitToolBatchOutcome`, `handleNoToolCallsBranch`, `drainFollowUpTurns`, and `ConcurrentRunAdmission` tail handoff) so background completions are perceived on the very next LLM step without skipping in-flight tools, while protecting `endsTurnOnSuccess()`, `promptStructured()`, and `ApprovalMode.SUSPEND` checkpoints.
+  - Added `WakeupRunOptionsResolver` (zero-secret BYOK rehydration on IDLE wakeups), `WakeupOutcome` (permanent vs transient failure classification and `quietOnNoAction` silence detection), `AgentRuntime.deliverInjectAsync(...)`, and new `AgentEvent` records (`ContextInjected`, `BackgroundTaskUpdated`, `ScheduleUpdated`).
+  - Upgraded `SubagentTool` into a single unified sync-or-async entry point: 100% backward compatible by default; attaching `.backgroundManager(...)` (eager or lazy `Supplier<BackgroundSubagentManager>`) adds AgentScope-style `wait_seconds` (`0` = immediate async; `> 0` = sync with seamless transition to background on timeout), paired with `BackgroundSubagentManager`, `BackgroundTaskStore` (`InMemoryBackgroundTaskStore` & `JdbcBackgroundTaskStore`), and `SubagentControlToolkit` (`send_subagent`, `list_subagents`, `get_subagent_result`, `stop_subagent`).
+- **Durable Scheduled Wakeup & Bounded Recurrence (RFC-019)**:
+  - Added pure-JDK `dev.openhusky.core.schedule`: DST-safe 5-field `CronExpression`, `ScheduleStore` (`InMemoryScheduleStore` & `JdbcScheduleStore` with `FOR UPDATE SKIP LOCKED`, DB `CURRENT_TIMESTAMP` skew resistance, and portable `active_dedup_key` uniqueness), `ScheduleDispatcher` (deterministic occurrence `commandId`, `OverlapPolicy.INJECT_AT_STEP` / `SKIP_IF_BUSY`, `TimerCondition` early-cancel, atomic `ScheduleQuotas`, `minInterval` enforcement on delay/interval/cron, `maxAutonomousWakeupsWithoutHumanInput` anti-self-rearming cap, missed-tick single-flight coalescing + jitter, and exponential backoff → `DEAD_LETTER`), `ScheduleToolkit`, and opt-in `TimeContextInterceptor`.
+  - Added `V2__openhusky_wakeup.sql` and `JdbcClusterSchema.initWakeupTables(...)` in `cluster/openhusky-cluster-jdbc`.
+- **AG-UI Background Wakeup Bridge & Spring Boot Wakeup Auto-Configuration**:
+  - Mapped `ContextInjected`, `BackgroundTaskUpdated`, and `ScheduleUpdated` in `AgUiEventMapper`, and upgraded `AgUiRunner` (`AutoCloseable`) to bridge untracked background/scheduled IDLE wakeup runs into `EventStreamLog`.
+  - Added `openhusky.wakeup.*` properties (`enabled=false` default opt-in), `WakeupRunOptionsResolver` auto-wiring, JDBC wakeup store beans in `OpenHuskyClusterAutoConfiguration`, circular-dependency-free lazy tool registration, and ordered `SmartLifecycle` graceful shutdown (`DEFAULT_PHASE - 50` before `AgentRuntime` at `DEFAULT_PHASE - 100`).
+- **Zero-Extra-Round-Trip Presentation Tools, Context Strategy SPI & O(window) Session Loading**:
+  - Added `AgentTool.endsTurnOnSuccess()` presentation tools closing pure presentation batches as `END_TURN` and `metadata.toolName` on AG-UI `TOOL_CALL_RESULT`.
+  - Added pluggable `TokenEstimator` SPI, usage-anchored context estimation persisted on request baselines, and `ContextStrategy` / `ContextPipeline` stage SPIs (`MessagePruner`, `CutPointSelector`, `Compactor`).
+  - Added O(window) `ActiveSessionWindow` SPI, materialized `SessionHead`, `RunWindowState`, single-step projection snapshot forwarding, and bounded event-driven AG-UI stream tailing.
+
+### Changed
+- Excluded `openhusky-harness` (top-level coding workbench application) from Maven Central publishing (`<skipPublishing>true</skipPublishing>`) and removed it from `openhusky-bom` so Maven Central publishes strictly the 15 embeddable library modules plus `openhusky-bom` and `openhusky-parent`.
+
+### Fixed
+- Hardened proactive OAuth refresh, non-2xx HTTP error reads, stream timeouts, active-window reload races, concurrent permission-policy revocation scoping, lease/SSE thread lifecycles, and timer early-cancellation ordering before terminal subagent event broadcast.
+
 ## [0.5.1] - 2026-12-07
 
 ### Changed

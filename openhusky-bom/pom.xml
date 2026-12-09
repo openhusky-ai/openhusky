@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-parent</artifactId>
-        <version>0.5.2-SNAPSHOT</version>
+        <version>0.6.0</version>
     </parent>
 
     <artifactId>openhusky-bom</artifactId>
@@ -84,11 +84,6 @@
             <dependency>
                 <groupId>dev.openhusky</groupId>
                 <artifactId>openhusky-eval</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>dev.openhusky</groupId>
-                <artifactId>openhusky-harness</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

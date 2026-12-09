@@ -52,7 +52,7 @@
 
 OpenHusky complements general LLM/RAG SDKs such as **Spring AI** and **LangChain4j** (you can wrap any existing `VectorStore` / `EmbeddingStore` as a `PARALLEL_SAFE` `@Tool`):
 
-| Capability | OpenHusky (`0.5.1`) | General Java LLM SDKs (Spring AI / LangChain4j) |
+| Capability | OpenHusky (`0.6.0`) | General Java LLM SDKs (Spring AI / LangChain4j) |
 |---|---|---|
 | **Core Focus** | **Production Agent Harness & Runtime** (durable loop, governance, multi-pod state, protocols, replay/eval) | Model clients, prompt templates, RAG & `VectorStore` / `EmbeddingStore` pipelines |
 | **Framework Coupling** | **Zero** in core, protocol, sandbox, cluster & eval (13 ArchUnit suites) + thin Spring Boot starter | Coupled to Spring or toolkit-specific abstractions |
@@ -137,27 +137,27 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.5.1` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.6.0` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- Optional: SQLite WAL + FTS5 persistence (or openhusky-session-jdbc + openhusky-cluster-jdbc for multi-pod K8s) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-sandbox-instabox, openhusky-mcp, openhusky-skills, openhusky-agui, openhusky-a2a, openhusky-eval, or openhusky-spring-boot-starter -->
 ```
 
-> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.5.1` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
+> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.6.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
 
 ### 2. Embed a Production Agent with Dual-Track UI & Zero-Round-Trip Presentation Tools
 

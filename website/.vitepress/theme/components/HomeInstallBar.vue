@@ -9,20 +9,20 @@ const props = withDefaults(
 )
 
 const modules = [
-  { id: 'openhusky-core', label: 'openhusky-core', version: '0.5.1', isBom: false },
-  { id: 'openhusky-bom', label: 'openhusky-bom (BOM)', version: '0.5.1', isBom: true },
-  { id: 'openhusky-spring-boot-starter', label: 'openhusky-spring-boot-starter', version: '0.5.1', isBom: false },
-  { id: 'openhusky-cluster-jdbc', label: 'openhusky-cluster-jdbc', version: '0.5.1', isBom: false },
-  { id: 'openhusky-session-jdbc', label: 'openhusky-session-jdbc', version: '0.5.1', isBom: false },
-  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', version: '0.5.1', isBom: false },
-  { id: 'openhusky-agui', label: 'openhusky-agui', version: '0.5.1', isBom: false },
-  { id: 'openhusky-a2a', label: 'openhusky-a2a', version: '0.5.1', isBom: false },
-  { id: 'openhusky-eval', label: 'openhusky-eval', version: '0.5.1', isBom: false },
-  { id: 'openhusky-otel', label: 'openhusky-otel', version: '0.5.1', isBom: false },
-  { id: 'openhusky-mcp', label: 'openhusky-mcp', version: '0.5.1', isBom: false },
-  { id: 'openhusky-skills', label: 'openhusky-skills', version: '0.5.1', isBom: false },
-  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', version: '0.5.1', isBom: false },
-  { id: 'openhusky-sandbox-instabox', label: 'openhusky-sandbox-instabox', version: '0.5.1', isBom: false },
+  { id: 'openhusky-core', label: 'openhusky-core', version: '0.6.0', isBom: false },
+  { id: 'openhusky-bom', label: 'openhusky-bom (BOM)', version: '0.6.0', isBom: true },
+  { id: 'openhusky-spring-boot-starter', label: 'openhusky-spring-boot-starter', version: '0.6.0', isBom: false },
+  { id: 'openhusky-cluster-jdbc', label: 'openhusky-cluster-jdbc', version: '0.6.0', isBom: false },
+  { id: 'openhusky-session-jdbc', label: 'openhusky-session-jdbc', version: '0.6.0', isBom: false },
+  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', version: '0.6.0', isBom: false },
+  { id: 'openhusky-agui', label: 'openhusky-agui', version: '0.6.0', isBom: false },
+  { id: 'openhusky-a2a', label: 'openhusky-a2a', version: '0.6.0', isBom: false },
+  { id: 'openhusky-eval', label: 'openhusky-eval', version: '0.6.0', isBom: false },
+  { id: 'openhusky-otel', label: 'openhusky-otel', version: '0.6.0', isBom: false },
+  { id: 'openhusky-mcp', label: 'openhusky-mcp', version: '0.6.0', isBom: false },
+  { id: 'openhusky-skills', label: 'openhusky-skills', version: '0.6.0', isBom: false },
+  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', version: '0.6.0', isBom: false },
+  { id: 'openhusky-sandbox-instabox', label: 'openhusky-sandbox-instabox', version: '0.6.0', isBom: false },
 ]
 
 const buildTool = ref<'maven' | 'gradle'>('maven')
@@ -35,23 +35,23 @@ const snippet = computed(() => {
   const art = currentModule.value.id
   if (currentModule.value.isBom) {
     if (buildTool.value === 'maven') {
-      return `<dependencyManagement>\n  <dependencies>\n    <dependency>\n      <groupId>dev.openhusky</groupId>\n      <artifactId>openhusky-bom</artifactId>\n      <version>0.5.1</version>\n      <type>pom</type>\n      <scope>import</scope>\n    </dependency>\n  </dependencies>\n</dependencyManagement>`
+      return `<dependencyManagement>\n  <dependencies>\n    <dependency>\n      <groupId>dev.openhusky</groupId>\n      <artifactId>openhusky-bom</artifactId>\n      <version>0.6.0</version>\n      <type>pom</type>\n      <scope>import</scope>\n    </dependency>\n  </dependencies>\n</dependencyManagement>`
     }
-    return `implementation(platform("dev.openhusky:openhusky-bom:0.5.1"))`
+    return `implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))`
   }
   if (buildTool.value === 'maven') {
-    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>0.5.1</version>\n</dependency>`
+    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>0.6.0</version>\n</dependency>`
   }
-  return `implementation("dev.openhusky:${art}:0.5.1")`
+  return `implementation("dev.openhusky:${art}:0.6.0")`
 })
 
 const inlinePreview = computed(() => {
   const art = currentModule.value.id
   return buildTool.value === 'maven'
-    ? `dev.openhusky:${art}:0.5.1  (Maven Central · JDK 17+ / 21+ Virtual Threads)`
+    ? `dev.openhusky:${art}:0.6.0  (Maven Central · JDK 17+ / 21+ Virtual Threads)`
     : currentModule.value.isBom
-      ? `implementation(platform("dev.openhusky:openhusky-bom:0.5.1"))`
-      : `implementation("dev.openhusky:${art}:0.5.1")`
+      ? `implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))`
+      : `implementation("dev.openhusky:${art}:0.6.0")`
 })
 
 async function copySnippet() {

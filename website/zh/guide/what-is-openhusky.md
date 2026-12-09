@@ -111,7 +111,7 @@ OpenHusky 以 **JDK 17（`class version 61.0`）** 为编译基线，并通过 `
 
 ## `0.5.0` 发布矩阵概览
 
-::: info Maven Central 坐标（`dev.openhusky:0.5.1`）
+::: info Maven Central 坐标（`dev.openhusky:0.6.0`）
 OpenHusky `0.5.0` 在 **Maven Central**（统一 Java 17 字节码 `61.0`，JDK 21+ 自动启用原生虚拟线程）发布全部 **16 个 BOM 管理的公共制品**（`openhusky-ai`、`openhusky-session`、`openhusky-session-sqlite`、`openhusky-session-jdbc`、`openhusky-cluster-jdbc`、`openhusky-core`、`openhusky-otel`、`openhusky-mcp`、`openhusky-agui`、`openhusky-a2a`、`openhusky-skills`、`openhusky-sandbox`、`openhusky-sandbox-instabox`、`openhusky-eval`、`openhusky-harness`、`openhusky-spring-boot-starter`）及 `openhusky-bom` / `openhusky-parent`（Reactor 共 19 个模块，仓库内另含不发布的 `openhusky-examples`）。
 
 标注 <VersionBadge /> 的能力为核心扩展特性，涵盖无状态多 Pod JDBC 集群（RFC-014）、A2A 协议适配器（RFC-015）、可选流式提前工具执行与零额外轮次展示工具及细粒度耗时/取消观测（RFC-016）、OTel GenAI 2025–2026 升级与 `openhusky-eval` 无损回放评测（RFC-017），以及 L4 远端沙箱 SPI 与 InstaBox 参考实现。

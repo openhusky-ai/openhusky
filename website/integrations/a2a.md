@@ -10,12 +10,12 @@ While `SubagentTool` handles in-process delegation within a single JVM, `openhus
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-a2a</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-a2a:0.5.1")
+implementation("dev.openhusky:openhusky-a2a:0.6.0")
 ```
 
 :::

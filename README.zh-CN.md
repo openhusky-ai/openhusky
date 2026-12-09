@@ -52,7 +52,7 @@
 
 OpenHusky 与 **Spring AI**、**LangChain4j** 等通用 LLM/RAG SDK 天然互补（可将既有 `VectorStore` / `EmbeddingStore` 直接包装为 `PARALLEL_SAFE` `@Tool`）：
 
-| 能力维度 | OpenHusky (`0.5.1`) | 通用 Java LLM SDK（Spring AI / LangChain4j） |
+| 能力维度 | OpenHusky (`0.6.0`) | 通用 Java LLM SDK（Spring AI / LangChain4j） |
 |---|---|---|
 | **核心定位** | **生产级 Agent Harness 与运行时**（持久循环、治理、多 Pod 状态、开放协议、回放评测） | 模型客户端、Prompt 模板、RAG 与 `VectorStore` / `EmbeddingStore` 管线 |
 | **框架耦合度** | 核心、协议、沙箱、集群与评测**零框架依赖**（13 套 ArchUnit 守卫）+ 超薄 Spring Boot Starter | 绑定 Spring 或工具链自有抽象 |
@@ -137,27 +137,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.5.1`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
+按需引入所需模块（Maven Central `dev.openhusky:0.6.0`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件（多 Pod 部署可换用 openhusky-session-jdbc + openhusky-cluster-jdbc） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-sandbox-instabox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-a2a / openhusky-eval / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.5.1` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.6.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得自动装配、支持 AOP 代理的 `@OpenHuskyTools` 扫描与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入支持双轨 UI 与零额外轮次展示工具的 Agent
 

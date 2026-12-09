@@ -11,18 +11,18 @@ OpenHusky `0.5.0` 正式推出 **无状态多 Pod 分布式运行时**（RFC-014
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-jdbc</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-cluster-jdbc</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-session-jdbc:0.5.1")
-implementation("dev.openhusky:openhusky-cluster-jdbc:0.5.1")
+implementation("dev.openhusky:openhusky-session-jdbc:0.6.0")
+implementation("dev.openhusky:openhusky-cluster-jdbc:0.6.0")
 ```
 
 :::

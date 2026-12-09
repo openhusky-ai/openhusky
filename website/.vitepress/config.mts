@@ -286,7 +286,7 @@ export default defineConfig({
           { text: 'Reference', link: '/reference/api-core', activeMatch: '/reference/' },
           { text: 'Live Demo', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.5.1',
+            text: 'v0.6.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },
@@ -322,7 +322,7 @@ export default defineConfig({
           { text: '参考手册', link: '/zh/reference/api-core', activeMatch: '/zh/reference/' },
           { text: '在线演示', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.5.1',
+            text: 'v0.6.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },

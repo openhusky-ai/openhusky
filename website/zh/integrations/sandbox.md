@@ -9,21 +9,21 @@
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 
 <!-- 可选：Tier L4 Firecracker 远端沙箱官方参考适配（InstaBox） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-sandbox-instabox</artifactId>
-    <version>0.5.1</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
 ```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-sandbox:0.5.1")
+implementation("dev.openhusky:openhusky-sandbox:0.6.0")
 // 可选 L4 远端沙箱适配：
-implementation("dev.openhusky:openhusky-sandbox-instabox:0.5.1")
+implementation("dev.openhusky:openhusky-sandbox-instabox:0.6.0")
 ```
 
 :::
