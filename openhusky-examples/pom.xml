@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-parent</artifactId>
-        <version>0.6.1-SNAPSHOT</version>
+        <version>0.7.0</version>
     </parent>
 
     <artifactId>openhusky-examples</artifactId>
@@ -29,6 +29,22 @@
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-otel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-mcp</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-eval</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-flow</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-devui</artifactId>
         </dependency>
         <dependency>
             <groupId>io.opentelemetry</groupId>

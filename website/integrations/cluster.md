@@ -1,100 +1,47 @@
-# Stateless Multi-Pod Cluster & JDBC (`openhusky-session-jdbc` & `openhusky-cluster-jdbc`)
+# Multi-Pod Cluster & JDBC (`openhusky-session-jdbc` & `openhusky-cluster-jdbc`)
 
-OpenHusky `0.5.0` introduces a **stateless multi-pod distributed runtime** (RFC-014) designed for Kubernetes deployments behind any L7 load balancer (Nginx, Envoy, ALB, Higress, Spring Cloud Gateway) with **zero sticky sessions** and **zero extra middleware** beyond your existing PostgreSQL or MySQL database.
+OpenHusky runs **stateless, horizontally scalable multi-Pod Kubernetes clusters** using only plain JDBC (`DataSource`) — zero Spring Data, zero JPA/Hibernate, zero Redis required. PostgreSQL and MySQL work out of the box, and any other SQL database plugs in cleanly via the `SqlDialect` `ServiceLoader` SPI.
 
-`openhusky-core`, `openhusky-session`, and `openhusky-agui` remain 100% zero-JDBC and zero-Spring via clean SPIs (`SessionStore`, `SessionLeaseManager`, `RunControlPlane`, `EventStreamLog`). Production JDBC implementations live in two outer-ring modules under `cluster/`:
+## Maven Dependencies
 
-::: code-group
-
-```xml [Maven]
-<!-- Recommended: import openhusky-bom:0.5.0 in <dependencyManagement> -->
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-session-jdbc</artifactId>
-    <version>0.6.0</version>
-</dependency>
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-cluster-jdbc</artifactId>
-    <version>0.6.0</version>
-</dependency>
+```xml
+<dependencies>
+    <!-- Pure JDBC append-only tree SessionStore -->
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-session-jdbc</artifactId>
+    </dependency>
+    <!-- Fencing leases, RunControlPlane, EventStreamLog, Schedule/Subagent/Artifact/Memory JDBC stores -->
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-cluster-jdbc</artifactId>
+    </dependency>
+</dependencies>
 ```
 
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-session-jdbc:0.6.0")
-implementation("dev.openhusky:openhusky-cluster-jdbc:0.6.0")
-```
+## Architecture Components
 
-:::
+| Component | Module | Responsibility |
+| --- | --- | --- |
+| `JdbcSessionStore` | `openhusky-session-jdbc` | Append-only tree `SessionStore` with optimistic concurrency (`StaleSessionWriteException`), atomic projection, and cursor queries. |
+| `JdbcSessionLeaseManager` | `openhusky-cluster-jdbc` | Exclusive per-session fencing leases (`SessionLease`) preventing split-brain concurrent runs across Pods, with automatic renewal and expiry takeover. |
+| `JdbcRunControlPlane` | `openhusky-cluster-jdbc` | Durable cross-Pod delivery of `Command.Steer`, `Command.FollowUp`, `Command.Abort`, and `Command.Inject` (`JdbcNudgeDispatcher` + optional PG `LISTEN`/`NOTIFY`). |
+| `JdbcEventStreamLog` | `openhusky-cluster-jdbc` | Monotonic AG-UI SSE event log enabling cross-Pod `Last-Event-ID` reconnection (`JdbcEventStreamPoller`). |
+| `JdbcScheduleStore` & `JdbcBackgroundTaskStore` | `openhusky-cluster-jdbc` | Distributed claim-leased cron/timer schedules and background subagent task state (`V2` / `V3` migrations). |
+| `JdbcArtifactStore` & `JdbcMemoryStore` | `openhusky-cluster-jdbc` | Multi-Pod blob spill storage and cross-session tenant-isolated memory (`V4` migration). |
+| `JdbcA2aTaskStore` | `openhusky-cluster-jdbc` | Persistent multi-Pod A2A task state store. |
 
----
-
-## Hybrid (B + A) Multi-Pod Architecture
-
-```text
-                Stateless L7 Gateway (No Sticky Sessions Required)
-                 ┌──────────────────────┴──────────────────────┐
-      Turn 1 /run │                                             │ Turn 2 /run, /approve,
-    (SSE stream)  ▼                                             ▼ /steer, /follow-up, /abort
-         ┌─────────────────┐                           ┌─────────────────┐
-         │      Pod A      │                           │      Pod B      │
-         │  openhusky-agui │                           │  openhusky-agui │
-         │  openhusky-core │                           │  openhusky-core │
-         └────────┬────────┘                           └────────┬────────┘
-                  │  SessionStore · SessionLeaseManager         │
-                  │  RunControlPlane · EventStreamLog           │
-                  └──────────────────────┬──────────────────────┘
-                                         ▼
-           PostgreSQL / MySQL / H2 (via openhusky-session-jdbc + openhusky-cluster-jdbc)
-           • openhusky_sessions & openhusky_session_entries  (row-locked CAS + fencing_epoch)
-           • openhusky_session_leases                        (monotonic fencing_token + TTL)
-           • openhusky_control_commands & approval_claims    (durable inbox + exactly-once claim)
-           • openhusky_run_streams & openhusky_run_events    (resumable Last-Event-ID SSE log)
-           • openhusky_a2a_tasks                             (optional multi-pod A2A task store)
-```
-
-OpenHusky avoids stateful actor clusters and replay-based durable execution engines by combining two complementary guarantees:
-
-1. **Active Execution (Archetype A — Fenced Lease + Durable Control Plane)**:
-   - `SessionLeaseManager` grants a single-writer exclusive lease with a strictly monotonic `fencingToken` (`>= 1`).
-   - Background heartbeat renewal runs every `ttl / 3` independently of LLM token output. If renewal fails (e.g., after a long GC pause when another pod took over), the stale pod immediately aborts its local `AbortSignal` and any late write is rejected by `SessionStore.appendToLeafFenced(...)` (`StaleSessionWriteException`).
-   - `RunControlPlane` uses **Durable Write + Ephemeral Nudge**: cross-pod `Abort`, `Steer`, and `FollowUp` commands are persisted durably in `openhusky_control_commands` (with optional PostgreSQL `LISTEN/NOTIFY` fast wakeup), and `AgentLoop` drains `FollowUp` atomically before releasing the lease so queued messages never evaporate.
-2. **HITL Boundaries (Archetype B — Checkpoint Suspend & Resume)**:
-   - Setting `ApprovalMode.SUSPEND` persists a zero-secret `SessionEntry.PendingApprovalEntry` checkpoint (capturing `completedResults`, `pendingToolCall`, `remainingToolCalls`, `completedToolDetails`, `completedApprovalModifications`, and routing hints — **never** `LlmClient` credentials or raw BYOK keys), returns `RunTerminationReason.SUSPENDED_WAITING_APPROVAL`, and **immediately releases the virtual thread, SSE stream, and session lease**.
-   - Minutes or days later (even across rolling deployments), `POST /approve` can land on **any Pod B**. Pod B atomically claims `approvalId` via `RunControlPlane.tryClaimApproval(...)` (`openhusky_approval_claims` PK guard), re-resolves `RunOptions` (BYOK-safe) and re-evaluates `PermissionPolicy`, executes the approved (or argument-modified) tool and any remaining batch tools, appends the complete `ToolMessage`, and resumes `AgentLoop`.
-
----
-
-## Core Cluster Policies & Self-Healing Guarantees
-
-| Mechanism | Options / API | Behavior |
-|---|---|---|
-| **Concurrent Run Handling** | `ConcurrentRunPolicy`: `REJECT` (default), `STEER`, `FOLLOW_UP`, `INTERRUPT` | Controls what happens when a new `/run` arrives while another pod holds the session lease (`409 Conflict`, enqueue mid-turn steer, enqueue follow-up, or abort & take over). Overridable per request in `RunOptions`. |
-| **HITL Approval Mode** | `ApprovalMode`: `BLOCKING` (default with handler), `SUSPEND` | `SUSPEND` checkpoints tool batches into `PendingApprovalEntry`, releases threads/leases immediately, and resumes on any pod via `AgentSession.resumeApproval(...)`. |
-| **Dangling Approval Self-Healing** | `PendingApprovalPolicy`: `SUPERSEDE_AND_CONTINUE` (default), `REJECT_UNTIL_RESOLVED` | If a user ignores a suspended approval card and sends a new message, `SUPERSEDE_AND_CONTINUE` marks the approval `SUPERSEDED`, closes the dangling `AssistantMessage(tool_calls)` with a complete `ToolMessage`, and continues cleanly without LLM `HTTP 400` errors. |
-| **Crash Self-Healing & Idempotency** | Automatic recovery + `ToolContext.idempotencyKey()` | If a pod crashes (OOM) after persisting `AssistantMessage(tool_calls)` but before persisting `ToolMessage`, the next pod automatically appends an error recovery `ToolMessage`. Tools receive a deterministic `sessionId:runId:toolCallId` idempotency key for downstream dedup. |
-| **Cluster-Wide Session Grants** | `SessionEntry.ApprovalGrantEntry` | Persists `APPROVE_SESSION` grants scoped by `policyFingerprint` inside the append-only session tree so grants survive pod hops without leaking across different per-run `PermissionPolicy` overrides. |
-| **Model Auto-Rehydration** | `ModelBindingResolver` | Automatically restores per-session `ModelBinding` (`providerId`, `modelId`, `reasoningEffort`) on cold pod hops when no per-run `RunOptions` override applies. |
-| **Graceful Shutdown (`SIGTERM`)** | `AgentRuntime.shutdownGracefully(Duration)` | Rejects new runs with `RuntimeShuttingDownException` (`HTTP 503`), drains active runs cleanly at the next step boundary up to `gracePeriod`, aborts stragglers, and calls `leaseManager.releaseAllForOwner(...)`. |
-
----
-
-## Pure Java Wiring (No Spring Required)
+## Wiring a Stateless Multi-Pod Runtime (Pure Java)
 
 ```java
-import dev.openhusky.agui.AgUiJdkHttpHandler;
-import dev.openhusky.agui.AgUiRunner;
-import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
-import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.*;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
-import dev.openhusky.core.runtime.ConcurrentRunPolicy;
-import dev.openhusky.core.runtime.PendingApprovalPolicy;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 
 JdbcSessionStore sessionStore = JdbcSessionStore.builder(dataSource)
-        .schemaAutoInit(false) // Use Flyway/Liquibase SQL migrations in production
+        .schemaAutoInit(false) // Use Flyway/Liquibase migrations in production
         .build();
 
 JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSource)
@@ -102,84 +49,54 @@ JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSourc
         .build();
 
 JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(dataSource)
-        .schemaAutoInit(false)
         .pollInterval(Duration.ofMillis(200))
         .build();
 
+JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(dataSource).build();
+JdbcMemoryStore memoryStore = JdbcMemoryStore.builder(dataSource).build();
 JdbcEventStreamLog eventStreamLog = JdbcEventStreamLog.builder(dataSource)
-        .schemaAutoInit(false)
         .pollInterval(Duration.ofMillis(100))
         .build();
 
 AgentRuntime runtime = AgentRuntime.builder()
-        .llmClient(llmClient)
-        .model(modelSpec)
+        .llmClient(client)
+        .model(model)
         .sessionStore(sessionStore)
         .leaseManager(leaseManager)
         .controlPlane(controlPlane)
-        .approvalMode(ApprovalMode.SUSPEND)
-        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
-        .pendingApprovalPolicy(PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE)
         .leaseTtl(Duration.ofSeconds(30))
-        .toolsFrom(domainTools)
-        .permissionPolicy(policy)
-        .build();
-
-AgUiRunner runner = AgUiRunner.builder(runtime)
-        .eventStreamLog(eventStreamLog)
+        .approvalMode(ApprovalMode.SUSPEND) // Release Pod thread & lease during human approvals
+        .tools(ArtifactToolkit.tools(artifactStore))
+        .tools(MemoryToolkit.tools(memoryStore))
+        .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(artifactStore, 32_768))
         .build();
 ```
 
----
+## Database Migrations (`V1–V4`)
 
-## Spring Boot 3.4+ Zero-Boilerplate Setup
+Production deployments MUST keep `schemaAutoInit(false)` and apply the versioned SQL migration scripts bundled in the JARs via Flyway or Liquibase:
 
-Add `openhusky-session-jdbc` and `openhusky-cluster-jdbc` alongside `openhusky-spring-boot-starter` and your existing Spring Boot `DataSource` (PostgreSQL or MySQL):
+| Module | Classpath Location | Scripts |
+| --- | --- | --- |
+| `openhusky-session-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql}/` | `V1__openhusky_session.sql` |
+| `openhusky-cluster-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql}/` | `V1__openhusky_cluster.sql`, `V2__openhusky_wakeup.sql`, `V3__openhusky_wakeup_counters.sql`, `V4__openhusky_artifacts_and_memory.sql` |
 
-```yaml
-openhusky:
-  cluster:
-    mode: jdbc
-    approval-mode: suspend
-    concurrent-run-policy: follow-up
-    pending-approval-policy: supersede-and-continue
-    lease-ttl: 30s
-    graceful-shutdown-timeout: 15s
-    schema-auto-init: false   # Keep false in production; run V1 SQL scripts via Flyway/Liquibase
-    control-poll-interval: 200ms
-    event-stream-poll-interval: 100ms
-```
+All table names support custom prefixes via `.tablePrefix("custom_")` (or `openhusky.cluster.table-prefix` in Spring Boot).
 
-When `openhusky.cluster.mode=jdbc` is active, `OpenHuskyClusterAutoConfiguration` automatically wires:
-- `JdbcSessionStore` (`SessionStore`)
-- `JdbcSessionLeaseManager` (`SessionLeaseManager`)
-- `JdbcRunControlPlane` (`RunControlPlane`)
-- `JdbcEventStreamLog` (`EventStreamLog`, when `openhusky-agui` is on the classpath)
-- `JdbcA2aTaskStore` (`A2aTaskStore`, when `openhusky-a2a` is on the classpath)
-- Spring `SmartLifecycle` hook invoking `AgentRuntime.shutdownGracefully(gracefulShutdownTimeout)` on Kubernetes `SIGTERM`.
+## Extensible `SqlDialect` SPI (`ServiceLoader`)
 
----
+Beyond the built-in PostgreSQL, MySQL, and H2 dialects (`JdbcDialect`), OpenHusky `0.7.0` exposes `dev.openhusky.session.jdbc.SqlDialect` as a standard Java `ServiceLoader` SPI. Support Oracle, SQL Server, Dameng (DM), or OceanBase without modifying OpenHusky:
 
-## Production SQL Migrations (PostgreSQL / MySQL / H2)
+1. Implement `SqlDialect` (overriding DDL types like `longTextTypeSql()`, `binaryTypeSql()`, `booleanTypeSql()`, pagination `appendLimitOffset(...)`, row locking `appendForUpdateSkipLocked(...)`, and `isDuplicateKeyException(SQLException)`).
+2. Register your class in `META-INF/services/dev.openhusky.session.jdbc.SqlDialect`.
+3. `JdbcSessionStore` and all `openhusky-cluster-jdbc` stores auto-detect it by `DatabaseMetaData` product name and `priority()`, or accept it explicitly via `.dialect(myDialect)`.
 
-Both JDBC modules ship ready-to-use DDL files inside the JAR classpath for Flyway / Liquibase teams:
+::: tip Graceful Kubernetes Drain (`SIGTERM`)
+Call `runtime.shutdownGracefully(Duration.ofSeconds(15))` on `SIGTERM` (wired automatically by `openhusky-spring-boot-starter` via `openhusky.cluster.graceful-shutdown-timeout`) so active runs finish their current step cleanly and release leases before Pod termination.
+:::
 
-- `META-INF/openhusky/sql/V1__openhusky_session.sql` (from `openhusky-session-jdbc`) — creates `openhusky_sessions` and `openhusky_session_entries`.
-- `META-INF/openhusky/sql/V1__openhusky_cluster.sql` (from `openhusky-cluster-jdbc`) — creates `openhusky_session_leases`, `openhusky_control_commands`, `openhusky_approval_claims`, `openhusky_run_streams`, `openhusky_run_events`, and `openhusky_a2a_tasks`.
+## Next Steps
 
-`JdbcDialect` (`POSTGRESQL`, `MYSQL`, `H2`) is auto-detected from `DatabaseMetaData`. Custom table prefixes are supported via `.tablePrefix(...)` or `openhusky.cluster.table-prefix`.
-
----
-
-## Resumable AG-UI Endpoints in Multi-Pod Mode
-
-All endpoints on `AgUiJdkHttpHandler` and `OpenHuskyAgUiMvcController` work seamlessly across pods:
-
-- `POST /run` — streams SSE with monotonic `id: <seq>` headers; applies `ConcurrentRunPolicy` on active lease conflicts; closes cleanly with `SUSPENDED_WAITING_APPROVAL` metadata when `ApprovalMode.SUSPEND` triggers.
-- `POST /approve` — in `SUSPEND` mode, resolves `RunOptions` on whichever pod received the callback, claims `approvalId` exactly once, resumes via `AgentSession.resumeApproval(...)`, and streams the resumed run (or returns `200 OK` JSON if `Accept: application/json`, `409 Conflict` if already claimed).
-- `POST /steer` & `POST /follow-up` — durably publish cross-pod `Steer` / `FollowUp` commands (`202 Accepted`) with zero follow-up evaporation.
-- `POST /abort` — publishes durable `Abort` command (`202 Accepted`) and immediately aborts the owning pod.
-- `GET /runs/{runId}/stream` — gap-free cross-pod SSE reconnect using `Last-Event-ID` (or `?afterSeq=`) via subscribe-before-replay deduplication (falling back to `STATE_SNAPSHOT` + `MESSAGES_SNAPSHOT` if trimmed).
-- `GET /threads/{threadId}/status` — returns `{"threadId", "state": "IDLE|RUNNING|SUSPENDED_WAITING_APPROVAL", "activeRunId", "pendingApproval": {...}}` so reconnecting UIs immediately recover state.
-
-See [AG-UI v1.0 Streaming](/integrations/ag-ui), [Spring Boot Configuration Properties](/reference/configuration), and [RFC-014](https://github.com/openhusky-ai/openhusky/blob/main/docs/rfc/014-distributed-stateless-runtime.md) for complete protocol details.
+- [Production Handbook](/manual/production-handbook) — Kubernetes deployment checklist, Flyway setup, and `SIGTERM` drain tuning.
+- [Spring Boot Integration](/manual/spring-boot-integration) — Enable standalone `session.store=jdbc` or full `cluster.mode=jdbc` in YAML.
+- [AG-UI v1.0 Streaming](/integrations/ag-ui) — Combine `JdbcEventStreamLog` with resumable `Last-Event-ID` SSE streams.

@@ -1,31 +1,77 @@
 # `openhusky-mcp`
 
-Pure JDK 21 Model Context Protocol (MCP `2025-11-25`) client and `openhusky-core` `AgentTool` bridge — zero Spring, zero Project Reactor, zero Netty, zero external MCP SDKs.
+Pure JDK 17+ (native JDK 21+ Virtual Threads via `HuskyExecutors`) **bidirectional** Model Context Protocol (**MCP `2025-11-25`**) Client & Server — zero Spring, zero Servlet API, zero Project Reactor, zero Netty, zero external MCP SDKs (enforced by `McpArchitectureGuardrailTest`).
 
-## Features
+## Maven Coordinates
 
-- **Stdio Transport (`StdioMcpTransport`)**: Virtual-thread `stdin`/`stdout`/`stderr` reader/writer loops, `ReentrantLock` write synchronization, concurrent out-of-order JSON-RPC correlation, non-JSON stdout banner resilience, bounded stderr capture on crash, and server `ping` response handling.
-- **Streamable HTTP Transport (`StreamableHttpMcpTransport`)**: Pure JDK 21 `java.net.http.HttpClient` + linear streaming `SseReader` + `EnvProxySelector.systemDefault()`, supporting `application/json` and `text/event-stream` responses, `Mcp-Session-Id` & `MCP-Protocol-Version` headers, lock-protected HTTP `404` stale-session re-initialization, instant `AbortSignal` stream cancellation, and best-effort `DELETE` on `close()`.
-- **Full MCP Client (`McpClient`)**: `initialize` + `notifications/initialized`, `ping`, cursor-paginated `listTools`, `listResources`, `listResourceTemplates`, `listPrompts`, `callTool` (with `_meta.progressToken` & `AbortSignal` -> `notifications/cancelled`), `readResource`, `getPrompt`, and `notifications/tools/list_changed`.
-- **Core Bridge & Lifecycle (`McpToolNaming`, `McpToolAdapter`, `McpServerConfig`, `McpToolkit`)**:
-  - OpenAI / Anthropic / Gemini compatible `[a-zA-Z0-9_-]` tool names capped at 64 chars with deterministic SHA-256 suffixing.
-  - Multimodal `ImageBlock` + `structuredContent` + `readOnlyHint -> ToolExecutionMode.PARALLEL_SAFE` mapping.
-  - Standard `mcpServers` JSON loader with `${VAR}` / `${VAR:-default}` expansion and `"disabled": true`.
-  - Multi-server `McpToolkit` with `resilientStartup(true)` and `AgentRuntime.Builder.tools(toolkit.tools())`.
+```xml
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-mcp</artifactId>
+    <version>0.7.0</version>
+</dependency>
+```
+
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+
+## Client Features
+
+- **Stdio & Streamable HTTP Transports (`StdioMcpTransport`, `StreamableHttpMcpTransport`)**:
+  - Virtual-thread `stdin`/`stdout`/`stderr` loops with `ReentrantLock` frame serialization, non-JSON stdout banner resilience, and `AbortSignal` → `notifications/cancelled`.
+  - Streamable HTTP with `application/json` & `text/event-stream`, OAuth 2.1 PKCE (`OAuthMcpAuthProvider`), dynamic per-request `McpAuthProvider` + `McpRequestContext`, and multi-tenant session pooling (`TENANT_SCOPED_STATEFUL` / `STATELESS` / `SHARED_STATEFUL`, RFC-020).
+- **Dynamic Tooling, Resources, Instructions & Prompts (RFC-020 & RFC-027)**:
+  - `McpToolkit.asToolProvider()` for dynamic per-step tool discovery and debounced `notifications/tools/list_changed` live refresh.
+  - **`McpResourceToolkit`**: Capability-gated `ToolProvider` exposing `mcp__list_resources` and `mcp__read_resource` (`PARALLEL_SAFE`, `readOnly = true`) with `maxChars` (`32,000` default) and `maxBytes` (`64 KiB` default) context-window protection ceilings.
+  - **`McpToolkit.serverInstructions()` / `appendServerInstructions(basePrompt)`**: Aggregates server-provided usage instructions cleanly into system prompts.
+  - **`McpPromptMapper`**: Losslessly converts `McpModels.PromptResult` into `openhusky-ai` `List<Message>` (preserving `TextBlock`, `ImageBlock`, and `DocumentBlock`) or `toSingleUserMessage(...)`.
+
+## Pure-JDK MCP Server (`dev.openhusky.mcp.server`, RFC-027)
+
+Expose OpenHusky `@Tool` beans, `AgentTool`s, dynamic `ToolProvider`s, full `AgentRuntime`s, read-only resources, and prompts to any external MCP host (Claude Desktop, Cursor, IDEs, or other agents) with **zero Servlet / zero Spring**:
+
+- **`McpServer`**: Transport-agnostic JSON-RPC 2.0 dispatcher, **Stateless-first** (`stateless = true` default) with opt-in bounded LRU + idle-TTL tenant-bound stateful `Mcp-Session-Id` mode, Fail-Closed `PermissionPolicy` (both `DENY` and `REQUIRE_APPROVAL` rejected deterministically), `ToolInterceptor` chain, `AbortSignal` cooperative cancellation, and `notifications/progress`.
+- **`StdioMcpServerTransport`**: Pure-JDK newline-delimited JSON-RPC stdio server with virtual-thread dispatch for instant `notifications/cancelled` and strict stdout purity.
+- **`JdkHttpMcpServerHandler` & `McpHttpServer`**: Pure-JDK `com.sun.net.httpserver` Streamable HTTP server with lazy `application/json` → `text/event-stream` SSE upgrade on progress notifications, `127.0.0.1` loopback-by-default fail-closed auth (`McpHttpPrincipalResolver`), `413` body-size limit, and `Origin` DNS-rebinding guard.
 
 ## Quickstart
+
+### 1. MCP Client with Dynamic Tools, Resources & Server Instructions
 
 ```java
 try (McpToolkit mcp = McpToolkit.fromJsonFile(Path.of("mcp.json"))) {
     AgentRuntime runtime = AgentRuntime.builder()
-            .provider(provider)
+            .llmClient(llmClient)
             .model(model)
-            .tools(mcp.tools())
+            .systemPrompt(mcp.appendServerInstructions("You are a helpful engineering assistant."))
+            .toolProvider(mcp.asToolProvider())
+            .toolProvider(mcp.resourceToolProvider())
             .permissionPolicy(PermissionPolicy.failClosed()
-                    .allow("mcp__weather__*")
+                    .allow("mcp__weather__*", "mcp__list_resources", "mcp__read_resource")
                     .build())
             .build();
     ...
+}
+```
+
+### 2. Pure-JDK Stateless MCP Server over Streamable HTTP
+
+```java
+import dev.openhusky.mcp.server.*;
+
+McpServer mcpServer = McpServer.builder()
+        .serverInfo("acme-tools", "1.0.0")
+        .instructions("Use lookup_order for order status and ask_specialist for complex escalations.")
+        .toolsFrom(new OrderTools())
+        .agentTool("ask_specialist", "Delegate complex questions to the support agent.", agentRuntime)
+        .resource(McpServerResource.text("policy://returns", "Return Policy", "Standard return terms", "text/markdown",
+                ctx -> "# Returns\n30-day unconditional return window."))
+        .permissionPolicy(PermissionPolicy.failClosed()
+                .allow("lookup_order", "ask_specialist")
+                .build())
+        .build();
+
+try (McpHttpServer http = McpHttpServer.start(mcpServer, 8088)) {
+    System.out.println("MCP Server listening at " + http.endpointUrl());
 }
 ```
 

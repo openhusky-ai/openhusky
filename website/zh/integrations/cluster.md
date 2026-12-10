@@ -1,185 +1,103 @@
-# 无状态多 Pod 集群与 JDBC 持久化 (`openhusky-session-jdbc` & `openhusky-cluster-jdbc`)
+# 多 Pod JDBC 集群
 
-OpenHusky `0.5.0` 正式推出 **无状态多 Pod 分布式运行时**（RFC-014），专为部署在 Kubernetes 任意 L7 无状态负载均衡器（Nginx、Envoy、ALB、Higress、Spring Cloud Gateway）之后的生产服务打造——**无需粘性会话（Sticky Sessions）**，也无需引入额外中间件，复用企业现有的 PostgreSQL 或 MySQL 数据库即可开箱即用。
+在 Kubernetes 多副本无状态部署中，一次对话的 `POST /run`、`POST /steer`、`POST /approve` 与断线重连 `GET /events` 可能被负载均衡打到不同的 Pod。`openhusky-session-jdbc` 与 `openhusky-cluster-jdbc` 使用纯 JDBC（零 JPA / Hibernate / Redis 强依赖）提供完整的无状态多 Pod 协调、Fencing Lease 互斥、跨节点控制面与事件流回放。
 
-`openhusky-core`、`openhusky-session` 与 `openhusky-agui` 通过干净的 SPI 接口（`SessionStore`、`SessionLeaseManager`、`RunControlPlane`、`EventStreamLog`）继续保持零 JDBC、零 Spring 依赖；分布式 JDBC 实现位于 `cluster/` 目录下的两个外圈模块中：
+## 依赖引入
 
-::: code-group
-
-```xml [Maven]
-<!-- 建议在 <dependencyManagement> 中引入 openhusky-bom:0.5.0 统一管理版本 -->
+```xml
+<!-- 纯会话持久化（单机共享 DB 或集群基础层） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-jdbc</artifactId>
-    <version>0.6.0</version>
 </dependency>
+
+<!-- 完整多 Pod 集群协调（自动传递 openhusky-session-jdbc） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-cluster-jdbc</artifactId>
-    <version>0.6.0</version>
 </dependency>
 ```
 
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-session-jdbc:0.6.0")
-implementation("dev.openhusky:openhusky-cluster-jdbc:0.6.0")
-```
+## 核心集群原语
 
-:::
+| 组件 | 所属模块 | 作用 |
+| :--- | :--- | :--- |
+| **`JdbcSessionStore`** | `openhusky-session-jdbc` | 树状会话持久层，使用单调递增序号与 Fencing Token 校验防止脑裂写入 |
+| **`JdbcSessionLeaseManager`** | `openhusky-cluster-jdbc` | 为每个活跃会话分配独占租约（Lease TTL + 自动心跳续租 + 递增 Fencing Token） |
+| **`JdbcRunControlPlane`** | `openhusky-cluster-jdbc` | 持久化跨 Pod 控制指令（`Abort` / `Steer` / `FollowUp` / `Inject`）与 Exactly-Once 审批认领 |
+| **`JdbcEventStreamLog`** | `openhusky-cluster-jdbc` | 持久化有序 AG-UI 事件流，支撑任意 Pod 上的 `Last-Event-ID` 断点续传与实时追尾 |
+| **`JdbcArtifactStore`** | `openhusky-cluster-jdbc` | 多 Pod 共享大输出产物与文件存储，严格校验 `ArtifactScope` 租户边界 |
+| **`JdbcMemoryStore`** | `openhusky-cluster-jdbc` | 多 Pod 共享长期记忆存储，支持键幂等 Upsert、TTL 清理与 GDPR `deleteByPrincipal` |
+| **`JdbcScheduleStore` & `JdbcBackgroundTaskStore`** | `openhusky-cluster-jdbc` | 分布式防重复定时唤醒存储与后台子代理状态表 |
+| **`JdbcA2aTaskStore`** | `openhusky-cluster-jdbc` | 跨 Pod 共享 A2A 协议任务状态 |
 
----
+## 关键架构保障
 
-## Hybrid (B + A) 多 Pod 架构
+### 1. Fencing Lease 防脑裂
 
-```text
-                  无状态 L7 网关（无需 Sticky Sessions）
-                 ┌──────────────────────┴──────────────────────┐
-      Turn 1 /run │                                             │ Turn 2 /run、/approve、
-    (SSE 流式输出) ▼                                             ▼ /steer、/follow-up、/abort
-         ┌─────────────────┐                           ┌─────────────────┐
-         │      Pod A      │                           │      Pod B      │
-         │  openhusky-agui │                           │  openhusky-agui │
-         │  openhusky-core │                           │  openhusky-core │
-         └────────┬────────┘                           └────────┬────────┘
-                  │  SessionStore · SessionLeaseManager         │
-                  │  RunControlPlane · EventStreamLog           │
-                  └──────────────────────┬──────────────────────┘
-                                         ▼
-           PostgreSQL / MySQL / H2（openhusky-session-jdbc + openhusky-cluster-jdbc）
-           • openhusky_sessions & openhusky_session_entries  （行锁 CAS + fencing_epoch）
-           • openhusky_session_leases                        （单调递增 fencing_token + TTL）
-           • openhusky_control_commands & approval_claims    （持久化收件箱 + 仅一次消费审批）
-           • openhusky_run_streams & openhusky_run_events    （Last-Event-ID 可续传 SSE 日志）
-           • openhusky_a2a_tasks                             （可选多 Pod A2A 任务存储）
-```
+同一会话同一时刻只能被一个 Pod 执行。当某 Pod 因 Full GC 或网络分区失联、租约过期被另一 Pod 接管后，旧 Pod 持有的过期 `fencingToken` 在向 `JdbcSessionStore` 写入时会立即被数据库条件更新拒绝并抛出 `StaleSessionWriteException`，杜绝双写污染。
 
-OpenHusky 不强迫团队引入重量级有状态 Actor 集群或确定性重放引擎，而是采用 **Hybrid (B + A)** 混合架构：
+### 2. 无状态跨 Pod 挂起审批（`ApprovalMode.SUSPEND`）
 
-1. **活跃执行期（Archetype A — 带 Fencing 的单写租约 + 持久化控制面）**：
-   - `SessionLeaseManager` 为正在运行的会话授予带严格单调递增 `fencingToken`（`>= 1`）的独占租约。
-   - 后台守护心跳每 `ttl / 3` 自动续约，**与 LLM Token 输出完全解耦**（慢推理模型不会丢租约）。若因长时间 GC 暂停导致续约失败且已被其他 Pod 接管，旧 Pod 会立即触发本地 `AbortSignal` 止损，滞后的落盘写入也会被 `SessionStore.appendToLeafFenced(...)`（抛出 `StaleSessionWriteException`）直接阻断。
-   - `RunControlPlane` 采用 **持久化写入 + 瞬时快速唤醒（Durable Write + Ephemeral Nudge）**：跨 Pod 的 `Abort`、`Steer` 与 `FollowUp` 指令均可靠写入 `openhusky_control_commands` 表（PostgreSQL 环境可选启用 `LISTEN/NOTIFY` 低延迟唤醒）；`AgentLoop` 在释放租约前会原子检查 `pollFollowUp`，彻底消除追问消息蒸发竞态。
-2. **人工审批边界（Archetype B — 检查点挂起与跨 Pod 恢复）**：
-   - 开启 `ApprovalMode.SUSPEND` 后，遇到需要人工审批的工具时，`ToolBatchExecutor` 会持久化一条 **零密钥** `SessionEntry.PendingApprovalEntry` 检查点（记录 `completedResults`、`pendingToolCall`、`remainingToolCalls`、`completedToolDetails`、`completedApprovalModifications` 及路由提示——**绝不持久化** `LlmClient` 凭证或 BYOK API Key），以 `RunTerminationReason.SUSPENDED_WAITING_APPROVAL` 结束本次运行，并 **立即释放虚拟线程、SSE 长连接与会话租约**。
-   - 数分钟乃至数天后（即使经历了多次滚动发版），`POST /approve` 可落在 **集群任意 Pod B**。Pod B 先通过 `RunControlPlane.tryClaimApproval(...)`（`openhusky_approval_claims` 主键防重）确保全集群仅执行一次，随后按当前请求重新解析 `RunOptions`（BYOK 安全）并复核 `PermissionPolicy`，执行已批准（或经参数改写）的工具及同批剩余工具，写入完整 `ToolMessage` 后无缝续跑 `AgentLoop`。
+结合 `ApprovalMode.SUSPEND`，审批等待不再占用任何线程或数据库连接：
 
----
+1. Pod A 执行到需要审批的工具，持久化 `PendingApprovalEntry`，释放 Fencing Lease 并结束 HTTP 流。
+2. 30 分钟后审批人点击批准，请求打到 Pod B。
+3. Pod B 通过 `JdbcRunControlPlane` 原子认领该 `approvalId`（防止重复点击并发恢复），抢占会话 Lease，在 Pod B 上无缝续跑。
 
-## 核心集群策略与自愈机制
-
-| 能力 | 配置项 / API | 行为说明 |
-|---|---|---|
-| **并发运行策略** | `ConcurrentRunPolicy`：`REJECT`（默认）、`STEER`、`FOLLOW_UP`、`INTERRUPT` | 控制目标会话正在其他 Pod 运行时收到新 `/run` 的处理方式（返回 `409 Conflict`、转为运行中纠偏、加入持久化追问队列，或中断旧运行并接管）。支持在 `RunOptions` 中按请求覆盖。 |
-| **HITL 审批模式** | `ApprovalMode`：`BLOCKING`（配置 Handler 时默认）、`SUSPEND` | `SUSPEND` 在审批边界落盘检查点并释放线程/租约，后续在任意 Pod 上调用 `AgentSession.resumeApproval(...)` 恢复执行。 |
-| **悬空审批自愈** | `PendingApprovalPolicy`：`SUPERSEDE_AND_CONTINUE`（默认）、`REJECT_UNTIL_RESOLVED` | 当用户忽略审批卡片直接输入新消息时，`SUPERSEDE_AND_CONTINUE` 自动将旧审批标记为 `SUPERSEDED`，补齐悬空 `AssistantMessage(tool_calls)` 对应的完整 `ToolMessage`，避免 LLM 报 `HTTP 400`。 |
-| **宕机自愈与工具幂等键** | 自动补齐 + `ToolContext.idempotencyKey()` | 若某 Pod 在写入 `AssistantMessage(tool_calls)` 后 OOM 崩溃，下一接管 Pod 自动补齐失败恢复 `ToolMessage`；所有工具均可通过 `ctx.idempotencyKey()` 获取确定性幂等键 `sessionId:runId:toolCallId` 对接下游支付/订单防重。 |
-| **跨 Pod 会话级授权** | `SessionEntry.ApprovalGrantEntry` | 将 `APPROVE_SESSION` 授权连同 `policyFingerprint` 持久化进会话树，跨 Pod 跳转不丢失授权，且严格隔离不同 per-run `PermissionPolicy`。 |
-| **模型绑定自动重建** | `ModelBindingResolver` | 会话冷切换到其他 Pod 时，若未通过 `RunOptions` 覆盖模型，自动依据会话投影中的 `activeModel` 重建 `ModelBinding`。 |
-| **优雅停机（`SIGTERM`）** | `AgentRuntime.shutdownGracefully(Duration)` | 立即拒绝新请求（`RuntimeShuttingDownException` → `HTTP 503`），等待活跃运行在下一个 Step 边界安全排空并落盘，超时后触发中止并释放当前节点持有的全部租约。 |
-
----
-
-## 原生 Java 接入示例（无 Spring 依赖）
+### 3. 纯 Java 装配示例
 
 ```java
-import dev.openhusky.agui.AgUiJdkHttpHandler;
 import dev.openhusky.agui.AgUiRunner;
-import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
-import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.*;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
-import dev.openhusky.core.runtime.ConcurrentRunPolicy;
-import dev.openhusky.core.runtime.PendingApprovalPolicy;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 
-JdbcSessionStore sessionStore = JdbcSessionStore.builder(dataSource)
-        .schemaAutoInit(false) // 生产环境建议通过 Flyway / Liquibase 执行建表脚本
-        .build();
-
-JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSource)
-        .schemaAutoInit(false)
-        .build();
-
-JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(dataSource)
-        .schemaAutoInit(false)
-        .pollInterval(Duration.ofMillis(200))
-        .build();
-
-JdbcEventStreamLog eventStreamLog = JdbcEventStreamLog.builder(dataSource)
-        .schemaAutoInit(false)
-        .pollInterval(Duration.ofMillis(100))
-        .build();
+JdbcSessionStore sessionStore = JdbcSessionStore.builder(dataSource).build();
+JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSource).build();
+JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(dataSource).build();
+JdbcEventStreamLog eventLog = JdbcEventStreamLog.builder(dataSource).build();
+JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(dataSource).build();
+JdbcMemoryStore memoryStore = JdbcMemoryStore.builder(dataSource).build();
 
 AgentRuntime runtime = AgentRuntime.builder()
-        .llmClient(llmClient)
-        .model(modelSpec)
+        .provider(provider)
+        .model(model)
         .sessionStore(sessionStore)
         .leaseManager(leaseManager)
-        .controlPlane(controlPlane)
+        .runControlPlane(controlPlane)
         .approvalMode(ApprovalMode.SUSPEND)
-        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
-        .pendingApprovalPolicy(PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE)
-        .leaseTtl(Duration.ofSeconds(30))
-        .toolsFrom(domainTools)
-        .permissionPolicy(policy)
         .build();
 
-AgUiRunner runner = AgUiRunner.builder(runtime)
-        .eventStreamLog(eventStreamLog)
+AgUiRunner agUiRunner = AgUiRunner.builder(runtime)
+        .eventStreamLog(eventLog)
         .build();
 ```
 
----
+## 生产数据库迁移脚本（`V1–V4`）
 
-## Spring Boot 3.4+ 零样板代码装配
+生产环境默认关闭 `schemaAutoInit`（Fail-Closed），推荐使用 Flyway 或 Liquibase 执行仓库内随 JAR 发布的官方版本化 SQL 迁移脚本（位于 `META-INF/openhusky/sql/<postgresql|mysql>/`）：
 
-在 Spring Boot 项目中引入 `openhusky-spring-boot-starter`、`openhusky-session-jdbc`、`openhusky-cluster-jdbc` 及现有 PostgreSQL/MySQL `DataSource`，仅需在 `application.yml` 中配置：
+| 脚本 | 所属模块 | 包含表结构 |
+| :--- | :--- | :--- |
+| `V1__openhusky_session.sql` | `openhusky-session-jdbc` | 会话头表、事件树表（支持前缀自定义，默认 `openhusky_`） |
+| `V1__openhusky_cluster.sql` | `openhusky-cluster-jdbc` | 会话租约表、控制面指令与审批认领表、事件流日志表、A2A 任务表 |
+| `V2__openhusky_wakeup.sql` | `openhusky-cluster-jdbc` | 定时唤醒表、后台子代理任务表 |
+| `V3__openhusky_wakeup_counters.sql` | `openhusky-cluster-jdbc` | 无人值守连续唤醒安全计数表 |
+| `V4__openhusky_artifacts_and_memory.sql` | `openhusky-cluster-jdbc` | 租户隔离产物表（`BYTEA`/`LONGBLOB`）与长期记忆表 |
 
-```yaml
-openhusky:
-  cluster:
-    mode: jdbc
-    approval-mode: suspend
-    concurrent-run-policy: follow-up
-    pending-approval-policy: supersede-and-continue
-    lease-ttl: 30s
-    graceful-shutdown-timeout: 15s
-    schema-auto-init: false   # 生产环境保持 false，使用 Flyway/Liquibase 管理 V1 SQL 脚本
-    control-poll-interval: 200ms
-    event-stream-poll-interval: 100ms
-```
+## 可扩展 `SqlDialect` SPI（国产与商业数据库）
 
-开启 `openhusky.cluster.mode=jdbc` 后，`OpenHuskyClusterAutoConfiguration` 会自动装配以下 Bean：
-- `JdbcSessionStore`（`SessionStore`）
-- `JdbcSessionLeaseManager`（`SessionLeaseManager`）
-- `JdbcRunControlPlane`（`RunControlPlane`）
-- `JdbcEventStreamLog`（`EventStreamLog`，当类路径存在 `openhusky-agui` 时自动激活）
-- `JdbcA2aTaskStore`（`A2aTaskStore`，当类路径存在 `openhusky-a2a` 时自动激活）
-- Spring `SmartLifecycle` 生命周期钩子，在收到 Kubernetes `SIGTERM` 时自动调用 `AgentRuntime.shutdownGracefully(gracefulShutdownTimeout)`。
+除内置的 `JdbcDialect`（`POSTGRESQL`、`MYSQL`、`H2`）外，`openhusky-session-jdbc` 提供 `SqlDialect` SPI，可通过 Java `ServiceLoader`（`META-INF/services/dev.openhusky.session.jdbc.SqlDialect`）或在 Builder 上调用 `.dialect(customDialect)` 无缝对接 **Oracle、SQL Server、达梦（DM8）、OceanBase、人大金仓（KingbaseES）** 等数据库：
 
----
+- `matches(databaseProductName, jdbcUrl)` & `priority()` — 自动识别 JDBC 元数据与优先级覆盖。
+- DDL 类型钩子：`identityPrimaryKeySql()`、`textTypeSql()`、`longTextTypeSql()`、`binaryTypeSql()`、`timestampTypeSql()`、`booleanTypeSql()`、`booleanTrueLiteral()` / `booleanFalseLiteral()`、`supportsCreateIndexIfNotExists()`。
+- DML、分页、锁与时钟钩子：统一屏蔽不同数据库的 `LIMIT/OFFSET`、`FOR UPDATE SKIP LOCKED` 与数据库时间语法差异。
 
-## 生产 SQL 迁移脚本（PostgreSQL / MySQL / H2）
+## 下一步
 
-两个 JDBC 模块在 JAR 包类路径中均内置了标准版本化建表脚本，方便 Flyway / Liquibase 直接纳入版本管理：
-
-- `META-INF/openhusky/sql/V1__openhusky_session.sql`（来自 `openhusky-session-jdbc`）：创建 `openhusky_sessions` 与 `openhusky_session_entries`。
-- `META-INF/openhusky/sql/V1__openhusky_cluster.sql`（来自 `openhusky-cluster-jdbc`）：创建 `openhusky_session_leases`、`openhusky_control_commands`、`openhusky_approval_claims`、`openhusky_run_streams`、`openhusky_run_events` 与 `openhusky_a2a_tasks`。
-
-`JdbcDialect`（`POSTGRESQL`、`MYSQL`、`H2`）通过 `DatabaseMetaData` 自动识别；如需共享库隔离表名，可通过 `.tablePrefix(...)` 或 `openhusky.cluster.table-prefix` 配置前缀。
-
----
-
-## 多 Pod 场景下的可续传 AG-UI 接口
-
-`AgUiJdkHttpHandler` 与 `OpenHuskyAgUiMvcController` 的所有端点均原生支持无状态跨 Pod 路由：
-
-- `POST /run`：每帧 SSE 附带严格递增的 `id: <seq>`；命中会话并发冲突时按 `ConcurrentRunPolicy` 路由；触发 `ApprovalMode.SUSPEND` 时输出带 `SUSPENDED_WAITING_APPROVAL` 与 `approvalId` 元数据的 `RUN_FINISHED` 并优雅关闭流。
-- `POST /approve`：在 `SUSPEND` 模式下，由接收到回调的任意 Pod 解析 `RunOptions`、执行全集群防重认领并调用 `AgentSession.resumeApproval(...)`，以 SSE 流式返回续跑结果（若请求头包含 `Accept: application/json` 则返回 `200 OK` JSON；重复提交返回 `409 Conflict`）。
-- `POST /steer` 与 `POST /follow-up`：将纠偏与追问指令持久化至 `RunControlPlane`（返回 `202 Accepted`），并在租约释放边界无缝交接。
-- `POST /abort`：写入持久化中止指令（返回 `202 Accepted`）并立即触发持有租约节点的取消信号。
-- `GET /runs/{runId}/stream`：任意 Pod 均可通过 `Last-Event-ID` 请求头（或 `?afterSeq=` 参数）无漏帧续传活跃或刚结束的 SSE 事件流（采用“先订阅再回放去重”算法；若游标已过期则自动回退下发 `STATE_SNAPSHOT` + `MESSAGES_SNAPSHOT`）。
-- `GET /threads/{threadId}/status`：返回 `{"threadId", "state": "IDLE|RUNNING|SUSPENDED_WAITING_APPROVAL", "activeRunId", "pendingApproval": {...}}`，便于前端刷新或断网重连后立即恢复界面状态。
-
-延伸阅读：[AG-UI v1.0 流式协议](/zh/integrations/ag-ui)、[Spring Boot 配置属性参考](/zh/reference/configuration) 与 [RFC-014 完整规范](https://github.com/openhusky-ai/openhusky/blob/main/docs/rfc/014-distributed-stateless-runtime.md)。
+- [生产部署与运维手册](/zh/manual/production-handbook) — 查看 K8s 上线清单、Flyway 集成与 `SIGTERM` 优雅停机排空
+- [Spring Boot 集成手册](/zh/manual/spring-boot-integration) — 对比单机 `session.store=jdbc` 与 `cluster.mode=jdbc` 自动装配
+- [产物、记忆与检索](/zh/guide/memory-and-knowledge) — 结合 `JdbcArtifactStore` 与 `JdbcMemoryStore` 构建集群数据面

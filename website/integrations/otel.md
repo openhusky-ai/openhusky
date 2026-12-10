@@ -1,118 +1,84 @@
-# OpenTelemetry GenAI Observability (`openhusky-otel`)
+# OpenTelemetry GenAI & Metrics (`openhusky-otel`)
 
-`openhusky-otel` provides zero-lock-in **OpenTelemetry GenAI** tracing for `AgentRuntime` and `LlmClient` while keeping `openhusky-core`, `openhusky-ai`, and `openhusky-session` completely free of OpenTelemetry API/SDK dependencies.
+`openhusky-otel` provides native **OpenTelemetry GenAI Semantic Convention spans** and **13 low-cardinality production metrics** covering LLM latency, TTFT, token consumption, tool execution, HITL wait times, doom loops, guardrails, tenant quotas, LLM retries, and agent handoffs — with full Micrometer parity in Spring Boot.
 
-::: code-group
+## Maven Dependency
 
-```xml [Maven]
+```xml
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-otel</artifactId>
-    <version>0.6.0</version>
 </dependency>
 ```
 
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-otel:0.6.0")
-```
-
-:::
-
----
-
-## Quick Setup (`OpenHuskyOtel.install`)
-
-Install instrumentation onto any `AgentRuntime.Builder` in a single call before `.build()`:
+## One-Line Installation
 
 ```java
 import dev.openhusky.otel.OpenHuskyOtel;
 import dev.openhusky.otel.OpenHuskyOtelConfig;
-import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.OpenTelemetry;
 
-AgentRuntime.Builder builder = AgentRuntime.builder()
-        .provider(myProvider)
-        .model(myModel)
-        .toolsFrom(myTools);
+OpenHuskyOtelConfig otelConfig = OpenHuskyOtelConfig.builder()
+        .agentName("support-copilot")
+        .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT) // PII-safe default
+        .metricsEnabled(true)
+        .recordLifecycleSpanEvents(true)
+        .build();
 
-OpenHuskyOtel.install(builder, GlobalOpenTelemetry.get(),
-        OpenHuskyOtelConfig.builder()
-                .agentName("support-desk")
-                .contentCaptureMode(OpenHuskyOtelConfig.ContentCaptureMode.NO_CONTENT) // Default PII-safe
-                .maxCapturedChars(4096)                                                // Triggers gen_ai.truncated=true
-                .trajectoryUriResolver(runId -> "s3://trajectories/" + runId + ".jsonl") // Optional _ref link to openhusky-eval
-                .recordLifecycleSpanEvents(true)                                       // Lifecycle + first-token + 3-stage cancel events
-                .emitLegacyGenAiSystem(true)                                           // Sets both gen_ai.provider.name & gen_ai.system
-                .build());
+LlmClient client = LlmClient.builder(provider)
+        .interceptor(OpenHuskyOtel.llmInterceptor(openTelemetry, otelConfig))
+        .build();
 
-AgentRuntime runtime = builder.build();
+AgentRuntime.Builder runtimeBuilder = AgentRuntime.builder()
+        .llmClient(client)
+        .model(model);
+
+OpenHuskyOtel.install(runtimeBuilder, openTelemetry, otelConfig);
+AgentRuntime runtime = runtimeBuilder.build();
 ```
 
-For standalone `LlmClient` instrumentation without `AgentRuntime`, wrap it with `OpenHuskyOtel.llmInterceptor(openTelemetry, config)`.
+## Span Hierarchy & Dynamic Handoff Attribution
 
-### `OpenHuskyOtelConfig` Options (OTel GenAI 2025–2026 Upgrade, RFC-017)
+Every agent turn emits a clean distributed trace tree:
+- **`invoke_agent <agentName>`** (root run span): Carries `gen_ai.agent.name` (dynamically updated on `AgentEvent.AgentHandoff`), `gen_ai.conversation.id`, token totals, termination reason, and optional lifecycle span events (`handoff`, `guardrail`, `compaction`, `approval`).
+- **`chat <model>`** (child LLM span): Records `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, cache read/creation tokens, finish reason, and TTFT.
+- **`execute_tool <toolName>`** (child tool span): Records tool arguments (only when `contentCaptureMode` opts in), execution duration (excluding HITL approval wait), eager flag, and error status.
 
-| Option | Type | Default | Description |
-|---|---|---|---|
-| `agentName` | `String` | `null` | Suffixes the root span name as `invoke_agent <agentName>` and sets `gen_ai.agent.name`. |
-| `contentCaptureMode` | `ContentCaptureMode` | `NO_CONTENT` | Controls bounded OTel GenAI `parts[]` JSON capture: `NO_CONTENT` (PII-safe default), `SPAN_ONLY` (attaches `gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`/`result` + `gen_ai.truncated`), `EVENT_ONLY` (emits `gen_ai.client.inference.operation.details` span event while keeping span attributes lean), or `SPAN_AND_EVENT`. |
-| `captureContent` | `boolean` | `false` | Backward-compatible alias mapping `true` → `SPAN_ONLY` and `false` → `NO_CONTENT`. |
-| `maxCapturedChars` | `int` | `4096` | Per-field character bound for captured GenAI content; emits `gen_ai.truncated = true` whenever clipped. |
-| `trajectoryUriResolver` | `Function<String, String>` | `null` | Optional zero-coupling correlation hook mapping `runId` → external lossless trajectory URI (`openhusky.trajectory.uri` and `openhusky.trajectory.id` on `invoke_agent` spans) for pairing with [`openhusky-eval`](/integrations/eval). |
-| `recordLifecycleSpanEvents` | `boolean` | `true` | Emits structured lifecycle, first-token (`gen_ai.client.first_token`), and 3-stage cancellation Span Events. |
-| `emitLegacyGenAiSystem` | `boolean` | `true` | Emits `gen_ai.system` alongside `gen_ai.provider.name` for older collector compatibility. |
+### Content Capture Modes (`ContentCaptureMode`)
 
----
+| Mode | Behavior |
+| --- | --- |
+| `NO_CONTENT` (default) | Zero prompt/response/tool-argument payloads recorded (GDPR/PII safe). |
+| `SPAN_ONLY` | Truncated content (`maxCapturedChars`, default `4096`) stored as span attributes. |
+| `EVENT_ONLY` | Content emitted as OTel span events only. |
+| `SPAN_AND_EVENT` | Emitted on both span attributes and span events. |
 
-## Span Hierarchy & Virtual-Thread Context Propagation
+## All 13 Low-Cardinality OTel Metrics
 
-`OpenHuskyOtel.install(...)` registers an `eventListener`, a `StepInterceptor`, and a `ToolInterceptor` backed by `OtelRunState`:
+Every metric strictly bounds label cardinality (never putting raw `sessionId`, `runId`, `userId`, or unbounded error messages in metric tags):
 
-```text
-invoke_agent support-desk                 (SpanKind.INTERNAL)
-├── chat claude-sonnet-4-5-20250929       (SpanKind.CLIENT, stepIndex=1)
-├── execute_tool search_catalog           (SpanKind.INTERNAL, virtual thread #1)
-├── execute_tool check_inventory          (SpanKind.INTERNAL, virtual thread #2)
-├── execute_tool research_subagent        (SpanKind.INTERNAL)
-│   └── invoke_agent research-specialist  (nested SubagentTool parent-child span!)
-└── chat claude-sonnet-4-5-20250929       (SpanKind.CLIENT, stepIndex=2)
-```
+| Metric Name | Instrument | Unit | Key Attributes |
+| --- | --- | --- | --- |
+| `gen_ai.client.token.usage` | `LongHistogram` | `{token}` | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.token.type` (`input`/`output`/`cache_read`/`cache_creation`) |
+| `gen_ai.client.operation.duration` | `DoubleHistogram` | `s` | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `error.type` |
+| `gen_ai.client.operation.time_to_first_chunk` | `DoubleHistogram` | `s` | `gen_ai.provider.name`, `gen_ai.request.model` |
+| `openhusky.tool.execution.duration` | `DoubleHistogram` | `s` | `gen_ai.agent.name`, `gen_ai.tool.name`, `openhusky.tool.outcome`, `openhusky.tool.eager` |
+| `openhusky.tool.calls` | `LongCounter` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name`, `openhusky.tool.outcome`, `openhusky.tool.eager` |
+| `openhusky.hitl.approvals.pending` | `LongUpDownCounter` | `{approval}` | `gen_ai.agent.name`, `gen_ai.tool.name` |
+| `openhusky.hitl.approval.wait.duration` | `DoubleHistogram` | `s` | `gen_ai.agent.name`, `gen_ai.tool.name`, `openhusky.approval.approved` |
+| `openhusky.guardrail.doom_loop.count` | `LongCounter` | `{event}` | `gen_ai.agent.name`, `gen_ai.tool.name`, `openhusky.doom_loop.action` |
+| `openhusky.guardrail.triggered.count` | `LongCounter` | `{event}` | `gen_ai.agent.name`, `openhusky.guardrail.direction`, `openhusky.guardrail.action`, `openhusky.guardrail.name`, `openhusky.guardrail.code` |
+| `openhusky.quota.exceeded.count` | `LongCounter` | `{event}` | `gen_ai.agent.name`, `openhusky.quota.type` |
+| `openhusky.run.completed` | `LongCounter` | `{run}` | `gen_ai.agent.name`, `openhusky.termination.reason` |
+| `openhusky.llm.retries` | `LongCounter` | `{retry}` | `gen_ai.provider.name`, `gen_ai.request.model`, `openhusky.retry.reason` |
+| `openhusky.agent.handoffs` | `LongCounter` | `{handoff}` | `openhusky.handoff.from_profile`, `openhusky.handoff.to_profile` |
 
-### How Virtual-Thread Propagation Works
+## Micrometer Parity in Spring Boot
 
-Because `AgentLoop` executes `PARALLEL_SAFE` tools on separate virtual threads and `SubagentTool` invokes a child `AgentRuntime` inside `execute_tool`, `OtelRunState` stores the active run's OpenTelemetry `Context` in a `ConcurrentHashMap<String, ActiveRun>` keyed by `runId`—and **never leaves a `Scope` open across event callbacks**. Each `StepInterceptor` and `ToolInterceptor` invocation attaches `parentCtx = contextOrCurrent(runId)` and activates `span.makeCurrent()` strictly within a `try (Scope ...)` block, so:
+If your Spring Boot service uses Micrometer + `/actuator/prometheus` without an OpenTelemetry Meter SDK, `openhusky-spring-boot-starter` automatically registers `OpenHuskyMicrometerAutoConfiguration` exposing the exact same 13 metric names and low-cardinality tags. When OTel metrics are active, the Micrometer bridge backs off automatically to prevent double counting (configurable via `openhusky.metrics.micrometer.enabled`).
 
-- Parallel `ToolBatchExecutor` virtual threads inherit the exact `invoke_agent` parent span.
-- Nested `SubagentTool` calls run inside `execute_tool`'s active `Scope`, automatically making the child `invoke_agent` span a child of `execute_tool <subagent>`.
+## Next Steps
 
----
-
-## GenAI Semantic Attributes & Lifecycle Span Events
-
-### Recorded Span Attributes
-
-| Span | Attributes |
-|---|---|
-| `invoke_agent` | `gen_ai.operation.name="invoke_agent"`, `gen_ai.conversation.id`, `gen_ai.agent.name`, `gen_ai.provider.name`, `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `openhusky.session.id`, `openhusky.run.id`, `openhusky.principal.id`, `openhusky.tenant.id`, `openhusky.run.duration_ms`, `openhusky.run.termination_reason` (incl. `NO_PROGRESS`, `SUSPENDED_WAITING_APPROVAL`), `openhusky.stop.reason`, `openhusky.run.suspended`, `openhusky.lease.epoch`, `openhusky.cancel.stop_latency_ms`, `openhusky.cancel.cleanup_latency_ms`, `openhusky.trajectory.uri`, `openhusky.trajectory.id`, `error.type` |
-| `chat <model>` | `gen_ai.operation.name="chat"`, `gen_ai.provider.name`, `gen_ai.system`, `gen_ai.request.model`, `gen_ai.request.temperature`, `gen_ai.request.max_tokens`, `gen_ai.response.model`, `gen_ai.response.finish_reasons`, token usage attributes, `openhusky.session.id`, `openhusky.run.id`, `openhusky.step.index`, `openhusky.llm.ttft_ms`, `openhusky.llm.generation_ms`, `openhusky.llm.total_ms`, optional `parts[]` JSON (`gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.truncated`), `error.type` |
-| `execute_tool <tool>` | `gen_ai.operation.name="execute_tool"`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `openhusky.session.id`, `openhusky.run.id`, `openhusky.tenant.id`, `openhusky.tool.approval_wait_ms`, `openhusky.tool.execution_ms`, `openhusky.tool.eager`, `error.type` (`tool_error` on `ToolResult.isError()`), plus `gen_ai.tool.call.arguments` & `gen_ai.tool.call.result` when `SPAN_ONLY` / `SPAN_AND_EVENT` |
-
-### Lifecycle, Content & Timing Span Events
-
-When `recordLifecycleSpanEvents` is `true`, `OtelRunState` and `OtelLlmInterceptor` record structured Span Events:
-
-- `gen_ai.client.first_token` (on `chat` span upon first streaming delta)
-- `gen_ai.client.inference.operation.details` (on `chat` span when `ContentCaptureMode` is `EVENT_ONLY` or `SPAN_AND_EVENT`, carrying bounded `parts[]` JSON & `gen_ai.truncated`)
-- `openhusky.compaction_applied` (`messages_before`, `messages_after`)
-- `openhusky.steering_applied` (`skipped_tools_count`, optional `steering_text`)
-- `openhusky.approval_requested` (`approval_id`, `tool_call_id`, `tool_name`)
-- `openhusky.approval_resolved` (`approval_id`, `tool_name`, `approved`, `modified`)
-- `openhusky.doom_loop_detected` (`tool_name`, `consecutive_count`, `action`)
-- `openhusky.model_retry_scheduled` (`attempt`, `max_retries`, `delay_ms`, `reason`)
-- `openhusky.cancel_accepted`, `openhusky.output_stopped`, `openhusky.cleanup_completed` (timestamped 3-stage RFC-016 cancellation milestones on `invoke_agent`)
-
----
-
-## Privacy & Spring Boot OTLP Integration
-
-- **PII-Safe by Default**: `captureContent` defaults to `false` so customer prompts, tool arguments, tool outputs, and steering text are never exported to external telemetry backends unless explicitly enabled. Even when enabled, strings are truncated to `4096` characters (`...[truncated]`).
-- **Spring Boot Auto-Configuration**: When `openhusky-spring-boot-starter`, `openhusky-otel`, and an `OpenTelemetry` bean (e.g., from `spring-boot-starter-actuator` + `opentelemetry-exporter-otlp`) are on the classpath, `OpenHuskyOtelAutoConfiguration` registers an `AgentRuntimeCustomizer` automatically, configurable via `openhusky.otel.enabled`, `openhusky.otel.agent-name`, and `openhusky.otel.capture-content`.
+- [Production Handbook](/manual/production-handbook) — Ready-to-use PromQL queries and Grafana alerts for all 13 metrics.
+- [Embedded DevUI](/integrations/devui) — Visual local Trace Waterfall Gantt requiring zero OTel collector setup.
+- [Spring Boot Integration](/manual/spring-boot-integration) — Configure `openhusky.otel.*` and `openhusky.metrics.micrometer.*`.

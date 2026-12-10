@@ -2,139 +2,236 @@
   --vp-c-brand-1: #2563eb;
   --vp-c-brand-2: #1d4ed8;
   --vp-c-brand-3: #3b82f6;
-  --vp-c-brand-soft: rgba(37, 99, 235, 0.12);
+  --vp-c-brand-soft: rgba(37, 99, 235, 0.1);
 
   --oh-accent-cyan: #0ea5e9;
   --oh-accent-indigo: #4f46e5;
-  --oh-hero-glow: radial-gradient(circle at 50% 50%, rgba(37, 99, 235, 0.28) 0%, rgba(14, 165, 233, 0.14) 42%, transparent 72%);
-  --oh-card-bg: rgba(255, 255, 255, 0.78);
+  --oh-accent-emerald: #10b981;
+  --oh-card-bg: #ffffff;
+  --oh-card-elevated: rgba(255, 255, 255, 0.88);
   --oh-card-border: rgba(15, 23, 42, 0.08);
-  --oh-card-hover-border: rgba(37, 99, 235, 0.35);
-  --oh-code-bg: #0f172a;
-  --oh-code-header: #162033;
-  --oh-badge-bg: rgba(14, 165, 233, 0.12);
-  --oh-badge-border: rgba(14, 165, 233, 0.35);
+  --oh-card-hover-border: rgba(37, 99, 235, 0.34);
+  --oh-code-bg: #0b1120;
+  --oh-code-header: #111a2e;
+  --oh-code-border: rgba(148, 163, 184, 0.14);
+  --oh-badge-bg: rgba(14, 165, 233, 0.1);
+  --oh-badge-border: rgba(14, 165, 233, 0.28);
   --oh-badge-text: #0369a1;
   --oh-surface-subtle: #f8fafc;
+  --oh-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -4px rgba(15, 23, 42, 0.06);
+  --oh-shadow-md: 0 12px 32px -12px rgba(15, 23, 42, 0.12);
+  --oh-shadow-code: 0 24px 48px -20px rgba(15, 23, 42, 0.36);
 
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(125deg, #1d4ed8 0%, #2563eb 45%, #0ea5e9 100%);
-  --vp-home-hero-image-background-image: linear-gradient(135deg, rgba(37, 99, 235, 0.25) 0%, rgba(14, 165, 233, 0.22) 100%);
-  --vp-home-hero-image-filter: blur(56px);
+  --vp-home-hero-name-background: linear-gradient(120deg, #1d4ed8 0%, #2563eb 50%, #0ea5e9 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(37, 99, 235, 0.22) 0%, rgba(14, 165, 233, 0.14) 52%, transparent 74%);
+  --vp-home-hero-image-filter: blur(52px);
 }
 
 .dark {
   --vp-c-brand-1: #60a5fa;
   --vp-c-brand-2: #3b82f6;
   --vp-c-brand-3: #93c5fd;
-  --vp-c-brand-soft: rgba(96, 165, 250, 0.14);
+  --vp-c-brand-soft: rgba(96, 165, 250, 0.13);
 
-  --oh-hero-glow: radial-gradient(circle at 50% 50%, rgba(59, 130, 246, 0.34) 0%, rgba(14, 165, 233, 0.18) 45%, transparent 72%);
-  --oh-card-bg: rgba(15, 23, 42, 0.65);
+  --oh-card-bg: rgba(15, 23, 42, 0.56);
+  --oh-card-elevated: rgba(15, 23, 42, 0.72);
   --oh-card-border: rgba(148, 163, 184, 0.14);
-  --oh-card-hover-border: rgba(96, 165, 250, 0.45);
-  --oh-code-bg: #0b1120;
-  --oh-code-header: #111a2e;
+  --oh-card-hover-border: rgba(96, 165, 250, 0.44);
+  --oh-code-bg: #090e1a;
+  --oh-code-header: #0f172a;
+  --oh-code-border: rgba(148, 163, 184, 0.15);
   --oh-badge-bg: rgba(56, 189, 248, 0.12);
-  --oh-badge-border: rgba(56, 189, 248, 0.32);
+  --oh-badge-border: rgba(56, 189, 248, 0.3);
   --oh-badge-text: #7dd3fc;
   --oh-surface-subtle: rgba(15, 23, 42, 0.45);
+  --oh-shadow-sm: 0 2px 10px -4px rgba(0, 0, 0, 0.35);
+  --oh-shadow-md: 0 16px 36px -16px rgba(0, 0, 0, 0.52);
+  --oh-shadow-code: 0 28px 56px -22px rgba(0, 0, 0, 0.65);
 
-  --vp-home-hero-name-background: linear-gradient(125deg, #93c5fd 0%, #60a5fa 48%, #38bdf8 100%);
+  --vp-home-hero-name-background: linear-gradient(120deg, #93c5fd 0%, #60a5fa 48%, #38bdf8 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(59, 130, 246, 0.32) 0%, rgba(14, 165, 233, 0.18) 50%, transparent 74%);
 }
 
-/* Crisp typography & spacing polish */
+/* ============================================================================
+   Home Layout & Hero Polish
+   ============================================================================ */
 .VPHome {
-  padding-bottom: 64px;
+  padding-bottom: 80px;
 }
 
-.VPHero .image-src {
-  max-width: 220px;
-  max-height: 220px;
-  filter: drop-shadow(0 20px 44px rgba(37, 99, 235, 0.25));
+.VPHero {
+  padding-top: calc(var(--vp-nav-height) + 40px) !important;
+  padding-bottom: 36px !important;
 }
 
-.dark .VPHero .image-src {
-  filter: drop-shadow(0 20px 48px rgba(56, 189, 248, 0.28));
+.VPHero .name {
+  letter-spacing: -0.03em;
+}
+
+.VPHero .text {
+  letter-spacing: -0.025em;
+  line-height: 1.16 !important;
+  max-width: 620px;
 }
 
 .VPHero .tagline {
-  max-width: 640px;
-  font-size: 1.15rem;
-  line-height: 1.6;
+  max-width: 580px;
+  font-size: 1.08rem !important;
+  line-height: 1.65 !important;
+  color: var(--vp-c-text-2);
+  padding-top: 14px !important;
+}
+
+.VPHero .actions {
+  padding-top: 26px !important;
+  gap: 10px;
+}
+
+.VPHero .VPButton {
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.VPHero .VPButton.brand {
+  box-shadow: 0 8px 22px -10px rgba(37, 99, 235, 0.65);
+}
+
+.VPHero .VPButton.brand:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 26px -10px rgba(37, 99, 235, 0.72);
+}
+
+.VPHero .VPButton.alt:hover {
+  transform: translateY(-1px);
+}
+
+.VPHero .image-src {
+  max-width: 210px;
+  max-height: 210px;
+  filter: drop-shadow(0 18px 38px rgba(37, 99, 235, 0.22));
+}
+
+.dark .VPHero .image-src {
+  filter: drop-shadow(0 18px 44px rgba(56, 189, 248, 0.24));
+}
+
+/* ============================================================================
+   Feature Cards Grid
+   ============================================================================ */
+.VPFeatures {
+  padding-top: 16px !important;
+  padding-bottom: 16px !important;
 }
 
 .VPFeature {
+  border-radius: 14px !important;
   border: 1px solid var(--oh-card-border) !important;
-  background: var(--oh-card-bg) !important;
-  backdrop-filter: blur(10px);
-  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease !important;
+  background: var(--oh-card-elevated) !important;
+  box-shadow: var(--oh-shadow-sm);
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease !important;
 }
 
 .VPFeature:hover {
   transform: translateY(-2px);
   border-color: var(--oh-card-hover-border) !important;
-  box-shadow: 0 12px 28px -12px rgba(37, 99, 235, 0.22);
+  box-shadow: var(--oh-shadow-md);
 }
 
-/* Home container utility for custom sections */
+.VPFeature .box {
+  padding: 24px !important;
+}
+
+.VPFeature .icon {
+  width: 42px !important;
+  height: 42px !important;
+  border-radius: 10px !important;
+  font-size: 20px !important;
+  background: var(--vp-c-brand-soft) !important;
+  margin-bottom: 16px !important;
+}
+
+.VPFeature .title {
+  font-size: 16px !important;
+  font-weight: 650 !important;
+  letter-spacing: -0.015em;
+  line-height: 1.35 !important;
+}
+
+.VPFeature .details {
+  font-size: 14px !important;
+  line-height: 1.62 !important;
+  color: var(--vp-c-text-2);
+  padding-top: 8px !important;
+}
+
+/* ============================================================================
+   Home Custom Section Rhythm
+   ============================================================================ */
 .oh-section {
   max-width: 1152px;
   margin: 0 auto;
-  padding: 28px 24px;
+  padding: 40px 24px;
 }
 
 @media (min-width: 640px) {
   .oh-section {
-    padding: 36px 48px;
+    padding: 52px 48px;
   }
 }
 
 @media (min-width: 960px) {
   .oh-section {
-    padding: 44px 64px;
+    padding: 60px 64px;
   }
 }
 
 .oh-section-head {
   text-align: center;
-  max-width: 720px;
-  margin: 0 auto 28px;
+  max-width: 640px;
+  margin: 0 auto 32px;
 }
 
 .oh-eyebrow {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--vp-c-brand-1);
   background: var(--vp-c-brand-soft);
-  border: 1px solid rgba(37, 99, 235, 0.22);
+  border: 1px solid rgba(37, 99, 235, 0.2);
   padding: 4px 12px;
   border-radius: 999px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
+}
+
+.dark .oh-eyebrow {
+  border-color: rgba(96, 165, 250, 0.26);
 }
 
 .oh-section-title {
-  font-size: 1.75rem;
+  font-size: clamp(1.5rem, 2.6vw, 2rem);
   font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
+  letter-spacing: -0.028em;
+  line-height: 1.22;
   color: var(--vp-c-text-1);
-  margin: 0 0 10px;
+  margin: 0 0 12px;
 }
 
 .oh-section-desc {
   font-size: 1rem;
-  line-height: 1.6;
+  line-height: 1.65;
   color: var(--vp-c-text-2);
   margin: 0;
 }
 
-/* Subtle inline v0.2 / main badge */
+/* ============================================================================
+   Inline Version Badge
+   ============================================================================ */
 .oh-ver-badge {
   display: inline-flex;
   align-items: center;
@@ -153,12 +250,70 @@
   white-space: nowrap;
 }
 
-/* Code block & doc refinements */
+/* ============================================================================
+   Documentation Page Typography & Chrome Polish
+   ============================================================================ */
+.VPNavBar.has-sidebar .content-body,
+.VPNavBar:not(.top) {
+  backdrop-filter: blur(12px);
+}
+
+.VPSidebarItem.level-0 > .item > .text {
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+}
+
+.VPSidebarItem.is-active > .item > .link > .text {
+  font-weight: 600;
+}
+
+.vp-doc h1 {
+  letter-spacing: -0.028em;
+  line-height: 1.22;
+}
+
+.vp-doc h2 {
+  letter-spacing: -0.02em;
+  padding-top: 28px;
+  margin-top: 44px;
+}
+
+.vp-doc h3 {
+  letter-spacing: -0.015em;
+}
+
+.vp-doc p,
+.vp-doc li {
+  line-height: 1.72;
+}
+
 .vp-doc div[class*='language-'] {
+  border-radius: 12px;
   border: 1px solid var(--oh-card-border);
+  box-shadow: var(--oh-shadow-sm);
+}
+
+.vp-doc .custom-block {
+  border-radius: 12px;
 }
 
 .vp-doc table {
   display: table;
   width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.vp-doc th {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--vp-c-text-1);
+}
+
+.vp-doc tr {
+  transition: background-color 0.12s ease;
+}
+
+.vp-doc tbody tr:hover {
+  background-color: var(--vp-c-bg-soft);
 }

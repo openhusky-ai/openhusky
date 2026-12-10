@@ -1,54 +1,26 @@
 # Getting Started
 
-Build and run a durable Java AI agent using either **Standard Java 17+** (framework-free) or **Spring Boot 3.4+**.
+Build a streaming tool-calling agent in pure Java 17+ (native Virtual Threads on JDK 21+) and inspect every step in the embedded DevUI in under five minutes.
 
 ## Prerequisites
 
-- **JDK 17 LTS** or newer (compiled class version `61.0` from `0.3.1+`; automatically enables native **Virtual Threads** on **JDK 21+** via `HuskyExecutors`, and falls back to named daemon thread pools on JDK 17).
-- **Maven 3.9+** or **Gradle 8+**.
-- **Compiler `-parameters` flag**: Recommended when omitting explicit `@ToolParam(name = "...")` attributes so `AnnotatedToolScanner` can read Java parameter names at runtime via reflection.
-- An API key for OpenAI, Anthropic, Google Gemini, DeepSeek, or a local Ollama / LiteLLM endpoint (or a scripted `LlmProvider` for offline testing).
+- **JDK 17 LTS or newer** (JDK 21+ automatically enables native Virtual Threads via `HuskyExecutors`)
+- **Maven 3.9+** or **Gradle 8+**
+- An API key for OpenAI, Anthropic, Google Gemini, Azure OpenAI, or any OpenAI-compatible gateway (or run completely offline with a stub `LlmProvider`)
+
+## 1. Add the OpenHusky BOM (`0.7.0`)
+
+Import `openhusky-bom` so every module version stays aligned. Add `openhusky-core` for the runtime and `openhusky-devui` for the one-line visual inspector.
 
 ::: code-group
 
-```xml [Maven Compiler Configuration (pom.xml)]
-<plugin>
-    <groupId>org.apache.maven.plugins</groupId>
-    <artifactId>maven-compiler-plugin</artifactId>
-    <version>3.14.0</version>
-    <configuration>
-        <release>17</release>
-        <parameters>true</parameters>
-    </configuration>
-</plugin>
-```
-
-```kotlin [Gradle Compiler Configuration (build.gradle.kts)]
-tasks.withType<JavaCompile> {
-    options.release.set(17)
-    options.compilerArgs.add("-parameters")
-}
-```
-
-:::
-
----
-
-## Path 1: Standard Java 17+ (Zero Framework Dependencies)
-
-### 1. Import `openhusky-bom` & Add Modules
-
-`openhusky-core` transitively brings in `openhusky-ai` and `openhusky-session`. Add `openhusky-session-sqlite` when you need durable WAL-mode SQLite persistence and FTS5 search.
-
-::: code-group
-
-```xml [Maven (pom.xml)]
+```xml [Maven]
 <dependencyManagement>
     <dependencies>
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.6.0</version>
+            <version>0.7.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -62,256 +34,158 @@ tasks.withType<JavaCompile> {
     </dependency>
     <dependency>
         <groupId>dev.openhusky</groupId>
-        <artifactId>openhusky-session-sqlite</artifactId>
+        <artifactId>openhusky-devui</artifactId>
     </dependency>
 </dependencies>
 ```
 
-```kotlin [Gradle (build.gradle.kts)]
+```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.0"))
     implementation("dev.openhusky:openhusky-core")
-    implementation("dev.openhusky:openhusky-session-sqlite")
+    implementation("dev.openhusky:openhusky-devui")
 }
 ```
 
 :::
 
-### 2. Define Declarative `@Tool` Methods
+::: tip Keep parameter names for `@Tool` methods
+Ensure `-parameters` is enabled in `maven-compiler-plugin` (or `options.compilerArgs.add("-parameters")` in Gradle) so `@Tool` parameter reflection preserves Java method parameter names when `@ToolParam(name = ...)` is omitted.
+:::
 
-Annotate methods on any plain Java class. Mark read-only lookups with `mode = ToolExecutionMode.PARALLEL_SAFE` and `readOnly = true` so `AgentLoop` executes multiple calls concurrently on virtual threads while keeping state-mutating calls `SEQUENTIAL`.
+## 2. Define a Typed `@Tool`
+
+OpenHusky generates strict JSON Schema and pre-compiled parameter validators directly from Java types and annotations — zero external schema libraries required.
 
 ```java
 import dev.openhusky.core.tool.Tool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolParam;
-import dev.openhusky.core.tool.ToolResult;
 
-public class OrderTools {
+import java.util.Map;
+
+public final class OrderTools {
 
     @Tool(
-            name = "lookup_order",
-            description = "Look up order shipping status and ETA by order ID.",
-            mode = ToolExecutionMode.PARALLEL_SAFE,
-            readOnly = true
+        name = "lookup_order",
+        description = "Look up order shipping status and total amount by order ID.",
+        mode = ToolExecutionMode.PARALLEL_SAFE,
+        readOnly = true
     )
-    public ToolResult lookupOrder(
+    public Map<String, Object> lookupOrder(
             ToolContext ctx,
-            @ToolParam(name = "orderId", description = "Order identifier, e.g. #1042") String orderId
+            @ToolParam(name = "orderId", description = "Order ID, e.g. ORD-901", notBlank = true)
+            String orderId
     ) {
-        ctx.emitProgress("Querying fulfillment ledger for " + orderId + "...");
-        return ToolResult.ok("{\"orderId\":\"" + orderId + "\",\"status\":\"IN_TRANSIT\",\"eta\":\"Tomorrow 14:00\"}");
-    }
-
-    @Tool(
-            name = "refund_order",
-            description = "Issue a full refund for an order (requires human approval).",
-            mode = ToolExecutionMode.SEQUENTIAL,
-            readOnly = false
-    )
-    public ToolResult refundOrder(
-            @ToolParam(name = "orderId") String orderId,
-            @ToolParam(name = "reason") String reason
-    ) {
-        return ToolResult.ok("{\"orderId\":\"" + orderId + "\",\"refunded\":true,\"reason\":\"" + reason + "\"}");
+        ctx.emitProgress("Querying order " + orderId + " for tenant " + ctx.principal().tenantId());
+        return Map.of(
+            "orderId", orderId,
+            "status", "SHIPPED",
+            "carrier", "DHL Express",
+            "totalUsd", 149.00
+        );
     }
 }
 ```
 
-### 3. Wire `AgentRuntime` & Execute a Session
+## 3. Run Your First Streaming Agent
+
+Wire an `LlmProvider`, a `ModelSpec` from `ModelCatalog.defaults()`, your `@Tool` bean, and a fail-closed `PermissionPolicy`:
 
 ```java
 import dev.openhusky.ai.catalog.ModelCatalog;
 import dev.openhusky.ai.gateway.RetryInterceptor;
+import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.core.event.AgentEvent;
-import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
-import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
-import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.tool.Principal;
-import dev.openhusky.session.sqlite.SqliteSessionStore;
 
-import java.nio.file.Path;
+public final class QuickstartApp {
 
-public class QuickstartApp {
     public static void main(String[] args) {
-        try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
-             AgentRuntime runtime = AgentRuntime.builder()
-                     .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY")))
-                             .withInterceptor(RetryInterceptor.defaults()))
-                     .model(ModelCatalog.defaults().require("gpt-4.1"))
-                     .systemPromptSupplier(ctx ->
-                             "You are a concise support assistant for user " + ctx.principal().id())
-                     .sessionStore(store)
-                     .toolsFrom(new OrderTools())
-                     .permissionPolicy(PermissionPolicy.failClosed()
-                             .allow("lookup_order")
-                             .requireApproval("refund_order")
-                             .build())
-                     .approvalHandler((req, signal) -> {
-                         System.out.println("[HITL] Approving " + req.toolName() + " args=" + req.arguments());
-                         return ApprovalDecision.approveOnce();
-                     })
-                     .stepInterceptor(DoomLoopGuardInterceptor.defaults())
-                     .toolInterceptor(OutputOffloadToolInterceptor.inMemory(32_768))
-                     .build()) {
+        ModelSpec model = ModelCatalog.defaults().require("gpt-4.1");
+        LlmClient client = LlmClient.builder(Providers.openai(System.getenv("OPENAI_API_KEY")))
+                .interceptor(RetryInterceptor.defaults())
+                .build();
 
-            AgentSession session = runtime.openSession("order-1042", Principal.of("buyer-42"));
-            RunResult result = session.prompt("Check order #1042 and summarize its ETA.", event -> {
-                switch (event) {
-                    case AgentEvent.TextDelta td -> System.out.print(td.delta());
-                    case AgentEvent.ToolCallProgress tp -> System.out.println("\n[PROGRESS] " + tp.message());
-                    default -> {}
-                }
-            });
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .llmClient(client)
+                .model(model)
+                .systemPrompt("You are a concise, helpful order-support assistant.")
+                .toolsFrom(new OrderTools())
+                .permissionPolicy(PermissionPolicy.failClosed()
+                        .allow("lookup_order")
+                        .build())
+                .build()) {
 
-            System.out.printf("%nCompleted in %d step(s), tokens=%d%n",
-                    result.stepsExecuted(), result.totalUsage().totalTokens());
+            Principal caller = Principal.of("user-42", "acme-corp");
+            AgentSession session = runtime.openSession("order-chat-1", caller);
+
+            RunResult result = session.prompt(
+                    "Where is order ORD-901?",
+                    event -> {
+                        if (event instanceof AgentEvent.ToolCallStarted ts) {
+                            System.out.printf("%n[TOOL] %s(%s)%n", ts.toolName(), ts.argumentsJson());
+                        } else if (event instanceof AgentEvent.TextDelta td) {
+                            System.out.print(td.delta());
+                        }
+                    }
+            );
+
+            System.out.printf("%n%nStatus=%s, Steps=%d, Tokens=%d%n",
+                    result.terminationReason(),
+                    result.stepsExecuted(),
+                    result.totalUsage().totalTokens());
         }
     }
 }
 ```
 
-**Expected output:**
+## 4. Launch Embedded DevUI in One Line
 
-```text
-[PROGRESS] Querying fulfillment ledger for #1042...
-Order #1042 is currently IN_TRANSIT with an estimated delivery time of Tomorrow at 14:00.
-Completed in 2 step(s), tokens=412
+Add `OpenHuskyDevUi.serve(runtime, 8089)` to chat interactively with your agent and inspect its Trace Waterfall Gantt, Step-by-Step State Diff, Branch Tree, Handoff Timeline, and HITL Approval queue — bound strictly to `127.0.0.1` by default:
+
+```java
+import dev.openhusky.devui.OpenHuskyDevUi;
+
+try (AgentRuntime runtime = buildRuntime();
+     OpenHuskyDevUi devUi = OpenHuskyDevUi.serve(runtime, 8089)) {
+    System.out.println("DevUI ready at " + devUi.baseUrl());
+    Thread.currentThread().join();
+}
 ```
 
----
+Open `http://127.0.0.1:8089` in your browser. Every live run can be exported with one click as a declarative `EvalSet` JSON or replay cassette for CI regression testing.
 
-## Path 2: Spring Boot 3.4+ (`openhusky-spring-boot-starter`)
+## Spring Boot 3.x Quickstart
 
-### 1. Add Dependencies
-
-Import `openhusky-bom` (`0.6.0`) and add `openhusky-spring-boot-starter` alongside `openhusky-session-sqlite` (or `openhusky-session-jdbc` + `openhusky-cluster-jdbc` for multi-pod Kubernetes), `openhusky-agui`, or `openhusky-a2a` as needed.
-
-```xml
-<dependencyManagement>
-    <dependencies>
-        <dependency>
-            <groupId>dev.openhusky</groupId>
-            <artifactId>openhusky-bom</artifactId>
-            <version>0.6.0</version>
-            <type>pom</type>
-            <scope>import</scope>
-        </dependency>
-    </dependencies>
-</dependencyManagement>
-
-<dependencies>
-    <dependency>
-        <groupId>dev.openhusky</groupId>
-        <artifactId>openhusky-spring-boot-starter</artifactId>
-    </dependency>
-    <dependency>
-        <groupId>dev.openhusky</groupId>
-        <artifactId>openhusky-session-sqlite</artifactId>
-    </dependency>
-    <dependency>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-web</artifactId>
-    </dependency>
-</dependencies>
-```
-
-### 2. Configure `application.yml`
+If you are embedding OpenHusky inside an existing Spring Boot 3.x service, replace `openhusky-core` with `openhusky-spring-boot-starter`, configure `application.yml`, and annotate your tool beans with `@OpenHuskyTools`:
 
 ```yaml
-spring:
-  threads:
-    virtual:
-      enabled: true
-
 openhusky:
   provider:
     type: openai
-    api-key: ${OPENAI_API_KEY:}
+    api-key: ${OPENAI_API_KEY}
     model: gpt-4.1
   permissions:
-    mode: FAIL_CLOSED
-    allow-read-only-tools: true
-    require-approval:
-      - refund_order
-  session:
-    store: SQLITE
-    path: ./data/sessions.db
+    mode: fail-closed
+    allow:
+      - lookup_order
+  devui:
+    enabled: true   # Mounted at /openhusky-ui (loopback-only by default)
 ```
 
-### 3. Annotate Tool Beans & Inject `AgentRuntime`
+See the full [Spring Boot Integration Manual](/manual/spring-boot-integration) for multi-provider fallback, multi-agent registries, JDBC cluster mode, and Prometheus metrics.
 
-```java
-import dev.openhusky.core.runtime.AgentRuntime;
-import dev.openhusky.core.runtime.AgentSession;
-import dev.openhusky.core.tool.Principal;
-import dev.openhusky.core.tool.Tool;
-import dev.openhusky.core.tool.ToolExecutionMode;
-import dev.openhusky.core.tool.ToolParam;
-import dev.openhusky.core.tool.ToolResult;
-import dev.openhusky.spring.OpenHuskyTools;
-import org.springframework.stereotype.Service;
+## Next Steps
 
-@OpenHuskyTools
-public class InventoryTools {
-
-    @Tool(description = "Check warehouse stock for a SKU",
-          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true)
-    public ToolResult checkStock(@ToolParam(description = "Product SKU") String sku) {
-        return ToolResult.ok("{\"sku\":\"" + sku + "\",\"inStock\":18}");
-    }
-}
-
-@Service
-public class OrderAssistantService {
-
-    private final AgentRuntime runtime;
-
-    public OrderAssistantService(AgentRuntime runtime) {
-        this.runtime = runtime;
-    }
-
-    public String ask(String tenantId, String userId, String sessionId, String question) {
-        AgentSession session = runtime.openSession(sessionId, Principal.of(userId, tenantId));
-        return session.prompt(question).finalText();
-    }
-}
-```
-
-See [Embedding in Spring Boot](/manual/spring-boot-integration) for AOP proxy handling, `AgentRuntimeCustomizer`, and AG-UI Spring MVC SSE endpoints, and [Configuration Properties Reference](/reference/configuration) for all `openhusky.*` properties.
-
----
-
-## Running Reference Applications from Source
-
-Clone the repository to execute the full offline test suite or launch the Interactive Showcase (`openhusky-examples`) and Coding Agent Harness (`openhusky-harness`):
-
-```bash
-git clone https://github.com/openhusky-ai/openhusky.git
-cd openhusky
-
-# Run the offline test suite and ArchUnit guardrails across all 19 reactor modules (JDK 17+; JDK 21+ enables native Virtual Threads)
-./mvnw -B -ntp test
-
-# Launch the Unified Interactive Showcase (http://127.0.0.1:8080, zero API key required)
-./mvnw -B -ntp -pl openhusky-examples -am compile exec:java
-
-# Launch the Coding Agent Harness (http://127.0.0.1:3080)
-./mvnw -B -ntp -pl openhusky-harness -am test-compile exec:java \
-  -Dexec.mainClass="dev.openhusky.harness.HarnessMain" \
-  -Dexec.args="--port 3080 --workspace /tmp/openhusky-harness-ws"
-```
-
-## What to Explore Next
-
-- [Model Gateway (`openhusky-ai`)](/guide/providers) — Wire protocols, `OpenAiCompat` flags, `RetryInterceptor`, `FallbackProvider`, and cost accounting.
-- [Tools & Structured Output](/guide/tools-and-structured-output) — State deltas (`STATE_DELTA`), progress streaming, and typed `promptStructured(...)`.
-- [Sessions, State & Live Control](/guide/sessions-and-control) — `fork()`, `rewindTo()`, `steer()`, `followUp()`, and cut-point-safe compaction.
-- [Testing, Errors & Troubleshooting](/manual/testing-and-troubleshooting) — Scripted offline JUnit tests and exception diagnostics.
+- [Model Gateway (`openhusky-ai`)](/guide/providers) — Configure OpenAI, Anthropic, Gemini, Azure OpenAI, Vertex AI, and fallback chains.
+- [Tools & Structured Output](/guide/tools-and-structured-output) — Eager parallel tools, 0-RTT presentation tools, dynamic `ToolProvider`, and typed `promptStructured`.
+- [Embedded DevUI](/integrations/devui) — Explore all five built-in inspector views and one-click `EvalSet` export.
+- [Examples & Coding Harness](/manual/examples-and-harness) — Run 6 offline reference apps with zero API keys.

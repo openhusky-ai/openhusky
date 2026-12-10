@@ -1,28 +1,18 @@
-# Embedding in Spring Boot
+# Spring Boot 3.x Integration Manual
 
-OpenHusky's core and protocol modules are intentionally **framework-free** so they never introduce conflicting Spring, Jakarta Servlet, Reactor, Netty, or Jackson transitive dependencies.
+`openhusky-spring-boot-starter` is an outer Spring Boot 3.x adapter that wires OpenHusky's zero-framework runtime into your Spring application with zero boilerplate — supporting standalone JDBC sessions, multi-provider fallback routing, multi-agent registries, Artifact/Memory/Knowledge stores, MCP, Skills, OTel/Micrometer metrics, and fail-closed DevUI.
 
-You can integrate OpenHusky into **Spring Boot 3.4+ (JDK 17+; native Virtual Threads auto-enabled on JDK 21+)** in two ways:
-1. **Official Starter (Recommended)**: Import `openhusky-bom` (`0.6.0`) and add `openhusky-spring-boot-starter` (`0.6.0`) for thin auto-configuration, AOP-safe `@OpenHuskyTools` scanning, `AgentRuntimeCustomizer` extension hooks, stateless multi-pod JDBC cluster auto-configuration, `SmartLifecycle` graceful shutdown, and fail-closed AG-UI & A2A Spring MVC streaming.
-2. **Manual Bean Wiring**: Construct `AgentRuntime`, `AgUiRunner`, and `SseEmitter` endpoints explicitly without the starter when full manual control over bean wiring is preferred.
+## 1. BOM & Starter Dependencies
 
----
+Import `openhusky-bom` (`0.7.0`) and add `openhusky-spring-boot-starter` plus only the optional modules your application needs:
 
-## Option A: Official `openhusky-spring-boot-starter` (`0.6.0`)
-
-### 1. Dependencies
-
-Import `openhusky-bom` (`0.6.0`) and declare `openhusky-spring-boot-starter` along with optional adapters (`openhusky-agui`, `openhusky-a2a`, `openhusky-session-sqlite` or `openhusky-session-jdbc` + `openhusky-cluster-jdbc`, `openhusky-otel`, `spring-boot-starter-web`):
-
-::: code-group
-
-```xml [Maven (pom.xml)]
+```xml
 <dependencyManagement>
     <dependencies>
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.6.0</version>
+            <version>0.7.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -34,285 +24,229 @@ Import `openhusky-bom` (`0.6.0`) and declare `openhusky-spring-boot-starter` alo
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-spring-boot-starter</artifactId>
     </dependency>
+    <!-- Optional modules auto-detected on classpath -->
     <dependency>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-agui</artifactId>
     </dependency>
-    <!-- Single-node persistence (or swap for openhusky-session-jdbc + openhusky-cluster-jdbc on K8s) -->
     <dependency>
         <groupId>dev.openhusky</groupId>
-        <artifactId>openhusky-session-sqlite</artifactId>
+        <artifactId>openhusky-session-jdbc</artifactId>
     </dependency>
     <dependency>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-web</artifactId>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-cluster-jdbc</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-otel</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-devui</artifactId>
     </dependency>
 </dependencies>
 ```
 
-```kotlin [Gradle (build.gradle.kts)]
-dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))
-    implementation("dev.openhusky:openhusky-spring-boot-starter")
-    implementation("dev.openhusky:openhusky-agui")
-    implementation("dev.openhusky:openhusky-session-sqlite")
-    implementation("org.springframework.boot:spring-boot-starter-web")
-}
-```
+## 2. Multi-Provider & Multi-Model Routing (`openhusky.providers.*` & `openhusky.models.*`)
 
-:::
-
-### 2. Configuration (`application.yml`)
-
-Configure `openhusky.*` properties (and optionally enable `spring.threads.virtual.enabled=true` when running on JDK 21+; permissions default to `FAIL_CLOSED` and session isolation defaults to `TENANT_ISOLATED`; see the complete [Spring Boot Configuration Properties Reference](/reference/configuration)):
+Instead of binding a single provider, declare named provider credentials and logical model aliases with automatic `FallbackProvider` cooldown failover and `ModelBindingResolver` support:
 
 ```yaml
-spring:
-  threads:
-    virtual:
-      enabled: true
-
 openhusky:
-  provider:
-    type: openai
-    api-key: ${OPENAI_API_KEY:}
-    model: gpt-4.1
-  permissions:
-    mode: FAIL_CLOSED
-    allow-read-only-tools: true
-    require-approval:
-      - refund_order
-  session:
-    store: SQLITE
-    path: ./data/sessions.db
+  default-model: reasoning-primary
+  providers:
+    openai-prod:
+      type: openai-responses
+      api-key: ${OPENAI_API_KEY}
+      retry-enabled: true
+    anthropic-backup:
+      type: anthropic
+      api-key: ${ANTHROPIC_API_KEY}
+    azure-eu:
+      type: azure-openai-responses
+      base-url: https://acme-eu.openai.azure.com
+      auth-bean: azureEntraRequestAuth   # Spring Bean of type RequestAuth
+  models:
+    reasoning-primary:
+      provider: openai-prod
+      model: gpt-4.1
+      primary: true
+      fallback:
+        cooldown: 60s
+        routes:
+          - provider: anthropic-backup
+            model: claude-sonnet-4-20250514
+          - provider: azure-eu
+            model: gpt-4.1
+    fast-classifier:
+      provider: openai-prod
+      model: gpt-4.1-mini
 ```
 
-### 3. AOP-Safe `@OpenHuskyTools` & Fail-Closed MVC Auth
+Inject `OpenHuskyModelRegistry` anywhere to resolve models dynamically or switch models mid-session (`ModelBindingResolver` is wired automatically so persisted `ModelChangeEntry` switches restore seamlessly across restarts and Pods).
 
-Annotate Spring tool beans with `@OpenHuskyTools` (meta-annotated with `@Component`). `SpringAnnotatedToolScanner` inspects the underlying target class for `@Tool` and `@ToolParam` metadata—even through CGLIB or JDK dynamic proxies—while invoking methods **through the Spring proxy** so `@Transactional`, `@Cacheable`, and custom `@Aspect` advices execute normally:
+## 3. Multi-Agent Registration (`openhusky.agents.*`)
+
+Define multiple specialized agents sharing providers/models while maintaining distinct system prompts, tool allowlists, permissions, and endpoints:
+
+```yaml
+openhusky:
+  default-agent: support
+  agents:
+    support:
+      primary: true
+      model: reasoning-primary
+      system-prompt: "You are Acme's Tier-1 support copilot."
+      eager-tool-execution: true
+      otel-agent-name: acme-support
+      permissions:
+        mode: fail-closed
+        allow-read-only-tools: true
+        require-approval:
+          - issue_refund
+    billing-auditor:
+      model: fast-classifier
+      system-prompt: "You audit invoice discrepancies and produce structured reports."
+      max-steps-per-turn: 12
+      permissions:
+        mode: read-only
+```
+
+### Targeting Tools & Customizers to Specific Agents
+
+- **`@OpenHuskyTools(agents = { ... })`**: Register Spring beans containing `@Tool` methods. Empty `agents = {}` binds to all agents; explicit names restrict the tools to listed agents only.
+- **`NamedAgentRuntimeCustomizer`**: Customize specific `AgentRuntime.Builder` instances (for example, adding `AgentProfile` handoffs, custom `InputGuardrail`s, or `QuotaPolicy`).
+- **`OpenHuskyAgentRegistry`**: Inject to look up any runtime (`registry.require("billing-auditor")`).
 
 ```java
-import dev.openhusky.agui.AgUiAuthException;
-import dev.openhusky.core.tool.Principal;
-import dev.openhusky.core.tool.Tool;
-import dev.openhusky.core.tool.ToolParam;
-import dev.openhusky.spring.OpenHuskyTools;
-import dev.openhusky.spring.SpringAgUiPrincipalResolver;
-import org.springframework.context.annotation.Bean;
-import org.springframework.transaction.annotation.Transactional;
-
-@OpenHuskyTools
-public class OrderTools {
-
-    @Transactional
-    @Tool(description = "Refund an order")
-    public String refundOrder(@ToolParam(description = "Order ID") String orderId) {
-        return "Refunded " + orderId;
+@Component
+@OpenHuskyTools(agents = {"support", "billing-auditor"})
+public class InvoiceTools {
+    @Tool(name = "lookup_invoice", description = "Fetch invoice line items", readOnly = true,
+          mode = ToolExecutionMode.PARALLEL_SAFE)
+    public Map<String, Object> lookupInvoice(ToolContext ctx, @ToolParam(name = "invoiceId") String id) {
+        return invoiceService.find(ctx.principal().tenantId(), id);
     }
 }
-```
 
-`OpenHuskyAgUiMvcAutoConfiguration` is **fail-closed by default**: it refuses to register `OpenHuskyAgUiMvcController` (`POST /agui/{run,steer,follow-up,abort,approve}`, `GET /agui/runs/{runId}/stream`, `GET /agui/threads/{threadId}/status`) unless either a `SpringAgUiPrincipalResolver` bean is present or `openhusky.agui.mvc.allow-anonymous=true` is explicitly configured. SSE responses include `X-Accel-Buffering: no`, `/agui/approve` supports both blocking and suspended HITL resume (with optional `modifiedArguments` / `modifiedArgumentsJson` for `APPROVE_ONCE`), and registering an optional `SpringAgUiRunOptionsResolver` bean injects per-request BYOK `RunOptions` automatically.
-
-Similarly, adding `dev.openhusky:openhusky-a2a` enables `OpenHuskyA2aAutoConfiguration` and fail-closed `OpenHuskyA2aMvcController` (`GET /.well-known/agent-card.json`, `GET /.well-known/agent.json`, `POST ${openhusky.a2a.rpc-path:/a2a}`) once a `SpringA2aPrincipalResolver` bean is registered (or `openhusky.a2a.allow-anonymous=true` for local dev). See [Agent2Agent Protocol](/integrations/a2a).
-
-### 3.5. Stateless Multi-Pod Kubernetes & `SmartLifecycle` Graceful Shutdown
-
-Add `openhusky-session-jdbc` and `openhusky-cluster-jdbc` alongside your Spring Boot `DataSource` and set `openhusky.cluster.mode=jdbc` to auto-wire `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, and `JdbcA2aTaskStore`. `OpenHuskyAutoConfiguration` also registers a Spring `SmartLifecycle` bean that calls `AgentRuntime.shutdownGracefully(gracefulShutdownTimeout)` on `SIGTERM` to drain active runs cleanly at step boundaries. See [Multi-Pod Cluster & JDBC](/integrations/cluster).
-
-```java
-@Bean
-public SpringAgUiPrincipalResolver agUiPrincipalResolver(JwtVerifier jwtVerifier) {
-    return request -> {
-        String auth = request.getHeader("Authorization");
-        if (auth == null || !auth.startsWith("Bearer ")) {
-            throw AgUiAuthException.unauthorized("Missing Bearer token");
-        }
-        JwtClaims claims = jwtVerifier.verify(auth.substring(7).trim());
-        return Principal.of(claims.subject(), claims.tenantId());
-    };
-}
-```
-
-### 4. Extending `AgentRuntime` with `AgentRuntimeCustomizer`
-
-Register one or more `AgentRuntimeCustomizer` beans to attach `SkillRegistry`, `McpToolkit`, `SandboxToolkit`, or dynamic `systemPromptSupplier` functions without replacing the auto-configured `AgentRuntime`:
-
-```java
-@Bean
-public AgentRuntimeCustomizer skillsCustomizer(SkillRegistry registry) {
-    return builder -> builder
-            .tools(SkillToolkit.tools(registry))
-            .systemPromptSupplier(SkillContextComposer.builder()
-                    .baseSystemPrompt("You are an enterprise support specialist.")
-                    .skillRegistry(registry)
-                    .build());
-}
-```
-
-### 5. Multi-Tenant & Multi-Scenario Topologies
-
-- **Single `AgentRuntime`, Multiple Tenants**: `AgentRuntime` is immutable and thread-safe. Share one `AgentRuntime` bean, resolve `Principal.of(userId, tenantId)` via `SpringAgUiPrincipalResolver`, inject `Principal` into `@Tool` methods (excluded from the LLM JSON Schema), and customize per-tenant instructions in `systemPromptSupplier(ctx -> ...)`.
-- **Multiple Distinct Agent Profiles (Multiple `AgentRuntime` Beans)**: Declare named `@Qualifier` `AgentRuntime` beans with isolated toolkits, policies, and providers. Auto-configuration backs off cleanly via `@ConditionalOnMissingBean(AgentRuntime.class)` and `@ConditionalOnSingleCandidate`, while still allowing reuse of `SessionStore`, `LlmClient`, and `SpringAnnotatedToolScanner.scan(...)`:
-
-```java
 @Configuration
-public class MultiScenarioAgentConfig {
-
-    @Bean(name = "shopRuntime", destroyMethod = "close")
-    public AgentRuntime shopRuntime(SessionStore store, ShopTools shopTools,
-                                    @Value("${OPENAI_API_KEY}") String openAiKey) {
-        return AgentRuntime.builder()
-                .llmClient(LlmClient.of(Providers.openai(openAiKey)))
-                .model(ModelCatalog.defaults().require("gpt-4.1"))
-                .sessionStore(store)
-                .tools(SpringAnnotatedToolScanner.scan(shopTools))
-                .permissionPolicy(PermissionPolicy.failClosed()
-                        .allowReadOnlyTools()
-                        .requireApproval("place_order")
-                        .build())
-                .build();
-    }
-
-    @Bean(name = "supportRuntime", destroyMethod = "close")
-    public AgentRuntime supportRuntime(SessionStore store, SupportTools supportTools,
-                                       @Value("${ANTHROPIC_API_KEY}") String anthropicKey) {
-        return AgentRuntime.builder()
-                .llmClient(LlmClient.of(Providers.anthropic(anthropicKey)))
-                .model(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"))
-                .sessionStore(store)
-                .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
-                .tools(SpringAnnotatedToolScanner.scan(supportTools))
-                .permissionPolicy(PermissionPolicy.failClosed()
-                        .allowReadOnlyTools()
-                        .requireApproval("issue_refund")
-                        .build())
-                .build();
-    }
-}
-```
-
----
-
-## Option B: Manual Wiring (Without Starter)
-
-If you prefer explicit `@Bean` definitions without `openhusky-spring-boot-starter`, depend directly on `openhusky-core` (and optionally `openhusky-agui`, `openhusky-session-sqlite`, `openhusky-otel`) alongside `spring-boot-starter-web`:
-
-```java
-@Configuration
-public class OpenHuskyConfiguration {
-
-    @Bean(destroyMethod = "close")
-    public SqliteSessionStore sessionStore(@Value("${openhusky.session-db:./data/sessions.db}") Path dbPath) {
-        return SqliteSessionStore.open(dbPath);
-    }
-
+public class RuntimeCustomizationConfig {
     @Bean
-    public AgUiApprovalBroker approvalBroker() {
-        return new AgUiApprovalBroker(Duration.ofMinutes(5));
-    }
-
-    @Bean(destroyMethod = "close")
-    public AgentRuntime agentRuntime(
-            SessionStore sessionStore,
-            AgUiApprovalBroker approvalBroker,
-            OrderTools orderTools,
-            @Value("${OPENAI_API_KEY}") String apiKey
-    ) {
-        LlmClient llmClient = LlmClient.of(Providers.openai(apiKey))
-                .withInterceptor(RetryInterceptor.defaults());
-
-        return AgentRuntime.builder()
-                .llmClient(llmClient)
-                .model(ModelCatalog.defaults().require("gpt-4.1"))
-                .systemPromptSupplier(ctx ->
-                        "You are an enterprise order assistant for tenant " + ctx.principal().tenantId())
-                .sessionStore(sessionStore)
-                .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
-                .toolsFrom(orderTools)
-                .permissionPolicy(PermissionPolicy.failClosed()
-                        .allowReadOnlyTools()
-                        .requireApproval("refund_order")
-                        .build())
-                .approvalHandler(approvalBroker)
-                .stepInterceptor(DoomLoopGuardInterceptor.defaults())
-                .toolInterceptor(OutputOffloadToolInterceptor.inMemory(32_768))
-                .build();
-    }
-
-    @Bean
-    public AgUiRunner agUiRunner(AgentRuntime runtime, AgUiApprovalBroker approvalBroker) {
-        return AgUiRunner.builder(runtime)
-                .approvalBroker(approvalBroker)
-                .build();
-    }
-}
-```
-
-### Bridging `AgUiRunner` to Spring MVC `SseEmitter`
-
-```java
-@RestController
-@RequestMapping("/api/agent")
-public class AgentController {
-
-    private final AgUiRunner runner;
-
-    public AgentController(AgUiRunner runner) {
-        this.runner = runner;
-    }
-
-    @PostMapping(path = "/run", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter run(@RequestBody String rawJson, Principal authenticatedPrincipal) {
-        AgUiRunInput input = AgUiRunInput.fromJson(rawJson);
-        SseEmitter emitter = new SseEmitter(0L);
-        AbortSignal.Controller signal = AbortSignal.create();
-        emitter.onTimeout(() -> signal.abort("SSE timeout"));
-        emitter.onError(ex -> signal.abort("SSE client disconnected"));
-
-        HuskyExecutors.startThread("agui-run-" + input.effectiveThreadId(), () -> {
-            try (signal) {
-                runner.run(input, authenticatedPrincipal, signal.signal(), event -> {
-                    try {
-                        emitter.send(SseEmitter.event().data(AgUiSseCodec.encodeJson(event)));
-                    } catch (IOException ioEx) {
-                        signal.abort("Client disconnected");
-                    }
-                });
-                emitter.complete();
-            } catch (Exception ex) {
-                emitter.completeWithError(ex);
+    NamedAgentRuntimeCustomizer supportGuardrails(QuotaPolicy quotaPolicy) {
+        return (agentName, builder) -> {
+            if ("support".equals(agentName)) {
+                builder.quotaPolicy(quotaPolicy)
+                       .inputGuardrail(RegexPiiGuardrail.defaults());
             }
-        });
-        return emitter;
-    }
-
-    @PreDestroy
-    public void onShutdown() {
-        runner.abortAll("Spring application shutting down");
+        };
     }
 }
 ```
 
----
+### Automatic Multi-Agent HTTP Routing (AG-UI & A2A)
 
-## Background & Non-Streaming `@Service` Invocation
+When `spring-boot-starter-web` is present alongside `openhusky-agui` or `openhusky-a2a`:
+- **AG-UI**: Default agent mounts at `/agui/*`; named agents mount at `/agui/{agent}/run`, `/agui/{agent}/steer`, `/agui/{agent}/abort`, `/agui/{agent}/approve`, `/agui/{agent}/threads/{threadId}/status`, `/agui/{agent}/runs/{runId}/events`.
+- **A2A**: Default agent mounts at `/a2a` + `/.well-known/agent-card.json`; named agents mount at `/a2a/{agent}` + `/a2a/{agent}/.well-known/agent-card.json`.
 
-For asynchronous queues, ticket triage, or scheduled Spring `@Service` beans, inject `AgentRuntime` directly without `openhusky-agui`:
+::: warning Fail-Closed MVC Auth Gate
+Both `openhusky.agui.mvc.allow-anonymous` and `openhusky.a2a.allow-anonymous` default to **`false`**. Register a `SpringAgUiPrincipalResolver` / `SpringA2aPrincipalResolver` bean extracting `Principal` from Spring Security / JWT headers in production.
+:::
 
-```java
-@Service
-public class TicketTriageService {
+## 4. Sessions, Cluster, Artifacts, Memory & Knowledge
 
-    private final AgentRuntime runtime;
+### Standalone JDBC Sessions vs. Full Multi-Pod Cluster
 
-    public TicketTriageService(AgentRuntime runtime) {
-        this.runtime = runtime;
-    }
+- **Single-node durable JDBC** (no lease/control tables needed): Set `openhusky.session.store: jdbc` with `openhusky-session-jdbc` on the classpath.
+- **Full stateless multi-Pod Kubernetes cluster**: Set `openhusky.cluster.mode: jdbc` with `openhusky-cluster-jdbc` on the classpath (automatically activates `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, and `SIGTERM` graceful drain).
 
-    public TicketTriage triage(String ticketId, String tenantId, String body) {
-        AgentSession session = runtime.openSession("ticket-" + ticketId, Principal.of("system", tenantId));
-        return session.promptStructured(body, TicketTriage.class).value();
-    }
-}
+```yaml
+openhusky:
+  session:
+    store: jdbc
+  cluster:
+    mode: jdbc
+    approval-mode: suspend
+    lease-ttl: 30s
+    graceful-shutdown-timeout: 15s
+    schema-auto-init: false   # Always manage V1-V4 via Flyway/Liquibase in prod
+  artifact:
+    store: jdbc
+    register-toolkit: true
+    allow-user-scope: true
+    allow-tenant-scope: false
+  memory:
+    store: jdbc
+    namespace: customer-prefs
+    register-toolkit: true
+    async-ingestion-enabled: true
+  knowledge:
+    register-toolkit: true
+    tool-name: search_knowledge
+    default-top-k: 5
+    allowed-filter-keys: [product, region]
 ```
+
+Simply define a `KnowledgeRetriever` bean (and optional `MemoryExtractor` bean for async background ingestion) and the starter auto-registers `ArtifactToolkit`, `OutputOffloadToolInterceptor.spillingTo(artifactStore, ...)`, `MemoryToolkit`, `AsyncMemoryIngestionListener`, and `KnowledgeToolkit`.
+
+## 5. MCP, Skills & `SystemPromptDecorator` Chaining
+
+```yaml
+openhusky:
+  mcp:
+    session-mode: tenant-scoped-stateful
+    auto-refresh: true
+    register-resource-tools: true
+    include-server-instructions: true
+    servers:
+      crm:
+        transport: http
+        url: https://mcp-crm.internal/mcp
+        trust-read-only-hint: false
+        agents: [support]
+  skills:
+    locations:
+      - classpath:skills
+      - file:/etc/openhusky/skills
+    append-to-system-prompt: true
+```
+
+Both `OpenHuskySkillsAutoConfiguration` and `OpenHuskyMcpAutoConfiguration` compose system prompts via the `SystemPromptDecorator` functional bean chain — so base prompts, `AGENTS.md`, `SkillContextComposer`, MCP `serverInstructions()`, and your custom `SystemPromptDecorator` beans combine deterministically without overwriting each other.
+
+## 6. Observability (OTel & Micrometer `/actuator/prometheus`)
+
+```yaml
+openhusky:
+  otel:
+    enabled: true
+    agent-name: acme-support
+    content-capture-mode: no-content
+    metrics-enabled: true
+  metrics:
+    micrometer:
+      enabled: true   # Auto-enabled when MeterRegistry exists and OTel metrics are inactive
+```
+
+Expose `/actuator/prometheus` via Spring Boot Actuator to scrape all 13 low-cardinality metrics (`gen_ai.client.token.usage`, `gen_ai.client.operation.time_to_first_chunk`, `openhusky.tool.calls`, `openhusky.hitl.approvals.pending`, `openhusky.guardrail.triggered.count`, `openhusky.quota.exceeded.count`, `openhusky.agent.handoffs`, etc.).
+
+## 7. Fail-Closed Embedded DevUI (`/openhusky-ui`)
+
+Enable DevUI strictly in local/dev profiles (`application-dev.yml`):
+
+```yaml
+openhusky:
+  devui:
+    enabled: true
+    path: /openhusky-ui
+    allow-remote: false
+    read-only: false
+```
+
+For remote staging access, set `allow-remote: true`, `read-only: true`, and register a `SpringDevUiPrincipalResolver` bean so only authenticated engineers can inspect sessions.
+
+## Next Steps
+
+- [Spring Boot Configuration Reference](/reference/configuration) — Exhaustive table of every `openhusky.*` property and default value.
+- [Multi-Tenant SaaS Manual](/manual/multi-tenant-saas) — End-to-end tenant authentication, BYOK `RunOptions`, quotas, and GDPR erasure.
+- [Production Handbook](/manual/production-handbook) — Flyway/Liquibase migrations, Kubernetes probes, and PromQL alerts.

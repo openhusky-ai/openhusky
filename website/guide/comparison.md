@@ -1,54 +1,43 @@
-# Framework Comparison & Adoption Guide
+# Framework Comparison
 
-The JVM ecosystem already provides capable LLM client libraries such as **Spring AI**, **LangChain4j**, and **Google ADK (Java)**. OpenHusky targets a distinct architectural layer: a **production-grade Agent Harness & zero-framework embeddable Agent Runtime microkernel** on Java 17+ (auto-enabling native JDK 21+ Virtual Threads), built for high-concurrency consumer (ToC) apps, e-commerce copilots, coding workbenches, and strict enterprise (ToB) automation.
+OpenHusky `0.7.0` is built as an **embeddable Agent Runtime & Harness** rather than a prompt-chaining SDK or a Spring-coupled abstraction layer. This page compares OpenHusky honestly against the leading Java agent ecosystems so you can pick the right tool for your workload.
 
----
+## Side-by-Side Capability Matrix
 
-## Objective Architecture Comparison
+| Capability | OpenHusky `0.7.0` | Spring AI | LangChain4j | Google ADK (Java) | AgentScope Java |
+| --- | --- | --- | --- | --- | --- |
+| **Core Framework Coupling** | Zero-framework core (JDK 17+, Jackson, SLF4J); optional Spring Boot 3.x starter | Tightly coupled to Spring Boot / Spring ecosystem | Zero-framework core + Spring Boot starter | RxJava 3 reactive core | Reactor / Netty oriented |
+| **Concurrency Model** | Native JDK 21+ Virtual Threads (JDK 17 fallback via `HuskyExecutors`) | Servlet / WebFlux (Reactor) | Blocking threads / optional async | RxJava `Flowable` / `Single` | Reactive streams |
+| **Session Model** | Event-sourced append-only tree (`fork`, `rewind`, `BranchSnapshot`, OCC) | Linear `ChatMemory` message list | Linear `ChatMemory` store | Linear `Session` + state map | MsgHub / linear memory |
+| **Live Turn Control** | First-class `steer`, `followUp`, `abort`, non-destructive `Command.Inject` | Manual cancel only | Manual cancel only | Limited mid-turn steering | Basic interruption |
+| **Tool Latency Optimizations** | `eagerToolExecution(true)` during LLM stream + 0-RTT `endsTurnOnSuccess()` | Batch after LLM step | Batch after LLM step | Batch after LLM step | Batch after LLM step |
+| **Stateless Multi-Pod Cluster** | Pure JDBC fencing leases, `RunControlPlane`, `EventStreamLog`, `SqlDialect` SPI | App-managed | App-managed | Cloud Run / Vertex managed | Custom deployment |
+| **HITL Approval Modes** | `BLOCKING` + stateless cross-Pod `SUSPEND` with arg editing & resume | Advisor / custom | Custom | Tool confirmation hooks | Custom |
+| **Guardrails & Tenant Quotas** | Built-in `InputGuardrail` (`BLOCKING` + `PARALLEL_TRIPWIRE`), streaming `OutputStreamGuardrail`, `QuotaPolicy` (HTTP `429`) | `CallAdvisor` / `StreamAdvisor` | `InputGuardrail` / `OutputGuardrail` | Callbacks / plugins | Hooks |
+| **Multi-Agent Orchestration** | `SubagentTool`, Same-Session `AgentProfile` Handoff, `openhusky-flow` DAGs, A2A | Manual orchestration | Agentic / workflow extensions | `SequentialAgent`, `ParallelAgent`, `LoopAgent`, transfer | MsgHub / Pipeline |
+| **Protocols** | AG-UI v1.0, Bidirectional MCP `2025-11-25` (Client + Pure-JDK Server), A2A, Agent Skills | MCP Client/Server | MCP Client, A2A extensions | MCP Client, A2A | MCP Client |
+| **Offline Eval & DevUI** | Fail-closed replay, `FaultInjector`, 3-vote `LlmJudgeGrader`, `EvalSetDiff`, offline HTML, 1-line `OpenHuskyDevUi` | `Evaluator` interfaces | Basic test helpers | ADK Web UI + Eval sets | Studio UI |
+| **Built-in Vector DB Ecosystem** | Thin `<300 LOC` `KnowledgeRetriever` SPI (bring your own ES/pgvector/Spring AI) | 20+ built-in `VectorStore` adapters | 20+ built-in `EmbeddingStore` adapters | Vertex AI Search / RAG | Custom retrievers |
 
-| Capability | OpenHusky (`0.6.0`) | Spring AI | LangChain4j | Google ADK (Java) |
-|---|---|---|---|---|
-| **Primary Architectural Role** | Production **Agent Harness & embeddable Runtime microkernel** (durable loop, governance, multi-pod cluster, live control, permissions, sandboxes, protocols, replay & RL eval) | Spring-native AI integration layer (`ChatClient`, Advisors, `VectorStore`, Boot Starters) | LLM / RAG / `AiServices` toolkit and model/embedding ecosystem | Agent orchestration SDK aligned with Gemini & Google Cloud workflows |
-| **Framework Coupling** | **Zero** in core, AI gateway, session, cluster, eval & protocol modules (13 ArchUnit suites) + thin `openhusky-spring-boot-starter` | Tightly coupled to Spring Framework / Spring Boot | Lightweight core with dedicated Spring Boot / Quarkus integrations | Independent Java SDK (RxJava / Vert.x / Spring integrations vary by module) |
-| **Concurrency & Latency** | **JDK 17+ compatible** with automatic native **JDK 21+ Virtual Threads** (`HuskyExecutors`), opt-in mid-stream **`eagerToolExecution(true)`**, `ReentrantLock` I/O guards, and explicit `ToolContext` / `AbortSignal` | Servlet / WebFlux (`Flux`) depending on stack | Synchronous / streaming callbacks (`TokenStream`) | Reactive / async flow abstractions |
-| **Presentation Tools & Dual-Track UI** | **First-class**: **`endsTurnOnSuccess()`** closes pure presentation batches as `END_TURN` (zero extra LLM round-trip) + `ToolResult.details` (AG-UI `TOOL_CALL_RESULT` `metadata.toolName` + `metadata.details`, restored via `MESSAGES_SNAPSHOT`) + RFC 6902 `STATE_DELTA` | Custom SSE / `Flux` wiring | Custom `TokenStream` mapping | Custom UI payload mapping |
-| **Session & Multi-Pod Persistence** | **Event-sourced append-only tree** (`fork`, `rewindTo`, `StatePatchEntry`, cut-point-safe compaction) + **stateless multi-pod JDBC** (PostgreSQL/MySQL, zero extra middleware, resumable `Last-Event-ID` SSE) | Flat `ChatMemory` message list | Flat `ChatMemory` message list | `SessionService` (in-memory / DB event list) |
-| **Cancel, Fencing & Recovery Boundaries** | Monotonic **Fencing leases** (anti-split-brain), cross-pod `steer()` / `followUp()` / `abort()`, request-scoped cascading `AbortSignal`, **3-stage `CancelTiming`**, safe pre-stream retries, and `SIGTERM` graceful draining | Not built-in | Not built-in | Callback / runner-level interrupts |
-| **Tool Authorization & HITL** | **Fail-closed `PermissionPolicy`** + blocking & zero-secret **cross-pod `ApprovalMode.SUSPEND` HITL** (with modified arguments) + AG-UI `/approve` & A2A `input-required` | Manual / custom Advisors | Manual / custom interceptors | Callback / tool confirmation hooks |
-| **Multi-Tenant Isolation** | Built-in `Principal(id, tenantId)` + `SessionAccessPolicy` (`TENANT_ISOLATED` default) + per-run BYOK `RunOptions` + HTTP `401`/`403` SPI | Application-managed | Application-managed | App / user / session scoping |
-| **Streaming UI & Agent Protocols** | Native **AG-UI v1.0** resumable SSE + RFC 6902 `STATE_DELTA` + **Agent2Agent (A2A)** Client & Server | Custom SSE / `Flux` | `TokenStream` (custom schema) | ADK Web / SSE event stream + A2A |
-| **Execution Sandbox Plane** | Built-in vendor-neutral **L0–L4 `AgentSandbox`** (`InMemory`, `LocalHost`, `LocalOs` `bwrap`/Seatbelt, `Docker`, L4 Remote SPI + `openhusky-sandbox-instabox`) | External / custom | External / custom (`CodeExecutionEngine`) | Container / code executor plugins |
-| **Offline Replay & RL Loop** | Built-in **`openhusky-eval`**: redacted JSONL cassettes, **fail-closed zero-side-effect offline replay**, chaos `FaultInjector`, ATIF v1.2 & **OpenAI RL JSONL export**, `pass@k` / `pass^k` + OTel GenAI 2025–2026 | External / custom | External / custom | Built-in ADK evals |
-| **Agent Skills (`agentskills.io`)** | Native 3-stage progressive `SKILL.md` + `AGENTS.md` loader (Prompt-Cache friendly) | Not built-in | Not built-in | Not built-in |
-| **MCP Client** | Native **MCP `2025-11-25`** (Stdio & Streamable HTTP, OAuth 2.1 PKCE) | Supported (via MCP Java SDK) | Supported | Supported (`MCPToolset`) |
-| **RAG / Vector Stores** | Intentionally outside core (expose any retriever as a `PARALLEL_SAFE` `@Tool`) | Rich built-in `VectorStore` ecosystem | Rich built-in `EmbeddingStore` ecosystem | Retrieval tools / Vertex RAG |
+## Honest Trade-Offs
 
----
+### When OpenHusky Shines
+- **High-concurrency & low-TTFT user experiences**: Streaming eager execution starts safe read-only tools before the LLM finishes emitting its tool batch, and 0-RTT presentation tools return rich UI cards without paying for a second LLM round-trip.
+- **Stateless Kubernetes production operations**: OpenHusky ships a complete pure-JDBC cluster layer (PostgreSQL, MySQL, extensible `SqlDialect` SPI) with fencing leases, cross-Pod `steer`/`abort`/`inject`, resumable `Last-Event-ID` SSE streams, and durable suspended HITL checkpoints.
+- **Strict enterprise governance**: Fail-closed `PermissionPolicy`, `Principal`-scoped sessions/artifacts/memories/RAG, streaming PII/secret masking, and cross-run tenant rate/token/cost quotas are built into the kernel rather than bolted on.
+- **Zero-side-effect CI verification**: Record a real session in `OpenHuskyDevUi`, export an `EvalSet`, replay deterministically offline with `ReplayToolProvider`, inject chaos faults, and gate PRs with `EvalSetDiff`.
 
-## Decision Guide
+### When Another Framework Fits Better
+- **You want 20+ turnkey VectorStore / DocumentReader integrations out of the box**: OpenHusky deliberately avoids bundling ETL parsers and vector-store drivers. Instead, implement the single-method `KnowledgeRetriever` interface to wrap Spring AI `VectorStore`, LangChain4j `EmbeddingStore`, Elasticsearch, or pgvector — see [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge).
+- **You are deeply standardized on Vertex AI Agent Engine / Google Cloud managed runtimes**: Google ADK integrates natively with Vertex-managed session and memory services. (OpenHusky still connects directly to Vertex AI Gemini via `Providers.vertexAiGemini(...)` + `RequestAuth`.)
+- **You only need simple single-shot prompt templates in an existing Spring AI app**: Spring AI's `ChatClient` is lightweight if you do not need stateful agent loops, tree sessions, HITL suspension, or multi-Pod coordination.
 
-### When OpenHusky Is the Best Fit
+::: info Using Spring AI or LangChain4j alongside OpenHusky
+Because OpenHusky's core modules are zero-framework and its RAG boundary is a single functional interface (`KnowledgeRetriever`), teams routinely keep their existing Spring AI `VectorStore` or Elasticsearch retrieval pipeline while running the agent loop, guardrails, HITL, AG-UI streaming, and multi-Pod clustering on OpenHusky.
+:::
 
-Choose **OpenHusky** when building **production interactive, stateful, multi-step AI agents** with strict latency, governance, and reliability guarantees:
+## Next Steps
 
-- **High-concurrency consumer & e-commerce copilots**: You need low tail latency (`eagerToolExecution(true)`), zero-extra-round-trip generative UI cards (`endsTurnOnSuccess()` + `ToolResult.details` + AG-UI `STATE_DELTA`), Prompt Caching, and resumable `Last-Event-ID` SSE streams for mobile/web clients.
-- **Stateless multi-pod scale & strict recovery boundaries**: You deploy behind Kubernetes L7 load balancers and require monotonic Fencing leases (no zombie-pod corruption), durable cross-pod `steer()` / `followUp()` / `abort()`, 3-stage `CancelTiming`, and `SIGTERM` graceful draining without standing up extra coordination middleware.
-- **High-stakes actions & enterprise compliance**: Orders, refunds, price updates, workspace edits, or external mutations require fail-closed allowlists, tenant isolation (`TENANT_ISOLATED`), audit trails, and zero-secret cross-pod `ApprovalMode.SUSPEND` HITL approvals with modified arguments.
-- **Production stability & offline regression**: You want to record redacted production trajectories, reproduce failures offline with fail-closed zero-side-effect replay and chaos `FaultInjector`, export ATIF v1.2 / OpenAI RL datasets, and gate releases with `pass@k` / `pass^k`.
-- **Framework freedom**: You want one runtime core that embeds cleanly into Spring Boot, Micronaut, Quarkus, Ktor, Vert.x, or standalone JDK 17/21 services without Reactor/Netty dependency conflicts.
-
-### When Spring AI or LangChain4j May Fit Better
-
-Choose **Spring AI** or **LangChain4j** as your primary library when:
-
-- Your workload consists of stateless single-turn completions, document ingestion, or RAG pipelines where a broad catalog of `VectorStore` / `EmbeddingStore` integrations is the main requirement.
-- You prefer Spring's `ChatClient` Advisor pipeline and do not need tree-structured sessions, mid-run steering, zero-round-trip presentation tools, fencing clusters, execution sandboxes, or fail-closed offline replay.
-
----
-
-## Hybrid Architecture Patterns
-
-OpenHusky is explicitly designed to compose with existing Spring Boot infrastructure and vector databases:
-
-1. **OpenHusky + Spring Boot 3.4+**: Use `openhusky-bom` and `openhusky-spring-boot-starter` (`0.6.0`) to expose `@OpenHuskyTools` beans (with `@Transactional` / `@Cacheable` AOP proxies preserved), stateless JDBC multi-pod clustering, and Spring MVC AG-UI / A2A SSE endpoints. See [Embedding in Spring Boot](/manual/spring-boot-integration).
-2. **OpenHusky + Existing VectorStore / RAG**: Retain your Spring AI `VectorStore`, LangChain4j `EmbeddingStore`, or PostgreSQL `pgvector` / Elasticsearch retriever and expose it as a `ToolExecutionMode.PARALLEL_SAFE`, `readOnly = true` `@Tool` method. OpenHusky governs the agent loop, eager dispatch, authorization, context compaction, dual-track UI, and offline replay while your retriever executes hybrid search.
+- [What is OpenHusky?](/guide/what-is-openhusky) — Review the microkernel architecture and ArchUnit boundaries.
+- [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge) — See ready-to-use `KnowledgeRetriever` bridges for Spring AI, LangChain4j, and Elasticsearch.
+- [Multi-Agent & Flow Orchestration](/guide/multi-agent-and-flow) — Compare `SubagentTool`, Same-Session Handoffs, `openhusky-flow`, and A2A.

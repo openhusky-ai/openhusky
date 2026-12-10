@@ -11,289 +11,208 @@ const props = withDefaults(
 interface TabItem {
   id: string
   title: string
-  badge?: string
   file: string
-  proves: string
+  caption: string
   code: string
 }
 
-const activeTab = ref('embed')
+const activeTab = ref('quickstart')
 const copied = ref(false)
 
 const tabs = computed<TabItem[]>(() => {
   if (props.lang === 'zh') {
     return [
       {
-        id: 'embed',
-        title: '展示型 @Tool 与双轨 UI',
-        badge: '0-RTT',
-        file: 'CommerceCopilot.java',
-        proves: '零框架微内核 + 流式提前执行 + endsTurnOnSuccess() 零额外轮次展示工具 + 单工具同时返回 STATE_DELTA 与 UI details。',
-        code: `public class CommerceTools {
-    @Tool(name = "add_to_cart", description = "Add verified SKU to cart",
-          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
-    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
-        CartState cart = cartService.add(ctx.principal(), sku);
-        // 单次调用同步 AG-UI STATE_DELTA 购物车状态并附带时间线 details
-        return ToolResult.okWithState("Added " + sku, "storefront", Map.of("cart", cart))
-                .withDetails(Map.of("action", "cart_updated", "sku", sku));
-    }
-
-    @Tool(name = "present_products", description = "Render verified product cards",
-          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
-    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
-        // 模型仅传轻量 ID，服务端校验归属并回填权威事实；纯展示批直接 END_TURN 省去一轮 LLM
-        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
-        return ToolResult.okWithDetails("Presented " + cards.size() + " cards.",
-                Map.of("kind", "product_cards", "cards", cards));
+        id: 'quickstart',
+        title: '快速开始',
+        file: 'OrderAssistant.java',
+        caption: '纯 Java 17+ 声明式工具与默认拒绝权限策略，开箱即享 JDK 21+ 虚拟线程。',
+        code: `public class OrderTools {
+    @Tool(name = "lookup_order", description = "Fetch order status", readOnly = true)
+    public ToolResult lookupOrder(@ToolParam(name = "orderId") String orderId) {
+        return ToolResult.ok("Order " + orderId + ": shipped via Express.");
     }
 }
 
-try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
-     AgentRuntime runtime = AgentRuntime.builder()
-             .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY")))
-                     .withInterceptor(RetryInterceptor.defaults()))
-             .model(ModelCatalog.defaults().require("gpt-4.1"))
-             .sessionStore(store)
-             .eagerToolExecution(true)           // 流式收到 ToolCallEnd 即提前并行调度
-             .toolsFrom(new CommerceTools())
-             .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("present_products")
-                     .requireApproval("add_to_cart")
-                     .build())
-             .build()) {
-    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
-    RunResult result = session.prompt("推荐 3 双防水越野鞋并用卡片展示。");
-    System.out.println(result.stopReason()); // END_TURN — 省去整轮额外 LLM 往返
+try (AgentRuntime runtime = AgentRuntime.builder()
+        .provider(Providers.openai(System.getenv("OPENAI_API_KEY")))
+        .model(ModelCatalog.defaults().require("gpt-4.1"))
+        .toolsFrom(new OrderTools())
+        .permissionPolicy(PermissionPolicy.failClosed().allow("lookup_order").build())
+        .build()) {
+    AgentSession session = runtime.openSession("order-42", Principal.of("alice", "acme"));
+    RunResult result = session.prompt("Where is my order #ORD-1024?");
+    System.out.println(result.finalText());
 }`,
       },
       {
-        id: 'structured',
-        title: '强类型结构化输出',
-        file: 'ProductCompareService.java',
-        proves: '直接使用 Java record 定义 Schema，内置自动校验与失败自修复重试，返回类型安全的 StructuredRunResult<T>。',
-        code: `public record ComparisonRow(
-        String sku, String title, double price, double rating,
-        String keyStrength, String tradeoff, String bestFor) {}
-
-public record ProductComparison(
-        String summary,
-        List<String> comparedSkus,
-        List<ComparisonRow> rows,
-        String winnerSku,
-        String winnerReason) {}
-
-AgentSession session = runtime.openSession("compare-1", Principal.of("shopper-7"));
-
-StructuredRunResult<ProductComparison> res = session.promptStructured(
-        "Compare HG-AUD-PULSE and HG-AUD-STUDIO for daily commuting.",
-        ProductComparison.class
-);
-
-ProductComparison comparison = res.value();
-System.out.println("Winner: " + comparison.winnerSku() + " — " + comparison.winnerReason());
-System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
-      },
-      {
-        id: 'cluster',
-        title: '多 Pod 集群与 A2A',
-        badge: 'v0.5.0',
-        file: 'StatelessClusterGateway.java',
-        proves: '基于纯 JDBC（PostgreSQL/MySQL）实现无状态多 Pod 租约、挂起恢复式 HITL、可选流式提前工具执行与远端 A2A Agent 协作。',
-        code: `try (A2aToolkit a2a = A2aToolkit.builder()
-        .addAgent("billing", URI.create("https://billing-agent.internal"))
-        .streaming(true)
+        id: 'guardrails',
+        title: '护栏与配额',
+        file: 'GovernedRuntime.java',
+        caption: '将输入/流式输出脱敏、关键词拦截、租户配额与写操作审批直接嵌入运行时。',
+        code: `var quota = InMemoryTenantQuotaPolicy.builder()
+        .maxConcurrentRuns(10)
+        .requestsPerMinute(120)
+        .maxDailyCostUsd(25.0)
         .build();
-     AgentRuntime runtime = AgentRuntime.builder()
+
+var pii = RegexPiiGuardrail.builder().mode(RegexPiiGuardrail.Mode.REDACT).build();
+var blocklist = KeywordBlocklistGuardrail.builder().keywords("DROP TABLE", "sk-live").build();
+
+AgentRuntime runtime = AgentRuntime.builder()
         .provider(Providers.anthropic(System.getenv("ANTHROPIC_API_KEY")))
         .model(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"))
-        .sessionStore(JdbcSessionStore.builder(dataSource).build())
-        .leaseManager(JdbcSessionLeaseManager.builder(dataSource).build())
-        .controlPlane(JdbcRunControlPlane.builder(dataSource).build())
-        .approvalMode(ApprovalMode.SUSPEND)
-        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
-        .eagerToolExecution(true) // 流式收到 ToolCallEnd 即并行提前执行
-        .tools(a2a.tools())       // 挂载远端 A2A Agent 为受控 AgentTool
+        .inputGuardrail(pii).inputGuardrail(blocklist)
+        .outputStreamGuardrail(pii)
+        .quotaPolicy(quota)
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allow("a2a__billing")
-                .requireApproval("issue_refund")
-                .build())
-        .build()) {
-
-    AgentSession session = runtime.openSession("ticket-88", Principal.of("agent-1", "acme"));
-    RunResult res = session.prompt("核查账单 #INV-42 并按需发起退款审批。");
-    if (res.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
-        // 虚拟线程与租约立即释放；数小时后可在集群任意 Pod B 上调用 resumeApproval()
-    }
-}`,
+                .allowReadOnlyTools().requireApprovalForWrites().build())
+        .build();`,
       },
       {
-        id: 'eval',
-        title: '无损回放与评测',
-        badge: 'v0.5.0',
-        file: 'OrderRegressionEval.java',
-        proves: '默认脱敏的 JSONL 轨迹录制、Fail-Closed 零副作用离线回放、混沌故障注入与 pass@k / pass^k 确定性评测。',
-        code: `// 1. 从生产轨迹文件加载脱敏后的无损 Cassette
-TrajectoryCassette golden = TrajectoryCodec.readAll(Path.of("trajectories/prod.jsonl")).get(0);
-
-// 2. Fail-Closed 拦截真实工具副作用，叠加混沌延迟/错误注入
-ReplayToolInterceptor replayTools = ReplayToolInterceptor.builder()
-        .fromCassette(golden)
-        .ignoreArgPaths("timestamp", "meta.request_id")
-        .missPolicy(ReplayMissPolicy.FAIL_CLOSED_THROW)
-        .faultInjector(FaultInjector.builder()
-                .delay("lookup_order", 1, Duration.ofMillis(120))
-                .build())
+        id: 'flow',
+        title: '多 Agent 与编排',
+        file: 'SupportFlow.java',
+        caption: '通过专家画像（AgentProfile）与确定性 Flow 管道组合多智能体工作流。',
+        code: `var billing = AgentProfile.builder("billing")
+        .description("Handles invoices and refund requests")
+        .systemPrompt("Verify invoice status before issuing refunds.")
+        .toolsFrom(new BillingTools())
         .build();
 
-// 3. 零网络流式回放 LLM 并执行 pass@k / pass^k 确定性断言评测
-TrajectoryGrader grader = TrajectoryGrader.fromAssertion(c -> {
-    TrajectoryAssertions.assertTerminationReason(c, RunTerminationReason.COMPLETED);
-    TrajectoryAssertions.assertNeverCalled(c, "delete_account");
-    TrajectoryAssertions.assertMaxSteps(c, 5);
-});
+FlowNode pipeline = Flows.sequential("support-pipeline",
+        Flows.agent("triage", triageRuntime)
+                .inputTemplate("Classify ticket: {{input}}")
+                .outputKey("category")
+                .build(),
+        Flows.agent("resolver", billingRuntime)
+                .inputTemplate("Resolve [{{category}}] ticket: {{input}}")
+                .outputKey("resolution")
+                .build());
 
-EvalCaseReport report = EvalRunner.sequential()
-        .run(EvalCase.of("order-regression", () -> runOfflineReplay(golden, replayTools), grader), 3);
-System.out.printf("pass@3=%s pass^3=%s%n", report.passAtK(), report.passPowerK());`,
+FlowResult result = Flows.run(pipeline, FlowContext.of("ticket-99", "Double charge on #INV-42"));
+System.out.println(result.status() + " -> " + result.output());`,
+      },
+      {
+        id: 'devui',
+        title: 'DevUI 与评测',
+        file: 'WorkbenchAndEval.java',
+        caption: '一行启动本地 DevUI 调试台，并基于声明式 EvalSet 离线生成 HTML 评测报告。',
+        code: `// 1. 一行启动本地嵌入式 DevUI（默认仅绑定 127.0.0.1）
+try (OpenHuskyDevUi devUi = OpenHuskyDevUi.serve(runtime, 8089)) {
+    System.out.println("DevUI ready at " + devUi.baseUrl());
+}
+
+// 2. 运行离线回归评测集并输出单文件 HTML 报告
+EvalSet suite = EvalSetLoader.fromPath(Path.of("evals/support-suite.json"));
+EvalSetReport report = EvalSetRunner.builder(runtime)
+        .candidateLabel("v0.7.0")
+        .skipLlmJudge(true)
+        .build()
+        .run(suite);
+
+HtmlEvalReportRenderer.writeReport(Path.of("target/eval-report.html"), report);
+System.out.printf("pass@k=%.0f%% pass^k=%.0f%%%n",
+        report.summary().overallPassAtKRate() * 100,
+        report.summary().overallPassPowerKRate() * 100);`,
       },
     ]
   }
 
   return [
     {
-      id: 'embed',
-      title: 'Dual-Track UI & @Tool',
-      badge: '0-RTT',
-      file: 'CommerceCopilot.java',
-      proves: 'Zero-framework microkernel + eager mid-stream tool execution + endsTurnOnSuccess() presentation tools + combined STATE_DELTA and UI details in one call.',
-      code: `public class CommerceTools {
-    @Tool(name = "add_to_cart", description = "Add verified SKU to cart",
-          mode = ToolExecutionMode.SEQUENTIAL, readOnly = false)
-    public ToolResult addToCart(ToolContext ctx, @ToolParam(name = "sku") String sku) {
-        CartState cart = cartService.add(ctx.principal(), sku);
-        // Sync AG-UI STATE_DELTA cart + timeline details in a single ToolResult
-        return ToolResult.okWithState("Added " + sku, "storefront", Map.of("cart", cart))
-                .withDetails(Map.of("action", "cart_updated", "sku", sku));
-    }
-
-    @Tool(name = "present_products", description = "Render verified product cards",
-          mode = ToolExecutionMode.PARALLEL_SAFE, readOnly = true, endsTurnOnSuccess = true)
-    public ToolResult presentProducts(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
-        // Model picks lightweight IDs; server verifies & enriches UI facts, closing END_TURN directly
-        List<ProductCard> cards = catalogService.verifyAndEnrich(ctx.sessionId(), skus);
-        return ToolResult.okWithDetails("Presented " + cards.size() + " cards.",
-                Map.of("kind", "product_cards", "cards", cards));
+      id: 'quickstart',
+      title: 'Quickstart',
+      file: 'OrderAssistant.java',
+      caption: 'Plain Java 17+ tools and fail-closed permissions with automatic JDK 21 virtual threads.',
+      code: `public class OrderTools {
+    @Tool(name = "lookup_order", description = "Fetch order status", readOnly = true)
+    public ToolResult lookupOrder(@ToolParam(name = "orderId") String orderId) {
+        return ToolResult.ok("Order " + orderId + ": shipped via Express.");
     }
 }
 
-try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
-     AgentRuntime runtime = AgentRuntime.builder()
-             .llmClient(LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY")))
-                     .withInterceptor(RetryInterceptor.defaults()))
-             .model(ModelCatalog.defaults().require("gpt-4.1"))
-             .sessionStore(store)
-             .eagerToolExecution(true)           // Dispatch PARALLEL_SAFE + ALLOW mid-stream
-             .toolsFrom(new CommerceTools())
-             .permissionPolicy(PermissionPolicy.failClosed()
-                     .allow("present_products")
-                     .requireApproval("add_to_cart")
-                     .build())
-             .build()) {
-    AgentSession session = runtime.openSession("shop-1042", Principal.of("buyer-42", "huskygear"));
-    RunResult result = session.prompt("Recommend 3 waterproof trail shoes and show product cards.");
-    System.out.println(result.stopReason()); // END_TURN — saved a full LLM round-trip
+try (AgentRuntime runtime = AgentRuntime.builder()
+        .provider(Providers.openai(System.getenv("OPENAI_API_KEY")))
+        .model(ModelCatalog.defaults().require("gpt-4.1"))
+        .toolsFrom(new OrderTools())
+        .permissionPolicy(PermissionPolicy.failClosed().allow("lookup_order").build())
+        .build()) {
+    AgentSession session = runtime.openSession("order-42", Principal.of("alice", "acme"));
+    RunResult result = session.prompt("Where is my order #ORD-1024?");
+    System.out.println(result.finalText());
 }`,
     },
     {
-      id: 'structured',
-      title: 'Structured Output',
-      file: 'ProductCompareService.java',
-      proves: 'Schema derived directly from Java records with automatic JSON validation, self-repair retries, and typed StructuredRunResult<T>.',
-      code: `public record ComparisonRow(
-        String sku, String title, double price, double rating,
-        String keyStrength, String tradeoff, String bestFor) {}
-
-public record ProductComparison(
-        String summary,
-        List<String> comparedSkus,
-        List<ComparisonRow> rows,
-        String winnerSku,
-        String winnerReason) {}
-
-AgentSession session = runtime.openSession("compare-1", Principal.of("shopper-7"));
-
-StructuredRunResult<ProductComparison> res = session.promptStructured(
-        "Compare HG-AUD-PULSE and HG-AUD-STUDIO for daily commuting.",
-        ProductComparison.class
-);
-
-ProductComparison comparison = res.value();
-System.out.println("Winner: " + comparison.winnerSku() + " — " + comparison.winnerReason());
-System.out.println("Tokens: " + res.totalUsage().totalTokens());`,
-    },
-    {
-      id: 'cluster',
-      title: 'Multi-Pod & A2A',
-      badge: 'v0.5.0',
-      file: 'StatelessClusterGateway.java',
-      proves: 'Stateless multi-pod K8s over pure JDBC (PostgreSQL/MySQL), suspended HITL resume on any pod, opt-in eager tool execution, and remote A2A agent tools.',
-      code: `try (A2aToolkit a2a = A2aToolkit.builder()
-        .addAgent("billing", URI.create("https://billing-agent.internal"))
-        .streaming(true)
+      id: 'guardrails',
+      title: 'Guardrails & Quotas',
+      file: 'GovernedRuntime.java',
+      caption: 'Enforce PII redaction, keyword blocklists, tenant quotas, and write approvals in-process.',
+      code: `var quota = InMemoryTenantQuotaPolicy.builder()
+        .maxConcurrentRuns(10)
+        .requestsPerMinute(120)
+        .maxDailyCostUsd(25.0)
         .build();
-     AgentRuntime runtime = AgentRuntime.builder()
+
+var pii = RegexPiiGuardrail.builder().mode(RegexPiiGuardrail.Mode.REDACT).build();
+var blocklist = KeywordBlocklistGuardrail.builder().keywords("DROP TABLE", "sk-live").build();
+
+AgentRuntime runtime = AgentRuntime.builder()
         .provider(Providers.anthropic(System.getenv("ANTHROPIC_API_KEY")))
         .model(ModelCatalog.defaults().require("claude-sonnet-4-5-20250929"))
-        .sessionStore(JdbcSessionStore.builder(dataSource).build())
-        .leaseManager(JdbcSessionLeaseManager.builder(dataSource).build())
-        .controlPlane(JdbcRunControlPlane.builder(dataSource).build())
-        .approvalMode(ApprovalMode.SUSPEND)
-        .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
-        .eagerToolExecution(true) // Dispatch PARALLEL_SAFE + ALLOW tools mid-stream
-        .tools(a2a.tools())       // Mount remote A2A agents as governed AgentTools
+        .inputGuardrail(pii).inputGuardrail(blocklist)
+        .outputStreamGuardrail(pii)
+        .quotaPolicy(quota)
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allow("a2a__billing")
-                .requireApproval("issue_refund")
-                .build())
-        .build()) {
-
-    AgentSession session = runtime.openSession("ticket-88", Principal.of("agent-1", "acme"));
-    RunResult res = session.prompt("Verify invoice #INV-42 and request refund approval if eligible.");
-    if (res.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
-        // Thread, SSE, and lease are released immediately; resume later on any Pod B!
-    }
-}`,
+                .allowReadOnlyTools().requireApprovalForWrites().build())
+        .build();`,
     },
     {
-      id: 'eval',
-      title: 'Replay & Eval',
-      badge: 'v0.5.0',
-      file: 'OrderRegressionEval.java',
-      proves: 'Redacted JSONL trajectory cassettes, fail-closed zero-side-effect tool replay, chaos FaultInjector, and deterministic pass@k / pass^k evaluation.',
-      code: `// 1. Load a redacted production trajectory cassette
-TrajectoryCassette golden = TrajectoryCodec.readAll(Path.of("trajectories/prod.jsonl")).get(0);
-
-// 2. Fail-closed tool replay (zero real side effects) + chaos fault injection
-ReplayToolInterceptor replayTools = ReplayToolInterceptor.builder()
-        .fromCassette(golden)
-        .ignoreArgPaths("timestamp", "meta.request_id")
-        .missPolicy(ReplayMissPolicy.FAIL_CLOSED_THROW)
-        .faultInjector(FaultInjector.builder()
-                .delay("lookup_order", 1, Duration.ofMillis(120))
-                .build())
+      id: 'flow',
+      title: 'Handoff & Flow',
+      file: 'SupportFlow.java',
+      caption: 'Compose specialist AgentProfiles and deterministic Flow pipelines without graph bloat.',
+      code: `var billing = AgentProfile.builder("billing")
+        .description("Handles invoices and refund requests")
+        .systemPrompt("Verify invoice status before issuing refunds.")
+        .toolsFrom(new BillingTools())
         .build();
 
-// 3. Offline streaming LLM replay + deterministic pass@k / pass^k grading
-TrajectoryGrader grader = TrajectoryGrader.fromAssertion(c -> {
-    TrajectoryAssertions.assertTerminationReason(c, RunTerminationReason.COMPLETED);
-    TrajectoryAssertions.assertNeverCalled(c, "delete_account");
-    TrajectoryAssertions.assertMaxSteps(c, 5);
-});
+FlowNode pipeline = Flows.sequential("support-pipeline",
+        Flows.agent("triage", triageRuntime)
+                .inputTemplate("Classify ticket: {{input}}")
+                .outputKey("category")
+                .build(),
+        Flows.agent("resolver", billingRuntime)
+                .inputTemplate("Resolve [{{category}}] ticket: {{input}}")
+                .outputKey("resolution")
+                .build());
 
-EvalCaseReport report = EvalRunner.sequential()
-        .run(EvalCase.of("order-regression", () -> runOfflineReplay(golden, replayTools), grader), 3);
-System.out.printf("pass@3=%s pass^3=%s%n", report.passAtK(), report.passPowerK());`,
+FlowResult result = Flows.run(pipeline, FlowContext.of("ticket-99", "Double charge on #INV-42"));
+System.out.println(result.status() + " -> " + result.output());`,
+    },
+    {
+      id: 'devui',
+      title: 'DevUI & Eval',
+      file: 'WorkbenchAndEval.java',
+      caption: 'Start a local DevUI workbench in one line and generate offline HTML eval reports.',
+      code: `// 1. Launch embedded DevUI workbench on 127.0.0.1:8089
+try (OpenHuskyDevUi devUi = OpenHuskyDevUi.serve(runtime, 8089)) {
+    System.out.println("DevUI ready at " + devUi.baseUrl());
+}
+
+// 2. Run declarative EvalSet offline & export an HTML dashboard
+EvalSet suite = EvalSetLoader.fromPath(Path.of("evals/support-suite.json"));
+EvalSetReport report = EvalSetRunner.builder(runtime)
+        .candidateLabel("v0.7.0")
+        .skipLlmJudge(true)
+        .build()
+        .run(suite);
+
+HtmlEvalReportRenderer.writeReport(Path.of("target/eval-report.html"), report);
+System.out.printf("pass@k=%.0f%% pass^k=%.0f%%%n",
+        report.summary().overallPassAtKRate() * 100,
+        report.summary().overallPassPowerKRate() * 100);`,
     },
   ]
 })
@@ -309,31 +228,59 @@ function escapeHtml(s: string): string {
     .replace(/>/g, '&gt;')
 }
 
-const highlightedCode = computed(() => {
-  const lines = current.value.code.split('\n')
-  return lines
-    .map((raw) => {
-      let html = escapeHtml(raw)
-      // Highlight annotations
-      html = html.replace(/(@[A-Za-z_][A-Za-z0-9_]*)/g, '<span class="tok-ann">$1</span>')
-      // Highlight strings
-      html = html.replace(/(&quot;|")((?:\\.|(?!\1).)*)\1/g, '<span class="tok-str">"$2"</span>')
-      // Highlight comments
-      html = html.replace(/(\/\/.*)$/g, '<span class="tok-com">$1</span>')
-      // Highlight keywords
-      html = html.replace(
-        /\b(public|class|record|try|new|return|var|final|static|void)\b/g,
-        '<span class="tok-kw">$1</span>'
-      )
-      // Highlight key OpenHusky types
-      html = html.replace(
-        /\b(AgentRuntime|AgentSession|RunResult|StructuredRunResult|RunTerminationReason|SqliteSessionStore|JdbcSessionStore|JdbcSessionLeaseManager|JdbcRunControlPlane|ApprovalMode|ConcurrentRunPolicy|PermissionPolicy|ApprovalDecision|ToolResult|ToolContext|ToolExecutionMode|Principal|ModelCatalog|LlmClient|Providers|RetryInterceptor|SessionAccessPolicy|AgUiApprovalBroker|AgUiRunner|AgUiJdkHttpHandler|A2aToolkit|OpenHuskyOtel|OpenHuskyOtelConfig|TrajectoryCassette|TrajectoryCodec|ReplayToolInterceptor|ReplayMissPolicy|FaultInjector|TrajectoryGrader|TrajectoryAssertions|EvalRunner|EvalCase|EvalCaseReport|CartState|ProductCard|HttpServer|Duration|Path|List|Map|URI)\b/g,
-        '<span class="tok-type">$1</span>'
-      )
-      return html
-    })
-    .join('\n')
-})
+const KEYWORDS = new Set([
+  'public', 'class', 'record', 'try', 'new', 'return', 'var', 'final', 'static', 'void', 'true', 'false',
+])
+
+const TYPES = new Set([
+  'AgentRuntime', 'AgentSession', 'RunResult', 'ToolResult', 'Principal', 'ModelCatalog',
+  'Providers', 'PermissionPolicy', 'InMemoryTenantQuotaPolicy', 'RegexPiiGuardrail',
+  'KeywordBlocklistGuardrail', 'Mode', 'AgentProfile', 'FlowNode', 'Flows', 'FlowResult',
+  'FlowContext', 'OpenHuskyDevUi', 'EvalSet', 'EvalSetLoader', 'EvalSetReport',
+  'EvalSetRunner', 'HtmlEvalReportRenderer', 'OrderTools', 'BillingTools', 'String',
+  'System', 'Path',
+])
+
+const TOKEN_RE = /(\/\/.*$)|("(?:\\.|[^"\\])*")|(@[A-Za-z_][A-Za-z0-9_]*)|\b([A-Za-z_][A-Za-z0-9_]*)\b/g
+
+function highlightLine(line: string): string {
+  let out = ''
+  let last = 0
+  TOKEN_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = TOKEN_RE.exec(line)) !== null) {
+    if (match.index > last) {
+      out += escapeHtml(line.slice(last, match.index))
+    }
+    const [full, comment, str, ann, ident] = match
+    if (comment) {
+      out += `<span class="tok-com">${escapeHtml(comment)}</span>`
+    } else if (str) {
+      out += `<span class="tok-str">${escapeHtml(str)}</span>`
+    } else if (ann) {
+      out += `<span class="tok-ann">${escapeHtml(ann)}</span>`
+    } else if (ident) {
+      if (KEYWORDS.has(ident)) {
+        out += `<span class="tok-kw">${escapeHtml(ident)}</span>`
+      } else if (TYPES.has(ident)) {
+        out += `<span class="tok-type">${escapeHtml(ident)}</span>`
+      } else {
+        out += escapeHtml(ident)
+      }
+    } else {
+      out += escapeHtml(full)
+    }
+    last = match.index + full.length
+  }
+  if (last < line.length) {
+    out += escapeHtml(line.slice(last))
+  }
+  return out
+}
+
+const highlightedCode = computed(() =>
+  current.value.code.split('\n').map(highlightLine).join('\n')
+)
 
 async function copyCode() {
   try {
@@ -350,18 +297,16 @@ async function copyCode() {
 const ui = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '真实可运行 Java 17+ API',
-        heading: '聚焦领域工具逻辑，运行时托管执行生命周期',
-        sub: '无需继承框架基类，零代理耦合。基于 Java 17+ Builder、Record 与声明式注解构建（JDK 21+ 自动启用原生虚拟线程）。',
-        provesLabel: '验证能力：',
-        copy: '复制代码',
+        eyebrow: '简洁的 Java API',
+        heading: '写业务工具，运行时兜底其余一切',
+        sub: '无需继承框架基类，零注解代理黑盒。用标准 Java 17+ Builder 构建安全、可观测、可评测的生产级智能体。',
+        copy: '复制',
         copied: '已复制',
       }
     : {
-        eyebrow: 'Real Java 17+ API',
-        heading: 'Write your domain tools. Keep full runtime control.',
-        sub: 'No framework inheritance or proxy magic. Standard Java 17+ builders, records, and automatic JDK 21+ virtual threads.',
-        provesLabel: 'What this proves:',
+        eyebrow: 'Idiomatic Java API',
+        heading: 'Write your tools. Let the runtime handle the rest.',
+        sub: 'Standard Java 17+ builders with zero framework inheritance or proxy magic—verified directly against the 0.7.0 codebase.',
         copy: 'Copy',
         copied: 'Copied',
       }
@@ -378,18 +323,24 @@ const ui = computed(() =>
 
     <div class="oh-code-shell">
       <div class="oh-code-header">
-        <div class="oh-code-tabs" role="tablist">
-          <button
-            v-for="tab in tabs"
-            :key="tab.id"
-            type="button"
-            class="oh-code-tab"
-            :class="{ active: activeTab === tab.id }"
-            @click="activeTab = tab.id"
-          >
-            <span>{{ tab.title }}</span>
-            <span v-if="tab.badge" class="oh-tab-badge">{{ tab.badge }}</span>
-          </button>
+        <div class="oh-code-left">
+          <div class="oh-win-dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
+          <div class="oh-code-tabs" role="tablist">
+            <button
+              v-for="tab in tabs"
+              :key="tab.id"
+              type="button"
+              class="oh-code-tab"
+              :class="{ active: activeTab === tab.id }"
+              @click="activeTab = tab.id"
+            >
+              {{ tab.title }}
+            </button>
+          </div>
         </div>
 
         <div class="oh-code-meta">
@@ -403,8 +354,8 @@ const ui = computed(() =>
       <pre class="oh-code-pre"><code v-html="highlightedCode" /></pre>
 
       <div class="oh-code-footer">
-        <span class="oh-proves-label">{{ ui.provesLabel }}</span>
-        <span>{{ current.proves }}</span>
+        <span class="oh-footer-dot" />
+        <span>{{ current.caption }}</span>
       </div>
     </div>
   </section>
@@ -413,9 +364,9 @@ const ui = computed(() =>
 <style scoped>
 .oh-code-shell {
   border-radius: 16px;
-  border: 1px solid var(--oh-card-border);
+  border: 1px solid var(--oh-code-border);
   background: var(--oh-code-bg);
-  box-shadow: 0 22px 50px -22px rgba(15, 23, 42, 0.45);
+  box-shadow: var(--oh-shadow-code);
   overflow: hidden;
 }
 
@@ -427,19 +378,36 @@ const ui = computed(() =>
   gap: 12px;
   padding: 12px 16px;
   background: var(--oh-code-header);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid var(--oh-code-border);
+}
+
+.oh-code-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.oh-win-dots {
+  display: inline-flex;
+  gap: 6px;
+  padding-left: 2px;
+}
+
+.oh-win-dots span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.28);
 }
 
 .oh-code-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
 }
 
 .oh-code-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: #94a3b8;
@@ -448,7 +416,7 @@ const ui = computed(() =>
   padding: 6px 12px;
   border-radius: 8px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .oh-code-tab:hover {
@@ -457,25 +425,15 @@ const ui = computed(() =>
 }
 
 .oh-code-tab.active {
-  color: #ffffff;
-  background: rgba(37, 99, 235, 0.24);
-  border-color: rgba(96, 165, 250, 0.42);
-}
-
-.oh-tab-badge {
-  font-family: var(--vp-font-family-mono);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
+  color: #f8fafc;
+  background: rgba(37, 99, 235, 0.26);
+  border-color: rgba(96, 165, 250, 0.38);
 }
 
 .oh-code-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .oh-file-pill {
@@ -490,9 +448,10 @@ const ui = computed(() =>
   padding: 4px 10px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(15, 23, 42, 0.6);
+  background: rgba(15, 23, 42, 0.7);
   color: #e2e8f0;
   cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
 }
 
 .oh-copy-mini:hover {
@@ -502,11 +461,11 @@ const ui = computed(() =>
 
 .oh-code-pre {
   margin: 0;
-  padding: 20px 22px;
+  padding: 22px 24px;
   overflow-x: auto;
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.68;
   color: #e2e8f0;
 }
 
@@ -533,18 +492,20 @@ const ui = computed(() =>
 
 .oh-code-footer {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 11px 18px;
+  gap: 10px;
+  padding: 12px 20px;
   font-size: 13px;
   color: #cbd5e1;
-  background: rgba(15, 23, 42, 0.9);
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(15, 23, 42, 0.85);
+  border-top: 1px solid var(--oh-code-border);
 }
 
-.oh-proves-label {
-  font-weight: 700;
-  color: #38bdf8;
+.oh-footer-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  flex-shrink: 0;
 }
 </style>

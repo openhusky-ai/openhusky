@@ -1,215 +1,165 @@
-# Spring Boot Configuration Properties (`openhusky.*`)
+# Spring Boot Configuration Reference (`openhusky.*`)
 
-Complete reference for `dev.openhusky.spring.OpenHuskyProperties` (`openhusky-spring-boot-starter:0.5.0`).
+Exhaustive reference for `OpenHuskyProperties` (`openhusky-spring-boot-starter`, version `0.7.0`). All `Duration` properties accept standard Spring Boot duration syntax (e.g., `200ms`, `30s`, `5m`, `24h`).
 
----
-
-## Core Switch (`openhusky.*`)
+## Top-Level Properties
 
 | Property | Type | Default | Description |
-|---|---|---|---|
-| `openhusky.enabled` | `boolean` | `true` | Master switch enabling or disabling all OpenHusky Spring Boot auto-configurations. |
+| --- | --- | --- | --- |
+| `openhusky.enabled` | `boolean` | `true` | Master switch for OpenHusky auto-configuration. |
+| `openhusky.default-model` | `String` | `null` | Default alias in `openhusky.models.<alias>` when multiple models are configured. |
+| `openhusky.default-agent` | `String` | `null` | Default agent name in `openhusky.agents.<name>` when multiple agents are configured. |
 
----
+## Providers (`openhusky.provider.*` & `openhusky.providers.<name>.*`)
 
-## Model Provider (`openhusky.provider.*`)
+Use `openhusky.provider.*` for single-provider setups or `openhusky.providers.<name>.*` for multi-provider routing.
 
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.provider.type` | `String` | `null` | **Required** to auto-configure `LlmProvider` (unless a custom `LlmProvider` bean is supplied). Supported: `openai`, `openai-responses`, `anthropic`, `gemini`, `deepseek`, `qwen`, `zhipu`, `mistral`, `openrouter`, `ollama`, `litellm`. |
-| `openhusky.provider.api-key` | `String` | `""` | API key passed to the configured wire provider. |
-| `openhusky.provider.base-url` | `String` | `null` | Overrides the provider's default endpoint URL. **Required** when `type=litellm`. |
-| `openhusky.provider.model` | `String` | `"gpt-4.1"` | Model ID looked up in `ModelCatalog.defaults()`, or instantiated as `ModelSpec.custom(...)` when unknown. |
-| `openhusky.provider.context-window` | `Integer` | `null` | Explicit context window override. Defaults to catalog spec or `128000` for unknown custom models. |
-| `openhusky.provider.max-output-tokens` | `Integer` | `null` | Explicit max output tokens override. Defaults to catalog spec or `8192` for unknown custom models. |
-| `openhusky.provider.retry-enabled` | `boolean` | `true` | Wraps `LlmProvider` inside `LlmClient` with `RetryInterceptor.defaults()` before any custom `LlmInterceptor` beans. |
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `type` | `String` | `null` | Wire protocol: `openai`, `openai-responses`, `anthropic`, `gemini`, `deepseek`, `qwen`, `zhipu`, `mistral`, `openrouter`, `ollama`, `litellm`, `volcengine-ark`, `azure-openai`, `azure-openai-responses`, `vertex-ai-express`, `vertex-ai`. |
+| `api-key` | `String` | `""` | Provider API key. |
+| `base-url` | `String` | `null` | Custom endpoint overriding provider default. |
+| `model` | `String` | `"gpt-4.1"` | Model ID resolved via `ModelCatalog.defaults()` or custom `ModelSpec`. |
+| `context-window` | `Integer` | `null` | Explicit context window override (`128000` for unknown models). |
+| `max-output-tokens` | `Integer` | `null` | Explicit max output tokens override (`8192` for unknown models). |
+| `deployment` | `String` | `null` | Azure OpenAI legacy deployment name (requires `api-version`). |
+| `api-version` | `String` | `null` | Azure OpenAI legacy `api-version` query parameter. |
+| `project` | `String` | `null` | GCP project ID for `type=vertex-ai`. |
+| `location` | `String` | `null` | GCP region or `"global"` for `type=vertex-ai`. |
+| `auth-bean` | `String` | `null` | Spring bean name of a `RequestAuth` bean for dynamic IAM/OAuth auth. |
+| `headers` | `Map<String,String>` | `{}` | Custom default HTTP headers sent on every request. |
+| `retry-enabled` | `boolean` | `true` | Wraps `LlmProvider` with `RetryInterceptor.defaults()`. |
+| `connect-timeout` | `Duration` | `30s` | Outbound TCP/TLS connect timeout. |
+| `read-timeout` | `Duration` | `120s` | Read / TTFB timeout before response headers arrive. |
+| `stream-idle-timeout` | `Duration` | `120s` | Max idle gap between SSE chunks (`0s` disables). |
+| `stream-total-timeout` | `Duration` | `10m` | Max total wall-clock duration for a stream (`0s` disables). |
 
----
+## Models (`openhusky.models.<alias>.*`)
 
-## Runtime Execution & Guardrails (`openhusky.runtime.*`)
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `provider` | `String` | `null` | Key referencing `openhusky.providers.<key>`. |
+| `model` | `String` | `null` | Target model ID. |
+| `context-window` / `max-output-tokens` | `Integer` | `null` | Optional overrides for `ModelSpec`. |
+| `reasoning-effort` | `ReasoningEffort` | `null` | Default reasoning effort (`NONE`, `LOW`, `MEDIUM`, `HIGH`). |
+| `retry-enabled` | `Boolean` | `null` | Overrides provider-level `retry-enabled`. |
+| `primary` | `boolean` | `false` | Marks this alias as the primary default model. |
+| `fallback.cooldown` | `Duration` | `60s` | Per-route failure cooldown in `FallbackProvider`. |
+| `fallback.routes[i].{provider,model,context-window,max-output-tokens}` | `List` | `[]` | Ordered failover routes. |
 
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.runtime.system-prompt` | `String` | `""` | Static system prompt applied to sessions unless overridden by a `systemPromptSupplier` customizer. |
-| `openhusky.runtime.temperature` | `Double` | `null` | Optional sampling temperature forwarded in `ChatRequest`. |
-| `openhusky.runtime.max-output-tokens` | `Integer` | `null` | Optional per-step max output token cap forwarded in `ChatRequest`. |
-| `openhusky.runtime.max-steps-per-turn` | `int` | `32` | Maximum LLM + tool cycles permitted per user turn. |
-| `openhusky.runtime.reasoning-effort` | `ReasoningEffort` | `NONE` | Extended thinking / reasoning level: `NONE`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`. |
-| `openhusky.runtime.cache-retention` | `CacheRetention` | `SHORT` | Prompt caching retention hint: `NONE`, `SHORT`, `LONG`. |
-| `openhusky.runtime.cache-key` | `String` | `null` | Optional prompt cache routing key. |
-| `openhusky.runtime.tool-timeout` | `Duration` | `2m` | Default per-tool execution timeout (unless overridden per tool). |
-| `openhusky.runtime.approval-timeout` | `Duration` | `null` | Optional runtime-level timeout waiting on `ApprovalDecision.Handler`. |
-| `openhusky.runtime.max-total-tokens-per-run` | `int` | `0` | Hard token budget across a single run (`0` disables the limit). |
-| `openhusky.runtime.max-run-duration` | `Duration` | `null` | Optional wall-clock deadline across a single run. |
-| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | Multi-tenant isolation mode: `TENANT_ISOLATED`, `PRINCIPAL_ISOLATED`, `UNRESTRICTED`. |
-| `openhusky.runtime.doom-loop-guard-enabled` | `boolean` | `true` | Automatically registers `DoomLoopGuardInterceptor.defaults()`. |
-| `openhusky.runtime.output-offload-max-bytes` | `int` | `32768` | Inline tool output character cap for `OutputOffloadToolInterceptor.inMemory(...)` (`<= 0` disables). |
+## Agents (`openhusky.agents.<name>.*`)
 
----
+Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissions.*` unless overridden:
 
-## Tool Permissions (`openhusky.permissions.*`)
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model` | `String` | `null` | Logical alias in `openhusky.models.<alias>`. |
+| `primary` | `boolean` | `false` | Marks this agent as the primary `@Primary` `AgentRuntime`. |
+| `system-prompt` | `String` | inherits | Per-agent system prompt. |
+| `temperature`, `max-output-tokens`, `max-steps-per-turn`, `reasoning-effort`, `cache-retention`, `cache-key`, `tool-timeout`, `approval-timeout`, `max-total-tokens-per-run`, `max-run-duration`, `session-access-policy`, `eager-tool-execution`, `buffer-output-until-parallel-guardrails-pass`, `doom-loop-guard-enabled`, `output-offload-max-bytes` | overrides | inherits | Per-agent runtime overrides. |
+| `otel-agent-name` | `String` | agent name | `gen_ai.agent.name` reported on spans and metrics. |
+| `tools` | `List<String>` | `[]` | Optional explicit tool filter list. |
+| `permissions.*` | `Permissions` | inherits | Per-agent tool permission policy. |
+| `a2a.{description,version,public-url}` | `String` | inherits | Per-agent `AgentCard` overrides. |
 
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.permissions.mode` | `Permissions.Mode` | `FAIL_CLOSED` | Base permission preset: `FAIL_CLOSED`, `READ_ONLY`, `REQUIRE_APPROVAL_FOR_WRITES`, `ALLOW_ALL`. |
-| `openhusky.permissions.allow-read-only-tools` | `boolean` | `false` | When `mode=FAIL_CLOSED`, permits tools annotated with `readOnly = true` without explicit `allow` entries. |
-| `openhusky.permissions.allow` | `List<String>` | `[]` | Tool names or prefix wildcards (`"mcp__docs__*"`) explicitly allowed. |
-| `openhusky.permissions.require-approval` | `List<String>` | `[]` | Tool names or prefix wildcards requiring interactive HITL approval. |
-| `openhusky.permissions.deny` | `List<String>` | `[]` | Tool names or prefix wildcards explicitly denied (highest precedence). |
+## Runtime (`openhusky.runtime.*`) & Permissions (`openhusky.permissions.*`)
 
----
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.runtime.system-prompt` | `String` | `""` | Default system prompt. |
+| `openhusky.runtime.temperature` | `Double` | `null` | Optional sampling temperature. |
+| `openhusky.runtime.max-output-tokens` | `Integer` | `null` | Optional per-step max output tokens. |
+| `openhusky.runtime.max-steps-per-turn` | `int` | `32` | Max LLM/tool steps per user turn. |
+| `openhusky.runtime.reasoning-effort` | `ReasoningEffort` | `NONE` | `NONE`, `LOW`, `MEDIUM`, `HIGH`. |
+| `openhusky.runtime.cache-retention` | `CacheRetention` | `SHORT` | Prompt cache retention (`NONE`, `SHORT`, `LONG`). |
+| `openhusky.runtime.cache-key` | `String` | `null` | Optional explicit prompt cache key. |
+| `openhusky.runtime.tool-timeout` | `Duration` | `2m` | Per-tool execution timeout. |
+| `openhusky.runtime.approval-timeout` | `Duration` | `null` | Optional runtime-level HITL timeout. |
+| `openhusky.runtime.max-total-tokens-per-run` | `int` | `0` | Per-run token ceiling (`0` disables). |
+| `openhusky.runtime.max-run-duration` | `Duration` | `null` | Optional per-run wall-clock ceiling. |
+| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | `TENANT_ISOLATED`, `PRINCIPAL_ISOLATED`, `SHARED_TENANT`, `OPEN`. |
+| `openhusky.runtime.doom-loop-guard-enabled` | `boolean` | `true` | Enables `DoomLoopGuardInterceptor.defaults()`. |
+| `openhusky.runtime.output-offload-max-bytes` | `int` | `32768` | Inline tool output spill threshold (`<= 0` disables). |
+| `openhusky.runtime.eager-tool-execution` | `boolean` | `false` | Starts `PARALLEL_SAFE` allowed tools during LLM streaming. |
+| `openhusky.runtime.buffer-output-until-parallel-guardrails-pass` | `boolean` | `true` | Buffers outbound deltas until parallel input guardrails pass. |
+| `openhusky.permissions.mode` | `Mode` | `FAIL_CLOSED` | `FAIL_CLOSED`, `READ_ONLY`, `REQUIRE_APPROVAL_FOR_WRITES`, `ALLOW_ALL`. |
+| `openhusky.permissions.allow-read-only-tools` | `boolean` | `false` | Permits `readOnly=true` tools under `FAIL_CLOSED`. |
+| `openhusky.permissions.allow` / `require-approval` / `deny` | `List<String>` | `[]` | Exact tool names or `*` prefix wildcards. |
+| `openhusky.tools.auto-scan` | `boolean` | `true` | Auto-registers `@OpenHuskyTools` and `AgentTool` beans. |
 
-## Session Persistence (`openhusky.session.*`)
+## Session (`openhusky.session.*`), Cluster (`openhusky.cluster.*`) & Wakeup (`openhusky.wakeup.*`)
 
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.session.store` | `Session.StoreType` | `IN_MEMORY` | `SessionStore` backend: `IN_MEMORY`, `JSONL`, `SQLITE` (`SQLITE` requires `openhusky-session-sqlite` on classpath). |
-| `openhusky.session.path` | `String` | `null` | Directory path (when `store=JSONL`) or SQLite database file path (when `store=SQLITE`). Required for `JSONL` and `SQLITE`. |
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.session.store` | `StoreType` | `IN_MEMORY` | `IN_MEMORY`, `JSONL`, `SQLITE`, `JDBC`. |
+| `openhusky.session.path` | `String` | `null` | Directory (`JSONL`) or DB file (`SQLITE`). |
+| `openhusky.session.jdbc.{schema-auto-init,table-prefix}` | `Boolean` / `String` | inherits / `null` | Standalone JDBC session schema overrides. |
+| `openhusky.cluster.mode` | `Mode` | `IN_MEMORY` | `IN_MEMORY` or `JDBC` (stateless multi-Pod). |
+| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | `BLOCKING` or `SUSPEND`. |
+| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | `REJECT`, `STEER`, `FOLLOW_UP`, `INTERRUPT`. |
+| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | Behavior when a new prompt arrives during suspended HITL. |
+| `openhusky.cluster.lease-ttl` | `Duration` | `30s` | Exclusive session fencing lease TTL. |
+| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` | Max drain time on `SIGTERM`. |
+| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | Auto-create cluster tables (keep `false` in prod). |
+| `openhusky.cluster.table-prefix` | `String` | `null` | Custom SQL table prefix (default `openhusky_`). |
+| `openhusky.cluster.control-poll-interval` | `Duration` | `200ms` | Polling interval for `JdbcRunControlPlane`. |
+| `openhusky.cluster.event-stream-poll-interval` | `Duration` | `100ms` | Polling interval for `JdbcEventStreamLog` tailers. |
+| `openhusky.wakeup.enabled` | `boolean` | `false` | Opt-in switch for `ScheduleDispatcher` & `BackgroundSubagentManager`. |
+| `openhusky.wakeup.schedule-poll-interval` / `schedule-claim-lease` | `Duration` | `500ms` / `30s` | Schedule polling & distributed claim lease. |
+| `openhusky.wakeup.min-interval` / `default-ttl` | `Duration` | `60s` / `7d` | Min schedule interval & default expiration TTL. |
+| `openhusky.wakeup.default-max-fires` / `default-jitter-max-ms` / `max-failures` | `int` / `long` | `100` / `5000` / `5` | Schedule firing caps, jitter, and dead-letter threshold. |
+| `openhusky.wakeup.max-active-per-session` / `max-active-per-tenant` | `int` | `10` / `200` | Active schedule quotas. |
+| `openhusky.wakeup.max-autonomous-wakeups-without-human-input` | `int` | `50` | Autonomous loop circuit breaker. |
+| `openhusky.wakeup.register-schedule-tools` / `register-subagent-control-tools` | `boolean` | `true` / `true` | Auto-registers `ScheduleToolkit` & `SubagentControlToolkit`. |
+| `openhusky.wakeup.max-concurrent-subagents-per-session` / `max-subagents-per-session` / `global-max-concurrent-subagents` | `int` | `5` / `20` / `32` | Background subagent concurrency & total caps. |
+| `openhusky.wakeup.subagent-timeout` / `subagent-collect-window` / `allow-completion-wakeups` | `Duration` / `boolean` | `15m` / `200ms` / `true` | Subagent runtime ceiling, debounce coalescing, idle wakeup. |
 
----
+## AG-UI (`openhusky.agui.*`), A2A (`openhusky.a2a.*`) & DevUI (`openhusky.devui.*`)
 
-## Tool Scanning (`openhusky.tools.*`)
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.agui.enabled` | `boolean` | `true` | Enables `AgUiRunner` & `AgUiApprovalBroker`. |
+| `openhusky.agui.approval-timeout` | `Duration` | `5m` | Timeout for `AgUiApprovalBroker`. |
+| `openhusky.agui.emit-initial-state-snapshot` | `boolean` | `true` | Emits initial `STATE_SNAPSHOT` after `RUN_STARTED`. |
+| `openhusky.agui.mvc.{enabled,base-path,allow-anonymous}` | `boolean` / `String` | `true` / `"/agui"` / `false` | Spring MVC controller toggle, path, and fail-closed auth flag. |
+| `openhusky.agui.mvc.{heartbeat-interval,disconnect-policy,startup-timeout,sse-timeout,max-request-body-bytes}` | mixed | `15s` / `DETACH` / `30s` / `30m` / `4MiB` | SSE keepalive, client disconnect handling (`DETACH`/`ABORT`), timeouts, and body limit. |
+| `openhusky.a2a.{enabled,mvc-enabled,rpc-path,allow-anonymous,public-agent-card}` | mixed | `true` / `true` / `"/a2a"` / `false` / `true` | A2A runner, Spring MVC endpoint, fail-closed RPC auth, and `/.well-known/agent-card.json` visibility. |
+| `openhusky.a2a.{agent-name,agent-description,agent-version,public-url,streaming-enabled}` | mixed | `"openhusky-agent"`, `"OpenHusky AI Agent"`, `"1.0.0"`, `""`, `true` | Default `AgentCard` metadata. |
+| `openhusky.a2a.{heartbeat-interval,startup-timeout,sse-timeout,max-request-body-bytes}` | mixed | `15s` / `30s` / `30m` / `4MiB` | A2A SSE transport limits. |
+| `openhusky.devui.enabled` | `boolean` | **`false`** | Fail-closed: never activates unless explicitly enabled. |
+| `openhusky.devui.path` | `String` | `"/openhusky-ui"` | Spring MVC mount path. |
+| `openhusky.devui.allow-remote` / `allow-anonymous-remote` | `boolean` | `false` / `false` | Rejects non-loopback & forwarded traffic (`403`) unless explicitly authorized. |
+| `openhusky.devui.read-only` | `boolean` | `false` | Disables all mutating routes (`403`) for safe staging inspection. |
+| `openhusky.devui.{heartbeat-interval,startup-timeout,sse-timeout,max-request-body-bytes}` | mixed | `15s` / `30s` / `30m` / `4MiB` | DevUI SSE transport limits. |
 
-| Property | Type | Default | Behavior |
-|---|---|---|---|
-| `openhusky.tools.auto-scan` | `boolean` | `true` | Automatically registers all `AgentTool` beans and `@OpenHuskyTools`-annotated beans into `AgentRuntime`. |
+## OTel (`openhusky.otel.*`), Micrometer (`openhusky.metrics.micrometer.*`), MCP (`openhusky.mcp.*`) & Skills (`openhusky.skills.*`)
 
----
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.otel.{enabled,agent-name,metrics-enabled}` | mixed | `true` / `"openhusky-agent"` / `true` | OTel spans + 13 low-cardinality metrics toggle & default agent name. |
+| `openhusky.otel.{content-capture-mode,capture-content,max-captured-chars,record-lifecycle-span-events,emit-legacy-gen-ai-system}` | mixed | `NO_CONTENT` / `false` / `4096` / `true` / `true` | PII-safe content capture, truncation cap, lifecycle span events, and legacy `gen_ai.system` compatibility. |
+| `openhusky.metrics.micrometer.enabled` | `Boolean` | `null` (auto) | Auto-activates when `MeterRegistry` exists and OTel metrics are inactive. |
+| `openhusky.mcp.{enabled,resilient-startup,naming,session-mode}` | mixed | `true` / `false` / `MCP_PREFIXED` / `TENANT_SCOPED_STATEFUL` | MCP client defaults (`SHARED_STATEFUL`, `STATELESS`, `TENANT_SCOPED_STATEFUL`). |
+| `openhusky.mcp.{max-scoped-sessions,session-idle-ttl,auto-refresh,refresh-debounce,refresh-ttl}` | mixed | `1024` / `30m` / `true` / `200ms` / `5m` | Scoped session LRU/TTL and `tools/list_changed` hot-refresh settings. |
+| `openhusky.mcp.{auto-register-tools,register-resource-tools,resource-max-chars,resource-max-bytes,include-server-instructions,config-file}` | mixed | `true` / `false` / `32000` / `65536` / `false` / `null` | Tool, resource toolkit, and server instruction auto-wiring. |
+| `openhusky.mcp.servers.<name>.{enabled,transport,url,headers,command,env,timeout,trust-read-only-hint,agents}` | mixed | `true` / `null` / ... / `30s` / `false` / `[]` | Per-server HTTP or stdio configuration (`trust-read-only-hint` defaults fail-closed `false`). |
+| `openhusky.skills.{enabled,locations,strict,max-resource-bytes,auto-register-tools,append-to-system-prompt}` | mixed | `true` / `[]` / `false` / `65536` / `true` / `true` | `SKILL.md` discovery directories/classpath prefixes and prompt composition. |
 
-## OpenTelemetry GenAI (`openhusky.otel.*`)
+## Artifacts (`openhusky.artifact.*`), Memory (`openhusky.memory.*`) & Knowledge (`openhusky.knowledge.*`)
 
-Active when `openhusky-otel` and an `OpenTelemetry` bean are present (`OpenHuskyOtelAutoConfiguration`).
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.artifact.store` | `Store` | `NONE` | `NONE`, `MEMORY`, `LOCAL`, `JDBC`. |
+| `openhusky.artifact.{local-dir,max-inline-chars,max-object-bytes,max-total-bytes,max-entries,ttl}` | mixed | `null` / `null` / `10MiB` / `64MiB` / `1024` / `24h` | Artifact storage directory, spill threshold, size caps, and TTL. |
+| `openhusky.artifact.{register-toolkit,allow-user-scope,allow-tenant-scope}` | `boolean` | `true` / `true` / `false` | Toolkit registration and scope access boundaries (tenant scope fail-closed). |
+| `openhusky.artifact.jdbc.{schema-auto-init,table-prefix}` | `Boolean` / `String` | inherits | Optional JDBC overrides. |
+| `openhusky.memory.store` | `Store` | `NONE` | `NONE`, `MEMORY`, `JDBC`. |
+| `openhusky.memory.{namespace,share-across-agents,max-entries,default-recall-limit,max-content-chars,default-ttl}` | mixed | `"default"` / `false` / `10000` / `10` / `4096` / `null` | Cross-session memory scoping, recall defaults, and TTL. |
+| `openhusky.memory.{register-toolkit,async-ingestion-enabled}` | `boolean` | `true` / `true` | Auto-registers `MemoryToolkit` and `AsyncMemoryIngestionListener` (when a `MemoryExtractor` bean exists). |
+| `openhusky.memory.jdbc.{schema-auto-init,table-prefix}` | `Boolean` / `String` | inherits | Optional JDBC overrides. |
+| `openhusky.knowledge.{register-toolkit,tool-name,tool-description,default-top-k,max-top-k,max-snippet-chars,max-chunk-chars,allowed-filter-keys}` | mixed | `true` / `"search_knowledge"` / `null` / `5` / `20` / `300` / `2000` / `[]` | Auto-wraps any `KnowledgeRetriever` bean into `KnowledgeToolkit` with fail-closed filter key allowlisting. |
 
-| Property | Type | Default | Behavior |
-|---|---|---|---|
-| `openhusky.otel.enabled` | `boolean` | `true` | Enables `OpenHuskyOtel.install(...)` via `AgentRuntimeCustomizer`. |
-| `openhusky.otel.agent-name` | `String` | `"openhusky-agent"` | Sets `gen_ai.agent.name` and root span suffix (`invoke_agent <agentName>`). |
-| `openhusky.otel.capture-content` | `boolean` | `false` | Whether to record tool arguments, tool results, and steering text in span attributes. |
+## Next Steps
 
----
-
-## AG-UI Runner & Spring MVC Endpoints (`openhusky.agui.*`)
-
-Active when `openhusky-agui` is on the classpath (`OpenHuskyAgUiAutoConfiguration` & `OpenHuskyAgUiMvcAutoConfiguration`).
-
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.agui.enabled` | `boolean` | `true` | Auto-configures `AgUiApprovalBroker`, `AgUiRunner`, and graceful shutdown `DisposableBean` (`abortAll`). |
-| `openhusky.agui.approval-timeout` | `Duration` | `5m` | Maximum wait duration for `AgUiApprovalBroker` before rejecting timed-out approvals. |
-| `openhusky.agui.emit-initial-state-snapshot` | `boolean` | `true` | Emits initial `STATE_SNAPSHOT` after `RUN_STARTED` when projected session state is non-empty. |
-| `openhusky.agui.mvc.enabled` | `boolean` | `true` | Enables `OpenHuskyAgUiMvcController` when `spring-boot-starter-web` and auth are configured. |
-| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | Base request mapping path for `/run`, `/steer`, `/follow-up`, `/abort`, `/approve`, `GET /runs/{runId}/stream`, and `GET /threads/{threadId}/status`. |
-| `openhusky.agui.mvc.allow-anonymous` | `boolean` | `false` | **Fail-closed**: controller refuses to activate without a `SpringAgUiPrincipalResolver` bean unless explicitly set to `true`. |
-| `openhusky.agui.mvc.heartbeat-interval` | `Duration` | `15s` | Periodic SSE `:keepalive` comment interval (`<= 0` disables). |
-| `openhusky.agui.mvc.disconnect-policy` | `DisconnectPolicy` | `DETACH` | Action on SSE client disconnect: `DETACH` (finish & persist run) or `ABORT` (cancel active run). |
-
----
-
-## Stateless Multi-Pod Cluster & JDBC (`openhusky.cluster.*`)
-
-Active for runtime policies on every app; JDBC cluster beans (`JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcA2aTaskStore`) activate when `mode=jdbc`, a `DataSource` bean exists, and `openhusky-session-jdbc` / `openhusky-cluster-jdbc` are on the classpath (`OpenHuskyClusterAutoConfiguration`).
-
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.cluster.mode` | `Cluster.Mode` | `IN_MEMORY` | Coordination backend: `in-memory` (single-node default) or `jdbc` (stateless multi-pod K8s). |
-| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | HITL mode: `blocking` or `suspend` (recommended for multi-pod). `null` keeps `AgentRuntime` default. |
-| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | Active lease conflict policy: `reject`, `steer`, `follow-up`, `interrupt`. |
-| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | Action when a new prompt arrives while a suspended approval is pending: `supersede-and-continue` or `reject-until-resolved`. |
-| `openhusky.cluster.lease-ttl` | `Duration` | `30s` | Exclusive session lease TTL (renewed in background every `ttl / 3`). |
-| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` | Max drain time passed to `AgentRuntime.shutdownGracefully(...)` via Spring `SmartLifecycle` on `SIGTERM`. |
-| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | Whether JDBC beans auto-run DDL on startup (keep `false` in prod; use `V1__openhusky_*.sql` via Flyway/Liquibase). |
-| `openhusky.cluster.table-prefix` | `String` | `null` | Optional table name prefix applied to all JDBC session, lease, control, event stream, and A2A tables. |
-| `openhusky.cluster.control-poll-interval` | `Duration` | `200ms` | Polling interval for `JdbcRunControlPlane` cross-pod commands. |
-| `openhusky.cluster.event-stream-poll-interval` | `Duration` | `100ms` | Polling interval for `JdbcEventStreamLog` cross-pod SSE tailers. |
-
----
-
-## Agent2Agent Protocol & Spring MVC (`openhusky.a2a.*`)
-
-Active when `openhusky-a2a` is on the classpath (`OpenHuskyA2aAutoConfiguration` & `OpenHuskyA2aMvcAutoConfiguration`).
-
-| Property | Type | Default | Allowed Values & Behavior |
-|---|---|---|---|
-| `openhusky.a2a.enabled` | `boolean` | `true` | Auto-configures `AgentCard`, `A2aTaskStore` (`InMemoryA2aTaskStore`, or `JdbcA2aTaskStore` under `cluster.mode=jdbc`), and `A2aTaskRunner`. |
-| `openhusky.a2a.mvc-enabled` | `boolean` | `true` | Enables `OpenHuskyA2aMvcController` when `spring-boot-starter-web` and auth are configured. |
-| `openhusky.a2a.rpc-path` | `String` | `"/a2a"` | JSON-RPC 2.0 endpoint path (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`). |
-| `openhusky.a2a.agent-name` | `String` | `"openhusky-agent"` | Name advertised in `/.well-known/agent-card.json`. |
-| `openhusky.a2a.agent-description` | `String` | `"OpenHusky AI Agent"` | Description advertised in the auto-configured `AgentCard`. |
-| `openhusky.a2a.agent-version` | `String` | `"1.0.0"` | Version advertised in the auto-configured `AgentCard`. |
-| `openhusky.a2a.public-url` | `String` | `""` | Public RPC endpoint URL advertised in `AgentCard`; falls back to `rpc-path` / request URL when blank. |
-| `openhusky.a2a.streaming-enabled` | `boolean` | `true` | Advertises and enables A2A `message/stream` SSE streaming. |
-| `openhusky.a2a.public-agent-card` | `boolean` | `true` | Whether `/.well-known/agent-card.json` and `/.well-known/agent.json` are publicly readable without authentication. |
-| `openhusky.a2a.allow-anonymous` | `boolean` | `false` | **Fail-closed**: controller refuses to activate without a `SpringA2aPrincipalResolver` bean unless explicitly set to `true`. |
-| `openhusky.a2a.heartbeat-interval` | `Duration` | `15s` | Periodic SSE `: keepalive` interval (`<= 0` disables). |
-| `openhusky.a2a.sse-timeout` | `Duration` | `0s` | Spring MVC `SseEmitter` timeout (`0s` disables emitter timeout). |
-
----
-
-## Complete `application.yml` Template
-
-```yaml
-spring:
-  threads:
-    virtual:
-      enabled: true
-
-openhusky:
-  enabled: true
-  provider:
-    type: openai
-    api-key: ${OPENAI_API_KEY:}
-    model: gpt-4.1
-    retry-enabled: true
-  runtime:
-    system-prompt: "You are an enterprise operations assistant."
-    max-steps-per-turn: 24
-    reasoning-effort: NONE
-    cache-retention: SHORT
-    tool-timeout: 2m
-    approval-timeout: 5m
-    max-total-tokens-per-run: 200000
-    max-run-duration: 5m
-    session-access-policy: TENANT_ISOLATED
-    doom-loop-guard-enabled: true
-    output-offload-max-bytes: 32768
-  permissions:
-    mode: FAIL_CLOSED
-    allow-read-only-tools: true
-    require-approval:
-      - refund_order
-  session:
-    store: SQLITE
-    path: ./data/sessions.db
-  cluster:
-    mode: jdbc
-    approval-mode: suspend
-    concurrent-run-policy: follow-up
-    pending-approval-policy: supersede-and-continue
-    lease-ttl: 30s
-    graceful-shutdown-timeout: 15s
-    schema-auto-init: false
-  tools:
-    auto-scan: true
-  otel:
-    enabled: true
-    agent-name: order-assistant
-    capture-content: false
-  agui:
-    enabled: true
-    approval-timeout: 5m
-    emit-initial-state-snapshot: true
-    mvc:
-      enabled: true
-      base-path: /agui
-      allow-anonymous: false
-      heartbeat-interval: 15s
-      disconnect-policy: DETACH
-  a2a:
-    enabled: true
-    mvc-enabled: true
-    rpc-path: /a2a
-    agent-name: order-assistant
-    public-agent-card: true
-    streaming-enabled: true
-    allow-anonymous: false
-```
+- [Spring Boot Integration Manual](/manual/spring-boot-integration) — Practical YAML examples and Java bean customization patterns.
+- [Module Matrix](/reference/modules) — Check which modules activate each property group.

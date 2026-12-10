@@ -11,44 +11,52 @@ const props = withDefaults(
 const copy = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '交互式全栈参考应用 · 支持离线与 BYOK 模式',
-        heading: '交互式双场景参考应用',
-        sub: '基于标准 JDK 17+ HTTP 服务运行（JDK 21+ 自动启用虚拟线程），支持零 API Key 确定性离线回放，也支持在浏览器中配置 BYOK 密钥直连生产模型。',
-        cta: '启动在线演示 ↗',
-        guideLink: '/zh/guide/examples-and-harness',
-        guideLabel: '查看架构解析',
+        eyebrow: '在线参考应用',
+        heading: '开箱体验两个生产级场景',
+        sub: '基于纯 JDK HTTP 服务运行。无需 API Key 即可体验确定性演示模式，也支持在浏览器中配置 BYOK 直连生产模型。',
         shop: {
-          tag: 'Demo 01 · 双轨 AG-UI 状态与展示卡片',
-          title: 'HuskyGear 电商导购 Copilot',
-          desc: '10 款 SKU 实时商店，演示并行工具查询、endsTurnOnSuccess() 零额外轮次商品展示卡片（ToolResult.details）与 RFC 6902 STATE_DELTA 购物车双轨同步、运行中实时纠偏（steer）、HITL 结账审批与强类型商品对比矩阵。',
-          chips: ['PARALLEL_SAFE 并行工具', 'endsTurnOnSuccess() 卡片', 'STATE_DELTA + details 双轨 UI', 'steer() 实时纠偏', 'HITL 下单审批'],
+          tag: 'Demo 01 · 消费级电商导购',
+          title: 'HuskyGear 电商导购助手',
+          desc: '演示并行商品检索、零额外轮次商品卡片展示、实时购物车状态同步、运行中纠偏与结账人工审批。',
+          chips: ['双轨 AG-UI 状态同步', '实时纠偏', '结账人工审批'],
         },
         support: {
-          tag: 'Demo 02 · 多租户隔离与可观测性',
-          title: '多租户企业客服与分诊台',
-          desc: '一键切换 NimbusCloud B2B 与 TrailPeak 户外零售租户，验证 401/403 会话隔离、渐进式 Skills SOP、主管审批队列、跨会话记忆与实时 OTel 瀑布追踪。',
-          chips: ['SessionAccessPolicy 租户隔离', '401/403 Auth SPI', 'Skills 渐进式披露', 'CustomerMemorySidecar', 'OpenTelemetry GenAI Trace'],
+          tag: 'Demo 02 · 多租户企业客服',
+          title: '企业级多租户客服分诊台',
+          desc: '一键切换两个隔离租户，直观验证跨租户 403 拦截、按需加载业务规范、主管退款审批与链路追踪瀑布。',
+          chips: ['多租户隔离', '渐进式 Skills', 'OTel 追踪瀑布'],
         },
+        ctaTitle: '准备好在 Java 应用中嵌入生产级 Agent 了吗？',
+        ctaSub: '五分钟跑通首个本地智能体，或直接查阅 Spring Boot 与多租户生产实战手册。',
+        primaryText: '快速开始',
+        primaryLink: '/zh/guide/getting-started',
+        secondaryText: '生产实战手册',
+        secondaryLink: '/zh/manual/spring-boot-integration',
+        demoText: '在线演示 ↗',
       }
     : {
-        eyebrow: 'Live Interactive Portal · Zero-Key Offline & BYOK',
-        heading: 'Two Flagship Agents Running Live',
-        sub: 'Hosted on a pure JDK 17+ HTTP server (auto-enabling JDK 21+ Virtual Threads). Runs deterministically offline with zero API key, or switch to live LLM execution via in-browser BYOK.',
-        cta: 'Launch Live Demo ↗',
-        guideLink: '/guide/examples-and-harness',
-        guideLabel: 'Read Showcase Guide',
+        eyebrow: 'Live Reference Apps',
+        heading: 'See OpenHusky Running Live',
+        sub: 'Served on a pure JDK HTTP server. Explore deterministic offline mode with zero API key, or bring your own key in the browser.',
         shop: {
-          tag: 'Demo 01 · Dual-Track AG-UI & Presentation Cards',
+          tag: 'Demo 01 · Storefront Copilot',
           title: 'HuskyGear E-Commerce Copilot',
-          desc: '10-SKU storefront pairing endsTurnOnSuccess() zero-round-trip presentation cards (ToolResult.details) with real-time RFC 6902 STATE_DELTA cart sync, parallel catalog lookups, mid-run steering, HITL checkout, and typed ProductComparison matrices.',
-          chips: ['PARALLEL_SAFE Tools', 'endsTurnOnSuccess() Cards', 'STATE_DELTA + details Dual-Track', 'Mid-Run steer()', 'HITL Checkout'],
+          desc: 'Showcases parallel catalog lookup, zero-round-trip product cards, live cart state sync, mid-run steering, and checkout approval.',
+          chips: ['Dual-Track AG-UI', 'Mid-Run Steering', 'HITL Checkout'],
         },
         support: {
-          tag: 'Demo 02 · Multi-Tenant & Observability',
+          tag: 'Demo 02 · Multi-Tenant Support',
           title: 'Enterprise Support Desk',
-          desc: 'Switch live between NimbusCloud B2B and TrailPeak Retail tenants with strict 401/403 isolation, progressive Skills SOPs, supervisor HITL queue, cross-session memory, and OTel waterfalls.',
-          chips: ['TENANT_ISOLATED Sessions', '401/403 Principal SPI', 'Progressive Skills', 'Memory Sidecar', 'OTel GenAI Waterfall'],
+          desc: 'Switch between isolated tenants live to verify 403 boundaries, progressive Skills SOPs, refund approvals, and trace waterfalls.',
+          chips: ['Tenant Isolation', 'Agent Skills', 'OTel Trace Waterfall'],
         },
+        ctaTitle: 'Ready to embed production agents in Java?',
+        ctaSub: 'Run your first agent in five minutes, or jump straight into the Spring Boot and multi-tenant production manual.',
+        primaryText: 'Get Started',
+        primaryLink: '/guide/getting-started',
+        secondaryText: 'Production Manual',
+        secondaryLink: '/manual/spring-boot-integration',
+        demoText: 'Live Demo ↗',
       }
 )
 </script>
@@ -62,7 +70,6 @@ const copy = computed(() =>
     </div>
 
     <div class="oh-showcase-grid">
-      <!-- Card 1: HuskyGear Shop -->
       <article class="oh-showcase-card">
         <div class="oh-card-tag">{{ copy.shop.tag }}</div>
         <h3 class="oh-card-title">{{ copy.shop.title }}</h3>
@@ -73,28 +80,28 @@ const copy = computed(() =>
             <div class="oh-sku-item">
               <img src="/images/hg-run-pace.webp" alt="HuskyGear Pace Runner" />
               <div>
-                <div class="oh-sku-name">Pace Carbon Runner</div>
-                <div class="oh-sku-meta">HG-RUN-PACE · $149</div>
+                <div class="oh-sku-name">Pace Carbon</div>
+                <div class="oh-sku-meta">$149</div>
               </div>
             </div>
             <div class="oh-sku-item">
               <img src="/images/hg-aud-studio.webp" alt="HuskyGear Studio ANC" />
               <div>
                 <div class="oh-sku-name">Studio ANC Pro</div>
-                <div class="oh-sku-meta">HG-AUD-STUDIO · $229</div>
+                <div class="oh-sku-meta">$229</div>
               </div>
             </div>
             <div class="oh-sku-item">
               <img src="/images/hg-dsk-key80.webp" alt="HuskyGear Key80" />
               <div>
                 <div class="oh-sku-name">Key80 Tactile</div>
-                <div class="oh-sku-meta">HG-DSK-KEY80 · $139</div>
+                <div class="oh-sku-meta">$139</div>
               </div>
             </div>
           </div>
           <div class="oh-delta-bar">
             <span class="oh-delta-pill">STATE_DELTA</span>
-            <code>/storefront/cart → items: 2 · total: $378.00</code>
+            <code>/storefront/cart → items: 2 · $378.00</code>
           </div>
         </div>
 
@@ -103,7 +110,6 @@ const copy = computed(() =>
         </div>
       </article>
 
-      <!-- Card 2: Support Desk -->
       <article class="oh-showcase-card">
         <div class="oh-card-tag">{{ copy.support.tag }}</div>
         <h3 class="oh-card-title">{{ copy.support.title }}</h3>
@@ -111,13 +117,13 @@ const copy = computed(() =>
 
         <div class="oh-mini-ui">
           <div class="oh-tenant-bar">
-            <span class="oh-tenant-pill active">Bearer nimbus-cloud:alice</span>
-            <span class="oh-tenant-pill">Bearer trail-peak:bob</span>
+            <span class="oh-tenant-pill active">nimbus-cloud:alice</span>
+            <span class="oh-tenant-pill">trail-peak:bob</span>
             <span class="oh-http-403">Cross-Tenant → 403</span>
           </div>
           <div class="oh-trace-bars">
             <div class="oh-trace-row">
-              <span class="oh-span-name">invoke_agent support-desk</span>
+              <span class="oh-span-name">invoke_agent support</span>
               <span class="oh-span-bar w-100" />
             </div>
             <div class="oh-trace-row">
@@ -125,7 +131,7 @@ const copy = computed(() =>
               <span class="oh-span-bar w-45 cyan" />
             </div>
             <div class="oh-trace-row">
-              <span class="oh-span-name">execute_tool issue_refund [HITL]</span>
+              <span class="oh-span-name">execute_tool refund [HITL]</span>
               <span class="oh-span-bar w-60 amber" />
             </div>
           </div>
@@ -137,18 +143,27 @@ const copy = computed(() =>
       </article>
     </div>
 
-    <div class="oh-showcase-actions">
-      <a
-        href="https://demo.openhusky.dev"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="oh-btn-primary"
-      >
-        {{ copy.cta }}
-      </a>
-      <a :href="copy.guideLink" class="oh-btn-secondary">
-        {{ copy.guideLabel }}
-      </a>
+    <div class="oh-cta-banner">
+      <div class="oh-cta-text">
+        <h3 class="oh-cta-title">{{ copy.ctaTitle }}</h3>
+        <p class="oh-cta-sub">{{ copy.ctaSub }}</p>
+      </div>
+      <div class="oh-cta-actions">
+        <a :href="copy.primaryLink" class="oh-btn-primary">
+          {{ copy.primaryText }}
+        </a>
+        <a :href="copy.secondaryLink" class="oh-btn-secondary">
+          {{ copy.secondaryText }}
+        </a>
+        <a
+          href="https://demo.openhusky.dev"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="oh-btn-secondary"
+        >
+          {{ copy.demoText }}
+        </a>
+      </div>
     </div>
   </section>
 </template>
@@ -164,10 +179,16 @@ const copy = computed(() =>
   display: flex;
   flex-direction: column;
   border-radius: 16px;
-  padding: 22px;
+  padding: 24px;
   border: 1px solid var(--oh-card-border);
-  background: var(--oh-card-bg);
-  backdrop-filter: blur(12px);
+  background: var(--oh-card-elevated);
+  box-shadow: var(--oh-shadow-sm);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.oh-showcase-card:hover {
+  border-color: var(--oh-card-hover-border);
+  box-shadow: var(--oh-shadow-md);
 }
 
 .oh-card-tag {
@@ -180,15 +201,16 @@ const copy = computed(() =>
 
 .oh-card-title {
   margin: 0 0 8px;
-  font-size: 1.2rem;
+  font-size: 1.18rem;
   font-weight: 700;
+  letter-spacing: -0.015em;
   color: var(--vp-c-text-1);
 }
 
 .oh-card-desc {
-  margin: 0 0 16px;
+  margin: 0 0 18px;
   font-size: 14px;
-  line-height: 1.55;
+  line-height: 1.6;
   color: var(--vp-c-text-2);
 }
 
@@ -197,7 +219,7 @@ const copy = computed(() =>
   padding: 12px;
   border: 1px solid var(--oh-card-border);
   background: var(--oh-surface-subtle);
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .oh-sku-row {
@@ -302,7 +324,7 @@ const copy = computed(() =>
 
 .oh-trace-row {
   display: grid;
-  grid-template-columns: 185px 1fr;
+  grid-template-columns: 168px 1fr;
   align-items: center;
   gap: 10px;
 }
@@ -352,47 +374,82 @@ const copy = computed(() =>
 }
 
 .oh-chip {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid var(--oh-card-border);
   color: var(--vp-c-text-2);
 }
 
-.oh-showcase-actions {
+/* Bottom CTA Strip */
+.oh-cta-banner {
+  margin-top: 36px;
+  padding: 28px 32px;
+  border-radius: 18px;
+  border: 1px solid var(--oh-card-border);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.06) 0%, rgba(14, 165, 233, 0.05) 100%);
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 26px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.dark .oh-cta-banner {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.14) 0%, rgba(14, 165, 233, 0.09) 100%);
+}
+
+.oh-cta-text {
+  max-width: 540px;
+}
+
+.oh-cta-title {
+  margin: 0 0 6px;
+  font-size: 1.2rem;
+  font-weight: 700;
+  letter-spacing: -0.018em;
+  color: var(--vp-c-text-1);
+}
+
+.oh-cta-sub {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--vp-c-text-2);
+}
+
+.oh-cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .oh-btn-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 10px 22px;
+  padding: 9px 20px;
   border-radius: 999px;
   font-size: 14px;
   font-weight: 600;
   text-decoration: none !important;
   color: #ffffff !important;
   background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
-  box-shadow: 0 10px 24px -10px rgba(37, 99, 235, 0.65);
+  box-shadow: 0 8px 20px -10px rgba(37, 99, 235, 0.7);
   transition: transform 0.15s ease, filter 0.15s ease;
 }
 
 .oh-btn-primary:hover {
   transform: translateY(-1px);
-  filter: brightness(1.06);
+  filter: brightness(1.05);
 }
 
 .oh-btn-secondary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 10px 20px;
+  padding: 9px 18px;
   border-radius: 999px;
   font-size: 14px;
   font-weight: 600;
@@ -400,9 +457,11 @@ const copy = computed(() =>
   color: var(--vp-c-text-1) !important;
   border: 1px solid var(--oh-card-border);
   background: var(--vp-c-bg);
+  transition: border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .oh-btn-secondary:hover {
+  transform: translateY(-1px);
   border-color: var(--vp-c-brand-1);
   color: var(--vp-c-brand-1) !important;
 }

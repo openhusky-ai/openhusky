@@ -1,45 +1,92 @@
 # `openhusky-core`
 
-Zero-framework Java 21 Virtual-Thread Agent Runtime microkernel (depends only on `openhusky-ai` and `openhusky-session`).
+Zero-framework Java 17+ (native JDK 21+ Virtual Threads via `HuskyExecutors`) Agent Runtime microkernel — depends strictly on `openhusky-ai` and `openhusky-session` (enforced by `ArchitectureGuardrailTest`).
+
+## Maven Coordinates
+
+```xml
+<dependency>
+    <groupId>dev.openhusky</groupId>
+    <artifactId>openhusky-core</artifactId>
+    <version>0.7.0</version>
+</dependency>
+```
+
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
 
 ## Core Capabilities
 
-- **`AgentRuntime` & `AgentSession` & `AgentLoop`**:
-  - Virtual-thread concurrent execution for `ToolExecutionMode.PARALLEL_SAFE` tools; ordered execution for `SEQUENTIAL` / sensitive tools.
-  - **Multimodal & Live Switching**: `session.prompt(Message.UserMessage, ...)`, live `session.setModel(...)` / `session.setReasoningEffort(...)` (persisting `ModelChangeEntry` and emitting `AgentEvent.ModelChanged`), and `session.compactNow()`.
-  - **Steering & Follow-up**: Mid-run `session.steer(...)` at tool boundaries (synthesizing skipped `ToolResultBlock`s) and `session.followUp(...)` continuation turns.
-  - **Cooperative Cancellation & Budgets**: Linked `AbortSignal.createLinked(...)` propagation, per-tool `AgentTool.timeout()` / `AgentRuntime.toolTimeout()`, `maxTotalTokensPerRun`, `maxRunDuration`, and single-active-run concurrency guard.
-- **Declarative Java 21 Tool DX (`@Tool`, `@ToolParam`, `AnnotatedToolScanner`)**:
-  - Pure JDK 21 reflection + Jackson JSON Schema generation (primitives, `BigDecimal`, `Enum`, `List`/`Set`/arrays, `Map`, `Optional<T>`, cycle-safe nested `record`/POJO), `AgentRuntime.Builder.toolsFrom(beans...)`, and auto-injection of `ToolContext`, `Principal`, and `AbortSignal`.
-- **Unified AG-UI-Aligned Event Stream (`AgentEvent`)**:
-  - Single `sealed interface` covering runs, turns, steps, text/thinking/`ToolCallDelta` streams, tool progress, `ToolCallFinished` (`details`), approvals, `StateDelta` (with `null` key deletion), steering, compaction, `ModelChanged`, and `DoomLoopDetected`.
-- **Production Reliability Interceptors**:
-  - `OutputOffloadToolInterceptor`: disk spill or in-memory head+tail truncation for huge tool outputs while preserving `ImageBlock`s and populating `details`.
-  - `DoomLoopGuardInterceptor`: stateless history detection of repeated identical tool calls with configurable `nudgeThreshold` (default 3) and `breakThreshold` (default 5).
+- **`AgentRuntime`, `AgentSession` & `AgentLoop`**:
+  - Virtual-thread concurrent execution for `PARALLEL_SAFE` tools, optional mid-stream **`eagerToolExecution(true)`**, and zero-extra-round-trip presentation tools (`AgentTool.endsTurnOnSuccess()`).
+  - **Per-Run Multi-Tenancy (`RunOptions`) & Dual Queues**: Per-request overrides of `llmClient`, `model`, `permissionPolicy`, `systemPrompt`, `toolProviders`, `serverTools`, budgets, and typed `toolAttributes`, plus mid-run `steer(...)`, `followUp(...)`, and non-destructive `Command.Inject`.
+  - **Cooperative Cancellation & Cluster SPIs**: Cascading `AbortSignal`, 3-stage `CancelTiming`, `SessionLeaseManager`, `RunControlPlane`, `ApprovalMode.SUSPEND`, `ConcurrentRunPolicy`, and `AgentRuntime.shutdownGracefully(Duration)`.
+- **Dynamic Tooling & Zero-Dep Schema DX (RFC-020)**:
+  - Per-step dynamic **`ToolProvider`** (`ToolResolutionContext` → step-frozen `ResolvedToolCatalog` with deterministic insertion order for Prompt Cache stability).
+  - First-class deeply frozen **`ToolContext.state()`** and compile-time typed **`ToolContextKey<T>`** attributes.
+  - `@Tool` / `@ToolParam` (targeting `PARAMETER`, `RECORD_COMPONENT`, and `FIELD`) with zero-dependency reflective Bean Validation (`jakarta.validation.constraints.*` / `javax.validation.constraints.*`) and Swagger (`@Schema`) metadata, `sealed interface` polymorphic JSON Schema generation, and pre-compiled tool argument validation.
+- **Non-Bypassable Safety Guardrails & Tenant Quotas (RFC-022)**:
+  - `dev.openhusky.core.guardrail`: `InputGuardrail` (`BLOCKING` and `PARALLEL_TRIPWIRE` with optional output buffering), real-time `OutputStreamGuardrail`, `SlidingWindowBatchOutputGuardrail`, `KeywordBlocklistGuardrail`, and `RegexPiiGuardrail` (with Chinese ID & Luhn checks).
+  - `dev.openhusky.core.quota`: `QuotaPolicy` SPI, `InMemoryTenantQuotaPolicy` (concurrent runs, subagent concurrency, RPM, TPM, daily USD cost), and `QuotaExceededException`.
+- **Multi-Pod Artifacts, Long-Term Memory & Knowledge Citations (RFC-024)**:
+  - `dev.openhusky.core.artifact`: `ArtifactStore` (`InMemoryArtifactStore`, `LocalFileArtifactStore`, plus `JdbcArtifactStore` in `openhusky-cluster-jdbc`), `ArtifactToolkit` (`read_artifact`, `list_artifacts`), and `OutputOffloadToolInterceptor.spillingTo(artifactStore, maxInlineChars)`.
+  - `dev.openhusky.core.memory`: `MemoryStore` (`InMemoryMemoryStore`, `JdbcMemoryStore`), `MemoryToolkit` (`memory_remember`, `memory_recall`, `memory_forget`), and `AsyncMemoryIngestionListener` + `MemoryExtractor`.
+  - `dev.openhusky.core.knowledge`: `KnowledgeRetriever` SPI, `KnowledgeChunk`, structured `Citation`, and `KnowledgeToolkit` (`search_knowledge`).
+- **Same-Session `Handoff`, `PlanToolkit`, Async Subagents & Durable Scheduling (RFC-018/019/025)**:
+  - `dev.openhusky.core.handoff`: `AgentProfile` + auto-generated `transfer_to_<profileId>` (`HandoffTool`) + `PermissionPolicy.strictest(...)` for zero-re-narration, single-lease, single-SSE-stream specialist handoffs.
+  - `dev.openhusky.core.plan`: `PlanToolkit` (`update_plan`) syncing structured multi-step progress into the `plan` state namespace.
+  - Unified sync/async `SubagentTool` (`BackgroundSubagentManager`, `SubagentControlToolkit`) and pure-JDK `ScheduleDispatcher` (`CronExpression`, `ScheduleToolkit`).
 - **Cut-Point-Safe Context Governance**:
-  - `ToolPairSanitizer` + `CompactionCutPoint` (never splits `ToolCall`/`ToolResult` pairs) + `ContextPipeline.prepareBranch(...)` + `StructuredCompactor` (incremental Goal/Constraints/Progress/Artifacts/Next-Steps summaries with deterministic fallback) + `ContextOverflowException` single-retry recovery.
-- **Minimal Multi-Agent Delegation (`SubagentTool`)**:
-  - `PARALLEL_SAFE` Agent-as-Tool primitive with `SessionHeader.parentSessionId` lineage, optional `inheritHistory` fork, linked `AbortSignal` cancellation, `maxDelegationDepth` guard, and progress forwarding.
+  - `ContextStrategy` / `ContextPipeline` (`maxRecentTurns`, `ToolPairSanitizer`, `CompactionCutPoint`, `StructuredCompactor`, pluggable `TokenEstimator`, `DoomLoopGuardInterceptor`).
 
 ## Quickstart
 
 ```java
+ToolContextKey<String> REGION_KEY = ToolContextKey.of("region", String.class, "us-east");
+
+ArtifactStore artifacts = new InMemoryArtifactStore();
+MemoryStore memory = new InMemoryMemoryStore();
+
+AgentProfile triage = AgentProfile.builder("triage")
+        .description("Front-desk triage specialist")
+        .systemPrompt("Classify the customer request and transfer billing issues to billing.")
+        .handoffTarget("billing")
+        .build();
+
+AgentProfile billing = AgentProfile.builder("billing")
+        .description("Billing & refund specialist")
+        .systemPrompt("Handle invoice and refund inquiries accurately.")
+        .toolsFrom(billingTools)
+        .build();
+
 AgentRuntime runtime = AgentRuntime.builder()
         .llmClient(LlmClient.of(provider).withInterceptor(RetryInterceptor.defaults()))
-        .model(ModelCatalog.defaults().require("gpt-4o"))
-        .systemPromptSupplier(ctx -> "You are helping principal " + ctx.principal().id())
-        .toolsFrom(myToolBean)
+        .model(ModelCatalog.defaults().require("gpt-4.1"))
+        .profile(triage)
+        .profile(billing)
+        .defaultProfileId("triage")
+        .tools(ArtifactToolkit.tools(artifacts))
+        .tools(MemoryToolkit.tools(memory))
+        .tools(PlanToolkit.tools())
+        .inputGuardrail(RegexPiiGuardrail.defaults())
+        .outputStreamGuardrail(RegexPiiGuardrail.defaults())
+        .quotaPolicy(InMemoryTenantQuotaPolicy.builder()
+                .defaultLimits(InMemoryTenantQuotaPolicy.TenantLimits.builder()
+                        .maxConcurrentRuns(10)
+                        .requestsPerMinute(60)
+                        .build())
+                .build())
         .permissionPolicy(PermissionPolicy.failClosed()
-                .allow("search_products")
-                .requireApproval("create_order")
+                .allow("transfer_to_billing", "read_artifact", "memory_recall", "update_plan")
+                .requireApproval("refund_order")
                 .build())
         .approvalHandler(req -> ApprovalDecision.approveOnce())
         .stepInterceptor(DoomLoopGuardInterceptor.defaults())
-        .toolInterceptor(OutputOffloadToolInterceptor.inMemory(32_768))
+        .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(artifacts, 32_768))
         .build();
 
-AgentSession session = runtime.openSession("session-1", Principal.of("user-42"));
-RunResult result = session.prompt("Find running shoes under $80", event -> {
+AgentSession session = runtime.openSession("session-1", Principal.of("user-42", "acme"));
+RunOptions opts = RunOptions.builder().toolAttribute(REGION_KEY, "eu-west").build();
+RunResult result = session.prompt("Please check invoice #9012 and issue a refund.", opts, event -> {
     if (event instanceof AgentEvent.TextDelta td) {
         System.out.print(td.delta());
     }
@@ -51,9 +98,6 @@ RunResult result = session.prompt("Find running shoes under $80", event -> {
 ```bash
 # Offline unit, integration & ArchUnit guardrail tests
 ./mvnw -B -ntp test -pl core/openhusky-core
-
-# Full reactor suite
-./mvnw -B -ntp test
 
 # Live end-to-end LiteLLM test (requires LITELLM_BASE_URL & LITELLM_API_KEY)
 ./mvnw -B -ntp test -Plive-tests -Dtest=LiteLLMCoreLiveTest

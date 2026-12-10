@@ -272,7 +272,7 @@ async function handleSendPrompt(ev) {
 async function bootstrap() {
   try {
     state.meta = await fetchMeta();
-    dom.versionBadge.textContent = `v${state.meta.version || '0.8.0'}`;
+    dom.versionBadge.textContent = `v${state.meta.version || '0.7.0'}`;
     dom.agentSelect.replaceChildren();
     for (const a of state.meta.agents || []) {
       const opt = document.createElement('option');

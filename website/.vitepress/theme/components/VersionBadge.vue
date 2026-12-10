@@ -5,5 +5,5 @@ defineProps<{
 </script>
 
 <template>
-  <span class="oh-ver-badge">{{ label || 'v0.5.0' }}</span>
+  <span class="oh-ver-badge">{{ label || 'v0.7.0' }}</span>
 </template>

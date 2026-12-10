@@ -8,50 +8,49 @@ const props = withDefaults(
   { lang: 'en' }
 )
 
+const VERSION = '0.7.0'
+
 const modules = [
-  { id: 'openhusky-core', label: 'openhusky-core', version: '0.6.0', isBom: false },
-  { id: 'openhusky-bom', label: 'openhusky-bom (BOM)', version: '0.6.0', isBom: true },
-  { id: 'openhusky-spring-boot-starter', label: 'openhusky-spring-boot-starter', version: '0.6.0', isBom: false },
-  { id: 'openhusky-cluster-jdbc', label: 'openhusky-cluster-jdbc', version: '0.6.0', isBom: false },
-  { id: 'openhusky-session-jdbc', label: 'openhusky-session-jdbc', version: '0.6.0', isBom: false },
-  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', version: '0.6.0', isBom: false },
-  { id: 'openhusky-agui', label: 'openhusky-agui', version: '0.6.0', isBom: false },
-  { id: 'openhusky-a2a', label: 'openhusky-a2a', version: '0.6.0', isBom: false },
-  { id: 'openhusky-eval', label: 'openhusky-eval', version: '0.6.0', isBom: false },
-  { id: 'openhusky-otel', label: 'openhusky-otel', version: '0.6.0', isBom: false },
-  { id: 'openhusky-mcp', label: 'openhusky-mcp', version: '0.6.0', isBom: false },
-  { id: 'openhusky-skills', label: 'openhusky-skills', version: '0.6.0', isBom: false },
-  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', version: '0.6.0', isBom: false },
-  { id: 'openhusky-sandbox-instabox', label: 'openhusky-sandbox-instabox', version: '0.6.0', isBom: false },
+  { id: 'openhusky-core', label: 'openhusky-core', isBom: false },
+  { id: 'openhusky-bom', label: 'openhusky-bom (BOM)', isBom: true },
+  { id: 'openhusky-spring-boot-starter', label: 'openhusky-spring-boot-starter', isBom: false },
+  { id: 'openhusky-ai', label: 'openhusky-ai', isBom: false },
+  { id: 'openhusky-session', label: 'openhusky-session', isBom: false },
+  { id: 'openhusky-session-sqlite', label: 'openhusky-session-sqlite', isBom: false },
+  { id: 'openhusky-session-jdbc', label: 'openhusky-session-jdbc', isBom: false },
+  { id: 'openhusky-cluster-jdbc', label: 'openhusky-cluster-jdbc', isBom: false },
+  { id: 'openhusky-flow', label: 'openhusky-flow', isBom: false },
+  { id: 'openhusky-devui', label: 'openhusky-devui', isBom: false },
+  { id: 'openhusky-eval', label: 'openhusky-eval', isBom: false },
+  { id: 'openhusky-agui', label: 'openhusky-agui', isBom: false },
+  { id: 'openhusky-mcp', label: 'openhusky-mcp', isBom: false },
+  { id: 'openhusky-a2a', label: 'openhusky-a2a', isBom: false },
+  { id: 'openhusky-skills', label: 'openhusky-skills', isBom: false },
+  { id: 'openhusky-otel', label: 'openhusky-otel', isBom: false },
+  { id: 'openhusky-sandbox', label: 'openhusky-sandbox', isBom: false },
+  { id: 'openhusky-sandbox-instabox', label: 'openhusky-sandbox-instabox', isBom: false },
 ]
 
 const buildTool = ref<'maven' | 'gradle'>('maven')
 const selectedModule = ref(modules[0].id)
 const copied = ref(false)
 
-const currentModule = computed(() => modules.find((m) => m.id === selectedModule.value) || modules[0])
+const currentModule = computed(
+  () => modules.find((m) => m.id === selectedModule.value) || modules[0]
+)
 
 const snippet = computed(() => {
   const art = currentModule.value.id
   if (currentModule.value.isBom) {
     if (buildTool.value === 'maven') {
-      return `<dependencyManagement>\n  <dependencies>\n    <dependency>\n      <groupId>dev.openhusky</groupId>\n      <artifactId>openhusky-bom</artifactId>\n      <version>0.6.0</version>\n      <type>pom</type>\n      <scope>import</scope>\n    </dependency>\n  </dependencies>\n</dependencyManagement>`
+      return `<dependencyManagement>\n  <dependencies>\n    <dependency>\n      <groupId>dev.openhusky</groupId>\n      <artifactId>openhusky-bom</artifactId>\n      <version>${VERSION}</version>\n      <type>pom</type>\n      <scope>import</scope>\n    </dependency>\n  </dependencies>\n</dependencyManagement>`
     }
-    return `implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))`
+    return `implementation(platform("dev.openhusky:openhusky-bom:${VERSION}"))`
   }
   if (buildTool.value === 'maven') {
-    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>0.6.0</version>\n</dependency>`
+    return `<dependency>\n  <groupId>dev.openhusky</groupId>\n  <artifactId>${art}</artifactId>\n  <version>${VERSION}</version>\n</dependency>`
   }
-  return `implementation("dev.openhusky:${art}:0.6.0")`
-})
-
-const inlinePreview = computed(() => {
-  const art = currentModule.value.id
-  return buildTool.value === 'maven'
-    ? `dev.openhusky:${art}:0.6.0  (Maven Central · JDK 17+ / 21+ Virtual Threads)`
-    : currentModule.value.isBom
-      ? `implementation(platform("dev.openhusky:openhusky-bom:0.6.0"))`
-      : `implementation("dev.openhusky:${art}:0.6.0")`
+  return `implementation("dev.openhusky:${art}:${VERSION}")`
 })
 
 async function copySnippet() {
@@ -70,17 +69,19 @@ const labels = computed(() =>
   props.lang === 'zh'
     ? {
         maven: 'Maven',
-        gradle: 'Gradle (Kotlin)',
-        copy: '复制依赖',
+        gradle: 'Gradle',
+        copy: '复制',
         copied: '已复制',
-        meta: 'JDK 17+（JDK 21+ 自动虚拟线程）· MIT 协议 · 零 Spring 强制依赖',
+        selectAria: '选择 OpenHusky 模块',
+        meta: `Maven Central · v${VERSION} · 18 个发布模块 · Java 17+ / JDK 21+ 虚拟线程`,
       }
     : {
         maven: 'Maven',
-        gradle: 'Gradle (Kotlin)',
+        gradle: 'Gradle',
         copy: 'Copy',
         copied: 'Copied',
-        meta: 'JDK 17+ (JDK 21+ Virtual Threads) · MIT License · Zero Spring lock-in',
+        selectAria: 'Select OpenHusky artifact',
+        meta: `Maven Central · v${VERSION} · 18 published artifacts · Java 17+ / JDK 21+ Virtual Threads`,
       }
 )
 </script>
@@ -112,10 +113,10 @@ const labels = computed(() =>
           <select
             v-model="selectedModule"
             class="oh-module-select"
-            aria-label="Maven artifact"
+            :aria-label="labels.selectAria"
           >
             <option v-for="m in modules" :key="m.id" :value="m.id">
-              {{ m.label }} ({{ m.version }})
+              {{ m.label }}
             </option>
           </select>
           <button type="button" class="oh-copy-btn" @click="copySnippet">
@@ -135,8 +136,6 @@ const labels = computed(() =>
 
       <div class="oh-install-foot">
         <span class="oh-dot" />
-        <span>{{ inlinePreview }}</span>
-        <span class="oh-foot-sep">·</span>
         <span>{{ labels.meta }}</span>
       </div>
     </div>
@@ -145,17 +144,16 @@ const labels = computed(() =>
 
 <style scoped>
 .oh-install-wrap {
-  max-width: 780px;
-  margin: 8px auto 24px;
+  max-width: 760px;
+  margin: 4px auto 32px;
   padding: 0 24px;
 }
 
 .oh-install-card {
   border-radius: 14px;
   border: 1px solid var(--oh-card-border);
-  background: var(--oh-card-bg);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 12px 32px -16px rgba(15, 23, 42, 0.18);
+  background: var(--oh-card-elevated);
+  box-shadow: var(--oh-shadow-md);
   overflow: hidden;
 }
 
@@ -172,10 +170,10 @@ const labels = computed(() =>
 
 .oh-install-tabs {
   display: inline-flex;
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   border-radius: 8px;
-  background: rgba(148, 163, 184, 0.12);
+  background: rgba(148, 163, 184, 0.14);
 }
 
 .oh-tab-btn {
@@ -187,13 +185,13 @@ const labels = computed(() =>
   padding: 5px 12px;
   border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .oh-tab-btn.active {
   background: var(--vp-c-bg);
   color: var(--vp-c-brand-1);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .oh-install-controls {
@@ -211,6 +209,7 @@ const labels = computed(() =>
   background: var(--vp-c-bg);
   color: var(--vp-c-text-1);
   cursor: pointer;
+  max-width: 240px;
 }
 
 .oh-copy-btn {
@@ -235,21 +234,20 @@ const labels = computed(() =>
 
 .oh-install-code {
   margin: 0;
-  padding: 14px 18px;
+  padding: 16px 20px;
   background: var(--oh-code-bg);
   color: #e2e8f0;
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.6;
   overflow-x: auto;
 }
 
 .oh-install-foot {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
+  gap: 9px;
+  padding: 9px 16px;
   font-size: 12px;
   color: var(--vp-c-text-2);
   border-top: 1px solid var(--oh-card-border);
@@ -259,11 +257,8 @@ const labels = computed(() =>
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #10b981;
+  background: var(--oh-accent-emerald);
   box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
-}
-
-.oh-foot-sep {
-  opacity: 0.45;
+  flex-shrink: 0;
 }
 </style>

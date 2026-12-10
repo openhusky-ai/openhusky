@@ -1,213 +1,174 @@
 import { defineConfig } from 'vitepress'
 
-const ogTitle = 'OpenHusky — Production Agent Harness & Embeddable Runtime for Java'
+const ogTitle = 'OpenHusky — The Embeddable Agent Runtime for Java'
 const ogDescription =
-  'Zero-framework Java 17+ Agent Harness & embeddable Runtime (native JDK 21+ Virtual Threads) for high-concurrency consumer apps, e-commerce copilots & enterprise systems: eager parallel & zero-round-trip presentation tools, stateless multi-pod JDBC fencing cluster, fail-closed suspend HITL, L0-L4 sandboxes, AG-UI, A2A, MCP, Skills, OTel GenAI & fail-closed trajectory replay/RL eval.'
+  'Zero-framework Java 17+ microkernel with native JDK 21 virtual threads. Build, govern, debug, and scale production AI agents without Spring or reactive lock-in.'
+
+const zhDescription =
+  '零框架 Java 17+ 微内核（JDK 21+ 原生虚拟线程）。无需绑定 Spring 或响应式栈，一站式构建、治理、调试并横向扩展生产级 AI Agent。'
 
 const enGuideSidebar = [
   {
-    text: 'Introduction',
+    text: 'Getting Started',
     items: [
-      { text: 'Overview & Architecture', link: '/guide/what-is-openhusky' },
-      { text: 'Getting Started', link: '/guide/getting-started' },
-      { text: 'Framework Comparison', link: '/guide/comparison' },
+      { text: 'Introduction', link: '/guide/what-is-openhusky' },
+      { text: 'Quickstart', link: '/guide/getting-started' },
+      { text: 'Why OpenHusky', link: '/guide/comparison' },
     ],
   },
   {
-    text: 'Runtime Core',
+    text: 'Core Runtime',
     items: [
-      { text: 'Model Gateway (openhusky-ai)', link: '/guide/providers' },
-      { text: 'Tools & Structured Output', link: '/guide/tools-and-structured-output' },
-      { text: 'Sessions, State & Live Control', link: '/guide/sessions-and-control' },
-      { text: 'Security & Multi-Tenant Isolation', link: '/guide/security-and-multi-tenant' },
+      { text: 'Models & Gateways', link: '/guide/providers' },
+      { text: 'Tools & Schemas', link: '/guide/tools-and-structured-output' },
+      { text: 'Sessions & Wakeups', link: '/guide/sessions-and-control' },
+      { text: 'Artifacts, Memory & RAG', link: '/guide/memory-and-knowledge' },
+      { text: 'Multi-Agent & Flow', link: '/guide/multi-agent-and-flow' },
+      { text: 'Guardrails & Security', link: '/guide/security-and-multi-tenant' },
     ],
   },
   {
-    text: 'Ecosystem & Reference Apps',
+    text: 'Ecosystem',
     items: [
-      { text: 'Protocol & Extension Overview', link: '/guide/protocols-and-extensions' },
-      { text: 'Showcase & Coding Harness', link: '/guide/examples-and-harness' },
-    ],
-  },
-  {
-    text: 'Next Sections',
-    items: [
-      { text: 'Integrations (Cluster, A2A, AG-UI, MCP, Skills, Sandbox, OTel, Eval)', link: '/integrations/cluster' },
-      { text: 'Manual (Spring Boot & Production)', link: '/manual/spring-boot-integration' },
-      { text: 'API & Configuration Reference', link: '/reference/api-core' },
+      { text: 'Protocols & Extensions', link: '/guide/protocols-and-extensions' },
+      { text: 'Examples & Harness', link: '/guide/examples-and-harness' },
     ],
   },
 ]
 
 const enIntegrationsSidebar = [
   {
-    text: 'Cluster, Protocols & Extensions',
+    text: 'Protocols',
     items: [
-      { text: 'Multi-Pod Cluster & JDBC (openhusky-cluster-jdbc)', link: '/integrations/cluster' },
-      { text: 'AG-UI v1.0 Streaming (openhusky-agui)', link: '/integrations/ag-ui' },
-      { text: 'Agent2Agent Protocol (openhusky-a2a)', link: '/integrations/a2a' },
-      { text: 'Model Context Protocol (openhusky-mcp)', link: '/integrations/mcp' },
-      { text: 'Agent Skills & AGENTS.md (openhusky-skills)', link: '/integrations/skills' },
-      { text: 'Execution Sandbox Plane (openhusky-sandbox)', link: '/integrations/sandbox' },
-      { text: 'OpenTelemetry GenAI (openhusky-otel)', link: '/integrations/otel' },
-      { text: 'Trajectory Replay & Eval (openhusky-eval)', link: '/integrations/eval' },
+      { text: 'AG-UI Streaming', link: '/integrations/ag-ui' },
+      { text: 'MCP Client & Server', link: '/integrations/mcp' },
+      { text: 'Agent2Agent (A2A)', link: '/integrations/a2a' },
+      { text: 'Agent Skills', link: '/integrations/skills' },
     ],
   },
   {
-    text: 'Related Documentation',
+    text: 'Scale & Execution',
     items: [
-      { text: 'Protocol & Extension Overview', link: '/guide/protocols-and-extensions' },
-      { text: 'Security & Multi-Tenant Isolation', link: '/guide/security-and-multi-tenant' },
-      { text: 'Embedding in Spring Boot', link: '/manual/spring-boot-integration' },
-      { text: '19-Module Matrix (16 BOM)', link: '/reference/modules' },
+      { text: 'JDBC Multi-Pod Cluster', link: '/integrations/cluster' },
+      { text: 'Execution Sandboxes', link: '/integrations/sandbox' },
+      { text: 'OpenTelemetry & Metrics', link: '/integrations/otel' },
+    ],
+  },
+  {
+    text: 'Orchestration, DevUI & Eval',
+    items: [
+      { text: 'Flow Orchestration', link: '/integrations/flow' },
+      { text: 'Embedded DevUI', link: '/integrations/devui' },
+      { text: 'Evaluation & Replay', link: '/integrations/eval' },
     ],
   },
 ]
 
 const enManualSidebar = [
   {
-    text: 'Practical Manual',
+    text: 'Production Manual',
     items: [
-      { text: 'Embedding in Spring Boot', link: '/manual/spring-boot-integration' },
-      { text: 'Production Cookbook', link: '/manual/production-handbook' },
-      { text: 'Testing, Errors & Troubleshooting', link: '/manual/testing-and-troubleshooting' },
-    ],
-  },
-  {
-    text: 'Related Reference',
-    items: [
-      { text: 'Multi-Pod Cluster & JDBC', link: '/integrations/cluster' },
-      { text: 'Trajectory Replay & Eval', link: '/integrations/eval' },
-      { text: 'Spring Boot Configuration Properties', link: '/reference/configuration' },
-      { text: 'Core Runtime & AI API', link: '/reference/api-core' },
-      { text: 'Session SPI & AG-UI HTTP API', link: '/reference/api-session-and-agui' },
+      { text: 'Spring Boot Integration', link: '/manual/spring-boot-integration' },
+      { text: 'Multi-Tenant SaaS', link: '/manual/multi-tenant-saas' },
+      { text: 'End-to-End Recipes', link: '/manual/recipes' },
+      { text: 'Production Operations', link: '/manual/production-handbook' },
+      { text: 'Testing & Troubleshooting', link: '/manual/testing-and-troubleshooting' },
+      { text: 'Examples & Harness', link: '/manual/examples-and-harness' },
     ],
   },
 ]
 
 const enReferenceSidebar = [
   {
-    text: 'API & Configuration Reference',
+    text: 'Reference',
     items: [
-      { text: 'Core Runtime & AI API', link: '/reference/api-core' },
-      { text: 'Session SPI & AG-UI HTTP API', link: '/reference/api-session-and-agui' },
-      { text: 'Spring Boot Properties (openhusky.*)', link: '/reference/configuration' },
-      { text: '19-Module Matrix (16 BOM)', link: '/reference/modules' },
-    ],
-  },
-  {
-    text: 'Guides & Manual',
-    items: [
-      { text: 'Getting Started', link: '/guide/getting-started' },
-      { text: 'Multi-Pod Cluster & JDBC', link: '/integrations/cluster' },
-      { text: 'Agent2Agent Protocol (A2A)', link: '/integrations/a2a' },
-      { text: 'Trajectory Replay & Eval', link: '/integrations/eval' },
-      { text: 'Embedding in Spring Boot', link: '/manual/spring-boot-integration' },
-      { text: 'Testing, Errors & Troubleshooting', link: '/manual/testing-and-troubleshooting' },
+      { text: 'Module Matrix', link: '/reference/modules' },
+      { text: 'Configuration', link: '/reference/configuration' },
+      { text: 'Core, AI & Flow API', link: '/reference/api-core' },
+      { text: 'Session & Protocol API', link: '/reference/api-session-and-agui' },
     ],
   },
 ]
 
 const zhGuideSidebar = [
   {
-    text: '入门与架构',
+    text: '快速入门',
     items: [
-      { text: '架构概览与设计原则', link: '/zh/guide/what-is-openhusky' },
-      { text: '5 分钟快速开始', link: '/zh/guide/getting-started' },
-      { text: '框架选型与对比', link: '/zh/guide/comparison' },
+      { text: '什么是 OpenHusky', link: '/zh/guide/what-is-openhusky' },
+      { text: '快速开始', link: '/zh/guide/getting-started' },
+      { text: '框架选型对比', link: '/zh/guide/comparison' },
     ],
   },
   {
-    text: '运行时核心',
+    text: '核心运行时',
     items: [
-      { text: '模型网关 (openhusky-ai)', link: '/zh/guide/providers' },
-      { text: '工具与结构化输出', link: '/zh/guide/tools-and-structured-output' },
-      { text: '会话树、状态与实时控制', link: '/zh/guide/sessions-and-control' },
-      { text: '安全权限与多租户隔离', link: '/zh/guide/security-and-multi-tenant' },
+      { text: '模型与云网关', link: '/zh/guide/providers' },
+      { text: '工具与动态挂载', link: '/zh/guide/tools-and-structured-output' },
+      { text: '会话、状态与唤醒', link: '/zh/guide/sessions-and-control' },
+      { text: '产物、记忆与检索', link: '/zh/guide/memory-and-knowledge' },
+      { text: '多 Agent 与编排', link: '/zh/guide/multi-agent-and-flow' },
+      { text: '安全护栏与治理', link: '/zh/guide/security-and-multi-tenant' },
     ],
   },
   {
-    text: '生态与参考应用',
+    text: '生态与示例',
     items: [
-      { text: '协议与扩展体系总览', link: '/zh/guide/protocols-and-extensions' },
-      { text: '在线演示与 Harness 工作台', link: '/zh/guide/examples-and-harness' },
-    ],
-  },
-  {
-    text: '进阶章节',
-    items: [
-      { text: '集群、协议与扩展 (Cluster / A2A / AG-UI / Eval)', link: '/zh/integrations/cluster' },
-      { text: '实战手册 (Spring Boot 与生产指南)', link: '/zh/manual/spring-boot-integration' },
-      { text: 'API 与配置参考手册', link: '/zh/reference/api-core' },
+      { text: '协议与扩展总览', link: '/zh/guide/protocols-and-extensions' },
+      { text: '示例与工作台', link: '/zh/guide/examples-and-harness' },
     ],
   },
 ]
 
 const zhIntegrationsSidebar = [
   {
-    text: '集群、协议与扩展层',
+    text: '开放协议',
     items: [
-      { text: '多 Pod 集群与 JDBC (openhusky-cluster-jdbc)', link: '/zh/integrations/cluster' },
-      { text: 'AG-UI v1.0 流式协议 (openhusky-agui)', link: '/zh/integrations/ag-ui' },
-      { text: 'Agent2Agent 协议 (openhusky-a2a)', link: '/zh/integrations/a2a' },
-      { text: 'Model Context Protocol (openhusky-mcp)', link: '/zh/integrations/mcp' },
-      { text: 'Agent Skills 与 AGENTS.md (openhusky-skills)', link: '/zh/integrations/skills' },
-      { text: '沙箱执行层 (openhusky-sandbox)', link: '/zh/integrations/sandbox' },
-      { text: 'OpenTelemetry GenAI 可观测性 (openhusky-otel)', link: '/zh/integrations/otel' },
-      { text: '轨迹录制、回放与评测 (openhusky-eval)', link: '/zh/integrations/eval' },
+      { text: 'AG-UI 流式协议', link: '/zh/integrations/ag-ui' },
+      { text: 'MCP 双向协议', link: '/zh/integrations/mcp' },
+      { text: 'A2A 多代理协作', link: '/zh/integrations/a2a' },
+      { text: 'Agent Skills', link: '/zh/integrations/skills' },
     ],
   },
   {
-    text: '相关文档',
+    text: '集群与执行',
     items: [
-      { text: '协议与扩展体系总览', link: '/zh/guide/protocols-and-extensions' },
-      { text: '安全权限与多租户隔离', link: '/zh/guide/security-and-multi-tenant' },
-      { text: 'Spring Boot 集成实战', link: '/zh/manual/spring-boot-integration' },
-      { text: '19 模块矩阵（16 BOM）', link: '/zh/reference/modules' },
+      { text: '多 Pod JDBC 集群', link: '/zh/integrations/cluster' },
+      { text: 'L0–L4 执行沙箱', link: '/zh/integrations/sandbox' },
+      { text: 'OTel 链路与指标', link: '/zh/integrations/otel' },
+    ],
+  },
+  {
+    text: '编排、调试与评测',
+    items: [
+      { text: '轻量编排 Flow', link: '/zh/integrations/flow' },
+      { text: '嵌入式 DevUI', link: '/zh/integrations/devui' },
+      { text: '离线回放与评测', link: '/zh/integrations/eval' },
     ],
   },
 ]
 
 const zhManualSidebar = [
   {
-    text: '实战手册',
+    text: '生产实战手册',
     items: [
-      { text: 'Spring Boot 集成实战', link: '/zh/manual/spring-boot-integration' },
-      { text: '生产实战指南（Cookbook）', link: '/zh/manual/production-handbook' },
-      { text: '测试、异常体系与故障排查', link: '/zh/manual/testing-and-troubleshooting' },
-    ],
-  },
-  {
-    text: '相关参考',
-    items: [
-      { text: '多 Pod 集群与 JDBC', link: '/zh/integrations/cluster' },
-      { text: '轨迹录制、回放与评测', link: '/zh/integrations/eval' },
-      { text: 'Spring Boot 配置属性参考 (openhusky.*)', link: '/zh/reference/configuration' },
-      { text: '核心运行时与模型网关 API', link: '/zh/reference/api-core' },
-      { text: '会话 SPI 与 AG-UI HTTP 接口', link: '/zh/reference/api-session-and-agui' },
+      { text: 'Spring Boot 集成手册', link: '/zh/manual/spring-boot-integration' },
+      { text: '多租户 SaaS 架构', link: '/zh/manual/multi-tenant-saas' },
+      { text: '端到端场景配方', link: '/zh/manual/recipes' },
+      { text: '部署与运维手册', link: '/zh/manual/production-handbook' },
+      { text: '测试与故障排查', link: '/zh/manual/testing-and-troubleshooting' },
+      { text: '示例项目与工作台', link: '/zh/manual/examples-and-harness' },
     ],
   },
 ]
 
 const zhReferenceSidebar = [
   {
-    text: 'API 与配置参考手册',
+    text: '参考手册',
     items: [
-      { text: '核心运行时与模型网关 API', link: '/zh/reference/api-core' },
-      { text: '会话 SPI 与 AG-UI HTTP 接口', link: '/zh/reference/api-session-and-agui' },
-      { text: 'Spring Boot 配置属性参考 (openhusky.*)', link: '/zh/reference/configuration' },
-      { text: '19 模块矩阵（16 BOM）', link: '/zh/reference/modules' },
-    ],
-  },
-  {
-    text: '指南与实战手册',
-    items: [
-      { text: '5 分钟快速开始', link: '/zh/guide/getting-started' },
-      { text: '多 Pod 集群与 JDBC', link: '/zh/integrations/cluster' },
-      { text: 'Agent2Agent 协议 (A2A)', link: '/zh/integrations/a2a' },
-      { text: '轨迹录制、回放与评测', link: '/zh/integrations/eval' },
-      { text: 'Spring Boot 集成实战', link: '/zh/manual/spring-boot-integration' },
-      { text: '测试、异常体系与故障排查', link: '/zh/manual/testing-and-troubleshooting' },
+      { text: '模块与 BOM 矩阵', link: '/zh/reference/modules' },
+      { text: 'Spring Boot 配置全览', link: '/zh/reference/configuration' },
+      { text: '核心、模型与编排 API', link: '/zh/reference/api-core' },
+      { text: '会话与协议 API', link: '/zh/reference/api-session-and-agui' },
     ],
   },
 ]
@@ -241,6 +202,7 @@ export default defineConfig({
   themeConfig: {
     logo: '/logo.svg',
     siteTitle: 'OpenHusky',
+    outline: [2, 3],
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/openhusky-ai/openhusky' },
@@ -280,13 +242,13 @@ export default defineConfig({
       description: ogDescription,
       themeConfig: {
         nav: [
-          { text: 'Guide', link: '/guide/getting-started', activeMatch: '/guide/' },
+          { text: 'Guide', link: '/guide/what-is-openhusky', activeMatch: '/guide/' },
           { text: 'Integrations', link: '/integrations/ag-ui', activeMatch: '/integrations/' },
           { text: 'Manual', link: '/manual/spring-boot-integration', activeMatch: '/manual/' },
-          { text: 'Reference', link: '/reference/api-core', activeMatch: '/reference/' },
+          { text: 'Reference', link: '/reference/modules', activeMatch: '/reference/' },
           { text: 'Live Demo', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.6.0',
+            text: 'v0.7.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },
@@ -301,7 +263,7 @@ export default defineConfig({
           '/reference/': enReferenceSidebar,
         },
         footer: {
-          message: 'Released under the MIT License. Java 17+ compatible · Native JDK 21+ Virtual Threads.',
+          message: 'Released under the MIT License · Java 17+ · Native JDK 21+ Virtual Threads.',
           copyright: 'Copyright © 2025-2026 OpenHusky Contributors',
         },
       },
@@ -312,17 +274,16 @@ export default defineConfig({
       lang: 'zh-CN',
       link: '/zh/',
       title: 'OpenHusky',
-      description:
-        '面向 Java 的生产级 Agent Harness 与可嵌入 Agent 运行时（JDK 17+，JDK 21+ 自动原生虚拟线程），专为高并发 ToC、电商导购与企业级 ToB 系统打造：流式提前执行与零额外轮次展示工具、无状态多 Pod JDBC Fencing 集群、挂起式 HITL、L0–L4 沙箱、AG-UI/A2A/MCP/Skills、OTel GenAI 与零副作用回放评测。',
+      description: zhDescription,
       themeConfig: {
         nav: [
-          { text: '文档指南', link: '/zh/guide/getting-started', activeMatch: '/zh/guide/' },
-          { text: '协议与扩展', link: '/zh/integrations/ag-ui', activeMatch: '/zh/integrations/' },
+          { text: '指南', link: '/zh/guide/what-is-openhusky', activeMatch: '/zh/guide/' },
+          { text: '生态集成', link: '/zh/integrations/ag-ui', activeMatch: '/zh/integrations/' },
           { text: '实战手册', link: '/zh/manual/spring-boot-integration', activeMatch: '/zh/manual/' },
-          { text: '参考手册', link: '/zh/reference/api-core', activeMatch: '/zh/reference/' },
+          { text: '参考手册', link: '/zh/reference/modules', activeMatch: '/zh/reference/' },
           { text: '在线演示', link: 'https://demo.openhusky.dev' },
           {
-            text: 'v0.6.0',
+            text: 'v0.7.0',
             items: [
               { text: 'Maven Central', link: 'https://central.sonatype.com/search?q=g:dev.openhusky' },
               { text: 'Javadoc', link: 'https://javadoc.io/doc/dev.openhusky/openhusky-core' },
@@ -348,7 +309,7 @@ export default defineConfig({
         returnToTopLabel: '回到顶部',
         langMenuLabel: '切换语言',
         footer: {
-          message: '基于 MIT License 开源 · 兼容 Java 17+ · JDK 21+ 自动启用原生虚拟线程',
+          message: '基于 MIT 协议开源 · 兼容 Java 17+ · JDK 21+ 自动启用原生虚拟线程',
           copyright: 'Copyright © 2025-2026 OpenHusky Contributors',
         },
       },

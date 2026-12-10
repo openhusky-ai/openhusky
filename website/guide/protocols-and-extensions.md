@@ -1,56 +1,33 @@
-# Protocol, Cluster & Extension Overview
+# Protocol & Extension Overview
 
-OpenHusky's outer adapter layer connects the `openhusky-core` microkernel to stateless multi-pod JDBC clusters, streaming UI and cross-service agent protocols, external tool servers, progressive domain instructions, isolated L0–L4 execution sandboxes, OpenTelemetry GenAI observability, and lossless trajectory replay & eval—built directly on standard JDK 17+ APIs (with automatic JDK 21+ Virtual Threads) and zero cross-adapter coupling.
+OpenHusky's microkernel stays lean by isolating every protocol, sandbox, observability bridge, orchestrator, and developer tool into its own ArchUnit-enforced module. Adopt only the modules your service needs — every protocol and extension module shares `openhusky-core` with zero sibling coupling.
 
-Each capability lives in an independent Maven module published at **`0.5.0`** (grouped in the repo under `cluster/`, `protocols/`, `sandbox/`, `extensions/`, and `integrations/` with flat `dev.openhusky:openhusky-*` Maven coordinates) and is documented in its own dedicated integration guide.
+## Protocols & Transport Bridges
 
----
+| Module | Guide | What It Provides |
+| --- | --- | --- |
+| `openhusky-agui` | [AG-UI v1.0 Streaming](/integrations/ag-ui) | Pure-JDK & Spring MVC SSE streaming (`AgUiRunner`, `AgUiEventMapper`), resumable `Last-Event-ID`, `STATE_DELTA` JSON Patch, HITL approval broker, HTTP `429` quota mapping, custom `openhusky:*` events. |
+| `openhusky-mcp` | [Model Context Protocol (MCP)](/integrations/mcp) | Bidirectional MCP `2025-11-25`: multi-tenant Client (`McpToolkit`, `McpResourceToolkit`, `McpPromptMapper`, OAuth2) **and** Pure-JDK Stateless-first Server (`McpServer`, `McpHttpServer`, `StdioMcpServerTransport`). |
+| `openhusky-a2a` | [Agent2Agent Protocol (A2A)](/integrations/a2a) | Remote agent discovery (`/.well-known/agent-card.json`), JSON-RPC 2.0 + SSE client (`A2aToolkit`) and server (`A2aTaskRunner`, `A2aJdkHttpHandler`). |
+| `openhusky-skills` | [Agent Skills & `AGENTS.md`](/integrations/skills) | Progressive `agentskills.io` SKILL.md discovery, zero-SnakeYAML frontmatter parser, `SkillToolkit`, and `AGENTS.md` instruction loading. |
+| `openhusky-otel` | [OpenTelemetry GenAI](/integrations/otel) | OTel GenAI spans, dynamic `gen_ai.agent.name` on handoffs, and 13 low-cardinality metrics (TTFT, tokens, tools, HITL, guardrails, quotas, retries, handoffs). |
 
-## Integration Modules at a Glance
+## Execution, Persistence & Cluster Extensions
 
-| Module | Standard / Capability | Key Types | Guide |
-|---|---|---|---|
-| **`openhusky-session-jdbc` & `openhusky-cluster-jdbc`** | **Stateless Multi-Pod Cluster (RFC-014)** over PostgreSQL / MySQL / H2 with fenced leases, durable control inbox, and resumable SSE | `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcA2aTaskStore` | [Multi-Pod Cluster & JDBC](/integrations/cluster) |
-| **`openhusky-agui`** | **AG-UI v1.0** resumable SSE (`EventStreamLog` + `Last-Event-ID`), RFC 6902 `STATE_DELTA` sync, blocking & suspended HITL approvals | `AgUiEvent`, `AgUiEventMapper`, `AgUiRunner`, `AgUiApprovalBroker`, `AgUiSessionProjector`, `AgUiJdkHttpHandler`, `EventStreamLog` | [AG-UI v1.0 Streaming](/integrations/ag-ui) |
-| **`openhusky-a2a`** | **Agent2Agent (A2A) Client & Server (RFC-015)**: `AgentCard` discovery, JSON-RPC 2.0 + SSE, `input-required` ↔ Suspend HITL | `A2aClient`, `A2aToolkit`, `A2aAgentTool`, `A2aTaskRunner`, `A2aTaskStore`, `A2aJdkHttpHandler` | [Agent2Agent Protocol (A2A)](/integrations/a2a) |
-| **`openhusky-mcp`** | **Model Context Protocol (`2025-11-25`)** client over Stdio & Streamable HTTP with OAuth 2.1 PKCE | `McpToolkit`, `McpClient`, `McpServerConfig`, `McpToolAdapter`, `StdioMcpTransport`, `StreamableHttpMcpTransport` | [Model Context Protocol (MCP)](/integrations/mcp) |
-| **`openhusky-skills`** | Progressive **`agentskills.io`** `SKILL.md` catalog + hierarchical **`AGENTS.md`** loading | `SkillRegistry`, `SkillToolkit`, `SkillContextComposer`, `InstructionLoader`, `DirectorySkillSource`, `InMemorySkillSource` | [Agent Skills & AGENTS.md](/integrations/skills) |
-| **`openhusky-sandbox` & `openhusky-sandbox-instabox`** | **Execution Sandbox Plane (L0–L3 + vendor-neutral L4 Remote SPI)** + Firecracker InstaBox reference extension | `AgentSandbox`, `InMemorySandbox`, `LocalHostSandbox`, `LocalOsSandbox`, `DockerSandbox`, `RemoteSandboxProvider`, `SandboxHandle`, `InstaBoxSandboxProvider` | [Execution Sandbox Plane](/integrations/sandbox) |
-| **`openhusky-otel`** | **OpenTelemetry GenAI 2025–2026** tracing (`ContentCaptureMode`, `parts[]`, RFC-016 timing/cancel metrics, trajectory `_ref`) | `OpenHuskyOtel`, `OpenHuskyOtelConfig`, `OtelLlmInterceptor` | [OpenTelemetry GenAI](/integrations/otel) |
-| **`openhusky-eval`** | **Lossless Trajectory Recording, Fail-Closed Replay, Chaos Fault Injection & Eval (RFC-017)** | `OpenHuskyEval`, `TrajectoryRecorder`, `ReplayToolInterceptor`, `ReplayLlmProvider`, `FaultInjector`, `AtifTrajectoryExporter`, `OpenAiJsonlTrajectoryExporter`, `EvalRunner` | [Trajectory Replay & Eval](/integrations/eval) |
+| Module | Guide | What It Provides |
+| --- | --- | --- |
+| `openhusky-session-jdbc` + `openhusky-cluster-jdbc` | [Multi-Pod Cluster & JDBC](/integrations/cluster) | Stateless Kubernetes multi-Pod fencing leases, `JdbcSessionStore`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcArtifactStore`, `JdbcMemoryStore`, PostgreSQL/MySQL `V1–V4` migrations, and `SqlDialect` SPI. |
+| `openhusky-sandbox` + `openhusky-sandbox-instabox` | [Execution Sandboxes (L0–L4)](/integrations/sandbox) | Vendor-neutral `AgentSandbox` abstraction across L0 InMemory, L1 LocalHost, L2 LocalOs, L3 Docker CLI, and L4 Remote MicroVM (`InstaBoxSandboxProvider`). |
 
----
+## Orchestration, Inspection & Evaluation Extensions
 
-## How the Modules Compose
+| Module | Guide | What It Provides |
+| --- | --- | --- |
+| `openhusky-flow` | [Deterministic Flow Orchestration](/integrations/flow) | Zero-dependency DAG primitives (`Flows.sequential`, `parallel`, `route`, `loop`, `whileLoop`, `step`, `agent`), isolated child sessions, HITL `SUSPENDED_WAITING_APPROVAL` passthrough, and `FlowObserver`. |
+| `openhusky-devui` | [Embedded DevUI](/integrations/devui) | One-line `OpenHuskyDevUi.serve(runtime, 8089)` and Spring Boot `/openhusky-ui` with 5 built-in inspector views (Trace Waterfall, State Diff, Branch Tree, Handoff Timeline, HITL Queue) and EvalSet export. |
+| `openhusky-eval` | [Trajectory Replay & Eval](/integrations/eval) | `TrajectoryRecorder`, fail-closed `ReplayLlmProvider`/`ReplayToolProvider`, `FaultInjector`, 3-vote `LlmJudgeGrader`, declarative `EvalSet` runner, `EvalSetDiff` CI gating, and offline HTML reports. |
 
-```text
-                ┌──────────────────────────────────────────────────────┐
-                │   Frontend / Remote Agents (AG-UI SSE · A2A RPC)     │
-                └──────────────────────────┬───────────────────────────┘
-                                           │ openhusky-agui · openhusky-a2a
-                                           ▼
-┌──────────────────────┐  OTel / Eval  ┌─────────────────────────────────────────┐
-│    openhusky-otel    │◄──────────────│   openhusky-core (AgentRuntime / Loop)  │
-│    openhusky-eval    │   zero-coup.  └───────┬──────────────────┬──────────────┘
-└──────────────────────┘                       │                  │
-             MCP / A2A Client / Cluster        ▼                  ▼ Skills & L0–L4 Sandboxes
-                                    ┌───────────────────┐  ┌──────────────────────────────┐
-                                    │ openhusky-mcp     │  │ openhusky-skills             │
-                                    │ openhusky-a2a     │  │ openhusky-sandbox (+L4 SPI)  │
-                                    │ openhusky-cluster │  │ openhusky-sandbox-instabox   │
-                                    └───────────────────┘  └──────────────────────────────┘
-```
+## Next Steps
 
-- **Zero forced transitive bloat**: If your backend agent only needs structured output and SQLite persistence, you only depend on `openhusky-core` and `openhusky-session-sqlite`—none of the outer integration adapters are pulled in automatically.
-- **No horizontal coupling**: Sibling adapters (`openhusky-agui`, `openhusky-a2a`, `openhusky-mcp`, `openhusky-skills`, `openhusky-sandbox`, `openhusky-otel`, and `openhusky-eval`) never depend on one another in main sources, as enforced by ArchUnit.
-
-## Explore Each Integration
-
-1. [Multi-Pod Cluster & JDBC (`openhusky-session-jdbc` & `openhusky-cluster-jdbc`)](/integrations/cluster)
-2. [AG-UI v1.0 Streaming (`openhusky-agui`)](/integrations/ag-ui)
-3. [Agent2Agent Protocol (`openhusky-a2a`)](/integrations/a2a)
-4. [Model Context Protocol (`openhusky-mcp`)](/integrations/mcp)
-5. [Agent Skills & `AGENTS.md` (`openhusky-skills`)](/integrations/skills)
-6. [Execution Sandbox Plane (`openhusky-sandbox` & `openhusky-sandbox-instabox`)](/integrations/sandbox)
-7. [OpenTelemetry GenAI Observability (`openhusky-otel`)](/integrations/otel)
-8. [Trajectory Recording, Replay & Eval (`openhusky-eval`)](/integrations/eval)
+- [Spring Boot Integration Manual](/manual/spring-boot-integration) — Auto-configure all protocols and extensions via `openhusky-spring-boot-starter`.
+- [Module Matrix](/reference/modules) — Review exact Maven coordinates and ArchUnit dependency rules.

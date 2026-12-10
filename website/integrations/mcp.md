@@ -1,139 +1,143 @@
 # Model Context Protocol (`openhusky-mcp`)
 
-`openhusky-mcp` implements a pure JDK 17+ **Model Context Protocol (`2025-11-25`)** client over both **Stdio** and **Streamable HTTP** transports, translating external MCP tools into `openhusky-core` `AgentTool` instances.
+`openhusky-mcp` is a **full bidirectional MCP `2025-11-25`** implementation built purely on JDK 17+ (`HttpClient`, `ProcessBuilder`, `com.sun.net.httpserver`, Jackson, SLF4J) — zero Servlet API, zero Netty, zero Reactor.
 
-::: code-group
+Use it both to **consume** external MCP servers (tools, resources, prompts, server instructions, OAuth2) and to **expose** your Java `@Tool`s, `ToolProvider`s, and `AgentRuntime`s as an MCP server for Claude Code, Cursor, Windsurf, or other MCP hosts.
 
-```xml [Maven]
+## Maven Dependency
+
+```xml
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-mcp</artifactId>
-    <version>0.6.0</version>
 </dependency>
 ```
 
-```kotlin [Gradle (Kotlin)]
-implementation("dev.openhusky:openhusky-mcp:0.6.0")
+## Part 1: MCP Client (`dev.openhusky.mcp`)
+
+### Connecting & Multi-Tenant Sessions (`SessionMode`)
+
+`StreamableHttpMcpTransport` supports three session modes to prevent cross-tenant session leakage in SaaS backends:
+
+| `SessionMode` | Behavior |
+| --- | --- |
+| `TENANT_SCOPED_STATEFUL` (default in Spring Starter) | Maintains an LRU-evicted, idle-TTL-bounded MCP session per `Principal` (`maxScopedSessions`, `sessionIdleTtl`). Prevents one tenant from seeing another tenant's stateful MCP session. |
+| `STATELESS` | Sends every JSON-RPC request without persistent server session state — ideal for horizontally scaled stateless MCP servers. |
+| `SHARED_STATEFUL` | Single shared stateful MCP session (best for single-user CLI or local stdio servers). |
+
+`McpRequestContext` automatically forwards caller `Principal` and dynamic per-request headers (`McpAuthProvider`, including built-in `OAuthMcpAuthProvider`) on every tool, resource, and prompt call.
+
+### Tools, Hot-Refresh, Resources, Server Instructions & Prompts
+
+```java
+import dev.openhusky.mcp.*;
+
+StreamableHttpMcpTransport transport = StreamableHttpMcpTransport.builder("https://mcp.internal/mcp")
+        .sessionMode(StreamableHttpMcpTransport.SessionMode.TENANT_SCOPED_STATEFUL)
+        .maxScopedSessions(1024)
+        .sessionIdleTtl(Duration.ofMinutes(30))
+        .build();
+
+McpToolkit toolkit = McpToolkit.builder()
+        .client(McpClient.builder("catalog", transport).build())
+        .naming(McpToolNaming.MCP_PREFIXED)     // mcp__catalog__lookup_sku
+        .autoRefreshOnToolsChanged(true)        // Reacts to notifications/tools/list_changed
+        .refreshDebounce(Duration.ofMillis(200))
+        .refreshTtl(Duration.ofMinutes(5))
+        .build();
+
+// 1. Dynamic tool discovery (automatically updates when server emits tools/list_changed)
+ToolProvider mcpTools = toolkit.asToolProvider();
+
+// 2. On-demand MCP Resource tools (mcp__list_resources & mcp__read_resource)
+McpResourceToolkit resourceToolkit = toolkit.resourceToolkit();
+
+// 3. Server instructions from the MCP initialize handshake
+String systemPrompt = toolkit.appendServerInstructions("You are an SRE & procurement copilot.");
+
+// 4. Lossless MCP Prompt -> openhusky-ai Messages mapping
+McpModels.PromptResult prompt = toolkit.getPrompt("catalog", "incident_triage", Map.of("service", "checkout-api"));
+List<Message> messages = McpPromptMapper.toMessages(prompt);
+Message.UserMessage singlePrompt = McpPromptMapper.toSingleUserMessage(prompt);
+```
+
+::: warning Fail-Closed `trustReadOnlyHint`
+By default, OpenHusky treats remote MCP `readOnlyHint` annotations as untrusted (`trustReadOnlyHint = false`) so an untrusted server cannot bypass `PermissionPolicy.failClosed()`. Explicitly allow remote MCP tool names (`mcp__catalog__*`) in your policy.
+:::
+
+## Part 2: Pure-JDK MCP Server (`dev.openhusky.mcp.server`)
+
+Expose existing Java `@Tool` beans, dynamic `ToolProvider`s, embedded `AgentRuntime`s, static resources, RFC 6570 resource templates, and prompts to any MCP client (Claude Code, Cursor, Inspector) over **Streamable HTTP** or **stdio** — **stateless-first by default** (`stateless(true)`):
+
+```java
+import dev.openhusky.mcp.McpModels;
+import dev.openhusky.mcp.server.*;
+
+McpServer mcpServer = McpServer.builder()
+        .serverInfo("husky-catalog-mcp", "0.7.0")
+        .instructions("Use catalog tools for SKU pricing and read runbook:// resources for SLA policies.")
+        .toolsFrom(new CatalogMcpTools())                  // Standard @Tool / @ToolParam beans
+        .agentTool("pricing_advisor",                      // Expose an entire AgentRuntime as an MCP tool!
+                "Consult the embedded OpenHusky pricing advisor agent.",
+                advisorRuntime)
+        .resource(McpServerResource.text(
+                "runbook://sla/tier1",
+                "Tier-1 SLA Policy",
+                "Authoritative Tier-1 uptime & escalation policy",
+                "text/markdown",
+                () -> "# Tier-1 SLA\n- Uptime: 99.99%\n- P1 response: <= 15m\n"))
+        .resourceTemplate(McpServerResourceTemplate.of(
+                "runbook://services/{serviceId}",
+                "Service Runbook",
+                "Per-service operational runbook",
+                "text/plain",
+                (vars, ctx) -> new McpModels.ResourceContent(
+                        null, "text/plain", "Runbook for " + vars.get("serviceId"), null)))
+        .prompt(McpServerPrompt.of(
+                "incident_triage",
+                "Structured incident triage starter prompt",
+                List.of(new McpModels.PromptArgument("service", "Impacted service ID", true)),
+                (args, ctx) -> new McpModels.PromptResult(
+                        "Triage " + args.get("service"),
+                        List.of(new McpModels.PromptMessage("user",
+                                new McpModels.TextItem("Investigate " + args.get("service")))))))
+        .permissionPolicy(PermissionPolicy.failClosed()
+                .allow("lookup_sku", "pricing_advisor")
+                .build())
+        .stateless(true)
+        .build();
+```
+
+### Hosting Transports
+
+::: code-group
+
+```java [Streamable HTTP (McpHttpServer / JdkHttpMcpServerHandler)]
+// Standalone pure-JDK server (binds 127.0.0.1 by default; supports Origin validation & Principal resolution)
+try (McpHttpServer http = McpHttpServer.builder(mcpServer)
+        .host("127.0.0.1")
+        .port(8088)
+        .principalResolver(exchange -> resolveBearerPrincipal(exchange))
+        .start()) {
+    System.out.println("MCP endpoint: " + http.endpointUrl()); // http://127.0.0.1:8088/mcp
+}
+```
+
+```java [Stdio (Claude Code / Cursor CLI)]
+// Pure-JDK stdio transport — logs MUST go to stderr so stdout carries strictly JSON-RPC frames
+try (StdioMcpServerTransport stdio = StdioMcpServerTransport.builder(mcpServer)
+        .principal(Principal.of("local-dev"))
+        .build()) {
+    stdio.runBlocking();
+}
 ```
 
 :::
 
----
+Server tools automatically stream `ctx.emitProgress(...)` back to MCP clients as `notifications/progress` frames, honor `notifications/cancelled` via `AbortSignal`, and enforce `PermissionPolicy` per caller `Principal` (optionally hiding denied tools from `tools/list` via `hideDeniedToolsFromList(true)`).
 
-## Transports: `StdioMcpTransport` vs. `StreamableHttpMcpTransport`
+## Next Steps
 
-| Feature | `StdioMcpTransport` | `StreamableHttpMcpTransport` |
-|---|---|---|
-| **Protocol Framing** | Newline-delimited JSON-RPC 2.0 over child process `stdin` / `stdout` | HTTP `POST` accepting `application/json` or `text/event-stream` (SSE via `SseReader`) |
-| **Session Lifecycle** | Subprocess lifetime; graceful `stdin` EOF + `shutdownGracePeriod` (`2s` default) on `close()` | Tracks `Mcp-Session-Id` header; sends `DELETE` on `close()`; lock-protected HTTP `404` session re-initialization |
-| **Authentication** | Subprocess environment variables (`env`) | Custom static headers + dynamic `McpAuthProvider` with single-shot HTTP `401` refresh retry (`OAuthMcpAuthProvider` for OAuth 2.1 PKCE) |
-| **Cancellation & Progress** | `AbortSignal` fails pending future; routes `notifications/progress` by `_meta.progressToken` | `AbortSignal` cancels HTTP request and closes stream immediately; parses SSE progress notifications |
-| **Diagnostics & Bounds** | Virtual-thread `stderr` ring buffer (`64` lines) included in unexpected-exit errors | `DEFAULT_MAX_RESPONSE_BODY_BYTES = 16 MiB`; default `connectTimeout = 15s`, `requestTimeout = 60s`; honors `EnvProxySelector` |
-
----
-
-## Configuration via `mcp.json` or Programmatic `McpServerConfig`
-
-`McpToolkit` (`dev.openhusky.mcp.McpToolkit`) parses standard `mcpServers` JSON configurations with `${ENV_VAR}` and `${ENV_VAR:-default}` placeholder expansion:
-
-```json
-{
-  "mcpServers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "${WORKSPACE_DIR:-/tmp/ws}"],
-      "cwd": "${WORKSPACE_DIR:-/tmp/ws}",
-      "timeoutSeconds": 30,
-      "trustReadOnlyHint": false
-    },
-    "docs": {
-      "url": "https://mcp.example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer ${DOCS_MCP_TOKEN}"
-      },
-      "timeoutMs": 45000,
-      "trustReadOnlyHint": true
-    },
-    "enterprise-saas": {
-      "url": "https://api.vendor.com/mcp",
-      "oauth": {
-        "clientId": "${OAUTH_CLIENT_ID}",
-        "scopes": ["mcp:tools", "mcp:read"],
-        "redirectUri": "http://127.0.0.1:3080/oauth/callback"
-      }
-    }
-  }
-}
-```
-
-Load `mcp.json` or construct servers programmatically, and always close `McpToolkit` (`AutoCloseable`) on shutdown:
-
-```java
-try (McpToolkit mcp = McpToolkit.builder()
-        .servers(McpServerConfig.parseMcpJson(Files.readString(Path.of("mcp.json"))))
-        .naming(McpToolNaming.MCP_PREFIXED)
-        .resilientStartup(true) // Degrade gracefully if one optional MCP server is unreachable
-        .build()) {
-
-    if (!mcp.startupErrors().isEmpty()) {
-        mcp.startupErrors().forEach((server, err) ->
-                log.warn("MCP server '{}' unavailable: {}", server, err.getMessage()));
-    }
-
-    AgentRuntime runtime = AgentRuntime.builder()
-            .provider(provider)
-            .model(model)
-            .tools(mcp.tools())
-            .permissionPolicy(PermissionPolicy.failClosed()
-                    .allow("mcp__docs__*")
-                    .requireApproval("mcp__filesystem__write_file")
-                    .build())
-            .approvalHandler(approvalHandler)
-            .build();
-}
-```
-
-### `McpToolkit.Builder` Options
-
-- **`McpToolkit.fromJsonFile(Path)` / `fromJson(String)`**: Fast convenience constructors with `resilientStartup = false` and `McpToolNaming.MCP_PREFIXED`.
-- **`resilientStartup(boolean)`**: When `true`, failed server handshakes are logged and recorded in `mcp.startupErrors()` instead of aborting startup; when `false` (default), startup fails fast and closes already-started servers.
-- **`authProviderFactory(Function<McpServerConfig.StreamableHttp, McpAuthProvider>)`**: Supplies custom auth providers (e.g., `OAuthMcpAuthProvider` backed by `McpOAuthClient` with RFC 9728 / RFC 8414 discovery and RFC 7591 dynamic client registration).
-- **`refreshAllTools()`**: Re-queries `tools/list` on active clients and updates `mcp.tools()` atomically.
-
----
-
-## Tool Naming, `McpToolAdapter` & Security Semantics
-
-### Tool Naming (`McpToolNaming`)
-
-`McpToolNaming` maps `(serverName, toolName)` into LLM-safe identifiers matching `^[a-zA-Z0-9_-]{1,64}$`:
-
-| Strategy | Format | Example (`server="docs"`, `tool="search.api"`) |
-|---|---|---|
-| `MCP_PREFIXED` *(default)* | `mcp__<server>__<tool>` | `mcp__docs__search_api` |
-| `SERVER_PREFIXED` | `<server>__<tool>` | `docs__search_api` |
-| `RAW` | `<tool>` | `search_api` |
-
-If the formatted name exceeds 64 characters, `McpToolNaming` truncates to 55 characters and appends `_<8-char-SHA256>` to guarantee uniqueness without exceeding OpenAI/Anthropic/Gemini limits.
-
-### `McpToolAdapter` Behavior
-
-- **Concurrency Mapping**: When an MCP tool declares `annotations.readOnlyHint == true`, `McpToolAdapter.executionMode()` returns `ToolExecutionMode.PARALLEL_SAFE`; otherwise `ToolExecutionMode.SEQUENTIAL`.
-- **Fail-Closed `readOnly()` Flag (`trustReadOnlyHint`)**: `McpToolAdapter.readOnly()` returns `true` **only when both** `trustReadOnlyHint == true` (defaults to `false`) **and** `annotations.readOnlyHint == true`. This prevents an untrusted remote MCP server from bypassing `PermissionPolicy.readOnly()` or `allowReadOnlyTools()` simply by self-declaring `readOnlyHint: true`.
-- **Multimodal & Structured Results**: Converts MCP `TextItem` → `TextBlock`, `ImageItem` → `ContentBlock.ImageBlock`, `EmbeddedResourceItem` / `ResourceLinkItem` → formatted text blocks, and attaches `structuredContent`, `mcpServer`, and `mcpToolName` to `ToolResult.details()`.
-- **Progress & Cancellation**: Forwards `notifications/progress` to `ToolContext.emitProgress(...)` and propagates `AbortSignal` cancellation to the underlying transport.
-
----
-
-## Recommended `PermissionPolicy` Patterns for MCP
-
-```java
-PermissionPolicy policy = PermissionPolicy.failClosed()
-        // Allow all tools from a trusted read-only internal documentation server
-        .allow("mcp__docs__*")
-        // Require interactive HITL approval for write operations on a GitHub or filesystem MCP server
-        .requireApproval("mcp__filesystem__write_file", "mcp__filesystem__edit_file", "mcp__github__create_*")
-        // Explicitly allow safe read operations
-        .allow("mcp__filesystem__read_file", "mcp__filesystem__list_directory")
-        .build();
-```
+- [Production Recipes](/manual/recipes) — See the complete recipe for exposing Java `@Tool`s and `AgentRuntime` to Claude Code & Cursor.
+- [Examples & Coding Harness](/manual/examples-and-harness) — Run `McpBidirectionalExample` offline in seconds.
+- [Spring Boot Configuration](/reference/configuration) — Configure `openhusky.mcp.*` servers, resource tools, and server instructions in YAML.

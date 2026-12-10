@@ -1,176 +1,68 @@
-# 会话存储 SPI 与 AG-UI HTTP 协议参考
+# 会话、集群与协议 API 速查
 
-本文档汇总 `openhusky-session`（`dev.openhusky.session.*`）与 `openhusky-agui`（`dev.openhusky.agui.*`）在 **`0.6.0`** 版本的存储 SPI 契约与 HTTP/SSE 线协议规范。
+本页汇总 `openhusky-session`、JDBC/SQLite 存储与集群、AG-UI、MCP、A2A、Agent Skills、OTel、Sandbox 与 DevUI 的核心接口与 HTTP 端点，便于快速索引。
 
----
+## `openhusky-session`（事件溯源会话树）
 
-## `SessionStore` 存储 SPI（`dev.openhusky.session`）
+| 类型 | 关键方法 / 成员 | 说明 |
+| :--- | :--- | :--- |
+| **`SessionStore`** | `createSession(...)`, `append(...)`, `loadHead(id)`, `getActiveBranch(id)`, `query(SessionQuery)`, `deleteSession(id)` | 树状会话持久化 SPI（内置 `InMemorySessionStore`、`JsonlSessionStore`） |
+| **`SessionEntry`** | `MessageEntry`, `StatePatchEntry`, `CompactionEntry`, `ModelChangeEntry`, `ProfileChangeEntry`, `PermissionPolicyChangeEntry`, `PendingApprovalEntry`, `ApprovalResolutionEntry` | Append-Only 不可变节点（`sealed interface`） |
+| **`BranchSnapshot`** | `state()`, `activeProfileId()`, `modelBinding()`, `pendingApproval()` | 当前分支最新投影快照 |
+| **`ActiveSessionWindow`** | `messages()`, `compactionSummary()` | 截断后的模型上下文窗口 |
 
-实现 `SessionStore` 即可将 OpenHusky 的事件溯源会话树接入任意数据库或存储引擎：
+## JDBC 存储与多 Pod 集群（`openhusky-session-jdbc` / `openhusky-cluster-jdbc` / `openhusky-session-sqlite`）
 
-| 方法 | 契约语义 |
-|---|---|
-| `SessionHeader create(SessionHeader header)` | 创建新会话头；若 `header.id()` 已存在则抛出 `SessionException`。 |
-| `Optional<SessionHeader> getHeader(String sessionId)` | 查询会话元数据（`tenantId`、`principalId`、`parentSessionId`、`metadata`）。 |
-| `SessionEntry append(String sessionId, SessionEntry entry)` | 追加条目并推进活跃叶子指针；若会话尚不存在则以 `SessionHeader.defaults(sessionId)` 初始化。 |
-| `SessionEntry appendToLeaf(String sessionId, Function<String, SessionEntry> entryFactory)` | **原子操作**：读取当前叶子 → 构造新条目 → 校验 `parentId` 一致性 → 持久化 → 推进活跃叶子，防止并发写入产生意外兄弟分支。 |
-| `SessionEntry appendToLeafIfMatch(String sessionId, String expectedLeafId, Function<String, SessionEntry> entryFactory)` | 乐观锁 CAS 追加：原子校验当前叶子等于 `expectedLeafId`，不匹配抛出 `StaleSessionWriteException`。 |
-| `SessionEntry appendToLeafFenced(String sessionId, long expectedEpoch, Function<String, SessionEntry> entryFactory)` | 带 Fencing 校验追加：原子校验单调递增 `fencing_epoch`，防止失联旧 Pod 恢复后覆盖新 Pod 写入。 |
-| `Optional<String> currentLeafId(String sessionId)` | 返回当前活跃叶子节点 ID。 |
-| `void setLeaf(String sessionId, String leafEntryId)` | 将活跃叶子指针移动到指定历史节点（非破坏性 `rewindTo`）。 |
-| `List<SessionEntry> getBranch(String sessionId, String leafEntryId)` | 返回从根到目标叶子的有序列表（`leafEntryId == null` 表示当前活跃叶子，等同默认方法 `getActiveBranch(sessionId)`）。 |
-| `List<SessionEntry> getAllEntries(String sessionId)` | 按追加顺序返回整棵会话树的全部条目（用于前端树形视图、导出与审计）。 |
-| `String fork(String sourceSessionId, String fromEntryId, String targetSessionId)` | 复制截至 `fromEntryId` 的祖先链并分叉出新会话（另提供自定义 `SessionHeader` 重载）。 |
-| `List<SessionSummary> list(SessionQuery query)` | 按 `tenantId`、`principalId`、`agentId`、`sessionKey`、`textQuery`、`includeForkedChildren`、`limit`、`offset` 检索会话摘要。 |
-| `boolean delete(String sessionId)` | 删除指定会话及其全部节点。 |
+| 类型 | 入口方法 | 说明 |
+| :--- | :--- | :--- |
+| **`SqliteSessionStore`** | `SqliteSessionStore.open(path)` | 单机嵌入式 SQLite 会话存储 |
+| **`JdbcSessionStore`** | `JdbcSessionStore.builder(dataSource).dialect(...).tablePrefix(...).build()` | 生产级 JDBC 树状会话存储（支持 Fencing Token） |
+| **`SqlDialect`** | `name()`, `matches(product, url)`, `priority()`, DDL/分页/锁钩子 | 可通过 `ServiceLoader` 扩展 Oracle/SQL Server/达梦/OceanBase |
+| **`JdbcSessionLeaseManager`** | `JdbcSessionLeaseManager.builder(dataSource).build()` | 独占会话 Fencing Lease 管理 |
+| **`JdbcRunControlPlane`** | `JdbcRunControlPlane.builder(dataSource).build()` | 跨 Pod 控制指令与 Exactly-Once 审批认领 |
+| **`JdbcEventStreamLog`** | `JdbcEventStreamLog.builder(dataSource).build()` | 持久化有序 AG-UI 事件流（支撑 `Last-Event-ID` 断点续传） |
+| **`JdbcArtifactStore` / `JdbcMemoryStore`** | `builder(dataSource).build()` | 多 Pod 共享产物与长期记忆表存储（`V4` 迁移） |
+| **`JdbcScheduleStore` / `JdbcBackgroundTaskStore` / `JdbcA2aTaskStore`** | `builder(dataSource).build()` | 分布式定时唤醒、后台子代理与 A2A 任务表存储 |
 
-### `SessionEntry` 8 种密封条目类型
+## `openhusky-agui`（AG-UI v1.0 协议）
 
-1. `MessageEntry` — 无损持久化 `openhusky-ai` `Message`（`SystemMessage`、`UserMessage`、`AssistantMessage`、`ToolMessage`）
-2. `CompactionEntry` — 压缩摘要 + `firstKeptEntryId` 锚点 + `tokensBefore` + `metadata`
-3. `StatePatchEntry` — 命名空间 + 保留 `null` 语义的状态补丁（`null` 表示删除对应键）
-4. `ModelChangeEntry` — `providerId`、`modelId`、`reasoningEffort`
-5. `SessionInfoEntry` — 只追加会话标题与元数据更新
-6. `CustomEntry` — 扩展载荷（`modelVisible = true` 时自动投影为 `UserMessage`）
-7. `ApprovalGrantEntry` — 按 `policyFingerprint` 隔离的跨 Pod `APPROVE_SESSION` 授权记录（`cleared = true` 表示失效清空）
-8. `PendingApprovalEntry` — 面向 `ApprovalMode.SUSPEND` 的零密钥持久化挂起检查点（`PENDING` / `RESOLVED` / `SUPERSEDED` / `CANCELLED`）
+### Java API
 
----
+- **`AgUiRunner.builder(runtime)`**：支持 `.eventStreamLog(...)`、`.approvalBroker(...)`，提供 `run(...)`、`runSequenced(...)`、`resumeApproval(...)`、`steer(...)`、`followUp(...)`、`abort(...)`、`approve(...)`、`getThreadStatus(...)`。
+- **`AgUiJdkHttpHandler.builder(runner)`**：纯 JDK HTTP + SSE 处理器，支持 `.principalResolver(...)`、`.runOptionsResolver(...)`。
 
-## `AgUiRunner`、`EventStreamLog`、`AgUiApprovalBroker` 与 `AgUiSseCodec`
+### HTTP 端点速查
 
-包路径：`dev.openhusky.agui` · 容器无关的 AG-UI 运行时桥接层，可无缝嵌入 JDK `HttpServer`、Spring MVC、WebFlux、Quarkus 或 Netty。
+| 方法与路径 | 说明 | 关键响应码 |
+| :--- | :--- | :--- |
+| `POST /agui/run`（或多 Agent `/agui/{agent}/run`） | 启动会话并输出 SSE 流 | `200` SSE / `401` / `403` / `409` / `413` / **`429`** (Quota) |
+| `GET /agui/runs/{runId}/events` | 携带 `Last-Event-ID` 断点续传/跨 Pod 追尾 | `200` SSE / `404` |
+| `GET /agui/threads/{threadId}/status` | 查询运行态、挂起审批与当前状态快照 | `200` JSON / `403` / `404` |
+| `POST /agui/steer` / `follow-up` / `abort` | 实时纠偏、追加追问与优雅中止 | `200` JSON / `403` / `404` |
+| `POST /agui/approve` | 提交审批（含参数改写）；`SUSPEND` 模式直接返回续跑 SSE | `200` SSE 或 JSON / `404` / `409` |
 
-### `AgUiRunner`
+## `openhusky-mcp`（MCP 双向协议）
 
-| 方法 | 说明 |
-|---|---|
-| `AgUiRunner.builder(AgentRuntime)` | 支持 `.approvalBroker(AgUiApprovalBroker)`、`.eventStreamLog(EventStreamLog)`、`.emitInitialStateSnapshot(boolean)`、`.principalResolver(Function<AgUiRunInput, Principal>)`、`.sessionResolver(BiFunction<AgUiRunInput, Principal, AgentSession>)`。 |
-| `RunResult run(AgUiRunInput input, Principal authenticatedPrincipal, RunOptions, AbortSignal signal, Consumer<AgUiEvent> sink)` | 同步执行一次 AG-UI Run，并将映射后的 `AgUiEvent` 实时推入 `sink`（同时附带递增序号写入 `EventStreamLog`）；自动执行 `SessionAccessPolicy` 与 `ConcurrentRunPolicy`。 |
-| `boolean steer(String threadId, String instruction, Principal principal)` | 鉴权后经 `RunControlPlane` 向活跃 `threadId` 投递纠偏指令（单机与跨 Pod 均生效）。 |
-| `boolean followUp(String threadId, String instruction, Principal principal)` | 鉴权后持久化投递追问指令，并在无活跃租约时原子接管执行。 |
-| `boolean abort(String threadId, String reason, Principal principal)` | 鉴权后取消本地或远端 Pod 的活跃运行并释放挂起审批。 |
-| `boolean approve(String approvalId, ApprovalDecision decision, Principal principal)` | 校验权限后完成 `BLOCKING` 审批，或在 `SUSPEND` 模式下触发跨 Pod `resumeApproval(...)`。 |
-| `ThreadStatus threadStatus(String threadId, Principal principal)` | 查询线程当前状态（`IDLE` / `RUNNING` / `SUSPENDED_WAITING_APPROVAL`、`activeRunId`、`pendingApproval`）。 |
-| `boolean isRunning(String threadId)` | 查询指定 `threadId` 当前是否存在运行中的任务。 |
-| `int abortAll(String reason)` | 中止全部活跃任务并取消所有待审批请求（用于优雅停机）。 |
+| 方向 | 核心类 | 关键方法 |
+| :--- | :--- | :--- |
+| **客户端** | `StreamableHttpMcpTransport`、`StdioMcpTransport`、`McpClient`、`McpToolkit`、`McpResourceToolkit`、`McpPromptMapper`、`McpAuthProvider` | `SessionMode.{TENANT_SCOPED_STATEFUL, STATELESS, SHARED_STATEFUL}`、`toolkit.asToolProvider()`、`toolkit.resourceToolkit()`、`toolkit.serverInstructions()`、`McpPromptMapper.toMessages(...)`、`McpAuthProvider.perRequest(...)` |
+| **服务端** | `McpServer`、`McpHttpServer`、`StdioMcpServerTransport`、`McpServerResource`、`McpServerResourceTemplate`、`McpServerPrompt` | `McpServer.builder().toolsFrom(...).agentTool(...).resource(...).resourceTemplate(...).prompt(...).permissionPolicy(...).stateless(true)` |
 
-### `EventStreamLog` 与 `AgUiSseCodec`
+## `openhusky-a2a` & `openhusky-skills`
 
-- `EventStreamLog`（默认 `InMemoryEventStreamLog`，多 Pod 集群切换 `openhusky-cluster-jdbc` 的 `JdbcEventStreamLog`）：`append`、`readAfter`、`markTerminal`、`hasCursor`、`subscribe`。
-- `AgUiSseCodec.encodeJson(AgUiEvent)` — 使用独立的 `ObjectMapper` 副本序列化为带顶层 `"type"` 字段的单行 JSON（忽略 `null` 字段）。
-- `AgUiSseCodec.encodeSseFrame(AgUiEvent)` / `encodeSseFrame(long sequenceId, AgUiEvent)` — 格式化为标准 SSE 帧（`sequenceId > 0` 时附带 `id: <seq>\n`）。
-- `AgUiSseCodec.readSseStream(InputStream, AbortSignal, Consumer<JsonNode>)` — 客户端 SSE 流式解析器。
+- **A2A 服务端**：`A2aTaskRunner.builder(runtime).agentCard(...).build()`、`A2aJdkHttpHandler.builder(taskRunner).principalResolver(...).build()`（暴露 `/.well-known/agent-card.json` 与 `/a2a` JSON-RPC 2.0 + SSE）。
+- **A2A 客户端**：`A2aToolkit.builder().addAgent(A2aRemoteConfig.builder(alias, url).bearerToken(...).build()).build()`。
+- **Agent Skills**：`SkillRegistry.builder().source(new DirectorySkillSource(dir)).build()`、`SkillToolkit.tools(registry)`（`load_skill`、`read_skill_resource`）、`SkillContextComposer.builder().skillRegistry(registry).instructions(InstructionLoader.load(root, cwd)).build()`。
 
----
+## `openhusky-otel`、`openhusky-sandbox` & `openhusky-devui`
 
-## `AgUiJdkHttpHandler` HTTP 接口规范
+| 模块 | 核心 API |
+| :--- | :--- |
+| **`openhusky-otel`** | `OpenHuskyOtel.install(runtimeBuilder, openTelemetry, config)`、`OpenHuskyOtelConfig.builder().agentName(...).contentCaptureMode(...).metricsEnabled(true)`、`OpenHuskyOtel.llmInterceptor(...)` |
+| **`openhusky-sandbox`** | `InMemorySandbox`（L0）、`LocalHostSandbox.of(dir)`（L1）、`LocalOsSandbox.of(dir)`（L2）、`DockerSandbox.builder(image)`（L3）、`RemoteSandboxProvider` / `InstaBoxSandboxProvider.builder()`（L4）、`SandboxToolkit.tools(sandbox)` / `readOnlyTools(sandbox)` |
+| **`openhusky-devui`** | `OpenHuskyDevUi.serve(runtime, 8089)`、`OpenHuskyDevUi.builder().agent(name, runtime).defaultAgent(...).host(...).port(...).readOnly(...).allowRemote(...).principalResolver(...).start()` |
 
-挂载到 JDK `HttpServer`（必须配置 `server.setExecutor(HuskyExecutors.newVirtualOrCachedExecutor())`）后，自动暴露以下 7 个路由及 `OPTIONS` CORS 预检；Spring Boot Web 环境下由 `OpenHuskyAgUiMvcController` 暴露相同契约的接口（默认前缀 `/agui`）。
+## 下一步
 
-### `Builder` 配置项
-
-| 配置方法 | 默认值 | 说明 |
-|---|---|---|
-| `principalResolver(AgUiHttpPrincipalResolver)` | `null` | 在进入 `AgUiRunner` 前统一鉴权；返回 `null` 响应 `401`，抛出 `AgUiAuthException` 响应 `401` 或 `403`。 |
-| `heartbeatInterval(Duration)` | `15s` | SSE 保活注释帧（`: keepalive\n\n`）发送间隔；`null` 或 `<= 0` 关闭心跳。 |
-| `disconnectPolicy(DisconnectPolicy)` | `DETACH` | 客户端断连策略：`DETACH` 仅停止写流但允许持久化任务继续完成；`ABORT` 立即取消 Run。 |
-| `maxRequestBodyBytes(int)` | `4 MiB` (`4194304`) | 请求体字节上限，超出返回 `413 Payload Too Large`。 |
-| `corsAllowOrigin(String)` / `corsAllowHeaders(String)` | `"*"` / `"Content-Type, Authorization, Accept"` | CORS 响应头配置。 |
-
-### 1. `POST /run`（或挂载根路径 `/`）— 流式运行 Agent
-
-**请求体（`application/json` — AG-UI `RunAgentInput`）：**
-
-```json
-{
-  "threadId": "order-1042",
-  "runId": "run-001",
-  "messages": [
-    { "id": "m1", "role": "user", "content": "查一下订单 #1042 并高亮匹配商品。" }
-  ]
-}
-```
-
-*（同样支持多模态 `content` 数组，包含 `{"type":"text","text":"..."}` 与 `{"type":"image","url":"..."}` / `{"type":"binary","mimeType":"image/png","data":"..."}`。）*
-
-**响应（`200 OK`，`Content-Type: text/event-stream; charset=utf-8`）：**
-
-```text
-data: {"type":"RUN_STARTED","threadId":"order-1042","runId":"run-001","timestamp":1764480000000}
-
-data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"...","delta":"订单 #1042 正在运输中。"}
-
-data: {"type":"STATE_DELTA","delta":[{"op":"add","path":"/storefront/cart","value":{...}}]}
-
-data: {"type":"RUN_FINISHED","threadId":"order-1042","runId":"run-001","outcome":"success","timestamp":1764480002400}
-```
-
-### 2. `POST /steer` — 运行中实时纠偏
-
-```json
-// 请求
-{ "threadId": "order-1042", "instruction": "只看 200 美元以内的防水款。" }
-
-// 响应 (200 OK)
-{ "accepted": true }
-```
-
-### 3. `POST /abort` — 中止运行中的任务
-
-```json
-// 请求
-{ "threadId": "order-1042", "reason": "用户点击停止" }
-
-// 响应 (200 OK)
-{ "aborted": true }
-```
-
-### 4. `POST /approve` — 提交 HITL 人工审批结果（阻塞或挂起模式）
-
-```json
-// 请求 (decision: "APPROVE_ONCE" | "APPROVE_SESSION" | "REJECT"；APPROVE_ONCE 支持可选 modifiedArguments)
-{ "approvalId": "appr-7f2a", "threadId": "order-1042", "decision": "APPROVE_ONCE", "reason": "用户已确认下单" }
-
-// 响应（阻塞模式返回 200 OK JSON；挂起模式默认流式返回续跑 SSE，带 Accept: application/json 时返回 JSON）
-{ "resolved": true }
-```
-
-### 5. `POST /follow-up` — 持久化追问队列
-
-```json
-// 请求
-{ "threadId": "order-1042", "instruction": "请用两点总结最终建议。" }
-
-// 响应 (202 Accepted)
-{ "accepted": true }
-```
-
-### 6. `GET /runs/{runId}/stream` — 跨 Pod 可续传 SSE 重连
-
-通过 `Last-Event-ID: <seq>` 请求头（或 `?afterSeq=<seq>` 参数）在任意 Pod 上续传活跃或刚结束的运行流（采用先订阅再回放去重算法，游标过期时自动回退下发 `STATE_SNAPSHOT` + `MESSAGES_SNAPSHOT`）。
-
-### 7. `GET /threads/{threadId}/status` — 查询线程与挂起审批状态
-
-```json
-// 响应 (200 OK)
-{
-  "threadId": "order-1042",
-  "state": "SUSPENDED_WAITING_APPROVAL",
-  "activeRunId": "run-001",
-  "pendingApproval": { "approvalId": "appr-7f2a", "toolName": "refund_order" }
-}
-```
-
-### 错误状态码约定（统一 JSON：`{"error": "..."}`）
-
-| HTTP 状态码 | 触发场景 |
-|---|---|
-| `400 Bad Request` | 请求体为空、JSON 非法、`modifiedArguments` 格式错误、缺少必填字段或触发 `SessionCorruptionException`。 |
-| `401 Unauthorized` | `AgUiHttpPrincipalResolver` / `SpringAgUiPrincipalResolver` 返回 `null` 或抛出 `AgUiAuthException.unauthorized(...)`。 |
-| `403 Forbidden` | `AgUiAuthException.forbidden(...)` 或跨租户访问触发 `SessionAccessDeniedException`。 |
-| `404 Not Found` | 未知路由路径。 |
-| `405 Method Not Allowed` | 目标路由不支持的 HTTP 方法。 |
-| `409 Conflict` | `ConcurrentRunPolicy.REJECT` 下的活跃会话冲突，或 `/approve` 重复认领已消费的 `approvalId`。 |
-| `413 Payload Too Large` | 请求体超过 `maxRequestBodyBytes` 上限（仅 `AgUiJdkHttpHandler`）。 |
-| `503 Service Unavailable` | `AgentRuntime.shutdownGracefully(...)` 优雅停机期间拒绝新请求（`RuntimeShuttingDownException`）。 |
+- [Spring Boot 配置参考](/zh/reference/configuration) — 通过 `application.yml` 声明式装配上述所有模块
+- [快速开始](/zh/guide/getting-started) — 回到快速入门或浏览 [端到端场景配方](/zh/manual/recipes)

@@ -1,140 +1,148 @@
-# Spring Boot 配置属性参考（`openhusky.*`）
+# Spring Boot 配置参考
 
-本文档列出 `openhusky-spring-boot-starter`（`0.6.0`）中 `OpenHuskyProperties` 绑定的全部配置属性、Java 类型、默认值与生效条件（均已与 `OpenHuskyProperties.java` 及各 `OpenHusky*AutoConfiguration.java` 源码核对一致）。
+本页完整列出 `openhusky-spring-boot-starter` 中 `OpenHuskyProperties`（前缀 `openhusky.*`）的全部配置项、类型、默认值与安全说明，覆盖 RFC-001 至 RFC-027 全部 `0.7.0` 能力。
 
----
+## 顶层开关与默认路由
 
-## 顶层开关
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.enabled` | `boolean` | `true` | 自动装配总开关 |
+| `openhusky.default-model` | `String` | `null` | 多模型配置下的默认模型别名（对应 `openhusky.models.<alias>`） |
+| `openhusky.default-agent` | `String` | `null` | 多 Agent 配置下的默认代理名（对应 `openhusky.agents.<name>`） |
 
-| 属性名 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `openhusky.enabled` | `boolean` | `true` | 全局总开关；设为 `false` 时关闭全部 OpenHusky 自动装配（Core、SQLite、OTel、AG-UI 与 MVC）。 |
+## 模型网关与多模型路由（`provider` / `providers.<id>` / `models.<alias>`）
 
----
+### 单 Provider（`openhusky.provider.*`）与多 Provider（`openhusky.providers.<id>.*`）
 
-## 模型供应商配置（`openhusky.provider.*`）
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `type` | `String` | `null` | `openai`、`openai-responses`、`anthropic`、`gemini`、`deepseek`、`qwen`、`zhipu`、`mistral`、`openrouter`、`ollama`、`litellm`、`volcengine-ark`、`azure-openai`、`azure-openai-responses`、`vertex-ai-express`、`vertex-ai` |
+| `api-key` | `String` | `""` | 静态 API 密钥 |
+| `base-url` | `String` | 厂商默认 | 自定义网关 Base URL |
+| `auth-bean` | `String` | `null` | Spring `RequestAuth` Bean 名称（用于 Azure Entra ID / GCP ADC / STS 动态鉴权） |
+| `deployment` / `api-version` | `String` | `null` | Azure OpenAI Legacy 部署名与版本参数（需同时配置） |
+| `project` / `location` | `String` | `null` | GCP Vertex AI 项目 ID 与区域（或 `global`） |
+| `headers` | `Map<String, String>` | `{}` | 附加在每次请求上的自定义默认 HTTP 头 |
+| `model` | `String` | `gpt-4.1` | 默认模型 ID（单 Provider 模式） |
+| `context-window` / `max-output-tokens` | `Integer` | 目录默认 | 自定义模型窗口与最大输出覆写 |
+| `retry-enabled` | `boolean` | `true` | 是否自动挂载 `RetryInterceptor.defaults()` |
+| `connect-timeout` / `read-timeout` | `Duration` | `30s` / `120s` | TCP 建连与首字节响应超时 |
+| `stream-idle-timeout` / `stream-total-timeout` | `Duration` | `60s` / `10m` | SSE 流相邻分片空闲超时与总墙钟上限（`0` 关闭） |
 
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.provider.type` | `String` | `null` | **内置驱动类型**（需与自定义 `LlmProvider` Bean 二选一）：`openai` \| `openai-responses` \| `anthropic` \| `gemini` \| `deepseek` \| `qwen` \| `zhipu` \| `mistral` \| `openrouter` \| `ollama` \| `litellm`。 |
-| `openhusky.provider.api-key` | `String` | `""` | 模型服务商 API Key。 |
-| `openhusky.provider.base-url` | `String` | `null` | 覆盖默认 API 基础地址；当 `type=litellm` 时为**必填项**。 |
-| `openhusky.provider.model` | `String` | `"gpt-4.1"` | 模型 ID；优先从 `ModelCatalog.defaults()` 查找元数据，未命中时回退为 `ModelSpec.custom(...)`。 |
-| `openhusky.provider.context-window` | `Integer` | `null` | 显式覆盖模型上下文窗口大小（未知自定义模型默认 `128000`）。 |
-| `openhusky.provider.max-output-tokens` | `Integer` | `null` | 显式覆盖模型最大输出 Token 上限（未知自定义模型默认 `8192`）。 |
-| `openhusky.provider.retry-enabled` | `boolean` | `true` | 是否为自动装配的 `LlmClient` 默认添加 `RetryInterceptor.defaults()`。 |
+### 多模型与故障转移（`openhusky.models.<alias>.*`）
 
----
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `provider` / `model` | `String` | — | 引用 `openhusky.providers.<id>` 及目标模型 ID |
+| `primary` | `boolean` | `false` | 标记为主模型 |
+| `reasoning-effort` | `ReasoningEffort` | `null` | 思考强度（`NONE`/`LOW`/`MEDIUM`/`HIGH`） |
+| `retry-enabled` | `Boolean` | 继承 Provider | 覆写是否启用重试 |
+| `context-window` / `max-output-tokens` | `Integer` | 目录默认 | 覆写上下文窗口与最大输出 |
+| `fallback.cooldown` | `Duration` | `60s` | 故障路由冷却时间 |
+| `fallback.routes[].provider` / `model` | `List` | `[]` | 按优先级排列的备用路由列表（支持独立 `context-window` / `max-output-tokens`） |
 
-## 运行时内核配置（`openhusky.runtime.*`）
+## 运行时与多 Agent（`runtime.*` / `agents.<name>.*` / `tools.*`）
 
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.runtime.system-prompt` | `String` | `""` | 默认静态系统提示词（可通过 `AgentRuntimeCustomizer` 设置动态 `systemPromptSupplier` 覆盖）。 |
-| `openhusky.runtime.temperature` | `Double` | `null` | 可选采样温度（`null` 表示沿用模型厂商默认值）。 |
-| `openhusky.runtime.max-output-tokens` | `Integer` | `null` | 可选单步最大输出 Token 数限制。 |
-| `openhusky.runtime.max-steps-per-turn` | `int` | `32` | 单轮对话最大「推理 + 工具」循环步数。 |
-| `openhusky.runtime.reasoning-effort` | `ReasoningEffort` | `NONE` | 推理深度：`NONE` \| `MINIMAL` \| `LOW` \| `MEDIUM` \| `HIGH` \| `XHIGH`。 |
-| `openhusky.runtime.cache-retention` | `CacheRetention` | `SHORT` | Prompt 缓存保留策略：`NONE` \| `SHORT` \| `LONG`。 |
-| `openhusky.runtime.cache-key` | `String` | `null` | 可选的 Prompt 缓存路由键。 |
-| `openhusky.runtime.tool-timeout` | `Duration` | `2m` (`PT2M`) | 默认单个工具调用超时时间（当工具自身未指定超时时生效）。 |
-| `openhusky.runtime.approval-timeout` | `Duration` | `null` | 可选的运行时级 HITL 审批等待超时（`null` 表示由审批处理器自身超时或 `AbortSignal` 控制）。 |
-| `openhusky.runtime.max-total-tokens-per-run` | `int` | `0` | 单次 Run 累计 Token 硬预算（`0` 表示不限制）。 |
-| `openhusky.runtime.max-run-duration` | `Duration` | `null` | 可选的单次 Run 最大挂钟时长。 |
-| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | 多租户会话访问隔离策略：`TENANT_ISOLATED` \| `PRINCIPAL_ISOLATED` \| `UNRESTRICTED`。 |
-| `openhusky.runtime.doom-loop-guard-enabled` | `boolean` | `true` | 是否自动注册 `DoomLoopGuardInterceptor.defaults()`。 |
-| `openhusky.runtime.output-offload-max-bytes` | `int` | `32768` | `OutputOffloadToolInterceptor.inMemory(...)` 内联输出字符阈值（`<= 0` 表示禁用）。 |
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.runtime.system-prompt` | `String` | `""` | 默认系统提示词 |
+| `openhusky.runtime.temperature` | `Double` | `null` | 采样温度 |
+| `openhusky.runtime.max-output-tokens` | `Integer` | `null` | 单步最大输出 Token |
+| `openhusky.runtime.max-steps-per-turn` | `int` | `32` | 单轮最大 Agent 循环步数 |
+| `openhusky.runtime.reasoning-effort` | `ReasoningEffort` | `NONE` | 默认思考强度 |
+| `openhusky.runtime.cache-retention` / `cache-key` | `CacheRetention` / `String` | `SHORT` / `null` | Prompt Cache 保留策略与缓存键 |
+| `openhusky.runtime.tool-timeout` | `Duration` | `2m` | 单次工具执行超时 |
+| `openhusky.runtime.approval-timeout` | `Duration` | `null` | 运行时审批等待超时 |
+| `openhusky.runtime.max-total-tokens-per-run` | `int` | `0` | 单次 Run 总 Token 预算（`0` 不限制） |
+| `openhusky.runtime.max-run-duration` | `Duration` | `null` | 单次 Run 最大总耗时 |
+| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | 默认按租户隔离会话访问 |
+| `openhusky.runtime.doom-loop-guard-enabled` | `boolean` | `true` | 启用死循环防呆拦截器 |
+| `openhusky.runtime.output-offload-max-bytes` | `int` | `32768` | 超大工具输出溢出阈值（`<= 0` 关闭） |
+| `openhusky.runtime.eager-tool-execution` | `boolean` | `false` | 流式提前并行执行 `PARALLEL_SAFE` 放行工具 |
+| `openhusky.runtime.buffer-output-until-parallel-guardrails-pass` | `boolean` | `true` | 并行 Tripwire 护栏通过前缓冲输出增量 |
+| `openhusky.tools.auto-scan` | `boolean` | `true` | 自动扫描 `@OpenHuskyTools` 与 `AgentTool` Bean |
 
----
+`openhusky.agents.<name>.*` 支持按命名 Agent 覆写 `model`、`primary`、`system-prompt`、`temperature`、`max-output-tokens`、`max-steps-per-turn`、`reasoning-effort`、`cache-retention`、`cache-key`、`tool-timeout`、`approval-timeout`、`max-total-tokens-per-run`、`max-run-duration`、`session-access-policy`、`eager-tool-execution`、`buffer-output-until-parallel-guardrails-pass`、`doom-loop-guard-enabled`、`output-offload-max-bytes`、`otel-agent-name`、`tools[]`、`permissions.*` 及 `a2a.{description,version,public-url}`。
 
-## 工具权限策略（`openhusky.permissions.*`）
+## 安全权限（`permissions.*`）
 
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.permissions.mode` | `Permissions.Mode` | `FAIL_CLOSED` | 基础策略预设：`FAIL_CLOSED` \| `READ_ONLY` \| `REQUIRE_APPROVAL_FOR_WRITES` \| `ALLOW_ALL`。 |
-| `openhusky.permissions.allow-read-only-tools` | `boolean` | `false` | 当 `mode=FAIL_CLOSED` 时，是否自动放行声明了 `readOnly=true` 的工具。 |
-| `openhusky.permissions.allow` | `List<String>` | `[]` | 显式放行的工具名或前缀通配符列表（如 `mcp__docs__*`）。 |
-| `openhusky.permissions.require-approval` | `List<String>` | `[]` | 要求人工审批（HITL）的工具名或前缀通配符列表。 |
-| `openhusky.permissions.deny` | `List<String>` | `[]` | 显式拒绝的工具名或前缀通配符列表（优先级最高）。 |
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.permissions.mode` | `Mode` | `FAIL_CLOSED` | `FAIL_CLOSED` \| `READ_ONLY` \| `REQUIRE_APPROVAL_FOR_WRITES` \| `ALLOW_ALL` |
+| `openhusky.permissions.allow-read-only-tools` | `boolean` | `false` | `FAIL_CLOSED` 下是否自动放行 `readOnly=true` 工具 |
+| `openhusky.permissions.allow` / `require-approval` / `deny` | `List<String>` | `[]` | 工具名或前缀通配符（如 `lookup_*`、`mcp__crm__*`） |
 
----
+## 会话存储与多 Pod 集群（`session.*` / `cluster.*`）
 
-## 会话存储配置（`openhusky.session.*`）
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.session.store` | `StoreType` | `IN_MEMORY` | `IN_MEMORY` \| `JSONL` \| `SQLITE` \| `JDBC` |
+| `openhusky.session.path` | `String` | `null` | `JSONL` 目录或 `SQLITE` 数据库文件路径 |
+| `openhusky.session.jdbc.schema-auto-init` | `Boolean` | `null` | `null` 时继承 `cluster.schema-auto-init`，否则 `false` |
+| `openhusky.session.jdbc.table-prefix` | `String` | `null` | 默认 `openhusky_`（优先继承 `cluster.table-prefix`） |
+| `openhusky.cluster.mode` | `Mode` | `IN_MEMORY` | `IN_MEMORY` \| `JDBC` |
+| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | `BLOCKING` \| `SUSPEND` |
+| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | `REJECT` \| `STEER` \| `FOLLOW_UP` \| `INTERRUPT` |
+| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | 存在挂起审批时收到新提示的处理策略 |
+| `openhusky.cluster.lease-ttl` | `Duration` | `30s` | 会话独占 Fencing Lease TTL |
+| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` | `SIGTERM` 排空等待上限 |
+| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | Fail-Closed：生产默认关闭自动建表 |
+| `openhusky.cluster.table-prefix` | `String` | `null` | 集群表名前缀 |
+| `openhusky.cluster.control-poll-interval` / `event-stream-poll-interval` | `Duration` | `200ms` / `100ms` | 跨 Pod 控制面与 SSE 追尾轮询间隔 |
 
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.session.store` | `Session.StoreType` | `IN_MEMORY` | 存储后端：`IN_MEMORY` \| `JSONL` \| `SQLITE`（选择 `SQLITE` 需在 classpath 中引入 `openhusky-session-sqlite`）。 |
-| `openhusky.session.path` | `String` | `null` | `JSONL` 模式的会话目录路径，或 `SQLITE` 模式的 `.db` 文件路径（非内存模式下**必填**）。 |
+## 产物、记忆与知识检索（`artifact.*` / `memory.*` / `knowledge.*`）
 
----
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.artifact.store` | `Store` | `NONE` | `NONE` \| `MEMORY` \| `LOCAL` \| `JDBC` |
+| `openhusky.artifact.local-dir` | `String` | `null` | `LOCAL` 模式存储目录 |
+| `openhusky.artifact.max-inline-chars` | `Integer` | `null` | 溢出阈值覆写 |
+| `openhusky.artifact.max-object-bytes` / `max-total-bytes` / `max-entries` | `long`/`int` | `10MiB` / `64MiB` / `1024` | 单对象、总容量与条目数上限 |
+| `openhusky.artifact.ttl` | `Duration` | `24h` | 默认过期 TTL |
+| `openhusky.artifact.register-toolkit` | `boolean` | `true` | 自动注册 `ArtifactToolkit` |
+| `openhusky.artifact.allow-user-scope` / `allow-tenant-scope` | `boolean` | `true` / `false` | 可见性范围开关（租户共享默认关闭） |
+| `openhusky.artifact.jdbc.{schema-auto-init,table-prefix}` | `Boolean`/`String` | 继承 | JDBC 产物表覆写 |
+| `openhusky.memory.store` | `Store` | `NONE` | `NONE` \| `MEMORY` \| `JDBC` |
+| `openhusky.memory.namespace` | `String` | `default` | 记忆命名空间 |
+| `openhusky.memory.share-across-agents` | `boolean` | `false` | 默认按 Agent 隔离，不跨 Agent 共享 |
+| `openhusky.memory.max-entries` / `default-recall-limit` / `max-content-chars` | `int` | `10000` / `10` / `4096` | 容量与单次召回上限 |
+| `openhusky.memory.default-ttl` | `Duration` | `null` | 默认记忆 TTL |
+| `openhusky.memory.register-toolkit` / `async-ingestion-enabled` | `boolean` | `true` / `true` | 自动注册 `MemoryToolkit` 与后台异步提取 |
+| `openhusky.memory.jdbc.{schema-auto-init,table-prefix}` | `Boolean`/`String` | 继承 | JDBC 记忆表覆写 |
+| `openhusky.knowledge.register-toolkit` | `boolean` | `true` | 检测到 `KnowledgeRetriever` Bean 时自动注册检索工具 |
+| `openhusky.knowledge.tool-name` / `tool-description` | `String` | `search_knowledge` / `null` | 暴露给模型的工具名与描述 |
+| `openhusky.knowledge.default-top-k` / `max-top-k` | `int` | `5` / `20` | 默认与最大召回条数 |
+| `openhusky.knowledge.max-snippet-chars` / `max-chunk-chars` | `int` | `300` / `2000` | 引用摘要与正文片段截断上限 |
+| `openhusky.knowledge.allowed-filter-keys` | `List<String>` | `[]` | 允许模型传入的检索过滤键白名单 |
 
-## 工具扫描配置（`openhusky.tools.*`）
+## 定时唤醒与后台子代理（`wakeup.*`）
 
-| 属性名 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `openhusky.tools.auto-scan` | `boolean` | `true` | 是否自动扫描容器中标注 `@OpenHuskyTools` 的 Bean 及全部 `AgentTool` Bean 并注册进 `AgentRuntime`。 |
+| 属性 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `openhusky.wakeup.enabled` | `boolean` | `false` | Fail-Closed：显式开启定时唤醒与后台子代理 |
+| `openhusky.wakeup.schedule-poll-interval` / `schedule-claim-lease` | `Duration` | `500ms` / `30s` | 调度扫描间隔与分布式认领租约 |
+| `openhusky.wakeup.min-interval` / `default-ttl` | `Duration` | `60s` / `7d` | 最小触发间隔与默认过期窗口 |
+| `openhusky.wakeup.default-max-fires` / `default-jitter-max-ms` / `max-failures` | `int`/`long` | `100` / `5000` / `5` | 最大触发次数、抖动毫秒数与死信阈值 |
+| `openhusky.wakeup.max-active-per-session` / `max-active-per-tenant` | `int` | `10` / `200` | 单会话与单租户最大活跃定时任务数 |
+| `openhusky.wakeup.max-autonomous-wakeups-without-human-input` | `int` | `50` | 无人工干预连续自主唤醒上限 |
+| `openhusky.wakeup.register-schedule-tools` / `register-subagent-control-tools` | `boolean` | `true` / `true` | 自动注册定时与子代理控制工具集 |
+| `openhusky.wakeup.max-concurrent-subagents-per-session` / `max-subagents-per-session` / `global-max-concurrent-subagents` | `int` | `5` / `20` / `32` | 子代理并发与总量配额 |
+| `openhusky.wakeup.subagent-timeout` / `subagent-collect-window` | `Duration` | `15m` / `200ms` | 子代理超时与合并防抖窗口 |
+| `openhusky.wakeup.allow-completion-wakeups` | `boolean` | `true` | 允许子代理完成时唤醒空闲父会话 |
 
----
+## 协议、可观测性与 DevUI（`agui.*` / `a2a.*` / `mcp.*` / `skills.*` / `otel.*` / `metrics.*` / `devui.*`）
 
-## OpenTelemetry 可观测性配置（`openhusky.otel.*`）
+| 模块前缀 | 关键属性与默认值 |
+| :--- | :--- |
+| **`openhusky.agui.*`** | `enabled=true`、`approval-timeout=5m`、`emit-initial-state-snapshot=true`；`mvc.{enabled=true, base-path=/agui, allow-anonymous=false, heartbeat-interval=15s, disconnect-policy=DETACH, startup-timeout=30s, sse-timeout=30m, max-request-body-bytes=4MiB}` |
+| **`openhusky.a2a.*`** | `enabled=true`、`mvc-enabled=true`、`rpc-path=/a2a`、`agent-name=openhusky-agent`、`agent-version=1.0.0`、`streaming-enabled=true`、`public-agent-card=true`、`allow-anonymous=false`、`heartbeat-interval=15s`、`startup-timeout=30s`、`sse-timeout=30m`、`max-request-body-bytes=4MiB` |
+| **`openhusky.mcp.*`** | `enabled=true`、`resilient-startup=false`、`naming=MCP_PREFIXED`、`session-mode=TENANT_SCOPED_STATEFUL`、`max-scoped-sessions=1024`、`session-idle-ttl=30m`、`auto-refresh=true`、`refresh-debounce=200ms`、`refresh-ttl=5m`、`auto-register-tools=true`、`register-resource-tools=false`、`resource-max-chars=32000`、`resource-max-bytes=65536`、`include-server-instructions=false`、`config-file`、`servers.<name>.{enabled,transport,url,headers,command,env,timeout=30s,trust-read-only-hint=false,agents[]}` |
+| **`openhusky.skills.*`** | `enabled=true`、`locations=[]`、`strict=false`、`max-resource-bytes=65536`、`auto-register-tools=true`、`append-to-system-prompt=true` |
+| **`openhusky.otel.*`** | `enabled=true`、`agent-name=openhusky-agent`、`capture-content=false`、`content-capture-mode=NO_CONTENT`、`max-captured-chars=4096`、`record-lifecycle-span-events=true`、`emit-legacy-gen-ai-system=true`、`metrics-enabled=true` |
+| **`openhusky.metrics.micrometer.*`** | `enabled=null`（自动：当存在 `MeterRegistry` 且未启用 OTel Metrics 时激活） |
+| **`openhusky.devui.*`** | `enabled=false`（Fail-Closed）、`path=/openhusky-ui`、`allow-remote=false`、`allow-anonymous-remote=false`、`read-only=false`、`heartbeat-interval=15s`、`startup-timeout=30s`、`sse-timeout=30m`、`max-request-body-bytes=4MiB` |
 
-| 属性名 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `openhusky.otel.enabled` | `boolean` | `true` | 当 classpath 存在 `openhusky-otel` 且容器存在 `OpenTelemetry` Bean 时启用自动埋点。 |
-| `openhusky.otel.agent-name` | `String` | `"openhusky-agent"` | 写入根 Span 的 `gen_ai.agent.name` 属性值。 |
-| `openhusky.otel.capture-content` | `boolean` | `false` | 是否在 Span 属性中记录工具参数、工具返回值与纠偏文本（隐私默认关闭）。 |
+## 下一步
 
----
-
-## AG-UI 协议与 Spring MVC 配置（`openhusky.agui.*`）
-
-| 属性名 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `openhusky.agui.enabled` | `boolean` | `true` | 当 classpath 存在 `openhusky-agui` 时自动装配 `AgUiApprovalBroker`、`AgUiRunner` 及停机钩子。 |
-| `openhusky.agui.approval-timeout` | `Duration` | `5m` (`PT5M`) | `AgUiApprovalBroker` 等待人工审批回调的最大超时时间（必须为正值）。 |
-| `openhusky.agui.emit-initial-state-snapshot` | `boolean` | `true` | 当会话已有投影状态时，是否在 `RUN_STARTED` 后立即发射 `STATE_SNAPSHOT`。 |
-| `openhusky.agui.mvc.enabled` | `boolean` | `true` | 当引入 `spring-boot-starter-web` 时启用 `OpenHuskyAgUiMvcController`。 |
-| `openhusky.agui.mvc.base-path` | `String` | `"/agui"` | AG-UI MVC 控制器的基础路由前缀（映射 `/run`、`/steer`、`/follow-up`、`/abort`、`/approve`、`GET /runs/{runId}/stream`、`GET /threads/{threadId}/status`）。 |
-| `openhusky.agui.mvc.allow-anonymous` | `boolean` | `false` | **默认拒绝（Fail-Closed）安全开关**：当容器未注册 `SpringAgUiPrincipalResolver` Bean 时，仅当显式设为 `true` 才会激活 MVC 控制器。 |
-| `openhusky.agui.mvc.heartbeat-interval` | `Duration` | `15s` (`PT15S`) | SSE 周期性保活注释帧（`: keepalive`）间隔；零或负值禁用心跳。 |
-| `openhusky.agui.mvc.disconnect-policy` | `Agui.Mvc.DisconnectPolicy` | `DETACH` | 客户端 SSE 断连时的处理策略：`DETACH`（仅断开流写出，后台 Run 继续完成并持久化） \| `ABORT`（立即触发 `AbortSignal` 取消运行）。 |
-
----
-
-## 无状态多 Pod 集群与 JDBC 配置（`openhusky.cluster.*`）
-
-当 `mode=jdbc` 且容器存在 `DataSource`、classpath 引入 `openhusky-session-jdbc` / `openhusky-cluster-jdbc` 时，`OpenHuskyClusterAutoConfiguration` 自动装配全部分布式 Bean。
-
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.cluster.mode` | `Cluster.Mode` | `IN_MEMORY` | 协调后端：`in-memory`（单机默认） \| `jdbc`（无状态多 Pod K8s）。 |
-| `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | HITL 审批模式：`blocking` \| `suspend`（多 Pod 推荐）；`null` 保持 `AgentRuntime` 默认值。 |
-| `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | 活跃会话并发冲突策略：`reject` \| `steer` \| `follow-up` \| `interrupt`。 |
-| `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | 存在挂起审批时收到新提问的策略：`supersede-and-continue` \| `reject-until-resolved`。 |
-| `openhusky.cluster.lease-ttl` | `Duration` | `30s` (`PT30S`) | 独占会话租约 TTL（后台每 `ttl / 3` 自动续约）。 |
-| `openhusky.cluster.graceful-shutdown-timeout` | `Duration` | `15s` (`PT15S`) | Spring `SmartLifecycle` 停机钩子调用 `AgentRuntime.shutdownGracefully(...)` 的最大排空时长。 |
-| `openhusky.cluster.schema-auto-init` | `boolean` | `false` | 启动时是否自动建表（生产建议保持 `false`，使用 Flyway/Liquibase 执行 `V1__openhusky_*.sql`）。 |
-| `openhusky.cluster.table-prefix` | `String` | `null` | 可选表名前缀，应用于会话、租约、控制指令、事件流与 A2A 表。 |
-| `openhusky.cluster.control-poll-interval` | `Duration` | `200ms` (`PT0.2S`) | `JdbcRunControlPlane` 跨 Pod 控制指令轮询间隔。 |
-| `openhusky.cluster.event-stream-poll-interval` | `Duration` | `100ms` (`PT0.1S`) | `JdbcEventStreamLog` 跨 Pod SSE 续传拉取间隔。 |
-
----
-
-## Agent2Agent 协议与 Spring MVC 配置（`openhusky.a2a.*`）
-
-当 classpath 存在 `openhusky-a2a` 时由 `OpenHuskyA2aAutoConfiguration` 与 `OpenHuskyA2aMvcAutoConfiguration` 激活。
-
-| 属性名 | 类型 | 默认值 | 可选值 / 行为说明 |
-|---|---|---|---|
-| `openhusky.a2a.enabled` | `boolean` | `true` | 自动装配 `AgentCard`、`A2aTaskStore`（默认内存；`cluster.mode=jdbc` 时自动切换 `JdbcA2aTaskStore`）与 `A2aTaskRunner`。 |
-| `openhusky.a2a.mvc-enabled` | `boolean` | `true` | 引入 `spring-boot-starter-web` 且鉴权配置就绪时启用 `OpenHuskyA2aMvcController`。 |
-| `openhusky.a2a.rpc-path` | `String` | `"/a2a"` | JSON-RPC 2.0 端点路径（支持 `message/send`、`message/stream`、`tasks/get`、`tasks/cancel`）。 |
-| `openhusky.a2a.agent-name` | `String` | `"openhusky-agent"` | `/.well-known/agent-card.json` 中公布的 Agent 名称。 |
-| `openhusky.a2a.agent-description` | `String` | `"OpenHusky AI Agent"` | 自动装配 `AgentCard` 的描述信息。 |
-| `openhusky.a2a.agent-version` | `String` | `"1.0.0"` | 自动装配 `AgentCard` 的版本号。 |
-| `openhusky.a2a.public-url` | `String` | `""` | `AgentCard` 对外公布的公网 RPC 地址；留空时回退为 `rpc-path` 或请求基址。 |
-| `openhusky.a2a.streaming-enabled` | `boolean` | `true` | 是否声明并启用 A2A `message/stream` SSE 流式能力。 |
-| `openhusky.a2a.public-agent-card` | `boolean` | `true` | 是否允许无需鉴权直接访问 `/.well-known/agent-card.json` 与 `/.well-known/agent.json`。 |
-| `openhusky.a2a.allow-anonymous` | `boolean` | `false` | **默认拒绝（Fail-Closed）安全开关**：未注册 `SpringA2aPrincipalResolver` Bean 且未显式设为 `true` 时，控制器不激活。 |
-| `openhusky.a2a.heartbeat-interval` | `Duration` | `15s` (`PT15S`) | A2A SSE 保活注释帧间隔（`<= 0` 关闭）。 |
-| `openhusky.a2a.sse-timeout` | `Duration` | `0s` (`PT0S`) | Spring MVC `SseEmitter` 超时时间（`0s` 表示不设容器级超时）。 |
+- [Spring Boot 集成手册](/zh/manual/spring-boot-integration) — 结合业务场景查看典型 YAML 组合示例
+- [核心与扩展 API 速查](/zh/reference/api-core) — 查阅 Java 编程接口速查表
