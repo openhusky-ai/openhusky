@@ -6,7 +6,7 @@
     <parent>
         <groupId>dev.openhusky</groupId>
         <artifactId>openhusky-parent</artifactId>
-        <version>0.7.0</version>
+        <version>0.7.1-SNAPSHOT</version>
         <relativePath>../../pom.xml</relativePath>
     </parent>
 
