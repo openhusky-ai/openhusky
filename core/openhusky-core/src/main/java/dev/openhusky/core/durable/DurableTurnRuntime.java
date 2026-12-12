@@ -100,7 +100,10 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
     private final Semaphore workerPermits;
     private final ExecutorService workerExecutor;
+    private final ExecutorService maintenanceExecutor;
     private final ScheduledThreadPoolExecutor scheduler;
+    private final AtomicBoolean reaperInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean cleanupInFlight = new AtomicBoolean(false);
     private final Set<ActiveWorkerHandle> activeWorkers = ConcurrentHashMap.newKeySet();
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
@@ -159,8 +162,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
         this.workerPermits = new Semaphore(this.maxConcurrentTurns);
         this.workerExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-durable-worker-");
+        this.maintenanceExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-durable-maint-");
         this.scheduler = new ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(r, "openhusky-durable-sched-" + this.instanceId);
+            Thread t = new Thread(r, "openhusky-durable-timer-" + this.instanceId);
             t.setDaemon(true);
             return t;
         });
@@ -627,8 +631,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 runtime.leaseManager().releaseAllForOwner(instanceId);
             }
         } finally {
-            HuskyExecutors.close(workerExecutor);
             scheduler.shutdownNow();
+            HuskyExecutors.close(maintenanceExecutor);
+            HuskyExecutors.close(workerExecutor);
         }
     }
 
@@ -903,21 +908,36 @@ public final class DurableTurnRuntime implements AutoCloseable {
                                                      ActiveWorkerHandle handle,
                                                      AtomicBoolean stopped) {
         long periodMs = Math.max(20L, heartbeatInterval.toMillis());
-        return scheduler.scheduleWithFixedDelay(() -> {
-            if (stopped.get() || handle.abortController.signal().isAborted()) {
+        AtomicBoolean inFlight = new AtomicBoolean(false);
+        return scheduler.scheduleAtFixedRate(() -> {
+            if (stopped.get() || handle.abortController.signal().isAborted() || closed.get()) {
+                return;
+            }
+            if (!inFlight.compareAndSet(false, true)) {
                 return;
             }
             try {
-                boolean renewed = turnStore.renewHeartbeat(turnId, ownership, leaseTtl, nowOverride());
-                if (!renewed) {
-                    handle.abortCause.set(AbortCause.LEASE_LOST);
-                    handle.abortController.abort("Turn/session lease heartbeat rejected");
-                }
-            } catch (StaleTurnOwnershipException stale) {
-                handle.abortCause.set(AbortCause.LEASE_LOST);
-                handle.abortController.abort("Turn/session lease ownership lost: " + stale.getMessage());
-            } catch (Throwable ex) {
-                LOG.warn("Transient error renewing heartbeat for durable turn '{}': {}", turnId, ex.getMessage());
+                maintenanceExecutor.execute(() -> {
+                    try {
+                        if (stopped.get() || handle.abortController.signal().isAborted() || closed.get()) {
+                            return;
+                        }
+                        boolean renewed = turnStore.renewHeartbeat(turnId, ownership, leaseTtl, nowOverride());
+                        if (!renewed) {
+                            handle.abortCause.set(AbortCause.LEASE_LOST);
+                            handle.abortController.abort("Turn/session lease heartbeat rejected");
+                        }
+                    } catch (StaleTurnOwnershipException stale) {
+                        handle.abortCause.set(AbortCause.LEASE_LOST);
+                        handle.abortController.abort("Turn/session lease ownership lost: " + stale.getMessage());
+                    } catch (Throwable ex) {
+                        LOG.warn("Transient error renewing heartbeat for durable turn '{}': {}", turnId, ex.getMessage());
+                    } finally {
+                        inFlight.set(false);
+                    }
+                });
+            } catch (Throwable rejected) {
+                inFlight.set(false);
             }
         }, periodMs, periodMs, TimeUnit.MILLISECONDS);
     }
@@ -956,24 +976,44 @@ public final class DurableTurnRuntime implements AutoCloseable {
     }
 
     private void reapStaleSafe() {
-        if (shuttingDown.get() || closed.get()) {
+        if (shuttingDown.get() || closed.get() || !reaperInFlight.compareAndSet(false, true)) {
             return;
         }
         try {
-            reclaimStaleOnce();
-        } catch (Throwable ex) {
-            LOG.warn("Durable stale-running reaper pass failed: {}", ex.getMessage());
+            maintenanceExecutor.execute(() -> {
+                try {
+                    if (!shuttingDown.get() && !closed.get()) {
+                        reclaimStaleOnce();
+                    }
+                } catch (Throwable ex) {
+                    LOG.warn("Durable stale-running reaper pass failed: {}", ex.getMessage());
+                } finally {
+                    reaperInFlight.set(false);
+                }
+            });
+        } catch (Throwable rejected) {
+            reaperInFlight.set(false);
         }
     }
 
     private void purgeExpiredSafe() {
-        if (shuttingDown.get() || closed.get()) {
+        if (shuttingDown.get() || closed.get() || !cleanupInFlight.compareAndSet(false, true)) {
             return;
         }
         try {
-            purgeExpiredOnce();
-        } catch (Throwable ex) {
-            LOG.warn("Durable retention cleanup pass failed: {}", ex.getMessage());
+            maintenanceExecutor.execute(() -> {
+                try {
+                    if (!shuttingDown.get() && !closed.get()) {
+                        purgeExpiredOnce();
+                    }
+                } catch (Throwable ex) {
+                    LOG.warn("Durable retention cleanup pass failed: {}", ex.getMessage());
+                } finally {
+                    cleanupInFlight.set(false);
+                }
+            });
+        } catch (Throwable rejected) {
+            cleanupInFlight.set(false);
         }
     }
 

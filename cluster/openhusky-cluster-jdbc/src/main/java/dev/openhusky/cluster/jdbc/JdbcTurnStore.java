@@ -40,12 +40,14 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Pure-JDBC authoritative {@link TurnStore} backed by {@code openhusky_durable_session_queues}
@@ -402,6 +404,12 @@ public final class JdbcTurnStore implements TurnStore {
 
             List<CandidateHead> merged = new ArrayList<>(bySession.values());
             merged.sort(Comparator.comparing(CandidateHead::nextAttemptAt).thenComparingLong(CandidateHead::seqNo));
+            // Lightly jitter the top ready window across distinct sessions to prevent multi-pod thundering herd
+            // on candidate #0 while preserving strict per-session FIFO and oldest-due priority tiering.
+            if (merged.size() > 1) {
+                int window = Math.min(merged.size(), 8);
+                Collections.shuffle(merged.subList(0, window), ThreadLocalRandom.current());
+            }
             return merged;
         } catch (SQLException e) {
             throw new DurableInfrastructureException("JDBC error discovering runnable turns", e);

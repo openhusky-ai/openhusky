@@ -80,10 +80,12 @@ public final class AgentRuntime implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(AgentRuntime.class);
 
     private static final ScheduledThreadPoolExecutor HEARTBEAT_SCHEDULER = createHeartbeatScheduler();
+    private static final ExecutorService HEARTBEAT_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-lease-hb-");
 
     private static ScheduledThreadPoolExecutor createHeartbeatScheduler() {
         ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(r, "openhusky-lease-heartbeat");
+            Thread t = new Thread(r, "openhusky-lease-timer");
             t.setDaemon(true);
             return t;
         });
@@ -967,7 +969,23 @@ public final class AgentRuntime implements AutoCloseable {
 
     static ScheduledFuture<?> scheduleHeartbeat(Runnable task, long periodMillis) {
         long safePeriod = Math.max(10L, periodMillis);
-        return HEARTBEAT_SCHEDULER.scheduleAtFixedRate(task, safePeriod, safePeriod, TimeUnit.MILLISECONDS);
+        AtomicBoolean inFlight = new AtomicBoolean(false);
+        return HEARTBEAT_SCHEDULER.scheduleAtFixedRate(() -> {
+            if (!inFlight.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                HEARTBEAT_EXECUTOR.execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        inFlight.set(false);
+                    }
+                });
+            } catch (Throwable ex) {
+                inFlight.set(false);
+            }
+        }, safePeriod, safePeriod, TimeUnit.MILLISECONDS);
     }
 
     @Override
