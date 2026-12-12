@@ -20,9 +20,13 @@ import org.junit.jupiter.api.Test;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
+import java.io.PrintWriter;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,6 +37,8 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -114,8 +120,8 @@ class JdbcSessionStoreTest {
 
         // Execute packaged V1__openhusky_session.sql
         String sql;
-        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/V1__openhusky_session.sql")) {
-            assertNotNull(is, "V1__openhusky_session.sql resource must exist");
+        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/generic/V1__openhusky_session.sql")) {
+            assertNotNull(is, "generic/V1__openhusky_session.sql resource must exist");
             sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
         }
         try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
@@ -272,5 +278,160 @@ class JdbcSessionStoreTest {
 
         assertEquals(workers, store.getAllEntries(sid).size());
         assertEquals(workers, store.getActiveBranch(sid).size());
+    }
+
+    @Test
+    void advanceFencingEpochSurvivesStoreRecreationWithoutPhantomRowsAndRejectsStaleTokens() {
+        DataSource ds = newPostgresModeDataSource("restart_fencing_" + UUID.randomUUID().toString().replace("-", ""));
+        String sid = "restart-session";
+        Instant t0 = Instant.parse("2026-12-10T10:00:00Z");
+
+        // First process / store instance
+        JdbcSessionStore store1 = JdbcSessionStore.builder(ds).schemaAutoInit(true).build();
+
+        // Advance before row exists -> strictly monotonic without inserting phantom row
+        long ep1 = store1.advanceFencingEpoch(sid, 0L);
+        assertEquals(1L, ep1);
+        assertTrue(store1.getHeader(sid).isEmpty(), "advanceFencingEpoch must never insert a phantom session row");
+
+        long ep2 = store1.advanceFencingEpoch(sid, 0L);
+        assertEquals(2L, ep2);
+        assertTrue(store1.getHeader(sid).isEmpty());
+
+        // Stale epoch 1 rejected even though no row exists yet!
+        assertThrows(StaleSessionWriteException.class, () ->
+                store1.appendToLeafFenced(sid, 1L, parent ->
+                        new SessionEntry.MessageEntry("e-stale-0", parent, t0, Message.UserMessage.of("stale"))));
+        assertTrue(store1.getHeader(sid).isEmpty());
+
+        // Epoch 2 succeeds and persists fencing_epoch=2
+        store1.appendToLeafFenced(sid, ep2, parent ->
+                new SessionEntry.MessageEntry("e1", parent, t0.plusSeconds(1), Message.UserMessage.of("turn-1")));
+        assertEquals(2L, store1.loadHead(sid).orElseThrow().fencingEpoch());
+
+        // Simulate JVM restart: brand-new JdbcSessionStore instance against same DataSource
+        JdbcSessionStore store2 = JdbcSessionStore.builder(ds).schemaAutoInit(false).build();
+        long epAfterRestart = store2.advanceFencingEpoch(sid, 0L);
+        assertEquals(3L, epAfterRestart, "Recreated store must advance past persisted epoch 2");
+
+        // First write after restart succeeds
+        store2.appendToLeafFenced(sid, epAfterRestart, parent ->
+                new SessionEntry.MessageEntry("e2", parent, t0.plusSeconds(2), Message.AssistantMessage.text("turn-2")));
+        assertEquals("e2", store2.currentLeafId(sid).orElseThrow());
+
+        // Stale token from before restart fails
+        assertThrows(StaleSessionWriteException.class, () ->
+                store1.appendToLeafFenced(sid, ep2, parent ->
+                        new SessionEntry.MessageEntry("e-zombie", parent, t0.plusSeconds(3), Message.UserMessage.of("zombie"))));
+
+        // Delete clears pending state and allows fresh restart
+        assertTrue(store2.delete(sid));
+        assertEquals(1L, store2.advanceFencingEpoch(sid, 0L));
+    }
+
+    @Test
+    void fencingGuardRejectsStaleWritesEvenWhenSessionRowDoesNotExist() {
+        DataSource ds = newPostgresModeDataSource("guard_fencing_" + UUID.randomUUID().toString().replace("-", ""));
+        AtomicLong authoritativeLeaseEpoch = new AtomicLong(2L);
+        JdbcSessionStore store = JdbcSessionStore.builder(ds)
+                .schemaAutoInit(true)
+                .fencingGuard((conn, sessionId) -> authoritativeLeaseEpoch.get())
+                .build();
+
+        String sid = "guarded-new-session";
+        Instant t0 = Instant.parse("2026-12-10T11:00:00Z");
+
+        // Stale epoch 1 rejected before row creation -> zero phantom rows
+        assertThrows(StaleSessionWriteException.class, () ->
+                store.appendToLeafFenced(sid, 1L, parent ->
+                        new SessionEntry.MessageEntry("e-stale", parent, t0, Message.UserMessage.of("stale"))));
+        assertTrue(store.getHeader(sid).isEmpty());
+
+        // Authoritative epoch 2 succeeds
+        store.appendToLeafFenced(sid, 2L, parent ->
+                new SessionEntry.MessageEntry("e1", parent, t0.plusSeconds(1), Message.UserMessage.of("ok")));
+        assertEquals(2L, store.loadHead(sid).orElseThrow().fencingEpoch());
+
+        // create() seeds fencing_epoch from fencingGuard
+        authoritativeLeaseEpoch.set(7L);
+        store.create(SessionHeader.defaults("guarded-created"));
+        assertEquals(7L, store.loadHead("guarded-created").orElseThrow().fencingEpoch());
+    }
+
+    @Test
+    void schemaAutoInitEmitsUtf8mb4BinCollationForMysqlDialect() {
+        DataSource rawDs = newMysqlModeDataSource("mysql_collation_" + UUID.randomUUID().toString().replace("-", ""));
+        List<String> executedDdl = new ArrayList<>();
+        DataSource capturingDs = captureStatementsDataSource(rawDs, executedDdl);
+
+        JdbcSessionStore store = JdbcSessionStore.builder(capturingDs)
+                .dialect(JdbcDialect.MYSQL)
+                .schemaAutoInit(true)
+                .build();
+        assertEquals(JdbcDialect.MYSQL, store.dialect());
+
+        List<String> createTables = executedDdl.stream()
+                .filter(sql -> sql.toUpperCase().startsWith("CREATE TABLE"))
+                .toList();
+        assertEquals(2, createTables.size());
+        for (String ddl : createTables) {
+            assertTrue(ddl.contains("COLLATE=utf8mb4_bin"), "Expected COLLATE=utf8mb4_bin in DDL: " + ddl);
+            assertFalse(ddl.contains("utf8mb4_unicode_ci"), "Must not emit utf8mb4_unicode_ci: " + ddl);
+        }
+    }
+
+    private static DataSource captureStatementsDataSource(DataSource delegate, List<String> executedSql) {
+        return new DataSource() {
+            @Override
+            public Connection getConnection() throws SQLException {
+                return wrapConnection(delegate.getConnection(), executedSql);
+            }
+
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                return wrapConnection(delegate.getConnection(username, password), executedSql);
+            }
+
+            @Override public PrintWriter getLogWriter() throws SQLException { return delegate.getLogWriter(); }
+            @Override public void setLogWriter(PrintWriter out) throws SQLException { delegate.setLogWriter(out); }
+            @Override public void setLoginTimeout(int seconds) throws SQLException { delegate.setLoginTimeout(seconds); }
+            @Override public int getLoginTimeout() throws SQLException { return delegate.getLoginTimeout(); }
+            @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException { return delegate.getParentLogger(); }
+            @Override public <T> T unwrap(Class<T> iface) throws SQLException { return delegate.unwrap(iface); }
+            @Override public boolean isWrapperFor(Class<?> iface) throws SQLException { return delegate.isWrapperFor(iface); }
+        };
+    }
+
+    private static Connection wrapConnection(Connection delegate, List<String> executedSql) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    try {
+                        Object res = method.invoke(delegate, args);
+                        if ("createStatement".equals(method.getName()) && res instanceof Statement st) {
+                            return wrapStatement(st, executedSql);
+                        }
+                        return res;
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getTargetException();
+                    }
+                });
+    }
+
+    private static Statement wrapStatement(Statement delegate, List<String> executedSql) {
+        return (Statement) Proxy.newProxyInstance(
+                Statement.class.getClassLoader(),
+                new Class<?>[]{Statement.class},
+                (proxy, method, args) -> {
+                    if ("execute".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String sql) {
+                        executedSql.add(sql);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getTargetException();
+                    }
+                });
     }
 }

@@ -16,9 +16,9 @@ Concise reference of the public SPIs, classes, and HTTP endpoints across `openhu
 
 | Type | Package | Purpose |
 | --- | --- | --- |
-| `JdbcSessionStore` | `session.jdbc` | Pure JDBC `SessionStore` (`builder(ds).dialect(...).tablePrefix(...).schemaAutoInit(false).build()`). |
+| `JdbcSessionStore` | `session.jdbc` | Pure JDBC `SessionStore` (`builder(ds).dialect(...).tablePrefix(...).schemaAutoInit(false).fencingGuard(leaseManager.fencingGuard()).build()`). |
 | `SqlDialect` / `JdbcDialect` | `session.jdbc` | `ServiceLoader` SPI for custom SQL dialects (Oracle, SQL Server, DM, OceanBase); built-in PostgreSQL, MySQL, H2. |
-| `JdbcSessionLeaseManager` | `cluster.jdbc` | Distributed per-session exclusive fencing leases (`SessionLeaseManager`). |
+| `JdbcSessionLeaseManager` | `cluster.jdbc` | Distributed per-session exclusive fencing leases (`SessionLeaseManager`); construct before `JdbcSessionStore` to supply `fencingGuard()`. |
 | `JdbcRunControlPlane` | `cluster.jdbc` | Multi-Pod delivery of `Command.Abort`, `Steer`, `FollowUp`, `Inject`. |
 | `JdbcEventStreamLog` | `cluster.jdbc.agui` | Resumable monotonic AG-UI SSE event log (`Last-Event-ID`). |
 | `JdbcScheduleStore` / `JdbcBackgroundTaskStore` | `cluster.jdbc` | Durable claim-leased schedules & background subagent task records. |

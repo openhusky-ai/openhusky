@@ -24,6 +24,7 @@ public enum JdbcDialect implements SqlDialect {
 
     public static final String DEFAULT_TABLE_PREFIX = "openhusky_";
     private static final Instant MYSQL_MAX_TIMESTAMP = Instant.parse("2038-01-19T00:00:00Z");
+    private static final String MYSQL_CREATE_TABLE_SUFFIX = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
     private static final Pattern SAFE_TABLE_PREFIX = Pattern.compile("^([a-zA-Z_][a-zA-Z0-9_]*)?$");
 
@@ -172,6 +173,11 @@ public enum JdbcDialect implements SqlDialect {
     @Override
     public boolean supportsCreateIndexIfNotExists() {
         return this != MYSQL;
+    }
+
+    @Override
+    public String createTableSuffixSql() {
+        return this == MYSQL ? MYSQL_CREATE_TABLE_SUFFIX : "";
     }
 
     @Override

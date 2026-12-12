@@ -56,6 +56,10 @@ final class DevUiEvalExporter {
                         continue;
                     }
                     String text = um.plainText();
+                    if (text != null && text.trim().startsWith("<compacted_history>")) {
+                        continue;
+                    }
+                    finalAssistantAnswer = "";
                     if (text != null && !text.isBlank()) {
                         turns.add(EvalTurn.of(text));
                     }

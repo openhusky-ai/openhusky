@@ -70,13 +70,15 @@ public record ToolContext(
             "delegationDepth"
     );
 
+    private static final Consumer<String> NOOP_PROGRESS_EMITTER = ignored -> {};
+
     public ToolContext {
         sessionId = Objects.requireNonNull(sessionId, "sessionId");
         runId = Objects.requireNonNull(runId, "runId");
         toolCallId = Objects.requireNonNull(toolCallId, "toolCallId");
         principal = principal == null ? Principal.anonymous() : principal;
         abortSignal = abortSignal == null ? AbortSignal.none() : abortSignal;
-        progressEmitter = progressEmitter == null ? ignored -> {} : progressEmitter;
+        progressEmitter = progressEmitter == null ? NOOP_PROGRESS_EMITTER : progressEmitter;
         attributes = (attributes == null || attributes.isEmpty())
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(attributes));
@@ -101,6 +103,10 @@ public record ToolContext(
      */
     public String idempotencyKey() {
         return sessionId + ":" + runId + ":" + toolCallId;
+    }
+
+    public boolean hasProgressEmitter() {
+        return progressEmitter != NOOP_PROGRESS_EMITTER;
     }
 
     public void emitProgress(String statusMessage) {

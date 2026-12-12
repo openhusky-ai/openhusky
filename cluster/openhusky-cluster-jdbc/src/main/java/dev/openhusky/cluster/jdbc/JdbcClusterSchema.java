@@ -12,10 +12,16 @@ import java.util.Objects;
 /**
  * Idempotent DDL helper for optional {@code schemaAutoInit} across PostgreSQL, MySQL, and H2.
  *
- * <p>Production deployments using Flyway or Liquibase can apply the packaged
- * {@code META-INF/openhusky/sql/V1__openhusky_cluster.sql},
- * {@code META-INF/openhusky/sql/V2__openhusky_wakeup.sql}, and
- * {@code META-INF/openhusky/sql/V3__openhusky_wakeup_counters.sql} migrations and leave
+ * <p>Production deployments using Flyway or Liquibase must point at exactly one sibling dialect
+ * directory ({@code classpath:META-INF/openhusky/sql/postgresql},
+ * {@code classpath:META-INF/openhusky/sql/mysql}, or the portable generic
+ * {@code classpath:META-INF/openhusky/sql/generic} — never the parent
+ * {@code classpath:META-INF/openhusky/sql} root) to apply the unified {@code V1}–{@code V4}
+ * sequence spanning {@code openhusky-session-jdbc} and {@code openhusky-cluster-jdbc}:
+ * {@code V1__openhusky_session.sql},
+ * {@code V2__openhusky_cluster.sql},
+ * {@code V3__openhusky_scheduling.sql}, and
+ * {@code V4__openhusky_artifacts_and_memory.sql}, and leave
  * {@code schemaAutoInit(false)}.</p>
  */
 public final class JdbcClusterSchema {
@@ -48,6 +54,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String leasesTable = prefix + "session_leases";
 
@@ -60,7 +67,7 @@ public final class JdbcClusterSchema {
                     + "fencing_token BIGINT NOT NULL, "
                     + "expires_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "leases_owner",
                     leasesTable,
@@ -79,6 +86,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String idPk = effectiveDialect.identityPrimaryKeySql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
@@ -97,7 +105,7 @@ public final class JdbcClusterSchema {
                     + "payload_json " + textType + ", "
                     + "claimed_at " + tsType + ", "
                     + "created_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "ctrl_session_unclaimed",
                     commandsTable,
@@ -108,7 +116,7 @@ public final class JdbcClusterSchema {
                     + "session_id VARCHAR(128) NOT NULL, "
                     + "claimed_by VARCHAR(128) NOT NULL, "
                     + "claimed_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC control-plane schema", e);
         }
@@ -123,6 +131,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String boolType = effectiveDialect.booleanTypeSql();
@@ -141,7 +150,7 @@ public final class JdbcClusterSchema {
                     + "terminal_at " + tsType + ", "
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "run_streams_thread",
                     streamsTable,
@@ -159,7 +168,7 @@ public final class JdbcClusterSchema {
                     + "is_terminal " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
                     + "created_at " + tsType + " NOT NULL, "
                     + "PRIMARY KEY (run_id, seq_id)"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "run_events_created",
                     eventsTable,
@@ -178,6 +187,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String tasksTable = prefix + "a2a_tasks";
@@ -192,7 +202,7 @@ public final class JdbcClusterSchema {
                     + "task_json " + textType + " NOT NULL, "
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "a2a_tasks_context",
                     tasksTable,
@@ -220,6 +230,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String tasksTable = prefix + "background_tasks";
@@ -246,7 +257,7 @@ public final class JdbcClusterSchema {
                     + "updated_at " + tsType + " NOT NULL, "
                     + "completed_at " + tsType + ", "
                     + "delegation_depth INT NOT NULL DEFAULT 0"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "bg_tasks_parent",
                     tasksTable,
@@ -269,6 +280,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String boolType = effectiveDialect.booleanTypeSql();
@@ -311,7 +323,7 @@ public final class JdbcClusterSchema {
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL, "
                     + "CONSTRAINT uq_" + prefix + "schedules_active_dedup UNIQUE (session_id, active_dedup_key)"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "schedules_due",
                     schedulesTable,
@@ -327,7 +339,34 @@ public final class JdbcClusterSchema {
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC schedule schema", e);
         }
+        initScheduleQuotaLockTable(dataSource, effectiveDialect, prefix);
         initWakeupCounterTable(dataSource, effectiveDialect, prefix);
+    }
+
+    public static void initScheduleQuotaLockTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initScheduleQuotaLockTable(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initScheduleQuotaLockTable(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String locksTable = prefix + "schedule_quota_locks";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + locksTable + " ("
+                    + "scope_type VARCHAR(16) NOT NULL, "
+                    + "scope_key VARCHAR(128) NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "PRIMARY KEY (scope_type, scope_key)"
+                    + ")" + tableSuffix);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC schedule quota lock schema", e);
+        }
     }
 
     public static void initWakeupCounterTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
@@ -339,6 +378,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String countersTable = prefix + "session_wakeup_counters";
 
@@ -348,7 +388,7 @@ public final class JdbcClusterSchema {
                     + "session_id VARCHAR(128) PRIMARY KEY, "
                     + "autonomous_count INT NOT NULL DEFAULT 0, "
                     + "updated_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC wakeup counter schema", e);
         }
@@ -372,6 +412,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String binaryType = effectiveDialect.binaryTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
@@ -396,7 +437,7 @@ public final class JdbcClusterSchema {
                     + "expires_at " + tsType + " NULL, "
                     + "CONSTRAINT uq_" + prefix + "artifacts_idem "
                     + "UNIQUE (tenant_id, principal_id, session_id, visibility, idempotency_key)"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "artifacts_scope",
                     artifactsTable,
@@ -419,6 +460,7 @@ public final class JdbcClusterSchema {
         SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
         String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
         String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String memoriesTable = prefix + "memories";
@@ -441,7 +483,7 @@ public final class JdbcClusterSchema {
                     + "expires_at " + tsType + " NULL, "
                     + "CONSTRAINT uq_" + prefix + "memories_scope_key "
                     + "UNIQUE (tenant_id, principal_id, agent_id, namespace, memory_key)"
-                    + ")");
+                    + ")" + tableSuffix);
             SqlDialect.createIndexIdempotent(st, effectiveDialect,
                     "idx_" + prefix + "memories_scope_upd",
                     memoriesTable,

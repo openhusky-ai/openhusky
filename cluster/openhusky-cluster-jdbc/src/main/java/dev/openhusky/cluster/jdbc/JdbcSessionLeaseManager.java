@@ -3,6 +3,7 @@ package dev.openhusky.cluster.jdbc;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.JdbcFencingGuard;
 import dev.openhusky.session.jdbc.SqlDialect;
 
 import javax.sql.DataSource;
@@ -10,12 +11,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Calendar;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TimeZone;
@@ -38,14 +41,21 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
     private final DataSource dataSource;
     private final SqlDialect dialect;
     private final String tablePrefix;
+    private final String sessionTablePrefix;
     private final String leasesTable;
+    private final String sessionsTable;
     private final Clock clock;
+    private volatile boolean sessionsTableVerified;
 
     private JdbcSessionLeaseManager(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
         this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
         this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
+        this.sessionTablePrefix = builder.sessionTablePrefix != null
+                ? SqlDialect.normalizeTablePrefix(builder.sessionTablePrefix)
+                : this.tablePrefix;
         this.leasesTable = this.tablePrefix + "session_leases";
+        this.sessionsTable = this.sessionTablePrefix + "sessions";
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initLeaseTable(this.dataSource, this.dialect, this.tablePrefix);
@@ -62,6 +72,23 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
 
     public SqlDialect sqlDialect() {
         return dialect;
+    }
+
+    public String tablePrefix() {
+        return tablePrefix;
+    }
+
+    public String sessionTablePrefix() {
+        return sessionTablePrefix;
+    }
+
+    /**
+     * Returns a transactional {@link JdbcFencingGuard} that locks and reads this lease manager's
+     * authoritative {@code fencing_token} on the caller's active JDBC transaction BEFORE
+     * {@code openhusky_sessions} is locked (enforcing strict {@code leases -> sessions} lock order).
+     */
+    public JdbcFencingGuard fencingGuard() {
+        return this::lockAndReadLeaseToken;
     }
 
     @Override
@@ -109,7 +136,9 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                         conn.commit();
                         return Optional.empty();
                     }
-                    long nextToken = currentToken + 1L;
+                    SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
+                    long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
+                    long nextToken = Math.max(currentToken, currentSessionEpoch) + 1L;
                     String updateSql = "UPDATE " + leasesTable
                             + " SET owner_id = ?, operation = ?, fencing_token = ?, expires_at = ?, updated_at = ?"
                             + " WHERE session_id = ? AND fencing_token = ?";
@@ -124,14 +153,20 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                         ps.setLong(7, currentToken);
                         updated = ps.executeUpdate();
                     }
-                    conn.commit();
                     if (updated == 1) {
+                        if (sessionProbe.rowExists()) {
+                            advanceSessionFencingEpoch(conn, sessionId, nextToken);
+                        }
+                        conn.commit();
                         return Optional.of(new JdbcSessionLease(
                                 this, sessionId, ownerId, operation, nextToken, newExpiresAt));
                     }
+                    conn.commit();
                     return Optional.empty();
                 } else {
-                    long nextToken = 1L;
+                    SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
+                    long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
+                    long nextToken = Math.max(0L, currentSessionEpoch) + 1L;
                     String insertSql = "INSERT INTO " + leasesTable
                             + " (session_id, owner_id, operation, fencing_token, expires_at, updated_at)"
                             + " VALUES (?, ?, ?, ?, ?, ?)";
@@ -149,6 +184,9 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                             return Optional.empty();
                         }
                         throw e;
+                    }
+                    if (sessionProbe.rowExists()) {
+                        advanceSessionFencingEpoch(conn, sessionId, nextToken);
                     }
                     conn.commit();
                     return Optional.of(new JdbcSessionLease(
@@ -285,6 +323,114 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         }
     }
 
+    private long lockAndReadLeaseToken(Connection conn, String sessionId) throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT fencing_token FROM ")
+                .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
+                .append(" WHERE session_id = ?");
+        dialect.appendForUpdate(sql);
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }
+    }
+
+    private SessionEpochProbe probeAndLockSessionEpoch(Connection conn, String sessionId) throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT fencing_epoch FROM ")
+                .append(SqlDialect.formatTableWithLockHint(sessionsTable, dialect))
+                .append(" WHERE session_id = ?");
+        dialect.appendForUpdate(sql);
+        if (sessionsTableVerified) {
+            return querySessionEpoch(conn, sql.toString(), sessionId);
+        }
+        Savepoint savepoint = conn.setSavepoint();
+        try {
+            SessionEpochProbe result = querySessionEpoch(conn, sql.toString(), sessionId);
+            sessionsTableVerified = true;
+            releaseSavepointQuietly(conn, savepoint);
+            return result;
+        } catch (SQLException e) {
+            if (isMissingTableException(e)) {
+                rollbackToSavepointQuietly(conn, savepoint);
+                releaseSavepointQuietly(conn, savepoint);
+                return SessionEpochProbe.TABLE_ABSENT;
+            }
+            throw e;
+        }
+    }
+
+    private static SessionEpochProbe querySessionEpoch(Connection conn, String sql, String sessionId)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return SessionEpochProbe.ROW_ABSENT;
+                }
+                return new SessionEpochProbe(true, true, rs.getLong(1));
+            }
+        }
+    }
+
+    private void advanceSessionFencingEpoch(Connection conn, String sessionId, long nextToken) throws SQLException {
+        String sql = "UPDATE " + sessionsTable
+                + " SET fencing_epoch = ? WHERE session_id = ? AND fencing_epoch < ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, nextToken);
+            ps.setString(2, sessionId);
+            ps.setLong(3, nextToken);
+            ps.executeUpdate();
+        }
+    }
+
+    private static boolean isMissingTableException(SQLException e) {
+        SQLException current = e;
+        while (current != null) {
+            String state = current.getSQLState();
+            int code = current.getErrorCode();
+            if ("42P01".equals(state) || "42S02".equals(state)
+                    || code == 1146 || code == 42102 || code == 42104 || code == 942 || code == 208) {
+                return true;
+            }
+            if (state != null && state.startsWith("42")) {
+                String msg = current.getMessage() == null ? "" : current.getMessage().toLowerCase(Locale.ROOT);
+                if (msg.contains("not found") || msg.contains("does not exist") || msg.contains("doesn't exist")) {
+                    return true;
+                }
+            }
+            current = current.getNextException();
+        }
+        return false;
+    }
+
+    private static void rollbackToSavepointQuietly(Connection conn, Savepoint savepoint) {
+        if (savepoint == null) {
+            return;
+        }
+        try {
+            conn.rollback(savepoint);
+        } catch (SQLException ignored) {
+            // Best-effort savepoint rollback
+        }
+    }
+
+    private static void releaseSavepointQuietly(Connection conn, Savepoint savepoint) {
+        if (savepoint == null) {
+            return;
+        }
+        try {
+            conn.releaseSavepoint(savepoint);
+        } catch (SQLException ignored) {
+            // Some drivers auto-release or do not support releaseSavepoint
+        }
+    }
+
+    private record SessionEpochProbe(boolean tablePresent, boolean rowExists, long fencingEpoch) {
+        static final SessionEpochProbe TABLE_ABSENT = new SessionEpochProbe(false, false, 0L);
+        static final SessionEpochProbe ROW_ABSENT = new SessionEpochProbe(true, false, 0L);
+    }
+
     private static Instant releasedTimestampFor(Instant now) {
         return now.isAfter(SAFE_RELEASED_EPOCH) ? SAFE_RELEASED_EPOCH : now.minusSeconds(1);
     }
@@ -384,6 +530,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         private final DataSource dataSource;
         private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
+        private String sessionTablePrefix;
         private boolean schemaAutoInit = false;
         private Clock clock = Clock.systemUTC();
 
@@ -402,6 +549,13 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
 
         public Builder tablePrefix(String tablePrefix) {
             this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+            return this;
+        }
+
+        public Builder sessionTablePrefix(String sessionTablePrefix) {
+            this.sessionTablePrefix = sessionTablePrefix == null
+                    ? null
+                    : SqlDialect.normalizeTablePrefix(sessionTablePrefix);
             return this;
         }
 

@@ -260,6 +260,96 @@ class JdbcEventStreamLogTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void interleavedMultiInstanceWritesPreserveExactOrderAndDeferTerminalUntilCaughtUp(JdbcDialect mode)
+            throws Exception {
+        DataSource ds = createDataSource(mode, "evt_interleaved");
+        try (JdbcEventStreamLog podA = JdbcEventStreamLog.builder(ds)
+                .schemaAutoInit(true)
+                .pollInterval(Duration.ofSeconds(10))
+                .build();
+             JdbcEventStreamLog podB = JdbcEventStreamLog.builder(ds)
+                     .schemaAutoInit(true)
+                     .pollInterval(Duration.ofSeconds(10))
+                     .build()) {
+
+            String runId = "run-interleaved-1";
+            podB.pausePollingForTest();
+
+            List<String> timeline = new CopyOnWriteArrayList<>();
+            CountDownLatch gotTwo = new CountDownLatch(2);
+            CountDownLatch gotTerminal = new CountDownLatch(1);
+
+            try (AutoCloseable sub = podB.subscribe(runId, se -> {
+                     timeline.add("event:" + se.sequenceId());
+                     gotTwo.countDown();
+                 });
+                 AutoCloseable term = podB.onTerminal(runId, () -> {
+                     timeline.add("terminal");
+                     gotTerminal.countDown();
+                 })) {
+
+                // Pod A writes seq 1; Pod B writes seq 2 while polling is paused -> gap detected on B (0 -> 2)
+                assertEquals(1L, podA.append(runId, new AgUiEvent.RunStarted("t1", runId, 1L, Map.of())));
+                assertEquals(2L, podB.append(runId, new AgUiEvent.RunFinished(
+                        "t1", runId, "success", null, Map.of(), 2L, Map.of())));
+                // Pod B marks terminal while subscriber has not yet received seq 1 or seq 2
+                podB.markTerminal(runId);
+
+                // Neither seq 2 nor terminal should have been prematurely delivered out of order
+                assertTrue(timeline.isEmpty(), "Expected no out-of-order delivery while paused, got: " + timeline);
+
+                // Resume polling -> immediate poll drains [1, 2] in order, then fires terminal
+                podB.resumePollingForTest();
+                assertTrue(gotTwo.await(3, TimeUnit.SECONDS), "Expected both events; timeline=" + timeline);
+                assertTrue(gotTerminal.await(3, TimeUnit.SECONDS), "Expected terminal; timeline=" + timeline);
+                assertEquals(List.of("event:1", "event:2", "terminal"), timeline);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void pollerCatchUpHandlesRetentionTrimmingGapWithoutStalling(JdbcDialect mode) throws Exception {
+        DataSource ds = createDataSource(mode, "evt_trim_catchup");
+        try (JdbcEventStreamLog podA = JdbcEventStreamLog.builder(ds)
+                .schemaAutoInit(true)
+                .maxEventsPerRun(2)
+                .pollInterval(Duration.ofSeconds(10))
+                .build();
+             JdbcEventStreamLog podB = JdbcEventStreamLog.builder(ds)
+                     .schemaAutoInit(true)
+                     .maxEventsPerRun(2)
+                     .pollInterval(Duration.ofSeconds(10))
+                     .build()) {
+
+            String runId = "run-trim-catchup";
+            podB.pausePollingForTest();
+
+            List<Long> receivedSeqs = new CopyOnWriteArrayList<>();
+            CountDownLatch gotTrimmed = new CountDownLatch(2);
+
+            try (AutoCloseable sub = podB.subscribe(runId, se -> {
+                receivedSeqs.add(se.sequenceId());
+                gotTrimmed.countDown();
+            })) {
+                // Pod A writes 1, 2, 3 (trims 1), Pod B writes 4 (trims 2) while Pod B polling is paused
+                assertEquals(1L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "1", 1L, Map.of())));
+                assertEquals(2L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "2", 2L, Map.of())));
+                assertEquals(3L, podA.append(runId, new AgUiEvent.TextMessageContent("m1", "3", 3L, Map.of())));
+                assertEquals(4L, podB.append(runId, new AgUiEvent.TextMessageContent("m1", "4", 4L, Map.of())));
+
+                assertTrue(receivedSeqs.isEmpty(), "Local gap write 4 must defer to poller");
+
+                podB.resumePollingForTest();
+                assertTrue(gotTrimmed.await(3, TimeUnit.SECONDS),
+                        "Poller must cleanly deliver retained events [3, 4]; got: " + receivedSeqs);
+                assertEquals(List.of(3L, 4L), receivedSeqs);
+            }
+        }
+    }
+
     private static DataSource wrapCountingDataSource(
             DataSource delegate,
             AtomicInteger connectionCheckouts,

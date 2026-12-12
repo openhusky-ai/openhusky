@@ -148,9 +148,13 @@ public class OpenHuskyDevUiMvcAutoConfiguration {
             OpenHuskyProperties properties
     ) {
         OpenHuskyProperties.DevUi devUiProps = properties.getDevui();
-        SpringDevUiPrincipalResolver effectiveResolver = devUiPrincipalResolverProvider.getIfUnique();
+        SpringDevUiPrincipalResolver effectiveResolver = SpringBeanResolution.resolveOptionalUnique(
+                devUiPrincipalResolverProvider, SpringDevUiPrincipalResolver.class,
+                "Mark the intended SpringDevUiPrincipalResolver bean @Primary or remove the duplicate bean.");
         if (effectiveResolver == null) {
-            SpringAgUiPrincipalResolver agUiResolver = agUiPrincipalResolverProvider.getIfUnique();
+            SpringAgUiPrincipalResolver agUiResolver = SpringBeanResolution.resolveOptionalUnique(
+                    agUiPrincipalResolverProvider, SpringAgUiPrincipalResolver.class,
+                    "Mark the intended SpringAgUiPrincipalResolver bean @Primary or remove the duplicate bean.");
             if (agUiResolver != null) {
                 effectiveResolver = agUiResolver::resolve;
             }
@@ -171,7 +175,9 @@ public class OpenHuskyDevUiMvcAutoConfiguration {
                 apiService,
                 staticAssets,
                 effectiveResolver,
-                runOptionsResolverProvider.getIfUnique(),
+                SpringBeanResolution.resolveOptionalUnique(
+                        runOptionsResolverProvider, SpringAgUiRunOptionsResolver.class,
+                        "Mark the intended SpringAgUiRunOptionsResolver bean @Primary or remove the duplicate bean."),
                 properties
         );
     }

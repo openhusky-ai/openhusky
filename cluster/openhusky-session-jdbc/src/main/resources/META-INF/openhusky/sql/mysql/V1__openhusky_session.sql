@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS openhusky_sessions (
     metadata_json         LONGTEXT     NULL,
     created_at            TIMESTAMP(6) NOT NULL,
     updated_at            TIMESTAMP(6) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_oh_sessions_tenant_updated
     ON openhusky_sessions (tenant_id, updated_at DESC);
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS openhusky_session_entries (
     created_at      TIMESTAMP(6) NOT NULL,
     CONSTRAINT uq_oh_session_entries_sid_eid UNIQUE (session_id, entry_id),
     FOREIGN KEY (session_id) REFERENCES openhusky_sessions (session_id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_oh_entries_session_seq
     ON openhusky_session_entries (session_id, seq_no);

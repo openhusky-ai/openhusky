@@ -9,6 +9,7 @@ Five verified, copy-paste architectural recipes built directly on OpenHusky `0.7
 Combines `ToolContextKey`, dynamic `ToolProvider`, input PII redaction, streaming output secret masking, tenant quotas, artifact spill + slice reading, cross-session memory, RAG citations, and structured `PlanToolkit`.
 
 ```java
+import dev.openhusky.cluster.jdbc.JdbcCluster;
 import dev.openhusky.core.artifact.*;
 import dev.openhusky.core.guardrail.*;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
@@ -23,9 +24,6 @@ import dev.openhusky.core.tool.*;
 public static final ToolContextKey<String> DEPLOY_REGION =
         ToolContextKey.of("deployRegion", String.class, "us-east-1");
 
-ArtifactStore artifactStore = JdbcArtifactStore.builder(dataSource).build();
-MemoryStore memoryStore = JdbcMemoryStore.builder(dataSource).build();
-
 InMemoryTenantQuotaPolicy quota = InMemoryTenantQuotaPolicy.builder()
         .maxConcurrentRuns(4)
         .requestsPerMinute(60)
@@ -36,42 +34,46 @@ InMemoryTenantQuotaPolicy quota = InMemoryTenantQuotaPolicy.builder()
 KnowledgeRetriever retriever = req -> knowledgeIndex.search(
         req.principal().tenantId(), req.query(), req.topK(), req.filters());
 
-AgentRuntime runtime = AgentRuntime.builder()
-        .llmClient(llmClient)
-        .model(model)
-        .sessionStore(JdbcSessionStore.builder(dataSource).build())
-        .systemPrompt("You are an enterprise cloud operations copilot.\n" + PlanToolkit.guidance())
-        .quotaPolicy(quota)
-        .inputGuardrail(RegexPiiGuardrail.builder().mode(RegexPiiGuardrail.Mode.REDACT).build())
-        .outputStreamGuardrail(KeywordBlocklistGuardrail.builder()
-                .keywords("INTERNAL_SECRET", "PROD_MASTER_KEY")
-                .mode(KeywordBlocklistGuardrail.Mode.MASK)
-                .maskText("[REDACTED]")
-                .build())
-        .tools(PlanToolkit.tools())
-        .tools(ArtifactToolkit.tools(artifactStore))
-        .tools(MemoryToolkit.tools(memoryStore))
-        .tool(KnowledgeToolkit.builder(retriever)
-                .allowedFilterKeys(Set.of("region", "tier"))
-                .build().tool())
-        .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(artifactStore, 16_384))
-        .permissionPolicy(PermissionPolicy.failClosed()
-                .allow(PlanToolkit.TOOL_UPDATE_PLAN, KnowledgeToolkit.DEFAULT_TOOL_NAME,
-                       MemoryToolkit.TOOL_REMEMBER, MemoryToolkit.TOOL_RECALL,
-                       ArtifactToolkit.TOOL_READ_ARTIFACT, ArtifactToolkit.TOOL_LIST_ARTIFACTS)
-                .build())
-        .build();
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(llmClient)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .systemPrompt("You are an enterprise cloud operations copilot.\n" + PlanToolkit.guidance())
+             .quotaPolicy(quota)
+             .inputGuardrail(RegexPiiGuardrail.builder().mode(RegexPiiGuardrail.Mode.REDACT).build())
+             .outputStreamGuardrail(KeywordBlocklistGuardrail.builder()
+                     .keywords("INTERNAL_SECRET", "PROD_MASTER_KEY")
+                     .mode(KeywordBlocklistGuardrail.Mode.MASK)
+                     .maskText("[REDACTED]")
+                     .build())
+             .tools(PlanToolkit.tools())
+             .tools(ArtifactToolkit.tools(cluster.artifactStore()))
+             .tools(MemoryToolkit.tools(cluster.memoryStore()))
+             .tool(KnowledgeToolkit.builder(retriever)
+                     .allowedFilterKeys(Set.of("region", "tier"))
+                     .build().tool())
+             .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(cluster.artifactStore(), 16_384))
+             .permissionPolicy(PermissionPolicy.failClosed()
+                     .allow(PlanToolkit.TOOL_UPDATE_PLAN, KnowledgeToolkit.DEFAULT_TOOL_NAME,
+                            MemoryToolkit.TOOL_REMEMBER, MemoryToolkit.TOOL_RECALL,
+                            ArtifactToolkit.TOOL_READ_ARTIFACT, ArtifactToolkit.TOOL_LIST_ARTIFACTS)
+                     .build())
+             .build()) {
 
-AgentSession session = runtime.openSession("ops-42", Principal.of("alice", "acme-corp"));
-RunResult res = session.prompt(
-        "Audit our DR posture and save my primary region preference.",
-        RunOptions.builder().toolAttribute(DEPLOY_REGION, "eu-central-1").build(),
-        event -> {
-            if (event instanceof AgentEvent.ToolCallFinished tf) {
-                List<Citation> citations = Citation.extractFromDetails(tf.details());
-                // Forward citations to frontend UI
-            }
-        });
+    AgentSession session = runtime.openSession("ops-42", Principal.of("alice", "acme-corp"));
+    RunResult res = session.prompt(
+            "Audit our DR posture and save my primary region preference.",
+            RunOptions.builder().toolAttribute(DEPLOY_REGION, "eu-central-1").build(),
+            event -> {
+                if (event instanceof AgentEvent.ToolCallFinished tf) {
+                    List<Citation> citations = Citation.extractFromDetails(tf.details());
+                    // Forward citations to frontend UI
+                }
+            });
+}
 ```
 
 ---
@@ -97,37 +99,41 @@ AgentProfile billing = AgentProfile.builder("billing")
         .sticky(true)
         .build();
 
-AgentRuntime runtime = AgentRuntime.builder()
-        .llmClient(llmClient)
-        .model(model)
-        .sessionStore(JdbcSessionStore.builder(dataSource).build())
-        .leaseManager(JdbcSessionLeaseManager.builder(dataSource).build())
-        .controlPlane(JdbcRunControlPlane.builder(dataSource).build())
-        .approvalMode(ApprovalMode.SUSPEND)
-        .profiles(List.of(triage, billing))
-        .defaultProfileId("triage")
-        .maxHandoffsPerRun(4)
-        .permissionPolicy(PermissionPolicy.failClosed()
-                .allow("transfer_to_billing", "transfer_to_triage", "lookup_invoice")
-                .requireApproval("issue_refund")
-                .build())
-        .build();
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(llmClient)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .approvalMode(ApprovalMode.SUSPEND)
+             .profiles(List.of(triage, billing))
+             .defaultProfileId("triage")
+             .maxHandoffsPerRun(4)
+             .permissionPolicy(PermissionPolicy.failClosed()
+                     .allow("transfer_to_billing", "transfer_to_triage", "lookup_invoice")
+                     .requireApproval("issue_refund")
+                     .build())
+             .build()) {
 
-// --- Pod A: Initial customer request ---
-Principal customer = Principal.of("cust-900", "acme-corp");
-RunResult suspended = runtime.openSession("ticket-88", customer)
-        .prompt("Invoice INV-88 charged me twice ($450). Please refund it.");
+    // --- Pod A: Initial customer request ---
+    Principal customer = Principal.of("cust-900", "acme-corp");
+    RunResult suspended = runtime.openSession("ticket-88", customer)
+            .prompt("Invoice INV-88 charged me twice ($450). Please refund it.");
 
-if (suspended.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
-    String approvalId = suspended.pendingApproval().approvalId();
-    // Notify finance manager in Slack/Web UI; Pod A thread & lease are already freed!
+    if (suspended.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+        String approvalId = suspended.pendingApproval().orElseThrow().approvalId();
+        // Notify finance manager in Slack/Web UI; Pod A thread & lease are already freed!
 
-    // --- Pod B (minutes later): Finance manager approves with adjusted amount ---
-    RunResult finalRes = runtime.openSession("ticket-88", customer)
-            .resumeApproval(approvalId, ApprovalDecision.approveOnceWithModifiedArgs(
-                    Map.of("invoiceId", "INV-88", "amountUsd", 450.00, "approvedBy", "fin-lead")));
+        // --- Pod B (minutes later): Finance manager approves with adjusted amount ---
+        RunResult finalRes = runtime.openSession("ticket-88", customer)
+                .resumeApproval(approvalId, ApprovalDecision.approveOnceWithModifiedArgs(
+                        Map.of("invoiceId", "INV-88", "amountUsd", 450.00, "approvedBy", "fin-lead")));
+    }
 }
 ```
+
+> **Tip:** `JdbcCluster` wires `sessionStore` with `leaseManager.fencingGuard()` automatically. If you assemble individual store builders manually for per-store tuning, always attach `.fencingGuard(leaseManager.fencingGuard())` to `JdbcSessionStore`.
 
 ---
 

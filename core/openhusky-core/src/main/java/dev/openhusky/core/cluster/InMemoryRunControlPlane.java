@@ -23,6 +23,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     private static final Logger LOG = LoggerFactory.getLogger(InMemoryRunControlPlane.class);
     private static final int MAX_SEEN_COMMAND_IDS = 100_000;
+    private static final String CANCELLED_OWNER_PREFIX = "cancelled:";
 
     private final Set<String> seenCommandIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<String> seenCommandOrder = new ConcurrentLinkedQueue<>();
@@ -152,6 +153,54 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
     }
 
     @Override
+    public void releaseConsumedInject(String sessionId, String commandId) {
+        if (commandId == null || commandId.isBlank()) {
+            return;
+        }
+        if (sessionId != null) {
+            ReentrantLock lock = injectLocks.get(sessionId);
+            if (lock != null) {
+                lock.lock();
+                try {
+                    List<Command.Inject> list = injectLists.get(sessionId);
+                    if (list != null) {
+                        list.removeIf(cmd -> commandId.equals(cmd.commandId()));
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            }
+        }
+        if (seenCommandIds.remove(commandId)) {
+            seenCommandCount.updateAndGet(c -> Math.max(0, c - 1));
+        }
+    }
+
+    @Override
+    public void unclaimInjects(String sessionId, List<Command.Inject> injects) {
+        if (sessionId == null || injects == null || injects.isEmpty()) {
+            return;
+        }
+        List<Command.Inject> valid = new ArrayList<>(injects.size());
+        for (Command.Inject cmd : injects) {
+            if (cmd != null) {
+                valid.add(cmd);
+            }
+        }
+        if (valid.isEmpty()) {
+            return;
+        }
+        ReentrantLock lock = injectLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
+        lock.lock();
+        try {
+            List<Command.Inject> list = injectLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>());
+            list.addAll(0, valid);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public Optional<Command.FollowUp> pollFollowUp(String sessionId) {
         if (sessionId == null) {
             return Optional.empty();
@@ -199,6 +248,26 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         Objects.requireNonNull(ownerId, "ownerId");
         String claimKey = sessionId + ":" + approvalId;
         return claimedApprovals.putIfAbsent(claimKey, ownerId) == null;
+    }
+
+    @Override
+    public boolean markApprovalCancelled(String sessionId, String approvalId, String actorId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(approvalId, "approvalId");
+        String effectiveActor = (actorId != null && !actorId.isBlank()) ? actorId.trim() : "unknown";
+        String marker = CANCELLED_OWNER_PREFIX + effectiveActor;
+        String claimKey = sessionId + ":" + approvalId;
+        String existing = claimedApprovals.putIfAbsent(claimKey, marker);
+        return existing == null || existing.startsWith(CANCELLED_OWNER_PREFIX);
+    }
+
+    @Override
+    public boolean isApprovalCancelled(String sessionId, String approvalId) {
+        if (sessionId == null || approvalId == null) {
+            return false;
+        }
+        String existing = claimedApprovals.get(sessionId + ":" + approvalId);
+        return existing != null && existing.startsWith(CANCELLED_OWNER_PREFIX);
     }
 
     @Override

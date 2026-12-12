@@ -124,7 +124,12 @@ public class OpenHuskyAgUiAutoConfiguration {
         AgUiRunner.Builder builder = AgUiRunner.builder(runtime)
                 .emitInitialStateSnapshot(properties.getAgui().isEmitInitialStateSnapshot());
         approvalBrokerProvider.ifAvailable(builder::approvalBroker);
-        eventStreamLogProvider.ifUnique(builder::eventStreamLog);
+        EventStreamLog eventStreamLog = SpringBeanResolution.resolveOptionalUnique(
+                eventStreamLogProvider, EventStreamLog.class,
+                "Mark the intended EventStreamLog bean @Primary or remove the duplicate bean.");
+        if (eventStreamLog != null) {
+            builder.eventStreamLog(eventStreamLog);
+        }
         return builder.build();
     }
 

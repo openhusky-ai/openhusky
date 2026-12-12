@@ -18,6 +18,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -27,8 +28,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -71,6 +77,31 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private static final int MAX_ERROR_BODY_BYTES = 16 * 1024;
     private static final int SCOPE_LOCK_STRIPES = 64;
     private static final int MAX_CLOSE_DELETES = 16;
+
+    private static final ScheduledThreadPoolExecutor STREAM_WATCHDOG_SCHEDULER = createWatchdogScheduler();
+    private static final ExecutorService STREAM_CLOSE_EXECUTOR =
+            HuskyExecutors.newVirtualOrCachedExecutor("openhusky-mcp-stream-close-");
+
+    private static ScheduledThreadPoolExecutor createWatchdogScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "openhusky-mcp-stream-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    static int pendingStreamWatchdogCount() {
+        return STREAM_WATCHDOG_SCHEDULER.getQueue().size();
+    }
+
+    /** Stackless internal signal used to stop SSE reading immediately once the matching response arrives. */
+    private static final class SseMatchedSignal extends RuntimeException {
+        private SseMatchedSignal() {
+            super(null, null, false, false);
+        }
+    }
 
     /** Stores ONLY sessionId and lastAccessNanos — NEVER user JWTs or toolAttributes. */
     private record ScopedSessionEntry(String sessionId, long lastAccessNanos) {}
@@ -249,8 +280,14 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             ensureScopedSessionInitialized(effectiveCtx);
         }
 
+        Duration effectiveTimeout = (timeout != null && !timeout.isZero() && !timeout.isNegative())
+                ? timeout
+                : requestTimeout;
+        boolean hasDeadline = effectiveTimeout != null && !effectiveTimeout.isZero() && !effectiveTimeout.isNegative();
+        long deadlineNanos = hasDeadline ? System.nanoTime() + effectiveTimeout.toNanos() : 0L;
+
         return sendRequestInternal(
-                requestId, method, payload, timeout, effectiveSignal, onNotification, effectiveCtx, true, true);
+                requestId, method, payload, hasDeadline, deadlineNanos, effectiveSignal, onNotification, effectiveCtx, true, true);
     }
 
     @Override
@@ -371,19 +408,25 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private Response sendRequestInternal(long requestId,
                                          String method,
                                          String payload,
-                                         Duration timeout,
+                                         boolean hasDeadline,
+                                         long deadlineNanos,
                                          AbortSignal effectiveSignal,
                                          Consumer<JsonNode> onNotification,
                                          McpRequestContext requestContext,
                                          boolean allowSessionRetry,
                                          boolean allowAuthRetry) {
         effectiveSignal.throwIfAborted();
-        Duration effectiveTimeout = (timeout != null && !timeout.isZero() && !timeout.isNegative())
-                ? timeout
-                : requestTimeout;
+        Duration attemptTimeout = null;
+        if (hasDeadline) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out");
+            }
+            attemptTimeout = Duration.ofNanos(remainingNanos);
+        }
         String usedSessionId = resolveOutgoingSessionId(method, requestContext);
 
-        HttpRequest httpRequest = newPostBuilder(effectiveTimeout, requestContext, usedSessionId)
+        HttpRequest httpRequest = newPostBuilder(attemptTimeout, requestContext, usedSessionId)
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
                 .build();
         String sentAuthHeader = httpRequest.headers().firstValue("Authorization").orElse(null);
@@ -391,6 +434,8 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         CompletableFuture<HttpResponse<InputStream>> responseFuture =
                 httpClient.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
         AtomicReference<InputStream> activeStream = new AtomicReference<>();
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        AtomicBoolean attemptFinished = new AtomicBoolean(false);
 
         AutoCloseable abortReg = effectiveSignal.onAbort(() -> {
             responseFuture.cancel(true);
@@ -403,12 +448,34 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                 }
             }
         });
+
+        ScheduledFuture<?> watchdogFuture = null;
+        if (hasDeadline) {
+            long watchdogDelayNanos = Math.max(1L, deadlineNanos - System.nanoTime());
+            watchdogFuture = STREAM_WATCHDOG_SCHEDULER.schedule(() -> {
+                if (attemptFinished.get() || effectiveSignal.isAborted()) {
+                    return;
+                }
+                timedOut.set(true);
+                responseFuture.cancel(true);
+                InputStream stream = activeStream.get();
+                if (stream != null) {
+                    STREAM_CLOSE_EXECUTOR.execute(() -> closeQuietly(stream));
+                }
+            }, watchdogDelayNanos, TimeUnit.NANOSECONDS);
+        }
+
+        boolean retryAuth = false;
+        boolean retrySession = false;
         try {
-            HttpResponse<InputStream> response = awaitResponse(responseFuture, effectiveSignal);
+            HttpResponse<InputStream> response = awaitResponse(responseFuture, effectiveSignal, timedOut, method);
             try (InputStream bodyStream = response.body()) {
                 activeStream.set(bodyStream);
                 if (effectiveSignal.isAborted()) {
                     throw new AbortSignal.AbortedException(effectiveSignal.reason());
+                }
+                if (timedOut.get()) {
+                    throw new McpException("MCP Streamable HTTP request '" + method + "' timed out");
                 }
 
                 captureSessionId(response, requestContext);
@@ -418,51 +485,70 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                     String wwwAuth = response.headers().firstValue("WWW-Authenticate").orElse(null);
                     if (allowAuthRetry && authProvider != null
                             && authProvider.onUnauthorized(requestContext, 401, wwwAuth, sentAuthHeader)) {
-                        bodyStream.close();
-                        return sendRequestInternal(
-                                requestId, method, payload, timeout, effectiveSignal, onNotification,
-                                requestContext, allowSessionRetry, false);
+                        retryAuth = true;
+                    } else {
+                        String errorBody = readBounded(bodyStream);
+                        throw new McpException("MCP HTTP error (401): " + errorBody, null, 401, wwwAuth, null);
                     }
-                    String errorBody = readBounded(bodyStream);
-                    throw new McpException("MCP HTTP error (401): " + errorBody, null, 401, wwwAuth, null);
-                }
-
-                if (status == 404
+                } else if (status == 404
                         && sessionMode != SessionMode.STATELESS
                         && allowSessionRetry
                         && usedSessionId != null
                         && !"initialize".equals(method)
                         && sessionExpiredHandler != null) {
-                    bodyStream.close();
-                    reinitializeIfStale(usedSessionId, requestContext);
-                    return sendRequestInternal(
-                            requestId, method, payload, timeout, effectiveSignal, onNotification,
-                            requestContext, false, allowAuthRetry);
-                }
-
-                if (status < 200 || status >= 300) {
+                    retrySession = true;
+                } else if (status < 200 || status >= 300) {
                     String errorBody = readBounded(bodyStream);
                     throw new McpException("MCP HTTP error (" + status + "): " + errorBody, null, status, null);
+                } else {
+                    String contentType = response.headers().firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
+                    Response parsed = contentType.contains("text/event-stream")
+                            ? readSseResponse(requestId, bodyStream, effectiveSignal, onNotification)
+                            : readJsonResponse(requestId, bodyStream);
+                    if (effectiveSignal.isAborted()) {
+                        throw new AbortSignal.AbortedException(effectiveSignal.reason());
+                    }
+                    return parsed;
                 }
-
-                String contentType = response.headers().firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
-                if (contentType.contains("text/event-stream")) {
-                    return readSseResponse(requestId, bodyStream, effectiveSignal, onNotification);
-                }
-                return readJsonResponse(requestId, bodyStream);
             }
         } catch (AbortSignal.AbortedException aborted) {
             throw aborted;
         } catch (McpException mcpEx) {
+            if (effectiveSignal.isAborted()) {
+                throw new AbortSignal.AbortedException(effectiveSignal.reason());
+            }
+            if (timedOut.get()) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", mcpEx);
+            }
             throw mcpEx;
         } catch (IOException e) {
             if (effectiveSignal.isAborted()) {
                 throw new AbortSignal.AbortedException(effectiveSignal.reason());
             }
+            if (timedOut.get()) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", e);
+            }
             throw new McpException("MCP Streamable HTTP I/O error during '" + method + "': " + e.getMessage(), e);
         } finally {
+            attemptFinished.set(true);
+            if (watchdogFuture != null) {
+                watchdogFuture.cancel(false);
+            }
             closeQuietly(abortReg);
         }
+
+        if (retryAuth) {
+            return sendRequestInternal(
+                    requestId, method, payload, hasDeadline, deadlineNanos, effectiveSignal, onNotification,
+                    requestContext, allowSessionRetry, false);
+        }
+        if (retrySession) {
+            reinitializeIfStale(usedSessionId, requestContext);
+            return sendRequestInternal(
+                    requestId, method, payload, hasDeadline, deadlineNanos, effectiveSignal, onNotification,
+                    requestContext, false, allowAuthRetry);
+        }
+        throw new IllegalStateException("Unreachable MCP HTTP retry state");
     }
 
     private void ensureScopedSessionInitialized(McpRequestContext requestContext) {
@@ -601,35 +687,37 @@ public final class StreamableHttpMcpTransport implements McpTransport {
                                      AbortSignal effectiveSignal,
                                      Consumer<JsonNode> onNotification) throws IOException {
         AtomicReference<Response> matchedResponse = new AtomicReference<>();
-        SseReader.read(bodyStream, effectiveSignal, event -> {
-            String data = event.data();
-            if (data == null || data.isBlank()) {
-                return;
-            }
-            final JsonNode node;
-            try {
-                node = McpProtocol.mapper().readTree(data);
-            } catch (JsonProcessingException e) {
-                log.debug("Ignoring non-JSON SSE event data: {}", data);
-                return;
-            }
-            if (node == null || !node.isObject()) {
-                return;
-            }
-
-            boolean hasMethod = node.hasNonNull("method");
-            JsonNode idNode = node.get("id");
-            boolean hasId = idNode != null && !idNode.isNull();
-
-            if (hasId && !hasMethod) {
-                Long id = parseNumericId(idNode);
-                if (id != null && id == requestId) {
-                    matchedResponse.compareAndSet(null, new Response(node.get("result"), node.get("error")));
+        try {
+            SseReader.read(bodyStream, effectiveSignal, event -> {
+                String data = event.data();
+                if (data == null || data.isBlank()) {
+                    return;
                 }
-            } else if (hasMethod) {
-                dispatchNotification(node, onNotification);
-            }
-        });
+                final JsonNode node;
+                try {
+                    node = McpProtocol.mapper().readTree(data);
+                } catch (JsonProcessingException e) {
+                    log.debug("Ignoring non-JSON SSE event data: {}", data);
+                    return;
+                }
+                if (node == null || !node.isObject()) {
+                    return;
+                }
+
+                if (node.hasNonNull("method")) {
+                    dispatchNotification(node, onNotification);
+                    return;
+                }
+
+                Response matched = matchJsonRpcResponse(requestId, node, false);
+                if (matched != null) {
+                    matchedResponse.compareAndSet(null, matched);
+                    throw new SseMatchedSignal();
+                }
+            });
+        } catch (SseMatchedSignal matched) {
+            return matchedResponse.get();
+        }
 
         Response result = matchedResponse.get();
         if (result == null) {
@@ -655,7 +743,56 @@ public final class StreamableHttpMcpTransport implements McpTransport {
         if (node == null || !node.isObject()) {
             throw new McpException("Invalid MCP HTTP JSON response payload");
         }
-        return new Response(node.get("result"), node.get("error"));
+        return matchJsonRpcResponse(requestId, node, true);
+    }
+
+    static Response matchJsonRpcResponse(long requestId, JsonNode node, boolean singleJsonPayload) {
+        if (node.has("method")) {
+            if (singleJsonPayload) {
+                throw new McpException("MCP JSON-RPC response must not contain 'method' for id=" + requestId);
+            }
+            return null;
+        }
+
+        boolean hasResult = node.has("result");
+        JsonNode errorNode = node.get("error");
+        boolean hasNonNullError = errorNode != null && !errorNode.isNull();
+        boolean hasObjectError = errorNode != null && errorNode.isObject();
+
+        if (!node.has("id")) {
+            if (singleJsonPayload) {
+                throw new McpException("MCP JSON-RPC response missing 'id' for request id=" + requestId);
+            }
+            return null;
+        }
+
+        JsonNode idNode = node.get("id");
+        if (idNode == null || idNode.isNull()) {
+            if (hasObjectError && !hasResult) {
+                return new Response(null, errorNode);
+            }
+            if (singleJsonPayload) {
+                throw new McpException("MCP JSON-RPC response has null 'id' without error object for request id=" + requestId);
+            }
+            return null;
+        }
+
+        Long id = parseNumericId(idNode);
+        if (id == null || id != requestId) {
+            if (singleJsonPayload) {
+                throw new McpException("MCP JSON-RPC response id mismatch: expected " + requestId + ", got " + idNode);
+            }
+            return null;
+        }
+
+        if (!hasResult && !hasNonNullError) {
+            if (singleJsonPayload) {
+                throw new McpException("MCP JSON-RPC response missing both 'result' and 'error' for id=" + requestId);
+            }
+            return null;
+        }
+
+        return new Response(hasResult ? node.get("result") : null, hasNonNullError ? errorNode : null);
     }
 
     private void dispatchNotification(JsonNode notification, Consumer<JsonNode> perRequestHandler) {
@@ -679,8 +816,10 @@ public final class StreamableHttpMcpTransport implements McpTransport {
     private HttpRequest.Builder newPostBuilder(Duration timeout,
                                                McpRequestContext requestContext,
                                                String outgoingSessionId) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(endpointUri)
-                .timeout(timeout);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(endpointUri);
+        if (timeout != null && !timeout.isZero() && !timeout.isNegative()) {
+            builder.timeout(timeout);
+        }
         applyCustomHeaders(builder, requestContext);
         builder.setHeader("Content-Type", "application/json")
                 .setHeader("Accept", McpProtocol.ACCEPT_STREAMABLE_HTTP);
@@ -751,7 +890,9 @@ public final class StreamableHttpMcpTransport implements McpTransport {
 
     private static HttpResponse<InputStream> awaitResponse(
             CompletableFuture<HttpResponse<InputStream>> future,
-            AbortSignal signal) {
+            AbortSignal signal,
+            AtomicBoolean timedOut,
+            String method) {
         try {
             return future.get();
         } catch (InterruptedException e) {
@@ -759,19 +900,37 @@ public final class StreamableHttpMcpTransport implements McpTransport {
             if (signal.isAborted()) {
                 throw new AbortSignal.AbortedException(signal.reason());
             }
+            if (timedOut.get()) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", e);
+            }
             throw new McpException("Interrupted waiting for MCP HTTP response", e);
+        } catch (CancellationException e) {
+            if (signal.isAborted()) {
+                throw new AbortSignal.AbortedException(signal.reason());
+            }
+            if (timedOut.get()) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", e);
+            }
+            throw new McpException("MCP Streamable HTTP request '" + method + "' cancelled", e);
         } catch (ExecutionException e) {
             if (signal.isAborted()) {
                 throw new AbortSignal.AbortedException(signal.reason());
             }
             Throwable cause = e.getCause();
+            if (timedOut.get() || cause instanceof HttpTimeoutException) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", cause);
+            }
             if (cause instanceof McpException mcpEx) {
                 throw mcpEx;
             }
-            throw new McpException("MCP HTTP request failed: " + cause.getMessage(), cause);
+            throw new McpException("MCP HTTP request failed: " + (cause != null ? cause.getMessage() : e.getMessage()),
+                    cause != null ? cause : e);
         } catch (RuntimeException e) {
             if (signal.isAborted()) {
                 throw new AbortSignal.AbortedException(signal.reason());
+            }
+            if (timedOut.get()) {
+                throw new McpException("MCP Streamable HTTP request '" + method + "' timed out", e);
             }
             throw e;
         }

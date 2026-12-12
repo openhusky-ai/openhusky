@@ -13,6 +13,7 @@ import dev.openhusky.session.SessionEntry;
 
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Package-private parser for A2A HITL {@code input-required} approval resume payloads,
@@ -20,6 +21,11 @@ import java.util.Map;
  * and plain-text shorthand replies.
  */
 final class A2aApprovalParser {
+
+    private static final Set<String> ALLOWED_APPROVAL_KEYS = Set.of(
+            "approvalId", "kind", "decision", "reason",
+            "modifiedArguments", "modifiedArgumentsJson", "type"
+    );
 
     record ResolvedApproval(
             String approvalId,
@@ -36,34 +42,67 @@ final class A2aApprovalParser {
         // 1. Structured DataPart approval decision
         for (A2aPart.DataPart dataPart : message.dataParts()) {
             Map<String, Object> data = dataPart.data();
-            Object kindRawObj = data.containsKey("kind") ? data.get("kind") : data.get("decision");
-            Object approvalIdObj = data.get("approvalId");
-            if (kindRawObj == null && approvalIdObj == null) {
+            if (data == null || data.isEmpty()) {
                 continue;
             }
-            if (kindRawObj == null) {
-                throw A2aException.invalidParams("Approval DataPart requires 'kind' (APPROVE_ONCE | APPROVE_SESSION | REJECT)");
+            Object kindRawObj = data.get("kind") != null ? data.get("kind") : data.get("decision");
+            Object approvalIdObj = data.get("approvalId");
+            Object typeObj = data.get("type");
+            boolean explicitApprovalType = typeObj != null
+                    && ("approval".equalsIgnoreCase(String.valueOf(typeObj).trim())
+                            || "approval_decision".equalsIgnoreCase(String.valueOf(typeObj).trim()));
+            boolean explicitMarker = approvalIdObj != null
+                    || data.get("modifiedArguments") != null
+                    || data.get("modifiedArgumentsJson") != null
+                    || explicitApprovalType;
+
+            if (explicitMarker) {
+                if (kindRawObj == null || String.valueOf(kindRawObj).isBlank()) {
+                    throw A2aException.invalidParams(
+                            "Approval DataPart requires 'kind' (APPROVE_ONCE | APPROVE_SESSION | REJECT)");
+                }
+                String requestedApprovalId = approvalIdObj != null ? String.valueOf(approvalIdObj).trim() : null;
+                if (pending == null) {
+                    throw A2aException.invalidParams(
+                            "No active pending approval found for context"
+                                    + (requestedApprovalId != null && !requestedApprovalId.isEmpty()
+                                            ? " (approvalId=" + requestedApprovalId + ")"
+                                            : ""));
+                }
+                if (existingTask == null || existingTask.status().state() != A2aTaskState.INPUT_REQUIRED) {
+                    throw A2aException.invalidParams(
+                            "Approval cannot be resumed because task is not in 'input-required' state");
+                }
+                verifyTaskApprovalBinding(existingTask, pending);
+                if (requestedApprovalId != null && !requestedApprovalId.isBlank()
+                        && !requestedApprovalId.equals(pending.approvalId())) {
+                    throw A2aException.invalidParams(
+                            "Approval id '" + requestedApprovalId + "' does not match active pending approval '"
+                                    + pending.approvalId() + "'");
+                }
+                ApprovalDecision decision = parseApprovalDecisionFromMap(String.valueOf(kindRawObj), data);
+                return new ResolvedApproval(pending.approvalId(), decision);
             }
-            String requestedApprovalId = approvalIdObj != null ? String.valueOf(approvalIdObj).trim() : null;
-            if (pending == null) {
-                throw A2aException.invalidParams(
-                        "No active pending approval found for context"
-                                + (requestedApprovalId != null ? " (approvalId=" + requestedApprovalId + ")" : ""));
+
+            // Unmarked legacy shorthand: only match when waiting in INPUT_REQUIRED, keys are strictly
+            // approval keys, and the action value is a recognized approval decision.
+            if (kindRawObj != null
+                    && pending != null
+                    && existingTask != null
+                    && existingTask.status().state() == A2aTaskState.INPUT_REQUIRED
+                    && isTaskBoundToPending(existingTask, pending)
+                    && ALLOWED_APPROVAL_KEYS.containsAll(data.keySet())
+                    && isRecognizedApprovalKind(String.valueOf(kindRawObj))) {
+                ApprovalDecision decision = parseApprovalDecisionFromMap(String.valueOf(kindRawObj), data);
+                return new ResolvedApproval(pending.approvalId(), decision);
             }
-            if (requestedApprovalId != null && !requestedApprovalId.isBlank()
-                    && !requestedApprovalId.equals(pending.approvalId())) {
-                throw A2aException.invalidParams(
-                        "Approval id '" + requestedApprovalId + "' does not match active pending approval '"
-                                + pending.approvalId() + "'");
-            }
-            ApprovalDecision decision = parseApprovalDecisionFromMap(String.valueOf(kindRawObj), data);
-            return new ResolvedApproval(pending.approvalId(), decision);
         }
 
         // 2. Plain-text shorthand approval when the task is explicitly waiting in INPUT_REQUIRED
         if (pending != null
                 && existingTask != null
-                && existingTask.status().state() == A2aTaskState.INPUT_REQUIRED) {
+                && existingTask.status().state() == A2aTaskState.INPUT_REQUIRED
+                && isTaskBoundToPending(existingTask, pending)) {
             String text = message.plainText().trim();
             if (!text.isEmpty()) {
                 ApprovalDecision parsed = tryParsePlainTextDecision(text);
@@ -73,6 +112,41 @@ final class A2aApprovalParser {
             }
         }
         return null;
+    }
+
+    private static void verifyTaskApprovalBinding(A2aTask existingTask, SessionEntry.PendingApprovalEntry pending) {
+        Object boundObj = existingTask.metadata().get("pendingApprovalId");
+        if (boundObj instanceof String bound && !bound.isBlank() && !bound.equals(pending.approvalId())) {
+            throw A2aException.invalidParams(
+                    "Task '" + existingTask.id() + "' pendingApprovalId '" + bound
+                            + "' does not match active pending approval '" + pending.approvalId() + "'");
+        }
+    }
+
+    private static boolean isTaskBoundToPending(A2aTask existingTask, SessionEntry.PendingApprovalEntry pending) {
+        if (existingTask == null || pending == null) {
+            return false;
+        }
+        Object boundObj = existingTask.metadata().get("pendingApprovalId");
+        if (boundObj instanceof String bound && !bound.isBlank()) {
+            return bound.equals(pending.approvalId());
+        }
+        return true;
+    }
+
+    private static boolean isRecognizedApprovalKind(String kindRaw) {
+        if (kindRaw == null || kindRaw.isBlank()) {
+            return false;
+        }
+        String normalized = kindRaw.trim().toUpperCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
+        return "APPROVE".equals(normalized)
+                || "APPROVE_ONCE".equals(normalized)
+                || "APPROVED".equals(normalized)
+                || "APPROVE_SESSION".equals(normalized)
+                || "APPROVE_FOR_SESSION".equals(normalized)
+                || "REJECT".equals(normalized)
+                || "REJECTED".equals(normalized)
+                || "DENY".equals(normalized);
     }
 
     private static ApprovalDecision parseApprovalDecisionFromMap(String kindRaw, Map<String, Object> data) {

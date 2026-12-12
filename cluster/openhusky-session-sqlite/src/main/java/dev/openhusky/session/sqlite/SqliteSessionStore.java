@@ -29,7 +29,9 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -52,6 +54,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     private final DataSource dataSource;
     private final boolean ownsDataSource;
     private final ReentrantLock writeLock = new ReentrantLock();
+    private final Map<String, Long> pendingFencingEpochs = new HashMap<>();
     private volatile boolean closed;
 
     private SqliteSessionStore(DataSource dataSource, boolean ownsDataSource) {
@@ -98,7 +101,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             if (SqliteSessionQueryExecutor.sessionExists(conn, header.id())) {
                 throw new SessionException("Session already exists: " + header.id());
             }
-            insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
+            long initialEpoch = pendingFencingEpochs.getOrDefault(header.id(), 0L);
+            insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L,
+                    EMPTY_SNAPSHOT_JSON, 0, initialEpoch);
+            pendingFencingEpochs.remove(header.id());
             return header;
         }, "Failed to create session " + header.id());
     }
@@ -138,8 +144,11 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 }
             }
             if (!exists) {
+                long initialEpoch = pendingFencingEpochs.getOrDefault(sessionId, 0L);
                 insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
+                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, initialEpoch);
+                pendingFencingEpochs.remove(sessionId);
+                prevEpoch = initialEpoch;
             }
             long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
             if (exists && !Objects.equals(entry.parentId(), prevLeaf)) {
@@ -176,6 +185,9 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                     }
                 }
             }
+            if (!exists) {
+                currentEpoch = pendingFencingEpochs.getOrDefault(sessionId, 0L);
+            }
             if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
                 throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
                         "Stale fencing epoch for session '" + sessionId
@@ -186,15 +198,53 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
                         + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
             }
+            long effectiveEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
             if (!exists) {
                 insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0);
+                        entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, effectiveEpoch);
+                pendingFencingEpochs.remove(sessionId);
             }
             long insertedSeq = insertEntryAndFts(conn, sessionId, entry);
-            updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, currentSnapshotJson,
-                    Math.max(currentEpoch, Math.max(0L, expectedEpoch)));
+            updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, exists, currentSnapshotJson, effectiveEpoch);
             return entry;
         }, "Failed to append entry atomically to session " + sessionId);
+    }
+
+    @Override
+    public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+        ensureOpen();
+        SessionHeader.requireSafeSessionId(sessionId);
+        long minPrev = Math.max(0L, minPreviousEpoch);
+
+        return inWriteTransaction(conn -> {
+            boolean exists = false;
+            long currentEpoch = 0L;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT fencing_epoch FROM sessions WHERE id = ?")) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        exists = true;
+                        currentEpoch = rs.getLong(1);
+                    }
+                }
+            }
+            if (exists) {
+                long next = Math.max(currentEpoch, minPrev) + 1L;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE sessions SET fencing_epoch = ? WHERE id = ?")) {
+                    ps.setLong(1, next);
+                    ps.setString(2, sessionId);
+                    ps.executeUpdate();
+                }
+                pendingFencingEpochs.remove(sessionId);
+                return next;
+            }
+            long prev = pendingFencingEpochs.getOrDefault(sessionId, 0L);
+            long next = Math.max(prev, minPrev) + 1L;
+            pendingFencingEpochs.put(sessionId, next);
+            return next;
+        }, "Failed to advance fencing epoch for session " + sessionId);
     }
 
     @Override
@@ -353,6 +403,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         SessionHeader.requireSafeSessionId(sessionId);
 
         return inWriteTransaction(conn -> {
+            pendingFencingEpochs.remove(sessionId);
             try (PreparedStatement ftsDel = conn.prepareStatement(
                     "DELETE FROM session_entries_fts WHERE session_id = ?")) {
                 ftsDel.setString(1, sessionId);
@@ -483,8 +534,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             String title = projection.title();
             String windowStartId = SessionProjector.resolveWindowStartEntryId(branch);
             String snapshotJson = branch.isEmpty() ? EMPTY_SNAPSHOT_JSON : SessionJsonCodec.encodeBranchSnapshot(snapshot);
+            long initialEpoch = pendingFencingEpochs.getOrDefault(targetHeader.id(), 0L);
             insertSessionHeader(conn, targetHeader, targetHeader.createdAt(), title,
-                    leafId, 0L, windowStartId, 0L, snapshotJson, branch.size());
+                    leafId, 0L, windowStartId, 0L, snapshotJson, branch.size(), initialEpoch);
+            pendingFencingEpochs.remove(targetHeader.id());
 
             long lastSeq = 0L;
             long windowStartSeq = 0L;
@@ -631,14 +684,16 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                                             String windowStartEntryId,
                                             long windowStartSeq,
                                             String headSnapshotJson,
-                                            int entryCount) throws SQLException {
+                                            int entryCount,
+                                            long fencingEpoch) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("""
                 INSERT INTO sessions (
                     id, version, created_at, updated_at, tenant_id, principal_id,
                     agent_id, session_key, parent_session_id, parent_entry_id,
                     metadata_json, title, leaf_entry_id, active_leaf_seq,
-                    window_start_entry_id, window_start_seq, head_snapshot_json, entry_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    window_start_entry_id, window_start_seq, head_snapshot_json, entry_count,
+                    fencing_epoch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)) {
             ps.setString(1, header.id());
             ps.setInt(2, header.version());
@@ -658,6 +713,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setLong(16, windowStartSeq);
             ps.setString(17, headSnapshotJson);
             ps.setInt(18, entryCount);
+            ps.setLong(19, Math.max(0L, fencingEpoch));
             ps.executeUpdate();
         }
     }

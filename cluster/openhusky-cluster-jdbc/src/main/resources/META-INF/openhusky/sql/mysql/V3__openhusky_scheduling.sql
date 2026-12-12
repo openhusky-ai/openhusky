@@ -1,4 +1,4 @@
--- OpenHusky Cluster JDBC Schema (V2 — Async Background Subagents & Durable Scheduled Wakeup — MySQL 8.0+)
+-- OpenHusky Cluster JDBC Schema (V3 — Async Background Subagents, Durable Scheduled Wakeup, Counters & Quota Locks — MySQL 8.0+)
 
 -- 1. Durable background subagent task state (RFC-018 §3.2)
 CREATE TABLE IF NOT EXISTS openhusky_background_tasks (
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS openhusky_background_tasks (
     updated_at          TIMESTAMP(6) NOT NULL,
     completed_at        TIMESTAMP(6) NULL,
     delegation_depth    INT          NOT NULL DEFAULT 0
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_openhusky_bg_tasks_parent
     ON openhusky_background_tasks (parent_session_id, created_at);
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS openhusky_schedules (
     created_at              TIMESTAMP(6) NOT NULL,
     updated_at              TIMESTAMP(6) NOT NULL,
     CONSTRAINT uq_openhusky_schedules_active_dedup UNIQUE (session_id, active_dedup_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_openhusky_schedules_due
     ON openhusky_schedules (status, next_run_at);
@@ -74,3 +74,18 @@ CREATE INDEX idx_openhusky_schedules_session
 
 CREATE INDEX idx_openhusky_schedules_tenant
     ON openhusky_schedules (tenant_id, status);
+
+-- 3. Cross-pod autonomous wakeup circuit-breaker counters
+CREATE TABLE IF NOT EXISTS openhusky_session_wakeup_counters (
+    session_id       VARCHAR(128) PRIMARY KEY,
+    autonomous_count INT          NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMP(6) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 4. Per-tenant / per-session schedule quota serialization locks
+CREATE TABLE IF NOT EXISTS openhusky_schedule_quota_locks (
+    scope_type VARCHAR(16)  NOT NULL,
+    scope_key  VARCHAR(128) NOT NULL,
+    updated_at TIMESTAMP(6) NOT NULL,
+    PRIMARY KEY (scope_type, scope_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

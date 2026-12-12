@@ -118,11 +118,12 @@ class JdbcMultiPodA2aIntegrationTest {
             A2aHttpPrincipalResolver principalResolver,
             AgentTool... tools
     ) throws Exception {
-        JdbcSessionStore sessionStore = JdbcSessionStore.builder(sharedDataSource)
-                .schemaAutoInit(true)
-                .build();
         JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(sharedDataSource)
                 .schemaAutoInit(true)
+                .build();
+        JdbcSessionStore sessionStore = JdbcSessionStore.builder(sharedDataSource)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseManager.fencingGuard())
                 .build();
         JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(sharedDataSource)
                 .schemaAutoInit(true)

@@ -43,6 +43,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -203,9 +205,27 @@ public final class A2aTaskRunner {
                 A2aTaskState.CANCELED,
                 A2aMessage.agentText(effectiveReason, task.contextId(), taskId)
         );
-        return taskStore.updateStatus(taskId, canceledStatus).orElse(
+        A2aTask canceledTask = taskStore.updateStatus(taskId, canceledStatus).orElse(
                 new A2aTask(task.id(), task.contextId(), canceledStatus, task.artifacts(), task.history(), task.metadata())
         );
+
+        Object pendingApprovalIdObj = canceledTask.metadata().get("pendingApprovalId");
+        if (pendingApprovalIdObj == null) {
+            pendingApprovalIdObj = task.metadata().get("pendingApprovalId");
+        }
+        if (pendingApprovalIdObj instanceof String pendingApprovalId && !pendingApprovalId.isBlank()) {
+            try {
+                AgentSession session = runtime.openSession(task.contextId(), effectivePrincipal);
+                session.cancelPendingApproval(pendingApprovalId, effectiveReason);
+            } catch (SessionBusyException busy) {
+                log.debug("Session '{}' busy during cancelTask('{}') approval cleanup; active run abort/guard will resolve it: {}",
+                        task.contextId(), taskId, busy.getMessage());
+            } catch (RuntimeException ex) {
+                log.warn("Failed to cancel pending approval '{}' for canceled task '{}': {}",
+                        pendingApprovalId, taskId, ex.getMessage(), ex);
+            }
+        }
+        return canceledTask;
     }
 
     private A2aTask executeTask(
@@ -245,6 +265,11 @@ public final class A2aTaskRunner {
             existingTask = taskStore.get(rawMessage.taskId())
                     .orElseThrow(() -> A2aException.taskNotFound(rawMessage.taskId()));
             verifyTaskAccess(existingTask, effectivePrincipal);
+            if (existingTask.status().state().isTerminal()) {
+                throw A2aException.invalidParams(
+                        "Task '" + existingTask.id() + "' is already in terminal state '"
+                                + existingTask.status().state().wireValue() + "'");
+            }
         }
 
         String contextId = resolveAndValidateContextId(rawMessage, existingTask);
@@ -273,15 +298,24 @@ public final class A2aTaskRunner {
 
         final String taskId;
         final boolean resumingExistingTask;
-        if (resolvedApproval != null && existingTask != null && !existingTask.status().state().isTerminal()) {
+        if (resolvedApproval != null) {
+            if (existingTask == null || existingTask.status().state() != A2aTaskState.INPUT_REQUIRED) {
+                throw A2aException.invalidParams(
+                        "Approval '" + resolvedApproval.approvalId()
+                                + "' cannot be resumed without an active task in state 'input-required'");
+            }
+            Object boundApprovalIdObj = existingTask.metadata().get("pendingApprovalId");
+            if (boundApprovalIdObj instanceof String boundApprovalId
+                    && !boundApprovalId.isBlank()
+                    && !boundApprovalId.equals(resolvedApproval.approvalId())) {
+                throw A2aException.invalidParams(
+                        "Approval id '" + resolvedApproval.approvalId()
+                                + "' does not match task '" + existingTask.id()
+                                + "' pendingApprovalId '" + boundApprovalId + "'");
+            }
             taskId = existingTask.id();
             resumingExistingTask = true;
         } else if (rawMessage.taskId() != null && !rawMessage.taskId().isBlank()) {
-            if (existingTask != null && existingTask.status().state().isTerminal()) {
-                throw A2aException.invalidParams(
-                        "Task '" + existingTask.id() + "' is already in terminal state '"
-                                + existingTask.status().state().wireValue() + "'");
-            }
             taskId = existingTask.id();
             resumingExistingTask = true;
         } else {
@@ -347,41 +381,69 @@ public final class A2aTaskRunner {
         // Link caller signal into a per-task AbortSignal.Controller so cancelTask() and caller abort both work
         String streamArtifactId = "artifact-" + taskId;
         StringBuilder streamedText = new StringBuilder();
+        AtomicBoolean executionStarted = new AtomicBoolean(false);
+        boolean isApprovalResume = taskContext.resumingExistingTask() && taskContext.resolvedApproval() != null;
+        AtomicBoolean workingTransitioned = new AtomicBoolean(!isApprovalResume);
+        AtomicReference<A2aTask> racedTerminalTask = new AtomicReference<>();
 
         try (AbortSignal.Controller taskAbort = AbortSignal.createLinked(effectiveCallerSignal)) {
             ActiveTaskRun activeRun = new ActiveTaskRun(taskId, contextId, session, taskAbort);
             activeTasks.put(taskId, activeRun);
 
             try (AutoCloseable abortReg = taskAbort.signal().onAbort(() -> session.abort(taskAbort.signal().reason()))) {
-                transitionToWorking(taskContext, listener);
+                if (!isApprovalResume) {
+                    A2aTask terminalTask = transitionToWorking(taskContext, session, listener, false);
+                    if (terminalTask != null) {
+                        return terminalTask;
+                    }
+                }
                 RunResult runResult = invokeSession(
-                        taskContext, session, effectiveRunOptions, taskAbort.signal(),
-                        streamArtifactId, streamedText, listener);
+                        taskContext, session, effectiveRunOptions, taskAbort,
+                        streamArtifactId, streamedText, executionStarted,
+                        workingTransitioned, racedTerminalTask, listener);
+                A2aTask racedTerminal = racedTerminalTask.get();
+                if (racedTerminal != null) {
+                    return finalizeRacedTerminal(taskContext, session, racedTerminal, listener);
+                }
                 return finalizeFromRunResult(
-                        taskId, contextId, streamArtifactId, streamedText, runResult, listener);
+                        taskContext, session, streamArtifactId, streamedText, runResult, listener);
             } catch (AbortSignal.AbortedException aborted) {
-                return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, aborted.getMessage(), listener);
+                A2aTask racedTerminal = racedTerminalTask.get();
+                if (racedTerminal != null) {
+                    return finalizeRacedTerminal(taskContext, session, racedTerminal, listener);
+                }
+                return markTerminalStatus(taskContext, session, A2aTaskState.CANCELED, aborted.getMessage(), listener);
             } catch (SessionAccessDeniedException | A2aException ex) {
                 throw ex;
-            } catch (QuotaExceededException quotaEx) {
-                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, quotaEx.getMessage(), listener);
-            } catch (SessionBusyException busy) {
-                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, busy.getMessage(), listener);
-            } catch (RuntimeShuttingDownException shuttingDown) {
-                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, shuttingDown.getMessage(), listener);
+            } catch (QuotaExceededException | SessionBusyException | RuntimeShuttingDownException retryableEx) {
+                A2aTask racedTerminal = racedTerminalTask.get();
+                if (racedTerminal != null) {
+                    return finalizeRacedTerminal(taskContext, session, racedTerminal, listener);
+                }
+                return handleRetryableFailure(
+                        taskContext, session, executionStarted.get(), retryableEx.getMessage(), listener);
             } catch (Exception ex) {
+                A2aTask racedTerminal = racedTerminalTask.get();
+                if (racedTerminal != null) {
+                    return finalizeRacedTerminal(taskContext, session, racedTerminal, listener);
+                }
                 log.debug("A2A task '{}' execution failed: {}", taskId, ex.getMessage(), ex);
                 String msg = (ex.getMessage() != null && !ex.getMessage().isBlank())
                         ? ex.getMessage()
                         : ex.getClass().getSimpleName();
-                return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, msg, listener);
+                return markTerminalStatus(taskContext, session, A2aTaskState.FAILED, msg, listener);
             } finally {
                 activeTasks.remove(taskId, activeRun);
             }
         }
     }
 
-    private void transitionToWorking(ResolvedTaskContext taskContext, Consumer<A2aStreamEvent> listener) {
+    private A2aTask transitionToWorking(
+            ResolvedTaskContext taskContext,
+            AgentSession session,
+            Consumer<A2aStreamEvent> listener,
+            boolean deferTerminalNotification
+    ) {
         String taskId = taskContext.taskId();
         String contextId = taskContext.contextId();
         A2aApprovalParser.ResolvedApproval resolvedApproval = taskContext.resolvedApproval();
@@ -391,23 +453,66 @@ public final class A2aTaskRunner {
                         ? A2aMessage.agentText("Resuming approval " + resolvedApproval.approvalId(), contextId, taskId)
                         : null
         );
-        taskStore.updateStatus(taskId, workingStatus);
+        Optional<A2aTask> updatedOpt = taskStore.updateStatus(taskId, workingStatus);
+        if (updatedOpt.isPresent() && updatedOpt.get().status().state().isTerminal()) {
+            A2aTask terminal = updatedOpt.get();
+            if (!deferTerminalNotification) {
+                ensureCanceledApprovalCleanedUp(taskContext, session, terminal);
+                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                        taskId, contextId, terminal.status(), true, Map.of()));
+            }
+            return terminal;
+        }
         emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
                 taskId, contextId, workingStatus, false, Map.of()));
+        return null;
     }
 
-    private static RunResult invokeSession(
+    private A2aTask finalizeRacedTerminal(
+            ResolvedTaskContext taskContext,
+            AgentSession session,
+            A2aTask racedTerminal,
+            Consumer<A2aStreamEvent> listener
+    ) {
+        ensureCanceledApprovalCleanedUp(taskContext, session, racedTerminal);
+        emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                taskContext.taskId(), taskContext.contextId(), racedTerminal.status(), true, Map.of()));
+        return racedTerminal;
+    }
+
+    private RunResult invokeSession(
             ResolvedTaskContext taskContext,
             AgentSession session,
             RunOptions effectiveRunOptions,
-            AbortSignal taskSignal,
+            AbortSignal.Controller taskAbort,
             String streamArtifactId,
             StringBuilder streamedText,
+            AtomicBoolean executionStarted,
+            AtomicBoolean workingTransitioned,
+            AtomicReference<A2aTask> racedTerminalTask,
             Consumer<A2aStreamEvent> listener
     ) {
         String taskId = taskContext.taskId();
         String contextId = taskContext.contextId();
         Consumer<AgentEvent> eventHandler = event -> {
+            if (event instanceof AgentEvent.RunStarted) {
+                executionStarted.set(true);
+                if (workingTransitioned.compareAndSet(false, true)) {
+                    A2aTask terminalTask = transitionToWorking(taskContext, session, listener, true);
+                    if (terminalTask != null) {
+                        racedTerminalTask.compareAndSet(null, terminalTask);
+                        taskAbort.abort("Task canceled");
+                        return;
+                    }
+                }
+            } else if (event instanceof AgentEvent.StepStarted
+                    || event instanceof AgentEvent.ApprovalResolved
+                    || event instanceof AgentEvent.ToolCallStarted) {
+                executionStarted.set(true);
+            }
+            if (racedTerminalTask.get() != null) {
+                return;
+            }
             A2aStreamEvent mapped = A2aMessageMapper.mapAgentEvent(
                     taskId, contextId, streamArtifactId, streamedText, event);
             if (mapped != null) {
@@ -421,7 +526,7 @@ public final class A2aTaskRunner {
                     resolvedApproval.approvalId(),
                     resolvedApproval.decision(),
                     effectiveRunOptions,
-                    taskSignal,
+                    taskAbort.signal(),
                     eventHandler
             );
         }
@@ -432,26 +537,34 @@ public final class A2aTaskRunner {
         return session.promptWithParentSignal(
                 userMessage,
                 effectiveRunOptions,
-                taskSignal,
+                taskAbort.signal(),
                 inheritedAttributes,
                 eventHandler
         );
     }
 
     private A2aTask finalizeFromRunResult(
-            String taskId,
-            String contextId,
+            ResolvedTaskContext taskContext,
+            AgentSession session,
             String streamArtifactId,
             StringBuilder streamedText,
             RunResult result,
             Consumer<A2aStreamEvent> listener
     ) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
         // Respect prior cancelTask() transition if it raced ahead of completion
         Optional<A2aTask> currentOpt = taskStore.get(taskId);
         if (currentOpt.isPresent() && currentOpt.get().status().state() == A2aTaskState.CANCELED) {
+            A2aTask canceled = currentOpt.get();
+            if (result.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+                result.pendingApproval().ifPresent(info ->
+                        cancelSuspendedApprovalQuietly(session, taskId, info.approvalId(), "Task canceled"));
+            }
+            ensureCanceledApprovalCleanedUp(taskContext, session, canceled);
             emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                    taskId, contextId, currentOpt.get().status(), true, Map.of()));
-            return currentOpt.get();
+                    taskId, contextId, canceled.status(), true, Map.of()));
+            return canceled;
         }
 
         RunTerminationReason reason = result.terminationReason();
@@ -463,28 +576,35 @@ public final class A2aTaskRunner {
             A2aTaskStatus inputRequired = A2aTaskStatus.of(A2aTaskState.INPUT_REQUIRED, statusMsg);
             taskStore.mergeMetadata(taskId, Map.of("pendingApprovalId", info.approvalId()));
             A2aTask updated = taskStore.updateStatus(taskId, inputRequired).orElseThrow();
+            if (updated.status().state() == A2aTaskState.CANCELED) {
+                cancelSuspendedApprovalQuietly(session, taskId, info.approvalId(), "Task canceled");
+                ensureCanceledApprovalCleanedUp(taskContext, session, updated);
+                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                        taskId, contextId, updated.status(), true, Map.of()));
+                return updated;
+            }
             emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
                     taskId, contextId, inputRequired, true, Map.of("approvalId", info.approvalId())));
             return updated;
         }
 
         if (reason == RunTerminationReason.ABORTED) {
-            return markTerminalStatus(taskId, contextId, A2aTaskState.CANCELED, "Run aborted", listener);
+            return markTerminalStatus(taskContext, session, A2aTaskState.CANCELED, "Run aborted", listener);
         }
 
         if (reason == RunTerminationReason.GUARDRAIL_BLOCKED) {
             String refusal = !result.finalText().isBlank() ? result.finalText() : "Request rejected by guardrail";
-            return markTerminalStatus(taskId, contextId, A2aTaskState.REJECTED, refusal, listener);
+            return markTerminalStatus(taskContext, session, A2aTaskState.REJECTED, refusal, listener);
         }
 
         if (reason == RunTerminationReason.QUOTA_EXCEEDED) {
             String quotaMsg = !result.finalText().isBlank() ? result.finalText() : "Tenant quota exceeded";
-            return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, quotaMsg, listener);
+            return markTerminalStatus(taskContext, session, A2aTaskState.FAILED, quotaMsg, listener);
         }
 
         if (reason == RunTerminationReason.ERROR) {
             String errText = !result.finalText().isBlank() ? result.finalText() : "Run terminated with error";
-            return markTerminalStatus(taskId, contextId, A2aTaskState.FAILED, errText, listener);
+            return markTerminalStatus(taskContext, session, A2aTaskState.FAILED, errText, listener);
         }
 
         // COMPLETED (or budget/max-steps completion with output)
@@ -510,18 +630,147 @@ public final class A2aTaskRunner {
         A2aMessage finalAgentMsg = A2aMessage.agentText(finalText, contextId, taskId);
         A2aTaskStatus completedStatus = A2aTaskStatus.of(A2aTaskState.COMPLETED, finalAgentMsg);
         A2aTask updated = taskStore.updateStatus(taskId, completedStatus).orElseThrow();
+        ensureCanceledApprovalCleanedUp(taskContext, session, updated);
         emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
-                taskId, contextId, completedStatus, true, Map.of()));
+                taskId, contextId, updated.status(), true, Map.of()));
         return updated;
     }
 
+    private void ensureCanceledApprovalCleanedUp(ResolvedTaskContext taskContext,
+                                                 AgentSession session,
+                                                 A2aTask task) {
+        if (task == null || task.status().state() != A2aTaskState.CANCELED) {
+            return;
+        }
+        String approvalId = null;
+        if (taskContext.resolvedApproval() != null) {
+            approvalId = taskContext.resolvedApproval().approvalId();
+        } else if (task.metadata() != null) {
+            Object pendingApprovalIdObj = task.metadata().get("pendingApprovalId");
+            if (pendingApprovalIdObj instanceof String s) {
+                approvalId = s;
+            }
+        }
+        if (approvalId != null && !approvalId.isBlank()) {
+            cancelSuspendedApprovalQuietly(session, taskContext.taskId(), approvalId, "Task canceled");
+        }
+    }
+
+    private void cancelSuspendedApprovalQuietly(AgentSession session,
+                                                String taskId,
+                                                String approvalId,
+                                                String reason) {
+        try {
+            session.cancelPendingApproval(approvalId, reason);
+        } catch (SessionBusyException busy) {
+            log.debug("Session busy while canceling raced suspended approval '{}' for task '{}': {}",
+                    approvalId, taskId, busy.getMessage());
+        } catch (RuntimeException ex) {
+            log.warn("Failed to cancel raced suspended approval '{}' for canceled task '{}': {}",
+                    approvalId, taskId, ex.getMessage(), ex);
+        }
+    }
+
+    private A2aTask handleRetryableFailure(
+            ResolvedTaskContext taskContext,
+            AgentSession session,
+            boolean executionStarted,
+            String message,
+            Consumer<A2aStreamEvent> listener
+    ) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
+        String effectiveMsg = (message != null && !message.isBlank()) ? message : "Task failed";
+        A2aApprovalParser.ResolvedApproval resolvedApproval = taskContext.resolvedApproval();
+
+        if (taskContext.resumingExistingTask() && resolvedApproval != null && !executionStarted) {
+            Optional<A2aTask> currentOpt = taskStore.get(taskId);
+            if (currentOpt.isPresent()) {
+                A2aTask current = currentOpt.get();
+                A2aTaskState currentState = current.status().state();
+                if (currentState.isTerminal()) {
+                    ensureCanceledApprovalCleanedUp(taskContext, session, current);
+                    emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                            taskId, contextId, current.status(), true, Map.of()));
+                    return current;
+                }
+                if (currentState == A2aTaskState.WORKING) {
+                    // Another concurrent approval resume request already won the lease, emitted RunStarted,
+                    // and transitioned this task to WORKING; do NOT overwrite WORKING.
+                    emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                            taskId, contextId, current.status(), true, Map.of("retryable", true)));
+                    return current;
+                }
+            }
+
+            String approvalId = resolvedApproval.approvalId();
+            boolean approvalStillActive = runtime.sessionStore().loadHead(contextId)
+                    .flatMap(head -> head.snapshot().activePendingApproval())
+                    .map(pending -> approvalId.equals(pending.approvalId()))
+                    .orElse(false);
+            if (approvalStillActive) {
+                A2aTaskStatus inputRequired = A2aTaskStatus.of(
+                        A2aTaskState.INPUT_REQUIRED,
+                        A2aMessage.agentText(
+                                "Approval could not be resumed yet (retryable): " + effectiveMsg,
+                                contextId,
+                                taskId)
+                );
+                Optional<A2aTask> updatedOpt = taskStore.updateStatus(taskId, inputRequired);
+                if (updatedOpt.isPresent() && updatedOpt.get().status().state().isTerminal()) {
+                    A2aTask terminal = updatedOpt.get();
+                    ensureCanceledApprovalCleanedUp(taskContext, session, terminal);
+                    emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                            taskId, contextId, terminal.status(), true, Map.of()));
+                    return terminal;
+                }
+                A2aTask restored = updatedOpt.orElseGet(() -> new A2aTask(
+                        taskId,
+                        contextId,
+                        inputRequired,
+                        List.of(),
+                        List.of(),
+                        Map.of("pendingApprovalId", approvalId)));
+                emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                        taskId,
+                        contextId,
+                        inputRequired,
+                        true,
+                        Map.of("approvalId", approvalId, "retryable", true)));
+                return restored;
+            }
+
+            // Re-check task state in case a concurrent approval resume transitioned the task
+            // and resolved the approval between our initial read and the SessionStore check.
+            Optional<A2aTask> recheckedOpt = taskStore.get(taskId);
+            if (recheckedOpt.isPresent()) {
+                A2aTask rechecked = recheckedOpt.get();
+                A2aTaskState recheckedState = rechecked.status().state();
+                if (recheckedState.isTerminal()) {
+                    ensureCanceledApprovalCleanedUp(taskContext, session, rechecked);
+                    emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                            taskId, contextId, rechecked.status(), true, Map.of()));
+                    return rechecked;
+                }
+                if (recheckedState == A2aTaskState.WORKING) {
+                    emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                            taskId, contextId, rechecked.status(), true, Map.of("retryable", true)));
+                    return rechecked;
+                }
+            }
+        }
+        return markTerminalStatus(taskContext, session, A2aTaskState.FAILED, effectiveMsg, listener);
+    }
+
     private A2aTask markTerminalStatus(
-            String taskId,
-            String contextId,
+            ResolvedTaskContext taskContext,
+            AgentSession session,
             A2aTaskState state,
             String message,
             Consumer<A2aStreamEvent> listener
     ) {
+        String taskId = taskContext.taskId();
+        String contextId = taskContext.contextId();
         String defaultMessage = state == A2aTaskState.CANCELED
                 ? "Task canceled"
                 : (state == A2aTaskState.REJECTED ? "Task rejected" : "Task failed");
@@ -532,6 +781,7 @@ public final class A2aTaskRunner {
         );
         A2aTask updated = taskStore.updateStatus(taskId, status)
                 .orElseGet(() -> new A2aTask(taskId, contextId, status, List.of(), List.of(), Map.of()));
+        ensureCanceledApprovalCleanedUp(taskContext, session, updated);
         emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
                 taskId, contextId, updated.status(), true, Map.of()));
         return updated;

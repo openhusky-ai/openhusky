@@ -48,6 +48,7 @@ public final class FlowContext {
     private final ExecutorService executor;
     private final String input;
     private final boolean branch;
+    private final boolean onCallerExecutor;
     private final AtomicInteger isolatedChildSeq;
 
     private final ReentrantLock lock = new ReentrantLock();
@@ -70,6 +71,7 @@ public final class FlowContext {
                         int loopIteration,
                         Map<String, Object> initialVariables,
                         boolean branch,
+                        boolean onCallerExecutor,
                         AtomicInteger isolatedChildSeq) {
         this.flowRunId = flowRunId;
         this.sessionId = SessionHeader.requireSafeSessionId(sessionId);
@@ -87,6 +89,7 @@ public final class FlowContext {
                 ? new LinkedHashMap<>()
                 : new LinkedHashMap<>(initialVariables);
         this.branch = branch;
+        this.onCallerExecutor = onCallerExecutor;
         this.localWrites = branch ? new LinkedHashMap<>() : null;
         this.isolatedChildSeq = isolatedChildSeq != null ? isolatedChildSeq : new AtomicInteger();
     }
@@ -113,6 +116,10 @@ public final class FlowContext {
 
     boolean isBranch() {
         return branch;
+    }
+
+    boolean isOnCallerExecutor() {
+        return onCallerExecutor;
     }
 
     public Principal principal() {
@@ -233,6 +240,10 @@ public final class FlowContext {
     }
 
     FlowContext deriveForBranch(String branchSessionId, AbortSignal branchSignal) {
+        return deriveForBranch(branchSessionId, branchSignal, this.onCallerExecutor);
+    }
+
+    FlowContext deriveForBranch(String branchSessionId, AbortSignal branchSignal, boolean onCallerExecutor) {
         Map<String, Object> frozenVars;
         String currentLastOutput;
         int currentLoopIter;
@@ -259,6 +270,7 @@ public final class FlowContext {
                 currentLoopIter,
                 frozenVars,
                 true,
+                this.onCallerExecutor || onCallerExecutor,
                 isolatedChildSeq
         );
     }
@@ -494,6 +506,7 @@ public final class FlowContext {
                     input,
                     0,
                     variables,
+                    false,
                     false,
                     new AtomicInteger()
             );

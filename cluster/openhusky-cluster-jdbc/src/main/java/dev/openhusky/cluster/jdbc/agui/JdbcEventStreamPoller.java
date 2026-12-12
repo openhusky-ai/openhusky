@@ -40,9 +40,11 @@ final class JdbcEventStreamPoller implements AutoCloseable {
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<TerminalSubscription>> terminalSubscriptions =
             new ConcurrentHashMap<>();
+    private final Set<String> pendingImmediatePolls = ConcurrentHashMap.newKeySet();
     private final ReentrantLock pollerLock = new ReentrantLock();
     private volatile ScheduledExecutorService poller;
     private volatile boolean closed;
+    private volatile boolean pollingPaused;
 
     JdbcEventStreamPoller(
             Duration pollInterval,
@@ -85,8 +87,97 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         if (subs == null || subs.isEmpty()) {
             return;
         }
+        boolean hasGap = false;
         for (EventSubscription sub : subs) {
-            sub.deliverIfNewer(runId, se);
+            if (!sub.deliverLocalIfContiguous(runId, se)) {
+                hasGap = true;
+            }
+        }
+        if (hasGap) {
+            requestPoll(runId);
+        }
+    }
+
+    void onLocalTerminal(String runId, long finalLastSeq) {
+        CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
+        if (termSubs == null || termSubs.isEmpty()) {
+            return;
+        }
+        CopyOnWriteArrayList<EventSubscription> eventSubs = eventSubscriptions.get(runId);
+        if (eventSubs == null || eventSubs.isEmpty()) {
+            notifyLocalTerminalSubscribers(runId);
+            return;
+        }
+        boolean allCaughtUp = true;
+        for (EventSubscription sub : eventSubs) {
+            if (sub.lastDeliveredSeq < finalLastSeq) {
+                allCaughtUp = false;
+                break;
+            }
+        }
+        if (allCaughtUp) {
+            notifyLocalTerminalSubscribers(runId);
+        } else {
+            requestPoll(runId);
+        }
+    }
+
+    void requestPoll(String runId) {
+        if (closed || pollingPaused) {
+            return;
+        }
+        ensurePollerRunning();
+        ScheduledExecutorService exec = this.poller;
+        if (exec == null || closed || pollingPaused) {
+            return;
+        }
+        if (!pendingImmediatePolls.add(runId)) {
+            return;
+        }
+        try {
+            exec.execute(() -> {
+                pendingImmediatePolls.remove(runId);
+                if (closed || pollingPaused) {
+                    return;
+                }
+                try {
+                    pollSingleRun(runId);
+                } catch (RuntimeException ex) {
+                    if (!closed) {
+                        LOG.debug("JDBC immediate event stream poll failed for runId={}: {}",
+                                runId, ex.getMessage(), ex);
+                    }
+                }
+            });
+        } catch (RuntimeException ex) {
+            pendingImmediatePolls.remove(runId);
+            if (!closed) {
+                LOG.debug("Failed to enqueue immediate event stream poll for runId={}: {}",
+                        runId, ex.getMessage(), ex);
+            }
+        }
+    }
+
+    void pausePollingForTest() {
+        pollingPaused = true;
+        ScheduledExecutorService exec = this.poller;
+        if (exec != null && !exec.isShutdown()) {
+            try {
+                exec.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+                // Best-effort barrier for any in-flight poll task
+            }
+        }
+    }
+
+    void resumePollingForTest() {
+        pollingPaused = false;
+        Set<String> runIds = new HashSet<>(eventSubscriptions.keySet());
+        runIds.addAll(terminalSubscriptions.keySet());
+        for (String runId : runIds) {
+            requestPoll(runId);
         }
     }
 
@@ -113,6 +204,7 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         } finally {
             pollerLock.unlock();
         }
+        pendingImmediatePolls.clear();
         eventSubscriptions.clear();
         terminalSubscriptions.clear();
     }
@@ -142,7 +234,7 @@ final class JdbcEventStreamPoller implements AutoCloseable {
     }
 
     private void pollSubscribedRunsSafe() {
-        if (closed) {
+        if (closed || pollingPaused) {
             return;
         }
         if (eventSubscriptions.isEmpty() && terminalSubscriptions.isEmpty()) {
@@ -151,7 +243,7 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         Set<String> runIds = new HashSet<>(eventSubscriptions.keySet());
         runIds.addAll(terminalSubscriptions.keySet());
         for (String runId : runIds) {
-            if (closed) {
+            if (closed || pollingPaused) {
                 return;
             }
             try {
@@ -193,7 +285,9 @@ final class JdbcEventStreamPoller implements AutoCloseable {
                         break;
                     }
                     for (SequencedEvent se : batch) {
-                        deliverToLocalSubscribers(runId, se);
+                        for (EventSubscription sub : subs) {
+                            sub.deliverFromPoller(runId, se);
+                        }
                         cursor = se.sequenceId();
                     }
                     if (batch.size() < POLL_BATCH_SIZE) {
@@ -222,7 +316,30 @@ final class JdbcEventStreamPoller implements AutoCloseable {
             this.lastDeliveredSeq = initialSeq;
         }
 
-        void deliverIfNewer(String runId, SequencedEvent se) {
+        boolean deliverLocalIfContiguous(String runId, SequencedEvent se) {
+            deliveryLock.lock();
+            try {
+                long seq = se.sequenceId();
+                if (seq <= lastDeliveredSeq) {
+                    return true;
+                }
+                if (seq != lastDeliveredSeq + 1L) {
+                    return false;
+                }
+                lastDeliveredSeq = seq;
+                try {
+                    listener.accept(se);
+                } catch (RuntimeException ex) {
+                    LOG.warn("JdbcEventStreamLog listener threw exception for runId={}: {}",
+                            runId, ex.getMessage(), ex);
+                }
+                return true;
+            } finally {
+                deliveryLock.unlock();
+            }
+        }
+
+        void deliverFromPoller(String runId, SequencedEvent se) {
             deliveryLock.lock();
             try {
                 if (se.sequenceId() <= lastDeliveredSeq) {

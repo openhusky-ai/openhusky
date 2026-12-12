@@ -7,6 +7,7 @@ import dev.openhusky.core.memory.MemoryRecord;
 import dev.openhusky.core.memory.MemoryScope;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -143,5 +144,37 @@ class JdbcMemoryStoreTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void readSideScopeAndKeyGuardsRejectCrossCaseTenantDataOnCaseInsensitiveDatabase() {
+        JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:mem_ci_" + UUID.randomUUID().toString().replace("-", "")
+                + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;IGNORECASE=TRUE;DB_CLOSE_DELAY=-1");
+        ds.setUser("sa");
+        ds.setPassword("");
+
+        JdbcMemoryStore store = JdbcMemoryStore.builder(ds).schemaAutoInit(true).build();
+        MemoryScope upperTenant = MemoryScope.forPrincipal(Principal.of("Alice", "Acme"), "agent-1", "default");
+        MemoryScope lowerTenant = MemoryScope.forPrincipal(Principal.of("Alice", "acme"), "agent-1", "default");
+
+        MemoryRecord stored = store.upsert(upperTenant,
+                MemoryPutRequest.builder("secret.key", "confidential alpha").tag("vip").build());
+
+        // Exact-case owner can read via every path
+        assertTrue(store.get(upperTenant, stored.id()).isPresent());
+        assertTrue(store.getByKey(upperTenant, "secret.key").isPresent());
+        assertEquals(1, store.list(upperTenant, 10).size());
+        assertEquals(1, store.search(upperTenant, MemoryQuery.builder().query("confidential").build()).size());
+
+        // Different-case tenant MUST NOT see upperTenant's data on any read path
+        assertTrue(store.get(lowerTenant, stored.id()).isEmpty());
+        assertTrue(store.getByKey(lowerTenant, "secret.key").isEmpty());
+        assertTrue(store.list(lowerTenant, 10).isEmpty());
+        assertTrue(store.search(lowerTenant, MemoryQuery.builder().query("confidential").build()).isEmpty());
+
+        // Same-scope wrong-case key/id MUST also be rejected
+        assertTrue(store.getByKey(upperTenant, "SECRET.KEY").isEmpty());
+        assertTrue(store.get(upperTenant, stored.id().toUpperCase()).isEmpty());
     }
 }

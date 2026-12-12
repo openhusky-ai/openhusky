@@ -1,30 +1,47 @@
 package dev.openhusky.core.cluster;
 
+import dev.openhusky.session.SessionStore;
+
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Virtual-thread-safe, zero-dependency in-memory {@link SessionLeaseManager} with
- * monotonic per-session fencing tokens and TTL expiration support.
+ * monotonic per-session fencing tokens (optionally synchronized with {@link SessionStore})
+ * and TTL expiration support.
  */
 public final class InMemorySessionLeaseManager implements SessionLeaseManager {
 
     private final Clock clock;
-    private final ConcurrentHashMap<String, AtomicLong> fencingTokens = new ConcurrentHashMap<>();
+    private final SessionStore sessionStore;
+    private final ConcurrentHashMap<String, ReentrantLock> sessionLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> fencingTokens = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, InMemoryLease> activeLeases = new ConcurrentHashMap<>();
 
     public InMemorySessionLeaseManager() {
-        this(Clock.systemUTC());
+        this(Clock.systemUTC(), null);
     }
 
     public InMemorySessionLeaseManager(Clock clock) {
+        this(clock, null);
+    }
+
+    public InMemorySessionLeaseManager(SessionStore sessionStore) {
+        this(Clock.systemUTC(), sessionStore);
+    }
+
+    public InMemorySessionLeaseManager(Clock clock, SessionStore sessionStore) {
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.sessionStore = sessionStore;
+    }
+
+    private ReentrantLock lockFor(String sessionId) {
+        return sessionLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
     }
 
     @Override
@@ -38,17 +55,24 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
         }
 
         Instant now = clock.instant();
-        AtomicReference<InMemoryLease> acquired = new AtomicReference<>();
-        activeLeases.compute(sessionId, (sid, current) -> {
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(sessionId);
             if (current != null && !current.released && current.expiresAt.isAfter(now)) {
-                return current;
+                return Optional.empty();
             }
-            long token = fencingTokens.computeIfAbsent(sid, ignored -> new AtomicLong(0L)).incrementAndGet();
-            InMemoryLease next = new InMemoryLease(this, sid, ownerId, operation, token, now.plus(ttl));
-            acquired.set(next);
-            return next;
-        });
-        return Optional.ofNullable(acquired.get());
+            long prev = fencingTokens.getOrDefault(sessionId, 0L);
+            long token = sessionStore != null
+                    ? sessionStore.advanceFencingEpoch(sessionId, prev)
+                    : (prev + 1L);
+            fencingTokens.put(sessionId, token);
+            InMemoryLease next = new InMemoryLease(this, sessionId, ownerId, operation, token, now.plus(ttl));
+            activeLeases.put(sessionId, next);
+            return Optional.of(next);
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
@@ -66,13 +90,17 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
             return;
         }
         for (String sid : activeLeases.keySet()) {
-            activeLeases.computeIfPresent(sid, (key, current) -> {
-                if (ownerId.equals(current.ownerId)) {
+            ReentrantLock lock = lockFor(sid);
+            lock.lock();
+            try {
+                InMemoryLease current = activeLeases.get(sid);
+                if (current != null && ownerId.equals(current.ownerId)) {
                     current.released = true;
-                    return null;
+                    activeLeases.remove(sid);
                 }
-                return current;
-            });
+            } finally {
+                lock.unlock();
+            }
         }
     }
 
@@ -82,15 +110,18 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
             throw new IllegalArgumentException("ttl must be positive: " + ttl);
         }
         Instant now = clock.instant();
-        boolean[] renewed = {false};
-        activeLeases.compute(lease.sessionId, (sid, current) -> {
+        ReentrantLock lock = lockFor(lease.sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(lease.sessionId);
             if (current == lease && !lease.released && lease.expiresAt.isAfter(now)) {
                 lease.expiresAt = now.plus(ttl);
-                renewed[0] = true;
+                return true;
             }
-            return current;
-        });
-        return renewed[0];
+            return false;
+        } finally {
+            lock.unlock();
+        }
     }
 
     private boolean isLeaseValid(InMemoryLease lease) {
@@ -99,14 +130,18 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
     }
 
     private void releaseLease(InMemoryLease lease) {
-        activeLeases.computeIfPresent(lease.sessionId, (sid, current) -> {
+        ReentrantLock lock = lockFor(lease.sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(lease.sessionId);
             if (current == lease) {
                 lease.released = true;
-                return null;
+                activeLeases.remove(lease.sessionId);
             }
-            return current;
-        });
-        lease.released = true;
+            lease.released = true;
+        } finally {
+            lock.unlock();
+        }
     }
 
     private static final class InMemoryLease implements SessionLease {

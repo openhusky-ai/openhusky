@@ -52,9 +52,13 @@ public class OpenHuskyA2aMvcAutoConfiguration {
         }
         return new OpenHuskyA2aMvcController(
                 registry,
-                principalResolverProvider.getIfUnique(),
+                SpringBeanResolution.resolveOptionalUnique(
+                        principalResolverProvider, SpringA2aPrincipalResolver.class,
+                        "Mark the intended SpringA2aPrincipalResolver bean @Primary or remove the duplicate bean."),
                 properties,
-                runOptionsResolverProvider.getIfUnique()
+                SpringBeanResolution.resolveOptionalUnique(
+                        runOptionsResolverProvider, SpringA2aRunOptionsResolver.class,
+                        "Mark the intended SpringA2aRunOptionsResolver bean @Primary or remove the duplicate bean.")
         );
     }
 

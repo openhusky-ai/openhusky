@@ -167,11 +167,12 @@ class JdbcMultiPodClusterIntegrationTest {
             ApprovalMode approvalMode,
             AgentTool... tools
     ) throws Exception {
-        JdbcSessionStore store = JdbcSessionStore.builder(sharedDataSource)
-                .schemaAutoInit(true)
-                .build();
         JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(sharedDataSource)
                 .schemaAutoInit(true)
+                .build();
+        JdbcSessionStore store = JdbcSessionStore.builder(sharedDataSource)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseManager.fencingGuard())
                 .build();
         JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(sharedDataSource)
                 .schemaAutoInit(true)
@@ -597,10 +598,10 @@ class JdbcMultiPodClusterIntegrationTest {
         DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s5");
         MutableClock clock = new MutableClock(Instant.parse("2026-12-04T14:00:00Z"));
 
-        JdbcSessionStore storeA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
-        JdbcSessionStore storeB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
         JdbcSessionLeaseManager leasesA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
         JdbcSessionLeaseManager leasesB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore storeA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesA.fencingGuard()).build();
+        JdbcSessionStore storeB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesB.fencingGuard()).build();
 
         String sid = "fenced-takeover-session";
         storeA.create(SessionHeader.defaults(sid));
@@ -629,6 +630,126 @@ class JdbcMultiPodClusterIntegrationTest {
         assertTrue(leaseB.isValid(), "Zombie pod close() must not invalidate Pod B's lease");
         assertEquals("e2", storeB.currentLeafId(sid).orElseThrow());
         leaseB.close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void scenario5bTakeoverWithoutWriteImmediatelyFencesZombiePod(JdbcDialect mode) {
+        DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s5b");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T14:00:00Z"));
+
+        JdbcSessionLeaseManager leasesA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionLeaseManager leasesB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore storeA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesA.fencingGuard()).build();
+        JdbcSessionStore storeB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesB.fencingGuard()).build();
+
+        String sid = "fenced-takeover-no-write";
+        storeA.create(SessionHeader.defaults(sid));
+
+        // Pod A acquires (token 1) and writes e1
+        SessionLease leaseA = leasesA.tryAcquire(sid, "pod-a", "prompt", Duration.ofSeconds(10)).orElseThrow();
+        assertEquals(1L, leaseA.fencingToken());
+        storeA.appendToLeafFenced(sid, leaseA.fencingToken(), parent ->
+                new SessionEntry.MessageEntry("e1", parent, clock.instant(), Message.UserMessage.of("from-a")));
+
+        // Lease expires; Pod B acquires (token 2) WITHOUT writing anything yet
+        clock.advance(Duration.ofSeconds(15));
+        SessionLease leaseB = leasesB.tryAcquire(sid, "pod-b", "prompt", Duration.ofSeconds(30)).orElseThrow();
+        assertEquals(2L, leaseB.fencingToken());
+
+        // Zombie Pod A attempts write with token 1 -> MUST be rejected immediately!
+        StaleSessionWriteException ex = assertThrows(StaleSessionWriteException.class, () ->
+                storeA.appendToLeafFenced(sid, leaseA.fencingToken(), parent ->
+                        new SessionEntry.MessageEntry("e-zombie", parent, clock.instant(), Message.AssistantMessage.text("zombie"))));
+        assertEquals(1L, ex.expectedEpoch());
+
+        // Branch, entries, and head snapshot remain untouched
+        assertEquals("e1", storeB.currentLeafId(sid).orElseThrow());
+        assertEquals(1, storeB.getAllEntries(sid).size());
+        assertEquals(2L, storeB.loadHead(sid).orElseThrow().fencingEpoch());
+
+        // Pod B writes with token 2 -> succeeds
+        storeB.appendToLeafFenced(sid, leaseB.fencingToken(), parent ->
+                new SessionEntry.MessageEntry("e2", parent, clock.instant(), Message.AssistantMessage.text("from-b")));
+        assertEquals("e2", storeB.currentLeafId(sid).orElseThrow());
+        assertEquals(2, storeB.getAllEntries(sid).size());
+
+        leaseA.close();
+        leaseB.close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void scenario5cTakeoverBeforeSessionRowExistsFencesZombiePodWithoutCreatingRow(JdbcDialect mode) {
+        DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s5c");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T15:00:00Z"));
+
+        JdbcSessionLeaseManager leasesA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionLeaseManager leasesB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore storeA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesA.fencingGuard()).build();
+        JdbcSessionStore storeB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).fencingGuard(leasesB.fencingGuard()).build();
+
+        String sid = "fenced-no-row-yet";
+
+        // Pod A acquires (token 1, no write), expires, Pod B acquires (token 2, no write)
+        SessionLease leaseA = leasesA.tryAcquire(sid, "pod-a", "prompt", Duration.ofSeconds(10)).orElseThrow();
+        assertEquals(1L, leaseA.fencingToken());
+        clock.advance(Duration.ofSeconds(15));
+        SessionLease leaseB = leasesB.tryAcquire(sid, "pod-b", "prompt", Duration.ofSeconds(30)).orElseThrow();
+        assertEquals(2L, leaseB.fencingToken());
+
+        // Zombie Pod A attempts fenced append with token 1 -> rejected, NO session row created
+        StaleSessionWriteException ex = assertThrows(StaleSessionWriteException.class, () ->
+                storeA.appendToLeafFenced(sid, leaseA.fencingToken(), parent ->
+                        new SessionEntry.MessageEntry("e-zombie", parent, clock.instant(), Message.UserMessage.of("zombie"))));
+        assertEquals(1L, ex.expectedEpoch());
+        assertTrue(storeB.getHeader(sid).isEmpty(), "Rejected zombie write must not create a session row");
+
+        // Pod B writes with token 2 -> succeeds and creates row with epoch 2
+        storeB.appendToLeafFenced(sid, leaseB.fencingToken(), parent ->
+                new SessionEntry.MessageEntry("e1", parent, clock.instant(), Message.UserMessage.of("valid-b")));
+        assertEquals("e1", storeB.currentLeafId(sid).orElseThrow());
+        assertEquals(2L, storeB.loadHead(sid).orElseThrow().fencingEpoch());
+
+        leaseA.close();
+        leaseB.close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void scenario5dStandaloneToClusterUpgradeContinuesFencingEpochMonotonically(JdbcDialect mode) {
+        DataSource sharedDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "mp_s5d");
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T16:00:00Z"));
+
+        // Standalone phase: JdbcSessionStore without lease manager advances epoch to 5
+        JdbcSessionStore standaloneStore = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
+        String sid = "standalone-upgrade-session";
+        standaloneStore.create(SessionHeader.defaults(sid));
+        standaloneStore.appendToLeafFenced(sid, 5L, parent ->
+                new SessionEntry.MessageEntry("e-standalone", parent, clock.instant(), Message.UserMessage.of("standalone")));
+        assertEquals(5L, standaloneStore.loadHead(sid).orElseThrow().fencingEpoch());
+
+        // Cluster upgrade: brand-new JdbcSessionLeaseManager with no existing lease row
+        JdbcSessionLeaseManager clusterLeases = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore clusterStore = JdbcSessionStore.builder(sharedDs)
+                .schemaAutoInit(false)
+                .fencingGuard(clusterLeases.fencingGuard())
+                .build();
+
+        try (SessionLease lease = clusterLeases.tryAcquire(sid, "pod-cluster-1", "prompt", Duration.ofSeconds(30)).orElseThrow()) {
+            assertEquals(6L, lease.fencingToken(), "First cluster lease must advance past existing session fencing_epoch=5");
+
+            // Stale standalone token 5 is rejected
+            assertThrows(StaleSessionWriteException.class, () ->
+                    standaloneStore.appendToLeafFenced(sid, 5L, parent ->
+                            new SessionEntry.MessageEntry("e-stale-5", parent, clock.instant(), Message.UserMessage.of("stale"))));
+
+            // Cluster write with token 6 succeeds
+            clusterStore.appendToLeafFenced(sid, lease.fencingToken(), parent ->
+                    new SessionEntry.MessageEntry("e-cluster-6", parent, clock.instant(), Message.AssistantMessage.text("upgraded")));
+            assertEquals("e-cluster-6", clusterStore.currentLeafId(sid).orElseThrow());
+            assertEquals(6L, clusterStore.loadHead(sid).orElseThrow().fencingEpoch());
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -727,11 +848,11 @@ class JdbcMultiPodClusterIntegrationTest {
     }
 
     @Test
-    void packagedV1ClusterSqlMigrationExecutesCleanlyAndSupportsSchemaAutoInitFalse() throws Exception {
-        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v1_cluster_mig");
+    void packagedV2ClusterSqlMigrationExecutesCleanlyAndSupportsSchemaAutoInitFalse() throws Exception {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v2_cluster_mig");
         String sql;
-        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/V1__openhusky_cluster.sql")) {
-            assertNotNull(is, "V1__openhusky_cluster.sql resource must exist");
+        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/generic/V2__openhusky_cluster.sql")) {
+            assertNotNull(is, "generic/V2__openhusky_cluster.sql resource must exist");
             sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
         }
         try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
@@ -786,10 +907,16 @@ class JdbcMultiPodClusterIntegrationTest {
                     StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         };
 
-        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
-        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
         JdbcSessionLeaseManager leaseA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
         JdbcSessionLeaseManager leaseB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseA.fencingGuard())
+                .build();
+        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseB.fencingGuard())
+                .build();
         JdbcScheduleStore scheduleStoreA = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
         JdbcScheduleStore scheduleStoreB = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
 
@@ -885,10 +1012,16 @@ class JdbcMultiPodClusterIntegrationTest {
                     StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         };
 
-        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
-        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs).schemaAutoInit(true).build();
         JdbcSessionLeaseManager leaseA = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
         JdbcSessionLeaseManager leaseB = JdbcSessionLeaseManager.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
+        JdbcSessionStore sessionStoreA = JdbcSessionStore.builder(sharedDs)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseA.fencingGuard())
+                .build();
+        JdbcSessionStore sessionStoreB = JdbcSessionStore.builder(sharedDs)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseB.fencingGuard())
+                .build();
         JdbcScheduleStore scheduleStoreA = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
         JdbcScheduleStore scheduleStoreB = JdbcScheduleStore.builder(sharedDs).schemaAutoInit(true).clock(clock).build();
 

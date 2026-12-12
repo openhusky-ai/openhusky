@@ -84,40 +84,44 @@ AgentProfile billing = AgentProfile.builder("billing")
         .handoffTarget("triage")
         .build();
 
-AgentRuntime runtime = AgentRuntime.builder()
-        .provider(provider)
-        .model(model)
-        .sessionStore(jdbcSessionStore)
-        .leaseManager(jdbcLeaseManager)
-        .runControlPlane(jdbcRunControlPlane)
-        .approvalMode(ApprovalMode.SUSPEND)
-        .profiles(List.of(triage, billing))
-        .defaultProfileId("triage")
-        .maxHandoffsPerRun(4)
-        .permissionPolicy(PermissionPolicy.failClosed()
-                .allow("transfer_to_billing", "transfer_to_triage", "lookup_invoice")
-                .requireApproval("issue_refund")
-                .build())
-        .build();
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .provider(provider)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .approvalMode(ApprovalMode.SUSPEND)
+             .profiles(List.of(triage, billing))
+             .defaultProfileId("triage")
+             .maxHandoffsPerRun(4)
+             .permissionPolicy(PermissionPolicy.failClosed()
+                     .allow("transfer_to_billing", "transfer_to_triage", "lookup_invoice")
+                     .requireApproval("issue_refund")
+                     .build())
+             .build()) {
 
-// Pod A：发起对话，triage -> billing 后在 issue_refund 处挂起
-AgentSession sessionOnPodA = runtime.openSession("ticket-88", caller);
-RunResult suspended = sessionOnPodA.prompt("发票 INV-88 重复扣了 $450，请退回。");
-if (suspended.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
-    String approvalId = suspended.pendingApproval().approvalId();
-    notifyFinanceApprover(approvalId, suspended.pendingApproval());
+    // Pod A：发起对话，triage -> billing 后在 issue_refund 处挂起
+    AgentSession sessionOnPodA = runtime.openSession("ticket-88", caller);
+    RunResult suspended = sessionOnPodA.prompt("发票 INV-88 重复扣了 $450，请退回。");
+    if (suspended.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+        String approvalId = suspended.pendingApproval().orElseThrow().approvalId();
+        notifyFinanceApprover(approvalId, suspended.pendingApproval().orElseThrow());
+
+        // Pod B（任意副本）：财务主管批准并将金额调整为 $400，无缝断点续跑
+        AgentSession sessionOnPodB = runtime.openSession("ticket-88", caller);
+        RunResult resumed = sessionOnPodB.resumeApproval(
+                approvalId,
+                ApprovalDecision.approveOnceWithModifiedArgs(Map.of(
+                        "invoiceId", "INV-88",
+                        "amountUsd", 400.00
+                ))
+        );
+    }
 }
-
-// Pod B（任意副本）：财务主管批准并将金额调整为 $400，无缝断点续跑
-AgentSession sessionOnPodB = runtime.openSession("ticket-88", caller);
-RunResult resumed = sessionOnPodB.resumeApproval(
-        approvalId,
-        ApprovalDecision.approveOnceWithModifiedArgs(Map.of(
-                "invoiceId", "INV-88",
-                "amountUsd", 400.00
-        ))
-);
 ```
+
+> **提示：** `JdbcCluster` 会自动将 `leaseManager.fencingGuard()` 绑定到 `JdbcSessionStore` 并对齐表前缀与方言；如需按单组件做高级参数调优，仍可独立使用各组件 `Builder`（手动组合时请务必保留 `.fencingGuard(leaseManager.fencingGuard())`）。
 
 ---
 

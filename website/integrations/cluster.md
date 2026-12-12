@@ -23,63 +23,65 @@ OpenHusky runs **stateless, horizontally scalable multi-Pod Kubernetes clusters*
 
 | Component | Module | Responsibility |
 | --- | --- | --- |
+| `JdbcCluster` | `openhusky-cluster-jdbc` | Recommended unified `AutoCloseable` facade wiring `JdbcSessionStore` (with automatic `fencingGuard`), `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, and the schedule/background-task/artifact/memory stores from a single `DataSource`. |
 | `JdbcSessionStore` | `openhusky-session-jdbc` | Append-only tree `SessionStore` with optimistic concurrency (`StaleSessionWriteException`), atomic projection, and cursor queries. |
 | `JdbcSessionLeaseManager` | `openhusky-cluster-jdbc` | Exclusive per-session fencing leases (`SessionLease`) preventing split-brain concurrent runs across Pods, with automatic renewal and expiry takeover. |
 | `JdbcRunControlPlane` | `openhusky-cluster-jdbc` | Durable cross-Pod delivery of `Command.Steer`, `Command.FollowUp`, `Command.Abort`, and `Command.Inject` (`JdbcNudgeDispatcher` + optional PG `LISTEN`/`NOTIFY`). |
 | `JdbcEventStreamLog` | `openhusky-cluster-jdbc` | Monotonic AG-UI SSE event log enabling cross-Pod `Last-Event-ID` reconnection (`JdbcEventStreamPoller`). |
-| `JdbcScheduleStore` & `JdbcBackgroundTaskStore` | `openhusky-cluster-jdbc` | Distributed claim-leased cron/timer schedules and background subagent task state (`V2` / `V3` migrations). |
+| `JdbcScheduleStore` & `JdbcBackgroundTaskStore` | `openhusky-cluster-jdbc` | Distributed claim-leased cron/timer schedules, wakeup counters, quota locks, and background subagent task state (`V3` migration). |
 | `JdbcArtifactStore` & `JdbcMemoryStore` | `openhusky-cluster-jdbc` | Multi-Pod blob spill storage and cross-session tenant-isolated memory (`V4` migration). |
 | `JdbcA2aTaskStore` | `openhusky-cluster-jdbc` | Persistent multi-Pod A2A task state store. |
 
 ## Wiring a Stateless Multi-Pod Runtime (Pure Java)
 
+`JdbcCluster` is the recommended entry point for pure-JDK assembly: it wires `JdbcSessionStore` with `leaseManager.fencingGuard()` automatically, aligns dialect and table prefixes across all stores, initializes optional stores lazily, and shuts down the control plane cleanly on `close()`.
+
 ```java
-import dev.openhusky.cluster.jdbc.*;
+import dev.openhusky.cluster.jdbc.JdbcCluster;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.artifact.ArtifactToolkit;
+import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
+import dev.openhusky.core.memory.MemoryToolkit;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
-import dev.openhusky.session.jdbc.JdbcSessionStore;
 
-JdbcSessionStore sessionStore = JdbcSessionStore.builder(dataSource)
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
         .schemaAutoInit(false) // Use Flyway/Liquibase migrations in production
+        .controlPollInterval(Duration.ofMillis(200))
         .build();
-
-JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSource)
-        .schemaAutoInit(false)
-        .build();
-
-JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(dataSource)
-        .pollInterval(Duration.ofMillis(200))
-        .build();
-
-JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(dataSource).build();
-JdbcMemoryStore memoryStore = JdbcMemoryStore.builder(dataSource).build();
-JdbcEventStreamLog eventStreamLog = JdbcEventStreamLog.builder(dataSource)
-        .pollInterval(Duration.ofMillis(100))
-        .build();
-
-AgentRuntime runtime = AgentRuntime.builder()
-        .llmClient(client)
-        .model(model)
-        .sessionStore(sessionStore)
-        .leaseManager(leaseManager)
-        .controlPlane(controlPlane)
-        .leaseTtl(Duration.ofSeconds(30))
-        .approvalMode(ApprovalMode.SUSPEND) // Release Pod thread & lease during human approvals
-        .tools(ArtifactToolkit.tools(artifactStore))
-        .tools(MemoryToolkit.tools(memoryStore))
-        .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(artifactStore, 32_768))
-        .build();
+     JdbcEventStreamLog eventStreamLog = JdbcEventStreamLog.builder(cluster.dataSource())
+             .dialect(cluster.dialect())
+             .tablePrefix(cluster.tablePrefix())
+             .pollInterval(Duration.ofMillis(100))
+             .build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(client)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .leaseTtl(Duration.ofSeconds(30))
+             .approvalMode(ApprovalMode.SUSPEND) // Release Pod thread & lease during human approvals
+             .tools(ArtifactToolkit.tools(cluster.artifactStore()))
+             .tools(MemoryToolkit.tools(cluster.memoryStore()))
+             .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(cluster.artifactStore(), 32_768))
+             .build()) {
+    // Serve traffic with runtime & eventStreamLog...
+}
 ```
+
+::: info Advanced Per-Store Tuning
+Individual store builders (`JdbcSessionLeaseManager.builder(...)`, `JdbcSessionStore.builder(...)`, `JdbcArtifactStore.builder(...)`, etc.) remain available if you need per-store options such as custom `maxObjectBytes` or separate data sources. When constructing `JdbcSessionStore` manually alongside `JdbcSessionLeaseManager`, always attach `.fencingGuard(leaseManager.fencingGuard())`.
+:::
 
 ## Database Migrations (`V1–V4`)
 
-Production deployments MUST keep `schemaAutoInit(false)` and apply the versioned SQL migration scripts bundled in the JARs via Flyway or Liquibase:
+Production deployments MUST keep `schemaAutoInit(false)` and apply the unified, collision-free `V1`–`V4` SQL migration scripts bundled in the JARs via Flyway or Liquibase. Choose **one** of the three flat sibling dialect directories (`classpath:META-INF/openhusky/sql/postgresql`, `classpath:META-INF/openhusky/sql/mysql`, or `classpath:META-INF/openhusky/sql/generic`) — **never** point Flyway at the parent `META-INF/openhusky/sql/` root, because recursive scanning would load duplicate `V1`–`V4` versions across dialects:
 
 | Module | Classpath Location | Scripts |
 | --- | --- | --- |
-| `openhusky-session-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql}/` | `V1__openhusky_session.sql` |
-| `openhusky-cluster-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql}/` | `V1__openhusky_cluster.sql`, `V2__openhusky_wakeup.sql`, `V3__openhusky_wakeup_counters.sql`, `V4__openhusky_artifacts_and_memory.sql` |
+| `openhusky-session-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql,generic}/` | `V1__openhusky_session.sql` |
+| `openhusky-cluster-jdbc` | `META-INF/openhusky/sql/{postgresql,mysql,generic}/` | `V2__openhusky_cluster.sql`, `V3__openhusky_scheduling.sql`, `V4__openhusky_artifacts_and_memory.sql` |
 
 All table names support custom prefixes via `.tablePrefix("custom_")` (or `openhusky.cluster.table-prefix` in Spring Boot).
 

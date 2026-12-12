@@ -248,6 +248,7 @@ public sealed interface SessionEntry permits
             String runId,
             int turnIndex,
             int stepIndex,
+            int stepInTurn,
             String status,
             String assistantMessageEntryId,
             String pendingToolCallId,
@@ -273,6 +274,7 @@ public sealed interface SessionEntry permits
             id = Objects.requireNonNull(id, "id");
             timestamp = timestamp == null ? Instant.now() : timestamp;
             approvalId = Objects.requireNonNull(approvalId, "approvalId");
+            stepInTurn = stepInTurn <= 0 ? ((turnIndex <= 1 && stepIndex > 0) ? stepIndex : 1) : stepInTurn;
             status = (status == null || status.isBlank()) ? STATUS_PENDING : status;
             pendingToolCallId = Objects.requireNonNull(pendingToolCallId, "pendingToolCallId");
             pendingToolName = Objects.requireNonNull(pendingToolName, "pendingToolName");
@@ -281,6 +283,55 @@ public sealed interface SessionEntry permits
             completedToolDetails = unmodifiableNestedMap(completedToolDetails);
             completedApprovalModifications = unmodifiableStringMap(completedApprovalModifications);
             metadata = unmodifiableMap(metadata);
+        }
+
+        public PendingApprovalEntry(
+                String id,
+                String parentId,
+                Instant timestamp,
+                String approvalId,
+                String runId,
+                int turnIndex,
+                int stepIndex,
+                String status,
+                String assistantMessageEntryId,
+                String pendingToolCallId,
+                String pendingToolName,
+                String pendingToolArgumentsJson,
+                String reason,
+                List<ContentBlock.ToolCallBlock> remainingToolCalls,
+                List<ContentBlock.ToolResultBlock> completedResults,
+                Map<String, Map<String, Object>> completedToolDetails,
+                Map<String, String> completedApprovalModifications,
+                String modelId,
+                String providerId,
+                String policyFingerprint,
+                Map<String, Object> metadata
+        ) {
+            this(
+                    id,
+                    parentId,
+                    timestamp,
+                    approvalId,
+                    runId,
+                    turnIndex,
+                    stepIndex,
+                    (turnIndex <= 1 && stepIndex > 0) ? stepIndex : 1,
+                    status,
+                    assistantMessageEntryId,
+                    pendingToolCallId,
+                    pendingToolName,
+                    pendingToolArgumentsJson,
+                    reason,
+                    remainingToolCalls,
+                    completedResults,
+                    completedToolDetails,
+                    completedApprovalModifications,
+                    modelId,
+                    providerId,
+                    policyFingerprint,
+                    metadata
+            );
         }
     }
 }

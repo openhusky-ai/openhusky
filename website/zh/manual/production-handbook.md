@@ -21,7 +21,13 @@
 
 ### 使用 Flyway 执行官方迁移脚本
 
-`openhusky-session-jdbc` 与 `openhusky-cluster-jdbc` 随 JAR 发布了针对 PostgreSQL 与 MySQL 的标准 SQL 脚本，可直接通过 Flyway 加载（或复制到你的项目 `db/migration` 目录）：
+`openhusky-session-jdbc` 与 `openhusky-cluster-jdbc` 随 JAR 发布了统一无冲突的 `V1–V4` 标准 SQL 迁移脚本，按三个平级方言目录组织，可直接通过 Flyway 加载（或复制到你的项目 `db/migration` 目录）：
+
+- `classpath:META-INF/openhusky/sql/postgresql`（PostgreSQL 14+）
+- `classpath:META-INF/openhusky/sql/mysql`（MySQL 8.0+）
+- `classpath:META-INF/openhusky/sql/generic`（通用标准 SQL / H2）
+
+> **注意**：Flyway 配置中必须**仅选择其中一个**方言子目录，**切勿**直接指向父目录 `classpath:META-INF/openhusky/sql`（Flyway 默认递归扫描子目录，会导致不同方言间的 `V1–V4` 版本冲突）。
 
 ```yaml
 spring:
@@ -29,15 +35,14 @@ spring:
     enabled: true
     locations:
       - classpath:db/migration
-      # PostgreSQL（MySQL 请将 postgresql 替换为 mysql）
+      # 仅选择单个方言子目录：postgresql、mysql 或 generic（切勿指向父目录 sql/）
       - classpath:META-INF/openhusky/sql/postgresql
 ```
 
 脚本涵盖全部表结构：
 - `V1__openhusky_session.sql` — 会话头与不可变事件树表
-- `V1__openhusky_cluster.sql` — 租约表、控制面指令/审批认领表、AG-UI 事件流日志表、A2A 任务表
-- `V2__openhusky_wakeup.sql` — 定时唤醒表、后台子代理任务表
-- `V3__openhusky_wakeup_counters.sql` — 无人值守自主唤醒计数表
+- `V2__openhusky_cluster.sql` — 租约表、控制面指令/审批认领表、AG-UI 事件流日志表、A2A 任务表
+- `V3__openhusky_scheduling.sql` — 后台子代理任务表、定时唤醒表、无人值守自主唤醒计数表、定时唤醒配额并发串行化锁表
 - `V4__openhusky_artifacts_and_memory.sql` — 多 Pod 产物存储与长期记忆表
 
 ::: tip 连接池容量建议

@@ -6,6 +6,7 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.session.SessionStore;
 
+import java.lang.ref.WeakReference;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -24,25 +25,36 @@ final class SessionExecutionCoordinator {
     private SessionExecutionCoordinator() {}
 
     static SessionLeaseManager defaultLeaseManager(SessionStore store) {
-        return clusterFor(store).leaseManager;
-    }
-
-    static RunControlPlane defaultControlPlane(SessionStore store) {
-        return clusterFor(store).controlPlane;
-    }
-
-    private static DefaultCluster clusterFor(SessionStore store) {
         Objects.requireNonNull(store, "store");
         REGISTRY_LOCK.lock();
         try {
-            return DEFAULT_CLUSTER_BY_STORE.computeIfAbsent(store, ignored -> new DefaultCluster());
+            DefaultCluster cluster = DEFAULT_CLUSTER_BY_STORE.computeIfAbsent(store, ignored -> new DefaultCluster());
+            InMemorySessionLeaseManager existing = cluster.leaseManagerRef.get();
+            if (existing != null) {
+                return existing;
+            }
+            InMemorySessionLeaseManager created = new InMemorySessionLeaseManager(store);
+            cluster.leaseManagerRef = new WeakReference<>(created);
+            return created;
+        } finally {
+            REGISTRY_LOCK.unlock();
+        }
+    }
+
+    static RunControlPlane defaultControlPlane(SessionStore store) {
+        Objects.requireNonNull(store, "store");
+        REGISTRY_LOCK.lock();
+        try {
+            return DEFAULT_CLUSTER_BY_STORE.computeIfAbsent(store, ignored -> new DefaultCluster()).controlPlane;
         } finally {
             REGISTRY_LOCK.unlock();
         }
     }
 
     private static final class DefaultCluster {
-        final InMemorySessionLeaseManager leaseManager = new InMemorySessionLeaseManager();
+        // WeakReference prevents DefaultCluster -> InMemorySessionLeaseManager -> SessionStore
+        // from pinning WeakHashMap keys forever once all AgentRuntime/SessionLease handles are GC'd.
+        WeakReference<InMemorySessionLeaseManager> leaseManagerRef = new WeakReference<>(null);
         final InMemoryRunControlPlane controlPlane = new InMemoryRunControlPlane();
     }
 }

@@ -116,6 +116,14 @@ public interface SqlDialect {
         return "CREATE TABLE IF NOT EXISTS ";
     }
 
+    /**
+     * Optional dialect-specific suffix appended after the closing parenthesis of {@code CREATE TABLE (...)}
+     * (empty by default; MySQL returns {@code " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"}).
+     */
+    default String createTableSuffixSql() {
+        return "";
+    }
+
     // --- DML / Pagination / Locking / Clock / Driver Hooks ---
 
     /**

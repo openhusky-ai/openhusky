@@ -12,10 +12,12 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
+import dev.openhusky.session.jdbc.JdbcFencingGuard;
 import dev.openhusky.session.jdbc.SqlDialect;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -51,29 +53,50 @@ import javax.sql.DataSource;
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyClusterAutoConfiguration {
 
+    private static final String SQL_DIALECT_HINT =
+            "Mark the intended SqlDialect bean @Primary or remove the duplicate SqlDialect bean.";
+
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass({JdbcSessionLeaseManager.class, JdbcRunControlPlane.class})
+    @ConditionalOnClass({JdbcSessionLeaseManager.class, JdbcRunControlPlane.class, JdbcFencingGuard.class})
     static class JdbcClusterCoordinationConfiguration {
 
+        @Configuration(proxyBeanMethods = false)
+        static class JdbcSessionLeaseConfiguration {
+
+            @Bean
+            @ConditionalOnMissingBean(SessionLeaseManager.class)
+            @ConditionalOnSingleCandidate(DataSource.class)
+            public JdbcSessionLeaseManager openHuskyJdbcSessionLeaseManager(
+                    DataSource dataSource,
+                    OpenHuskyProperties properties,
+                    ObjectProvider<SqlDialect> sqlDialectProvider
+            ) {
+                OpenHuskyProperties.Cluster cluster = properties.getCluster();
+                OpenHuskyProperties.Session.Jdbc sessionJdbc = properties.getSession().getJdbc();
+                JdbcSessionLeaseManager.Builder builder = JdbcSessionLeaseManager.builder(dataSource)
+                        .schemaAutoInit(cluster.isSchemaAutoInit());
+                if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                    builder.tablePrefix(cluster.getTablePrefix().trim());
+                }
+                if (sessionJdbc.getTablePrefix() != null && !sessionJdbc.getTablePrefix().isBlank()) {
+                    builder.sessionTablePrefix(sessionJdbc.getTablePrefix().trim());
+                } else if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                    builder.sessionTablePrefix(cluster.getTablePrefix().trim());
+                }
+                SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                        sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
+                if (dialect != null) {
+                    builder.dialect(dialect);
+                }
+                return builder.build();
+            }
+        }
+
         @Bean
-        @ConditionalOnMissingBean(SessionLeaseManager.class)
-        @ConditionalOnSingleCandidate(DataSource.class)
-        public JdbcSessionLeaseManager openHuskyJdbcSessionLeaseManager(
-                DataSource dataSource,
-                OpenHuskyProperties properties,
-                ObjectProvider<SqlDialect> sqlDialectProvider
-        ) {
-            OpenHuskyProperties.Cluster cluster = properties.getCluster();
-            JdbcSessionLeaseManager.Builder builder = JdbcSessionLeaseManager.builder(dataSource)
-                    .schemaAutoInit(cluster.isSchemaAutoInit());
-            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
-                builder.tablePrefix(cluster.getTablePrefix());
-            }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
-            if (dialect != null) {
-                builder.dialect(dialect);
-            }
-            return builder.build();
+        @ConditionalOnBean(JdbcSessionLeaseManager.class)
+        @ConditionalOnMissingBean(JdbcFencingGuard.class)
+        public JdbcFencingGuard openHuskyJdbcFencingGuard(JdbcSessionLeaseManager leaseManager) {
+            return leaseManager.fencingGuard();
         }
 
         @Bean(destroyMethod = "close")
@@ -93,7 +116,8 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getControlPollInterval() != null) {
                 builder.pollInterval(cluster.getControlPollInterval());
             }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
             }
@@ -122,7 +146,8 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getEventStreamPollInterval() != null) {
                 builder.pollInterval(cluster.getEventStreamPollInterval());
             }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
             }
@@ -148,7 +173,8 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
             }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
             }
@@ -174,7 +200,8 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
             }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
             }
@@ -195,7 +222,8 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
             }
-            SqlDialect dialect = sqlDialectProvider.getIfUnique();
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
             }

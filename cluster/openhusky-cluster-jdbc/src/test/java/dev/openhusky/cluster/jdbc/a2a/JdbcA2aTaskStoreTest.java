@@ -314,11 +314,11 @@ class JdbcA2aTaskStoreTest {
     }
 
     @Test
-    void packagedV1MigrationSupportsJdbcA2aTaskStoreWithSchemaAutoInitFalse() throws Exception {
-        DataSource ds = createDataSource(JdbcDialect.POSTGRESQL, "a2a_v1_mig");
+    void packagedV2ClusterMigrationSupportsJdbcA2aTaskStoreWithSchemaAutoInitFalse() throws Exception {
+        DataSource ds = createDataSource(JdbcDialect.POSTGRESQL, "a2a_v2_mig");
         String sql;
-        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/V1__openhusky_cluster.sql")) {
-            assertNotNull(is, "V1__openhusky_cluster.sql must exist");
+        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/generic/V2__openhusky_cluster.sql")) {
+            assertNotNull(is, "generic/V2__openhusky_cluster.sql must exist");
             sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
         }
         try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {

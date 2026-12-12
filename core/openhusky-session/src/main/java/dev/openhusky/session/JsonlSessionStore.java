@@ -174,6 +174,21 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     @Override
+    public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            long current = fencingEpochs.getOrDefault(sessionId, 0L);
+            long next = Math.max(current, Math.max(0L, minPreviousEpoch)) + 1L;
+            fencingEpochs.put(sessionId, next);
+            return next;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public Optional<String> currentLeafId(String sessionId) {
         Path file = sessionPath(sessionId);
         ReentrantLock lock = lockFor(sessionId);

@@ -78,6 +78,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
     private final SqlDialect dialect;
     private final String tablePrefix;
     private final String schedulesTable;
+    private final String quotaLocksTable;
     private final String countersTable;
     private final Clock clock;
 
@@ -86,6 +87,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
         this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
         this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.schedulesTable = this.tablePrefix + "schedules";
+        this.quotaLocksTable = this.tablePrefix + "schedule_quota_locks";
         this.countersTable = this.tablePrefix + "session_wakeup_counters";
         this.clock = builder.clock;
         if (builder.schemaAutoInit) {
@@ -165,43 +167,60 @@ public final class JdbcScheduleStore implements ScheduleStore {
                 updatedAt
         );
 
+        Instant lockTs = updatedAt != null ? updatedAt : createdAt;
+
         try {
-            return JdbcSupport.inTransaction(dataSource, conn -> {
-                if (rawDedupKey != null) {
-                    Optional<ScheduleRecord> existing = findActiveByDedupKey(conn, normalized.sessionId(), rawDedupKey);
-                    if (existing.isPresent()) {
-                        return existing.get();
-                    }
-                }
-
-                if (normalized.status() == ScheduleStatus.ACTIVE) {
-                    int sessionActive = countActiveBySessionInternal(conn, normalized.sessionId());
-                    if (sessionActive >= effectiveQuotas.maxActivePerSession()) {
-                        throw new IllegalStateException(
-                                "Maximum active schedules per session (" + effectiveQuotas.maxActivePerSession()
-                                        + ") reached for session '" + normalized.sessionId() + "'");
-                    }
-                    if (normalized.tenantId() != null && !normalized.tenantId().isBlank()) {
-                        int tenantActive = countActiveByTenantInternal(conn, normalized.tenantId());
-                        if (tenantActive >= effectiveQuotas.maxActivePerTenant()) {
-                            throw new IllegalStateException(
-                                    "Maximum active schedules per tenant (" + effectiveQuotas.maxActivePerTenant()
-                                            + ") reached for tenant '" + normalized.tenantId() + "'");
+            return JdbcSupport.inTransaction(
+                    dataSource,
+                    conn -> {
+                        // Lock quota scope rows FIRST before any plain SELECT (critical for InnoDB REPEATABLE READ)
+                        if (normalized.status() == ScheduleStatus.ACTIVE) {
+                            if (normalized.tenantId() != null && !normalized.tenantId().isBlank()) {
+                                acquireQuotaLock(conn, "TENANT", normalized.tenantId(), lockTs);
+                            }
+                            acquireQuotaLock(conn, "SESSION", normalized.sessionId(), lockTs);
                         }
-                    }
-                }
 
-                insertRecord(conn, normalized, activeDedupKey);
-                return normalized;
-            }, e -> {
-                if (e instanceof DuplicateKeySignal dks) {
-                    return dks;
-                }
-                if (e instanceof RuntimeException re) {
-                    return re;
-                }
-                return new IllegalStateException("Failed to create schedule " + normalized.scheduleId(), e);
-            });
+                        if (rawDedupKey != null) {
+                            Optional<ScheduleRecord> existing = findActiveByDedupKey(conn, normalized.sessionId(), rawDedupKey);
+                            if (existing.isPresent()) {
+                                return existing.get();
+                            }
+                        }
+
+                        if (normalized.status() == ScheduleStatus.ACTIVE) {
+                            int sessionActive = countActiveBySessionInternal(conn, normalized.sessionId());
+                            if (sessionActive >= effectiveQuotas.maxActivePerSession()) {
+                                throw new IllegalStateException(
+                                        "Maximum active schedules per session (" + effectiveQuotas.maxActivePerSession()
+                                                + ") reached for session '" + normalized.sessionId() + "'");
+                            }
+                            if (normalized.tenantId() != null && !normalized.tenantId().isBlank()) {
+                                int tenantActive = countActiveByTenantInternal(conn, normalized.tenantId());
+                                if (tenantActive >= effectiveQuotas.maxActivePerTenant()) {
+                                    throw new IllegalStateException(
+                                            "Maximum active schedules per tenant (" + effectiveQuotas.maxActivePerTenant()
+                                                    + ") reached for tenant '" + normalized.tenantId() + "'");
+                                }
+                            }
+                        }
+
+                        insertRecord(conn, normalized, activeDedupKey);
+                        return normalized;
+                    },
+                    8,
+                    e -> e instanceof LockRowRaceSignal || isTransientDeadlock(e),
+                    e -> {
+                        if (e instanceof DuplicateKeySignal dks) {
+                            return dks;
+                        }
+                        if (e instanceof RuntimeException re) {
+                            return re;
+                        }
+                        return new IllegalStateException("Failed to create schedule " + normalized.scheduleId(), e);
+                    },
+                    () -> new IllegalStateException(
+                            "Failed to acquire schedule quota lock after retries for schedule " + normalized.scheduleId()));
         } catch (DuplicateKeySignal dup) {
             if (rawDedupKey != null) {
                 Optional<ScheduleRecord> concurrentExisting = findActiveByDedupKey(normalized.sessionId(), rawDedupKey);
@@ -735,6 +754,51 @@ public final class JdbcScheduleStore implements ScheduleStore {
         }
     }
 
+    private void acquireQuotaLock(Connection conn, String scopeType, String scopeKey, Instant now) throws SQLException {
+        StringBuilder selectSql = new StringBuilder("SELECT scope_key FROM ")
+                .append(SqlDialect.formatTableWithLockHint(quotaLocksTable, dialect))
+                .append(" WHERE scope_type = ? AND scope_key = ?");
+        dialect.appendForUpdate(selectSql);
+        try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
+            ps.setString(1, scopeType);
+            ps.setString(2, scopeKey);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return;
+                }
+            }
+        }
+        String insertSql = "INSERT INTO " + quotaLocksTable
+                + " (scope_type, scope_key, updated_at) VALUES (?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+            ps.setString(1, scopeType);
+            ps.setString(2, scopeKey);
+            JdbcSupport.setTimestampUtc(ps, 3, now);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            if (dialect.isDuplicateKeyException(e)) {
+                throw new LockRowRaceSignal(e);
+            }
+            throw e;
+        }
+    }
+
+    private static boolean isTransientDeadlock(Exception e) {
+        if (!(e instanceof SQLException se)) {
+            return false;
+        }
+        SQLException current = se;
+        while (current != null) {
+            String state = current.getSQLState();
+            int code = current.getErrorCode();
+            if ("40001".equals(state) || "40P01".equals(state) || code == 1213) {
+                return true;
+            }
+            current = current.getNextException();
+        }
+        return false;
+    }
+
     private void insertRecord(Connection conn, ScheduleRecord record, String activeDedupKey) throws SQLException {
         String sql = "INSERT INTO " + schedulesTable + " (" + INSERT_COLUMNS + ") VALUES ("
                 + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -933,6 +997,12 @@ public final class JdbcScheduleStore implements ScheduleStore {
 
     private static final class DuplicateKeySignal extends RuntimeException {
         DuplicateKeySignal(SQLException cause) {
+            super(cause);
+        }
+    }
+
+    private static final class LockRowRaceSignal extends RuntimeException {
+        LockRowRaceSignal(SQLException cause) {
             super(cause);
         }
     }

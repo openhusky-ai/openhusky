@@ -183,6 +183,7 @@ public final class JdbcMemoryStore implements MemoryStore {
         if (id == null || id.isBlank()) {
             return Optional.empty();
         }
+        String trimmedId = id.trim();
         String sql = "SELECT " + SELECT_COLUMNS + " FROM " + memoriesTable
                 + " WHERE tenant_id = ? AND principal_id = ? AND agent_id = ? AND namespace = ? AND memory_id = ?";
         try (Connection conn = dataSource.getConnection();
@@ -191,16 +192,20 @@ public final class JdbcMemoryStore implements MemoryStore {
             ps.setString(2, scope.principalId());
             ps.setString(3, scope.agentId());
             ps.setString(4, scope.namespace());
-            ps.setString(5, id.trim());
+            ps.setString(5, trimmedId);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return Optional.empty();
+                Instant now = clock.instant();
+                while (rs.next()) {
+                    MemoryRecord record = mapRecord(rs);
+                    if (!record.scope().equals(scope) || !record.id().equals(trimmedId)) {
+                        continue;
+                    }
+                    if (record.isExpired(now)) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(record);
                 }
-                MemoryRecord record = mapRecord(rs);
-                if (record.isExpired(clock.instant())) {
-                    return Optional.empty();
-                }
-                return Optional.of(record);
+                return Optional.empty();
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error reading memory '" + id + "'", e);
@@ -213,6 +218,7 @@ public final class JdbcMemoryStore implements MemoryStore {
         if (key == null || key.isBlank()) {
             return Optional.empty();
         }
+        String trimmedKey = key.trim();
         String sql = "SELECT " + SELECT_COLUMNS + " FROM " + memoriesTable
                 + " WHERE tenant_id = ? AND principal_id = ? AND agent_id = ? AND namespace = ? AND memory_key = ?";
         try (Connection conn = dataSource.getConnection();
@@ -221,16 +227,20 @@ public final class JdbcMemoryStore implements MemoryStore {
             ps.setString(2, scope.principalId());
             ps.setString(3, scope.agentId());
             ps.setString(4, scope.namespace());
-            ps.setString(5, key.trim());
+            ps.setString(5, trimmedKey);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return Optional.empty();
+                Instant now = clock.instant();
+                while (rs.next()) {
+                    MemoryRecord record = mapRecord(rs);
+                    if (!record.scope().equals(scope) || !record.key().equals(trimmedKey)) {
+                        continue;
+                    }
+                    if (record.isExpired(now)) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(record);
                 }
-                MemoryRecord record = mapRecord(rs);
-                if (record.isExpired(clock.instant())) {
-                    return Optional.empty();
-                }
-                return Optional.of(record);
+                return Optional.empty();
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error reading memory by key '" + key + "'", e);
@@ -292,7 +302,10 @@ public final class JdbcMemoryStore implements MemoryStore {
 
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    candidates.add(mapRecord(rs));
+                    MemoryRecord record = mapRecord(rs);
+                    if (record.scope().equals(scope)) {
+                        candidates.add(record);
+                    }
                 }
             }
         } catch (SQLException e) {
@@ -326,7 +339,10 @@ public final class JdbcMemoryStore implements MemoryStore {
             ps.setInt(6, effectiveLimit);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    result.add(mapRecord(rs));
+                    MemoryRecord record = mapRecord(rs);
+                    if (record.scope().equals(scope)) {
+                        result.add(record);
+                    }
                 }
             }
             return List.copyOf(result);

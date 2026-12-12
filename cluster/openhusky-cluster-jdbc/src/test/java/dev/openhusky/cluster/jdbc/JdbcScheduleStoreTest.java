@@ -397,16 +397,16 @@ class JdbcScheduleStoreTest {
     }
 
     @Test
-    void packagedV2WakeupMigrationScriptAppliesCleanlyAndInitAllIsIdempotent() throws Exception {
-        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v2_migration");
-        String v2Sql;
+    void packagedV3SchedulingMigrationScriptAppliesCleanlyAndInitAllIsIdempotent() throws Exception {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v3_sched_migration");
+        String v3Sql;
         try (InputStream is = JdbcScheduleStore.class.getClassLoader()
-                .getResourceAsStream("META-INF/openhusky/sql/V2__openhusky_wakeup.sql")) {
-            assertNotNull(is, "V2__openhusky_wakeup.sql must be packaged on classpath");
-            v2Sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                .getResourceAsStream("META-INF/openhusky/sql/generic/V3__openhusky_scheduling.sql")) {
+            assertNotNull(is, "generic/V3__openhusky_scheduling.sql must be packaged on classpath");
+            v3Sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
         }
 
-        String stripped = v2Sql.replaceAll("(?m)^--.*$", "");
+        String stripped = v3Sql.replaceAll("(?m)^--.*$", "");
         try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
             for (String stmt : stripped.split(";")) {
                 String trimmed = stmt.trim();
@@ -416,7 +416,7 @@ class JdbcScheduleStoreTest {
             }
         }
 
-        // Calling initAll on top of V2 must be 100% idempotent
+        // Calling initAll on top of V3 must be 100% idempotent
         JdbcClusterSchema.initAll(ds);
         JdbcClusterSchema.initAll(ds);
 
@@ -429,29 +429,26 @@ class JdbcScheduleStoreTest {
 
     @ParameterizedTest
     @EnumSource(JdbcDialect.class)
-    void packagedV3WakeupCountersMigrationScriptAppliesCleanlyAndSupportsSchemaAutoInitFalse(JdbcDialect mode)
+    void packagedV3SchedulingMigrationSupportsWakeupCountersWithSchemaAutoInitFalse(JdbcDialect mode)
             throws Exception {
         DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "v3_migration");
-        for (String resource : List.of(
-                "META-INF/openhusky/sql/V2__openhusky_wakeup.sql",
-                "META-INF/openhusky/sql/V3__openhusky_wakeup_counters.sql")) {
-            String sql;
-            try (InputStream is = JdbcScheduleStore.class.getClassLoader().getResourceAsStream(resource)) {
-                assertNotNull(is, resource + " must be packaged on classpath");
-                sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-            }
-            String stripped = sql.replaceAll("(?m)^--.*$", "");
-            try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
-                for (String stmt : stripped.split(";")) {
-                    String trimmed = stmt.trim();
-                    if (!trimmed.isEmpty()) {
-                        st.execute(trimmed);
-                    }
+        String resource = "META-INF/openhusky/sql/generic/V3__openhusky_scheduling.sql";
+        String sql;
+        try (InputStream is = JdbcScheduleStore.class.getClassLoader().getResourceAsStream(resource)) {
+            assertNotNull(is, resource + " must be packaged on classpath");
+            sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        String stripped = sql.replaceAll("(?m)^--.*$", "");
+        try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+            for (String stmt : stripped.split(";")) {
+                String trimmed = stmt.trim();
+                if (!trimmed.isEmpty()) {
+                    st.execute(trimmed);
                 }
             }
         }
 
-        // Calling initAll on top of V2 + V3 must be 100% idempotent
+        // Calling initAll on top of V3 must be 100% idempotent
         JdbcClusterSchema.initAll(ds);
         JdbcClusterSchema.initAll(ds);
 
@@ -546,6 +543,118 @@ class JdbcScheduleStoreTest {
             assertEquals(0, podA.getAutonomousWakeupCount("s-race-3"));
             assertTrue(podA.tryIncrementAutonomousWakeup("s-race-3", 1, t0.plusSeconds(3)));
             assertFalse(podB.tryIncrementAutonomousWakeup("s-race-3", 1, t0.plusSeconds(3)));
+        } finally {
+            HuskyExecutors.close(exec);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void concurrentCreateEnforcesTenantAndSessionQuotasStrictlyUnderContention(JdbcDialect mode) throws Exception {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "sched_quota_race");
+        Instant t0 = Instant.parse("2026-12-10T10:00:00Z");
+        JdbcScheduleStore store = JdbcScheduleStore.builder(ds)
+                .schemaAutoInit(true)
+                .clock(Clock.fixed(t0, ZoneOffset.UTC))
+                .build();
+
+        int threads = 12;
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+        try {
+            // 1. 12 threads same tenant, different sessions with ScheduleQuotas(1, 1) -> active count == 1
+            CountDownLatch tenantGate = new CountDownLatch(1);
+            List<Future<Boolean>> tenantFutures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                tenantFutures.add(exec.submit(() -> {
+                    tenantGate.await();
+                    try {
+                        store.create(
+                                newOnceRecord("sc-t-" + idx, "sess-t-" + idx, "tenant-race-1",
+                                        t0.plusSeconds(60), null, false,
+                                        TimerCondition.TYPE_NONE, null, t0),
+                                new ScheduleQuotas(1, 1));
+                        return true;
+                    } catch (IllegalStateException quotaEx) {
+                        return false;
+                    }
+                }));
+            }
+            tenantGate.countDown();
+            int tenantWinners = 0;
+            for (Future<Boolean> f : tenantFutures) {
+                if (Boolean.TRUE.equals(f.get())) {
+                    tenantWinners++;
+                }
+            }
+            assertEquals(1, tenantWinners, "Exactly 1 thread must win tenant quota=1");
+            assertEquals(1, store.countActiveByTenant("tenant-race-1"));
+
+            // 2. 12 threads same session with ScheduleQuotas(1, 10) -> active count == 1
+            CountDownLatch sessionGate = new CountDownLatch(1);
+            List<Future<Boolean>> sessionFutures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                sessionFutures.add(exec.submit(() -> {
+                    sessionGate.await();
+                    try {
+                        store.create(
+                                newOnceRecord("sc-s-" + idx, "sess-race-same", "tenant-race-2",
+                                        t0.plusSeconds(60), null, false,
+                                        TimerCondition.TYPE_NONE, null, t0),
+                                new ScheduleQuotas(1, 10));
+                        return true;
+                    } catch (IllegalStateException quotaEx) {
+                        return false;
+                    }
+                }));
+            }
+            sessionGate.countDown();
+            int sessionWinners = 0;
+            for (Future<Boolean> f : sessionFutures) {
+                if (Boolean.TRUE.equals(f.get())) {
+                    sessionWinners++;
+                }
+            }
+            assertEquals(1, sessionWinners, "Exactly 1 thread must win session quota=1");
+            assertEquals(1, store.countActiveBySession("sess-race-same"));
+
+            // 3. Duplicate dedupKey at quota boundary (1, 1): all converge on 1 winner without quota error
+            CountDownLatch dedupGate = new CountDownLatch(1);
+            List<Future<ScheduleRecord>> dedupFutures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                dedupFutures.add(exec.submit(() -> {
+                    dedupGate.await();
+                    return store.create(
+                            newOnceRecord("sc-d-" + idx, "sess-dedup-boundary", "tenant-dedup-boundary",
+                                    t0.plusSeconds(60), "same-dedup", false,
+                                    TimerCondition.TYPE_NONE, null, t0),
+                            new ScheduleQuotas(1, 1));
+                }));
+            }
+            dedupGate.countDown();
+            String winnerId = null;
+            for (Future<ScheduleRecord> f : dedupFutures) {
+                ScheduleRecord rec = f.get();
+                if (winnerId == null) {
+                    winnerId = rec.scheduleId();
+                } else {
+                    assertEquals(winnerId, rec.scheduleId());
+                }
+            }
+            assertEquals(1, store.countActiveBySession("sess-dedup-boundary"));
+
+            // 4. Cancel then recreate succeeds cleanly
+            assertTrue(store.cancel(winnerId, "sess-dedup-boundary", t0.plusSeconds(5)));
+            assertEquals(0, store.countActiveBySession("sess-dedup-boundary"));
+            ScheduleRecord recreated = store.create(
+                    newOnceRecord("sc-d-recreated", "sess-dedup-boundary", "tenant-dedup-boundary",
+                            t0.plusSeconds(120), "same-dedup", false,
+                            TimerCondition.TYPE_NONE, null, t0.plusSeconds(6)),
+                    new ScheduleQuotas(1, 1));
+            assertEquals("sc-d-recreated", recreated.scheduleId());
+            assertEquals(1, store.countActiveBySession("sess-dedup-boundary"));
         } finally {
             HuskyExecutors.close(exec);
         }

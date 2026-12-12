@@ -51,9 +51,13 @@ public class OpenHuskyAgUiMvcAutoConfiguration {
         }
         return new OpenHuskyAgUiMvcController(
                 registry,
-                principalResolverProvider.getIfUnique(),
+                SpringBeanResolution.resolveOptionalUnique(
+                        principalResolverProvider, SpringAgUiPrincipalResolver.class,
+                        "Mark the intended SpringAgUiPrincipalResolver bean @Primary or remove the duplicate bean."),
                 properties,
-                runOptionsResolverProvider.getIfUnique()
+                SpringBeanResolution.resolveOptionalUnique(
+                        runOptionsResolverProvider, SpringAgUiRunOptionsResolver.class,
+                        "Mark the intended SpringAgUiRunOptionsResolver bean @Primary or remove the duplicate bean.")
         );
     }
 

@@ -2,6 +2,7 @@ package dev.openhusky.spring;
 
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.JdbcFencingGuard;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 import dev.openhusky.session.jdbc.SqlDialect;
 import org.springframework.beans.factory.ObjectProvider;
@@ -40,7 +41,8 @@ public class OpenHuskyJdbcSessionAutoConfiguration {
     public JdbcSessionStore openHuskyJdbcSessionStore(
             DataSource dataSource,
             OpenHuskyProperties properties,
-            ObjectProvider<SqlDialect> sqlDialectProvider
+            ObjectProvider<SqlDialect> sqlDialectProvider,
+            ObjectProvider<JdbcFencingGuard> fencingGuardProvider
     ) {
         OpenHuskyProperties.Session.Jdbc jdbc = properties.getSession().getJdbc();
         OpenHuskyProperties.Cluster cluster = properties.getCluster();
@@ -63,9 +65,17 @@ public class OpenHuskyJdbcSessionAutoConfiguration {
         } else {
             builder.tablePrefix(JdbcDialect.DEFAULT_TABLE_PREFIX);
         }
-        SqlDialect customDialect = sqlDialectProvider.getIfUnique();
+        SqlDialect customDialect = SpringBeanResolution.resolveOptionalUnique(
+                sqlDialectProvider, SqlDialect.class,
+                "Mark the intended SqlDialect bean @Primary or remove the duplicate SqlDialect bean.");
         if (customDialect != null) {
             builder.dialect(customDialect);
+        }
+        JdbcFencingGuard fencingGuard = SpringBeanResolution.resolveOptionalUnique(
+                fencingGuardProvider, JdbcFencingGuard.class,
+                "Mark the intended JdbcFencingGuard bean @Primary or remove the duplicate JdbcFencingGuard bean.");
+        if (fencingGuard != null) {
+            builder.fencingGuard(fencingGuard);
         }
         return builder.build();
     }

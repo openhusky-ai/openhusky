@@ -68,27 +68,7 @@ final class ToolBatchExecutor {
                                       RunWindowState windowState,
                                       int turnIndex,
                                       int stepIndex,
-                                      String assistantMessageEntryId,
-                                      List<ContentBlock.ToolCallBlock> calls,
-                                      StepProjectionSnapshot stepSnapshot,
-                                      ResolvedToolCatalog toolCatalog,
-                                      EffectiveRunConfig runConfig,
-                                      AgentSession.ModelBinding binding,
-                                      Supplier<String> steeringDrainer,
-                                      AbortSignal signal,
-                                      Map<String, Object> inheritedAttributes,
-                                      Consumer<AgentEvent> emitter,
-                                      long fencingToken,
-                                      EagerToolDispatcher eagerDispatcher) {
-        return executeToolBatch(runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls,
-                stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes,
-                emitter, fencingToken, eagerDispatcher, null, 0);
-    }
-
-    ToolBatchOutcome executeToolBatch(String runId,
-                                      RunWindowState windowState,
-                                      int turnIndex,
-                                      int stepIndex,
+                                      int stepInTurn,
                                       String assistantMessageEntryId,
                                       List<ContentBlock.ToolCallBlock> calls,
                                       StepProjectionSnapshot stepSnapshot,
@@ -108,9 +88,9 @@ final class ToolBatchExecutor {
         Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchResultLedger ledger = newLedger(windowState, fencingToken, stepSnapshot.state());
         BatchContext ctx = new BatchContext(
-                runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, calls, ledger, stepSnapshot,
-                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter,
-                fencingToken, activeProfileId, handoffCount);
+                runId, windowState, turnIndex, stepIndex, Math.max(1, stepInTurn), assistantMessageEntryId,
+                calls, ledger, stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal,
+                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount);
         try {
             ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
             if (earlySteered != null) {
@@ -174,6 +154,7 @@ final class ToolBatchExecutor {
                                             RunWindowState windowState,
                                             int turnIndex,
                                             int stepIndex,
+                                            int stepInTurn,
                                             String assistantMessageEntryId,
                                             List<ContentBlock.ToolCallBlock> allOriginalCalls,
                                             List<ContentBlock.ToolCallBlock> remainingCalls,
@@ -193,9 +174,9 @@ final class ToolBatchExecutor {
         Objects.requireNonNull(stepSnapshot, "stepSnapshot");
         Objects.requireNonNull(toolCatalog, "toolCatalog");
         BatchContext ctx = new BatchContext(
-                runId, windowState, turnIndex, stepIndex, assistantMessageEntryId, allOriginalCalls, ledger, stepSnapshot,
-                toolCatalog, runConfig, binding, steeringDrainer, signal, inheritedAttributes, emitter,
-                fencingToken, activeProfileId, handoffCount);
+                runId, windowState, turnIndex, stepIndex, Math.max(1, stepInTurn), assistantMessageEntryId,
+                allOriginalCalls, ledger, stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal,
+                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
         } catch (StaleSessionWriteException stale) {
@@ -513,6 +494,7 @@ final class ToolBatchExecutor {
                         ctx.runId(),
                         ctx.turnIndex(),
                         ctx.stepIndex(),
+                        Math.max(1, ctx.stepInTurn()),
                         SessionEntry.PendingApprovalEntry.STATUS_PENDING,
                         ctx.assistantMessageEntryId(),
                         sr.call().id(),
@@ -716,6 +698,7 @@ final class ToolBatchExecutor {
             RunWindowState windowState,
             int turnIndex,
             int stepIndex,
+            int stepInTurn,
             String assistantMessageEntryId,
             List<ContentBlock.ToolCallBlock> allCalls,
             BatchResultLedger ledger,

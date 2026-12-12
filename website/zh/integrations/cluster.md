@@ -22,6 +22,7 @@
 
 | 组件 | 所属模块 | 作用 |
 | :--- | :--- | :--- |
+| **`JdbcCluster`** | `openhusky-cluster-jdbc` | 推荐的统一 `AutoCloseable` 装配门面，基于单一 `DataSource` 自动对齐方言、表前缀与 `fencingGuard`，按需懒加载各存储并在 `close()` 时优雅关闭控制面 |
 | **`JdbcSessionStore`** | `openhusky-session-jdbc` | 树状会话持久层，使用单调递增序号与 Fencing Token 校验防止脑裂写入 |
 | **`JdbcSessionLeaseManager`** | `openhusky-cluster-jdbc` | 为每个活跃会话分配独占租约（Lease TTL + 自动心跳续租 + 递增 Fencing Token） |
 | **`JdbcRunControlPlane`** | `openhusky-cluster-jdbc` | 持久化跨 Pod 控制指令（`Abort` / `Steer` / `FollowUp` / `Inject`）与 Exactly-Once 审批认领 |
@@ -47,45 +48,57 @@
 
 ### 3. 纯 Java 装配示例
 
+推荐使用 `JdbcCluster` 统一装配，它会自动把 `leaseManager.fencingGuard()` 绑定到 `JdbcSessionStore`、统一对齐数据库方言和表前缀，并在 `try-with-resources` 退出时优雅关闭控制面：
+
 ```java
 import dev.openhusky.agui.AgUiRunner;
-import dev.openhusky.cluster.jdbc.*;
+import dev.openhusky.cluster.jdbc.JdbcCluster;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.artifact.ArtifactToolkit;
+import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
+import dev.openhusky.core.memory.MemoryToolkit;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
-import dev.openhusky.session.jdbc.JdbcSessionStore;
 
-JdbcSessionStore sessionStore = JdbcSessionStore.builder(dataSource).build();
-JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(dataSource).build();
-JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(dataSource).build();
-JdbcEventStreamLog eventLog = JdbcEventStreamLog.builder(dataSource).build();
-JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(dataSource).build();
-JdbcMemoryStore memoryStore = JdbcMemoryStore.builder(dataSource).build();
-
-AgentRuntime runtime = AgentRuntime.builder()
-        .provider(provider)
-        .model(model)
-        .sessionStore(sessionStore)
-        .leaseManager(leaseManager)
-        .runControlPlane(controlPlane)
-        .approvalMode(ApprovalMode.SUSPEND)
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
+        .schemaAutoInit(false) // 生产环境请使用 Flyway/Liquibase 迁移脚本
         .build();
+     JdbcEventStreamLog eventLog = JdbcEventStreamLog.builder(cluster.dataSource())
+             .dialect(cluster.dialect())
+             .tablePrefix(cluster.tablePrefix())
+             .build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .provider(provider)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .approvalMode(ApprovalMode.SUSPEND)
+             .tools(ArtifactToolkit.tools(cluster.artifactStore()))
+             .tools(MemoryToolkit.tools(cluster.memoryStore()))
+             .toolInterceptor(OutputOffloadToolInterceptor.spillingTo(cluster.artifactStore(), 32_768))
+             .build()) {
 
-AgUiRunner agUiRunner = AgUiRunner.builder(runtime)
-        .eventStreamLog(eventLog)
-        .build();
+    AgUiRunner agUiRunner = AgUiRunner.builder(runtime)
+            .eventStreamLog(eventLog)
+            .build();
+    // 对外提供 AG-UI 流式服务...
+}
 ```
+
+::: info 单组件高级调优
+如需为单个存储定制高级参数（例如 `JdbcArtifactStore.Builder.maxObjectBytes(...)`），仍可继续使用各组件独立的 `Builder`；手动组合 `JdbcSessionStore` 与 `JdbcSessionLeaseManager` 时，务必为 `JdbcSessionStore` 配置 `.fencingGuard(leaseManager.fencingGuard())`。
+:::
 
 ## 生产数据库迁移脚本（`V1–V4`）
 
-生产环境默认关闭 `schemaAutoInit`（Fail-Closed），推荐使用 Flyway 或 Liquibase 执行仓库内随 JAR 发布的官方版本化 SQL 迁移脚本（位于 `META-INF/openhusky/sql/<postgresql|mysql>/`）：
+生产环境默认关闭 `schemaAutoInit`（Fail-Closed），推荐使用 Flyway 或 Liquibase 直接加载仓库内随 JAR 发布的统一无冲突版本化 SQL 迁移脚本，从三个平级方言子目录中**仅选择其一**（`classpath:META-INF/openhusky/sql/postgresql`、`classpath:META-INF/openhusky/sql/mysql` 或通用标准 SQL `classpath:META-INF/openhusky/sql/generic`；**切勿**直接指向父目录 `META-INF/openhusky/sql/`，否则 Flyway 递归扫描会加载多个方言的重复 `V1`–`V4` 版本）：
 
 | 脚本 | 所属模块 | 包含表结构 |
 | :--- | :--- | :--- |
 | `V1__openhusky_session.sql` | `openhusky-session-jdbc` | 会话头表、事件树表（支持前缀自定义，默认 `openhusky_`） |
-| `V1__openhusky_cluster.sql` | `openhusky-cluster-jdbc` | 会话租约表、控制面指令与审批认领表、事件流日志表、A2A 任务表 |
-| `V2__openhusky_wakeup.sql` | `openhusky-cluster-jdbc` | 定时唤醒表、后台子代理任务表 |
-| `V3__openhusky_wakeup_counters.sql` | `openhusky-cluster-jdbc` | 无人值守连续唤醒安全计数表 |
+| `V2__openhusky_cluster.sql` | `openhusky-cluster-jdbc` | 会话租约表、控制面指令与审批认领表、事件流日志表、A2A 任务表 |
+| `V3__openhusky_scheduling.sql` | `openhusky-cluster-jdbc` | 后台子代理任务表、定时唤醒表、无人值守连续唤醒安全计数表、定时唤醒配额并发串行化锁表 |
 | `V4__openhusky_artifacts_and_memory.sql` | `openhusky-cluster-jdbc` | 租户隔离产物表（`BYTEA`/`LONGBLOB`）与长期记忆表 |
 
 ## 可扩展 `SqlDialect` SPI（国产与商业数据库）

@@ -442,6 +442,7 @@ public final class AgentRuntime implements AutoCloseable {
             return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deliveredToActive()));
         }
         if (isShuttingDown()) {
+            releaseConsumedInjectQuietly(sessionId, inject.commandId());
             return new DeliverySubmission(false, CompletableFuture.completedFuture(
                     WakeupOutcome.failedTransient("AgentRuntime is shutting down")));
         }
@@ -459,7 +460,7 @@ public final class AgentRuntime implements AutoCloseable {
         try {
             toolExecutor.execute(() -> {
                 try {
-                    future.complete(executeIdleWakeup(sessionId, effectivePrincipal, inject));
+                    future.complete(executeIdleWakeup(sessionId, effectivePrincipal, inject, inject.commandId()));
                 } catch (Throwable t) {
                     LOG.warn("Idle wakeup task threw unexpected error for session '{}': {}",
                             sessionId, t.getMessage(), t);
@@ -468,6 +469,7 @@ public final class AgentRuntime implements AutoCloseable {
             });
             return new DeliverySubmission(true, future);
         } catch (RuntimeException ex) {
+            releaseConsumedInjectQuietly(sessionId, inject.commandId());
             LOG.warn("Failed to submit idle wakeup task for session '{}': {}", sessionId, ex.getMessage(), ex);
             return new DeliverySubmission(false, CompletableFuture.completedFuture(
                     WakeupOutcome.failedTransient(errorMessageOf(ex))));
@@ -476,8 +478,10 @@ public final class AgentRuntime implements AutoCloseable {
 
     private WakeupOutcome executeIdleWakeup(String sessionId,
                                             Principal principal,
-                                            RunControlPlane.Command.Inject triggeringInject) {
+                                            RunControlPlane.Command.Inject triggeringInject,
+                                            String triggerCommandId) {
         if (isShuttingDown()) {
+            releaseConsumedInjectQuietly(sessionId, triggerCommandId);
             return WakeupOutcome.failedTransient("AgentRuntime is shutting down");
         }
         if (sessionStore.getHeader(sessionId).isEmpty()) {
@@ -489,6 +493,9 @@ public final class AgentRuntime implements AutoCloseable {
         }
         SessionLease lease = leaseOpt.get();
         boolean leaseTransferred = false;
+        boolean triggerDrained = false;
+        List<RunControlPlane.Command.Inject> piggybackedInjects = List.of();
+        AtomicBoolean stepStarted = new AtomicBoolean(false);
         try {
             if (sessionStore.getHeader(sessionId).isEmpty()) {
                 return WakeupOutcome.skippedSessionDeleted();
@@ -498,8 +505,22 @@ public final class AgentRuntime implements AutoCloseable {
             if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
                 return WakeupOutcome.deferredSuspendedHitl();
             }
-            ControlPlaneBridge.InjectedBatch batch =
-                    ControlPlaneBridge.mergeInjects(controlPlane.drainInject(sessionId));
+            List<RunControlPlane.Command.Inject> drainedInjects = controlPlane.drainInject(sessionId);
+            if (drainedInjects != null && !drainedInjects.isEmpty()) {
+                List<RunControlPlane.Command.Inject> others = new ArrayList<>();
+                for (RunControlPlane.Command.Inject cmd : drainedInjects) {
+                    if (cmd == null) {
+                        continue;
+                    }
+                    if (triggerCommandId != null && triggerCommandId.equals(cmd.commandId())) {
+                        triggerDrained = true;
+                    } else {
+                        others.add(cmd);
+                    }
+                }
+                piggybackedInjects = others;
+            }
+            ControlPlaneBridge.InjectedBatch batch = ControlPlaneBridge.mergeInjects(drainedInjects);
             if (batch == null) {
                 return WakeupOutcome.deliveredToActive();
             }
@@ -513,7 +534,13 @@ public final class AgentRuntime implements AutoCloseable {
                     }
                 } catch (Throwable ex) {
                     LOG.warn("WakeupRunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
-                    return classifyWakeupFailure(ex, true);
+                    WakeupOutcome resolverOutcome = classifyWakeupFailure(ex, true);
+                    if (resolverOutcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
+                        rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
+                    } else if (!piggybackedInjects.isEmpty()) {
+                        unclaimInjectsQuietly(sessionId, piggybackedInjects);
+                    }
+                    return resolverOutcome;
                 }
             }
             AgentSession session = openSession(sessionId, principal);
@@ -526,18 +553,74 @@ public final class AgentRuntime implements AutoCloseable {
                     batch.toUserMessage(),
                     runOptions,
                     Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, triggerSource),
-                    null);
+                    event -> {
+                        if (event instanceof AgentEvent.StepStarted) {
+                            stepStarted.set(true);
+                        }
+                    });
+            if (result != null && result.stepsExecuted() == 0) {
+                RunTerminationReason reason = result.terminationReason();
+                if (reason == RunTerminationReason.QUOTA_EXCEEDED
+                        || reason == RunTerminationReason.ABORTED
+                        || reason == RunTerminationReason.DURATION_BUDGET_EXHAUSTED) {
+                    rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
+                    return WakeupOutcome.failedTransient(
+                            "Idle wakeup terminated before step 1: " + reason);
+                }
+            } else if (result != null && result.terminationReason() == RunTerminationReason.QUOTA_EXCEEDED) {
+                LOG.warn("Idle wakeup hit QUOTA_EXCEEDED after {} step(s) on session '{}'; "
+                        + "skipping retry to avoid duplicate side effects",
+                        result.stepsExecuted(), sessionId);
+            }
             boolean quietOnNoAction = Boolean.TRUE.equals(batch.metadata().get("quietOnNoAction"))
                     || Boolean.TRUE.equals(triggeringInject.metadata().get("quietOnNoAction"));
             boolean suppressed = quietOnNoAction && isNoActionSentinel(result != null ? result.finalText() : null);
             return WakeupOutcome.wokenAndCompleted(suppressed);
         } catch (Throwable ex) {
             LOG.warn("Idle wakeup execution failed for session '{}': {}", sessionId, ex.getMessage(), ex);
-            return classifyWakeupFailure(ex, false);
+            WakeupOutcome outcome = classifyWakeupFailure(ex, false);
+            if (!stepStarted.get()) {
+                if (outcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
+                    rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
+                } else if (!piggybackedInjects.isEmpty()) {
+                    unclaimInjectsQuietly(sessionId, piggybackedInjects);
+                }
+            }
+            return outcome;
         } finally {
             if (!leaseTransferred) {
                 lease.close();
             }
+        }
+    }
+
+    private void rollbackPreStep1WakeupInjects(String sessionId,
+                                               String triggerCommandId,
+                                               boolean triggerDrained,
+                                               List<RunControlPlane.Command.Inject> piggybackedInjects) {
+        if (triggerDrained && triggerCommandId != null) {
+            releaseConsumedInjectQuietly(sessionId, triggerCommandId);
+        }
+        if (piggybackedInjects != null && !piggybackedInjects.isEmpty()) {
+            unclaimInjectsQuietly(sessionId, piggybackedInjects);
+        }
+    }
+
+    private void releaseConsumedInjectQuietly(String sessionId, String commandId) {
+        try {
+            controlPlane.releaseConsumedInject(sessionId, commandId);
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to release consumed inject '{}' for session '{}': {}",
+                    commandId, sessionId, ex.getMessage(), ex);
+        }
+    }
+
+    private void unclaimInjectsQuietly(String sessionId, List<RunControlPlane.Command.Inject> injects) {
+        try {
+            controlPlane.unclaimInjects(sessionId, injects);
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to unclaim {} piggybacked inject(s) for session '{}': {}",
+                    injects.size(), sessionId, ex.getMessage(), ex);
         }
     }
 

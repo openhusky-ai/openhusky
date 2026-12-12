@@ -158,7 +158,7 @@ final class AgentLoop {
                 drainRequested, fencingToken, inheritedAttributes, emitter);
         InputGuardrail.Source initialSource = resolveInitialInputSource(initialUserMessage, inheritedAttributes);
         TurnInput initialTurn = new TurnInput(initialUserMessage, initialSource);
-        return executeRunEnvelope(ctx, structuredTask, "USER_PROMPT", (state, signal) -> {
+        return executeRunEnvelope(ctx, structuredTask, "USER_PROMPT", null, (state, signal) -> {
             state.activeProfileId = ProfileResolver.resolveActiveProfileId(
                     runtime, ctx.windowState().projection().activeProfile());
             drainFollowUpTurns(state, initialTurn, ctx);
@@ -181,9 +181,16 @@ final class AgentLoop {
         RunExecutionContext ctx = new RunExecutionContext(
                 windowState, runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
                 drainRequested, fencingToken, inheritedAttributes, emitter);
-        return executeRunEnvelope(ctx, (StructuredOutputTask<Void>) null, "RESUME_APPROVAL", (state, signal) -> {
+        Runnable claimApproval = () -> {
+            if (!runtime.controlPlane().tryClaimApproval(sessionId, pending.approvalId(), runtime.instanceId())) {
+                throw new IllegalStateException(
+                        "Approval '" + pending.approvalId() + "' has already been claimed or resolved");
+            }
+        };
+        return executeRunEnvelope(ctx, (StructuredOutputTask<Void>) null, "RESUME_APPROVAL", claimApproval, (state, signal) -> {
             state.turnsExecuted = 1;
             int turnIndex = Math.max(1, pending.turnIndex());
+            int resumedStepInTurn = Math.max(1, pending.stepInTurn());
             state.activeProfileId = ProfileResolver.resolveActiveProfileId(
                     runtime, ctx.windowState().projection().activeProfile());
             Object hc = pending.metadata().get("handoffCount");
@@ -214,15 +221,16 @@ final class AgentLoop {
                         resumed.handoffCount());
             } else {
                 remainingOutcome = toolBatchExecutor.continueRemainingBatch(
-                        state.runId, ctx.windowState(), turnIndex, pending.stepIndex(), pending.assistantMessageEntryId(),
-                        resumed.allOriginalCalls(), pending.remainingToolCalls(), resumed.ledger(), stepSnapshot,
-                        resumed.toolCatalog(), resumed.effectiveRunConfig(), resumed.binding(),
-                        controlPlane::drainSteeringMerged, signal, ctx.inheritedAttributes(), ctx.emitter(),
-                        ctx.fencingToken(), state.activeProfileId, state.handoffCount);
+                        state.runId, ctx.windowState(), turnIndex, pending.stepIndex(), resumedStepInTurn,
+                        pending.assistantMessageEntryId(), resumed.allOriginalCalls(), pending.remainingToolCalls(),
+                        resumed.ledger(), stepSnapshot, resumed.toolCatalog(), resumed.effectiveRunConfig(),
+                        resumed.binding(), controlPlane::drainSteeringMerged, signal, ctx.inheritedAttributes(),
+                        ctx.emitter(), ctx.fencingToken(), state.activeProfileId, state.handoffCount);
             }
 
             BatchCommitOutcome commitOutcome = commitToolBatchOutcome(
-                    state, turnIndex, resumed.allOriginalCalls(), remainingOutcome, resumed.toolCatalog(), 0, ctx);
+                    state, turnIndex, resumed.allOriginalCalls(), remainingOutcome, resumed.toolCatalog(),
+                    resumedStepInTurn, ctx);
             if (commitOutcome.decision() == BatchCommitDecision.STOP_OUTER_LOOP) {
                 return;
             }
@@ -238,7 +246,8 @@ final class AgentLoop {
             }
 
             // Re-enter the step loop to finish this turn, then handle any follow-ups
-            TurnOutcome resumedTurnOutcome = executeStepsForTurn(state, turnIndex, commitOutcome.pendingGate(), ctx);
+            TurnOutcome resumedTurnOutcome = executeStepsForTurn(
+                    state, turnIndex, resumedStepInTurn, commitOutcome.pendingGate(), null, ctx);
             emit(ctx.emitter(), new AgentEvent.TurnFinished(
                     sessionId, state.runId, turnIndex, state.lastAssistant,
                     resumedTurnOutcome.turnUsage, Instant.now()));
@@ -259,6 +268,7 @@ final class AgentLoop {
     private <T> StructuredLoopOutcome<T> executeRunEnvelope(RunExecutionContext ctx,
                                                             StructuredOutputTask<T> structuredTask,
                                                             String defaultTriggerSource,
+                                                            Runnable preStartCommit,
                                                             RunEnvelopeBody<T> body) {
         String runId = UUID.randomUUID().toString();
         ctx.activeRunIdRef().set(runId);
@@ -269,15 +279,49 @@ final class AgentLoop {
 
         controlPlane.resetSteeringBuffer();
 
-        // 1. Pre-run Quota Admission — STRICTLY BEFORE AgentEvent.RunStarted!
-        // Any QuotaExceededException propagates directly without emitting RunStarted/RunError/RunFinished
-        // and without calling releaseRun (enabling AG-UI HTTP 429 + Retry-After).
+        // Check pre-start abort before acquiring quota or running preStartCommit (e.g., approval claim).
+        if (preStartCommit != null) {
+            controlPlane.pollAbort(runId, ctx.controller());
+            if (signal.isAborted()) {
+                controlPlane.drainTrailingAborts(runId);
+                controlPlane.resetSteeringBuffer();
+                ctx.activeRunIdRef().compareAndSet(runId, null);
+                CancelTiming cancelTiming = buildCancelTiming(signal, Instant.now());
+                long durationMs = AbortableTaskExecutor.elapsedMillis(runStartedNanos);
+                RunResult abortedResult = new RunResult(
+                        sessionId, runId, null, StopReason.ABORTED, RunTerminationReason.ABORTED,
+                        TokenUsage.ZERO, 0, 0, durationMs, null, cancelTiming);
+                return new StructuredLoopOutcome<>(
+                        abortedResult, null, false, new AbortSignal.AbortedException(signal.reason()));
+            }
+        }
+
+        // 1. Pre-run Quota Admission — STRICTLY BEFORE preStartCommit and AgentEvent.RunStarted!
+        // Any QuotaExceededException propagates directly without emitting RunStarted/RunError/RunFinished,
+        // without running preStartCommit (leaving approvals unclaimed), and without calling releaseRun
+        // (enabling AG-UI HTTP 429 + Retry-After).
         QuotaPolicy quotaPolicy = runtime.quotaPolicy();
         QuotaPolicy.QuotaLease quotaLease = null;
         if (quotaPolicy != null) {
             try {
                 quotaLease = acquireQuotaLease(quotaPolicy, runId, defaultTriggerSource, ctx);
             } catch (Throwable ex) {
+                controlPlane.drainTrailingAborts(runId);
+                controlPlane.resetSteeringBuffer();
+                ctx.activeRunIdRef().compareAndSet(runId, null);
+                throw ex;
+            }
+        }
+
+        // 2. Pre-start atomic commit (e.g., exactly-once approval claim) AFTER quota admission and
+        // BEFORE AgentEvent.RunStarted. On failure, release the acquired QuotaLease cleanly.
+        if (preStartCommit != null) {
+            try {
+                preStartCommit.run();
+            } catch (Throwable ex) {
+                releaseQuotaLeaseQuietly(quotaPolicy, quotaLease, runId, RunTerminationReason.ERROR,
+                        TokenUsage.ZERO, 0.0, 0, 0, AbortableTaskExecutor.elapsedMillis(runStartedNanos));
+                controlPlane.drainTrailingAborts(runId);
                 controlPlane.resetSteeringBuffer();
                 ctx.activeRunIdRef().compareAndSet(runId, null);
                 throw ex;
@@ -330,23 +374,37 @@ final class AgentLoop {
                     state.totalUsage, durationMs, null, Instant.now()));
             throw ex;
         } finally {
-            if (quotaLease != null) {
-                long durationMs = AbortableTaskExecutor.elapsedMillis(runStartedNanos);
-                QuotaPolicy.RunUsageSummary summary = new QuotaPolicy.RunUsageSummary(
-                        finalReasonForQuota,
-                        state.totalUsage,
-                        state.totalCostUsd,
-                        state.turnsExecuted,
-                        state.totalSteps,
-                        durationMs);
-                try {
-                    quotaPolicy.releaseRun(quotaLease, summary);
-                } catch (Throwable t) {
-                    LOG.warn("QuotaPolicy.releaseRun threw exception for run '{}': {}", runId, t.getMessage(), t);
-                }
-            }
+            releaseQuotaLeaseQuietly(quotaPolicy, quotaLease, runId, finalReasonForQuota,
+                    state.totalUsage, state.totalCostUsd, state.turnsExecuted, state.totalSteps,
+                    AbortableTaskExecutor.elapsedMillis(runStartedNanos));
             controlPlane.resetSteeringBuffer();
             ctx.activeRunIdRef().compareAndSet(runId, null);
+        }
+    }
+
+    private void releaseQuotaLeaseQuietly(QuotaPolicy quotaPolicy,
+                                          QuotaPolicy.QuotaLease quotaLease,
+                                          String runId,
+                                          RunTerminationReason terminationReason,
+                                          TokenUsage totalUsage,
+                                          double totalCostUsd,
+                                          int turnsExecuted,
+                                          int stepsExecuted,
+                                          long durationMs) {
+        if (quotaPolicy == null || quotaLease == null) {
+            return;
+        }
+        QuotaPolicy.RunUsageSummary summary = new QuotaPolicy.RunUsageSummary(
+                terminationReason,
+                totalUsage,
+                totalCostUsd,
+                turnsExecuted,
+                stepsExecuted,
+                durationMs);
+        try {
+            quotaPolicy.releaseRun(quotaLease, summary);
+        } catch (Throwable t) {
+            LOG.warn("QuotaPolicy.releaseRun threw exception for run '{}': {}", runId, t.getMessage(), t);
         }
     }
 
@@ -441,17 +499,15 @@ final class AgentLoop {
             emit(ctx.emitter(), new AgentEvent.TurnStarted(
                     sessionId, state.runId, turnIndex, effectiveMessage.plainText(), Instant.now()));
 
-            // Phase B: Launch PARALLEL_TRIPWIRE InputGuardrails (Staged Commit) or persist immediately.
+            // Phase B: Launch PARALLEL_TRIPWIRE InputGuardrails (Staged Commit) or stage until step-1 admission passes.
             ParallelGuardrailGate initialGate = launchParallelGateIfNeeded(
                     state, turnIndex, nextTurn.source(), effectiveMessage,
                     () -> emitContextInjectedIfApplicable(state, effectiveMessage, ctx),
                     ctx);
-            if (initialGate == null) {
-                emitContextInjectedIfApplicable(state, effectiveMessage, ctx);
-                appendMessage(effectiveMessage, ctx);
-            }
+            Message.UserMessage stagedInitialMessage = initialGate == null ? effectiveMessage : null;
 
-            TurnOutcome turnOutcome = executeStepsForTurn(state, turnIndex, initialGate, ctx);
+            TurnOutcome turnOutcome = executeStepsForTurn(
+                    state, turnIndex, 0, initialGate, stagedInitialMessage, ctx);
 
             emit(ctx.emitter(), new AgentEvent.TurnFinished(
                     sessionId, state.runId, turnIndex, state.lastAssistant, turnOutcome.turnUsage, Instant.now()));
@@ -468,14 +524,17 @@ final class AgentLoop {
 
     private <T> TurnOutcome executeStepsForTurn(RunLoopState<T> state,
                                                 int turnIndex,
+                                                int initialStepsInTurn,
                                                 ParallelGuardrailGate initialGate,
+                                                Message.UserMessage initialStagedMessage,
                                                 RunExecutionContext ctx) {
         TokenUsage turnUsage = TokenUsage.ZERO;
-        int stepInTurn = 0;
+        int stepInTurn = Math.max(0, initialStepsInTurn);
         boolean stopOuterLoop = false;
         boolean forceFinalizationNoTools = false;
         String prefetchedFollowUp = null;
         ParallelGuardrailGate pendingGate = initialGate;
+        Message.UserMessage stagedInitialMessage = initialStagedMessage;
 
         try {
             while (true) {
@@ -493,14 +552,21 @@ final class AgentLoop {
                                 ctx.runConfig().sessionModelBindingSupplier().get())
                         : ctx.runConfig().modelBindingSupplier().get();
 
-                // Per-step QuotaPolicy check (Allow / Abortable Throttle / Deny) BEFORE StepStarted.
+                // Per-step QuotaPolicy check (Allow / Abortable Throttle / Deny) BEFORE StepStarted
+                // and before committing a staged initial user message.
                 if (state.quotaLease != null) {
                     PreStepDecision quotaDecision = enforceStepQuota(state, turnIndex, state.totalSteps + 1,
-                            binding, pendingGate, ctx);
+                            binding, pendingGate, stagedInitialMessage, ctx);
                     if (quotaDecision != PreStepDecision.CONTINUE) {
                         stopOuterLoop = quotaDecision == PreStepDecision.STOP_OUTER_LOOP;
                         break;
                     }
+                }
+
+                if (stagedInitialMessage != null) {
+                    emitContextInjectedIfApplicable(state, stagedInitialMessage, ctx);
+                    appendMessage(stagedInitialMessage, ctx);
+                    stagedInitialMessage = null;
                 }
 
                 state.totalSteps++;
@@ -603,7 +669,8 @@ final class AgentLoop {
                     }
 
                     ToolBatchExecutor.ToolBatchOutcome batchOutcome = toolBatchExecutor.executeToolBatch(
-                            state.runId, ctx.windowState(), turnIndex, currentStepIndex, assistantEntry.id(), toolCalls,
+                            state.runId, ctx.windowState(), turnIndex, currentStepIndex, stepInTurn,
+                            assistantEntry.id(), toolCalls,
                             stepResult.projectionSnapshot(), stepResult.toolCatalog(),
                             stepResult.effectiveRunConfig(), stepResult.effectiveBinding(),
                             controlPlane::drainSteeringMerged, ctx.signal(), ctx.inheritedAttributes(),
@@ -640,13 +707,14 @@ final class AgentLoop {
                                              int nextStepIndex,
                                              AgentSession.ModelBinding binding,
                                              ParallelGuardrailGate pendingGate,
+                                             Message.UserMessage stagedInitialMessage,
                                              RunExecutionContext ctx) {
         QuotaPolicy policy = runtime.quotaPolicy();
         if (policy == null || state.quotaLease == null) {
             return PreStepDecision.CONTINUE;
         }
         ModelSpec model = binding != null ? binding.model() : null;
-        int estInputTokens = estimateStepInputTokens(ctx, pendingGate);
+        int estInputTokens = estimateStepInputTokens(ctx, pendingGate, stagedInitialMessage);
         int maxOutputTokens = ctx.runConfig().maxOutputTokens() != null
                 ? ctx.runConfig().maxOutputTokens()
                 : (model != null ? model.maxOutputTokens() : 0);
@@ -747,7 +815,9 @@ final class AgentLoop {
         }
     }
 
-    private int estimateStepInputTokens(RunExecutionContext ctx, ParallelGuardrailGate pendingGate) {
+    private int estimateStepInputTokens(RunExecutionContext ctx,
+                                        ParallelGuardrailGate pendingGate,
+                                        Message.UserMessage stagedInitialMessage) {
         TokenEstimator estimator = ctx.runConfig().contextStrategy() instanceof ContextPipeline cp
                 ? cp.tokenEstimator()
                 : HeuristicTokenEstimator.DEFAULT;
@@ -755,6 +825,9 @@ final class AgentLoop {
         int tokens = estimator.estimateMessages(projected);
         if (pendingGate != null) {
             tokens += estimator.estimateMessage(pendingGate.stagedMessage());
+        }
+        if (stagedInitialMessage != null) {
+            tokens += estimator.estimateMessage(stagedInitialMessage);
         }
         return Math.max(0, tokens);
     }

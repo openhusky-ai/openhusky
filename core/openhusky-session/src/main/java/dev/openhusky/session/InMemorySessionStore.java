@@ -22,6 +22,7 @@ import java.util.function.Function;
 public final class InMemorySessionStore implements SessionStore {
 
     private final Map<String, SessionTree> sessions = new ConcurrentHashMap<>();
+    private final Map<String, Long> pendingFencingEpochs = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
     private final Map<String, CopyOnWriteArrayList<String>> approvalToSessions = new ConcurrentHashMap<>();
 
@@ -39,7 +40,12 @@ public final class InMemorySessionStore implements SessionStore {
             if (sessions.containsKey(sessionId)) {
                 throw new SessionException("Session already exists: " + sessionId);
             }
-            sessions.put(sessionId, new SessionTree(header));
+            SessionTree tree = new SessionTree(header);
+            Long pendingEpoch = pendingFencingEpochs.remove(sessionId);
+            if (pendingEpoch != null) {
+                tree.fencingEpoch = pendingEpoch;
+            }
+            sessions.put(sessionId, tree);
             return header;
         } finally {
             lock.unlock();
@@ -66,7 +72,15 @@ public final class InMemorySessionStore implements SessionStore {
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
-            SessionTree tree = sessions.computeIfAbsent(sessionId, id -> new SessionTree(SessionHeader.defaults(id)));
+            SessionTree tree = sessions.get(sessionId);
+            if (tree == null) {
+                tree = new SessionTree(SessionHeader.defaults(sessionId));
+                Long pendingEpoch = pendingFencingEpochs.remove(sessionId);
+                if (pendingEpoch != null) {
+                    tree.fencingEpoch = pendingEpoch;
+                }
+                sessions.put(sessionId, tree);
+            }
             if (tree.entries.containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }
@@ -88,7 +102,9 @@ public final class InMemorySessionStore implements SessionStore {
         lock.lock();
         try {
             SessionTree existing = sessions.get(sessionId);
-            long currentEpoch = existing == null ? 0L : existing.fencingEpoch;
+            long currentEpoch = existing == null
+                    ? pendingFencingEpochs.getOrDefault(sessionId, 0L)
+                    : existing.fencingEpoch;
             if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
                 throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
                         "Stale fencing epoch for session '" + sessionId
@@ -100,9 +116,15 @@ public final class InMemorySessionStore implements SessionStore {
                 throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
                         + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
             }
-            SessionTree tree = existing != null
-                    ? existing
-                    : sessions.computeIfAbsent(sessionId, id -> new SessionTree(SessionHeader.defaults(id)));
+            final SessionTree tree;
+            if (existing != null) {
+                tree = existing;
+            } else {
+                tree = new SessionTree(SessionHeader.defaults(sessionId));
+                pendingFencingEpochs.remove(sessionId);
+                tree.fencingEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
+                sessions.put(sessionId, tree);
+            }
             if (tree.entries.containsKey(entry.id())) {
                 throw new SessionException("Duplicate entryId '" + entry.id() + "' in session " + sessionId);
             }
@@ -111,6 +133,27 @@ public final class InMemorySessionStore implements SessionStore {
                 tree.fencingEpoch = expectedEpoch;
             }
             return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            SessionTree tree = sessions.get(sessionId);
+            if (tree != null) {
+                long next = Math.max(tree.fencingEpoch, Math.max(0L, minPreviousEpoch)) + 1L;
+                tree.fencingEpoch = next;
+                return next;
+            }
+            long prev = pendingFencingEpochs.getOrDefault(sessionId, 0L);
+            long next = Math.max(prev, Math.max(0L, minPreviousEpoch)) + 1L;
+            pendingFencingEpochs.put(sessionId, next);
+            return next;
         } finally {
             lock.unlock();
         }
@@ -292,6 +335,7 @@ public final class InMemorySessionStore implements SessionStore {
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
+            pendingFencingEpochs.remove(sessionId);
             SessionTree removed = sessions.remove(sessionId);
             if (removed != null) {
                 removeApprovalIndexEntries(sessionId, removed.approvalIds);

@@ -16,9 +16,9 @@
 | 类型 | 入口方法 | 说明 |
 | :--- | :--- | :--- |
 | **`SqliteSessionStore`** | `SqliteSessionStore.open(path)` | 单机嵌入式 SQLite 会话存储 |
-| **`JdbcSessionStore`** | `JdbcSessionStore.builder(dataSource).dialect(...).tablePrefix(...).build()` | 生产级 JDBC 树状会话存储（支持 Fencing Token） |
+| **`JdbcSessionStore`** | `JdbcSessionStore.builder(dataSource).dialect(...).tablePrefix(...).fencingGuard(leaseManager.fencingGuard()).build()` | 生产级 JDBC 树状会话存储（多 Pod 集群需绑定 Lease `fencingGuard`） |
 | **`SqlDialect`** | `name()`, `matches(product, url)`, `priority()`, DDL/分页/锁钩子 | 可通过 `ServiceLoader` 扩展 Oracle/SQL Server/达梦/OceanBase |
-| **`JdbcSessionLeaseManager`** | `JdbcSessionLeaseManager.builder(dataSource).build()` | 独占会话 Fencing Lease 管理 |
+| **`JdbcSessionLeaseManager`** | `JdbcSessionLeaseManager.builder(dataSource).build()` | 独占会话 Fencing Lease 管理（先于 `JdbcSessionStore` 构建以提供 `fencingGuard()`） |
 | **`JdbcRunControlPlane`** | `JdbcRunControlPlane.builder(dataSource).build()` | 跨 Pod 控制指令与 Exactly-Once 审批认领 |
 | **`JdbcEventStreamLog`** | `JdbcEventStreamLog.builder(dataSource).build()` | 持久化有序 AG-UI 事件流（支撑 `Last-Event-ID` 断点续传） |
 | **`JdbcArtifactStore` / `JdbcMemoryStore`** | `builder(dataSource).build()` | 多 Pod 共享产物与长期记忆表存储（`V4` 迁移） |

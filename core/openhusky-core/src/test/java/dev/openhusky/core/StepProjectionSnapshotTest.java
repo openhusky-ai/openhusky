@@ -1136,6 +1136,9 @@ class StepProjectionSnapshotTest {
         @Override public SessionEntry appendToLeafFenced(String sessionId, long expectedEpoch, Function<String, SessionEntry> entryFactory) {
             return delegate.appendToLeafFenced(sessionId, expectedEpoch, entryFactory);
         }
+        @Override public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+            return delegate.advanceFencingEpoch(sessionId, minPreviousEpoch);
+        }
         @Override public Optional<String> currentLeafId(String sessionId) { return delegate.currentLeafId(sessionId); }
         @Override public void setLeaf(String sessionId, String leafEntryId) { delegate.setLeaf(sessionId, leafEntryId); }
         @Override public List<SessionEntry> getBranch(String sessionId, String leafEntryId) {

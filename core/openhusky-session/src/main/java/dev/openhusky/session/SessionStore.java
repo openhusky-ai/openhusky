@@ -60,6 +60,18 @@ public interface SessionStore {
             Function<String, SessionEntry> entryFactory
     );
 
+    /**
+     * Monotonically advances and returns the next fencing epoch for {@code sessionId},
+     * guaranteed to be strictly greater than both any persisted epoch and {@code minPreviousEpoch}.
+     * Implementations MUST NEVER create a phantom session entry or row when {@code sessionId}
+     * does not yet exist.
+     */
+    default long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        long persisted = loadHead(sessionId).map(SessionHead::fencingEpoch).orElse(0L);
+        return Math.max(persisted, Math.max(0L, minPreviousEpoch)) + 1L;
+    }
+
     Optional<String> currentLeafId(String sessionId);
 
     /**

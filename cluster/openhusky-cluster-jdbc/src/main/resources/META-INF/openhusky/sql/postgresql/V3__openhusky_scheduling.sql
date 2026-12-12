@@ -1,4 +1,4 @@
--- OpenHusky Cluster JDBC Schema (V2 — Async Background Subagents & Durable Scheduled Wakeup — PostgreSQL 13+)
+-- OpenHusky Cluster JDBC Schema (V3 — Async Background Subagents, Durable Scheduled Wakeup, Counters & Quota Locks — PostgreSQL 13+)
 
 -- 1. Durable background subagent task state (RFC-018 §3.2)
 CREATE TABLE IF NOT EXISTS openhusky_background_tasks (
@@ -74,3 +74,18 @@ CREATE INDEX IF NOT EXISTS idx_openhusky_schedules_session
 
 CREATE INDEX IF NOT EXISTS idx_openhusky_schedules_tenant
     ON openhusky_schedules (tenant_id, status);
+
+-- 3. Cross-pod autonomous wakeup circuit-breaker counters
+CREATE TABLE IF NOT EXISTS openhusky_session_wakeup_counters (
+    session_id       VARCHAR(128) PRIMARY KEY,
+    autonomous_count INT          NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMP    NOT NULL
+);
+
+-- 4. Per-tenant / per-session schedule quota serialization locks
+CREATE TABLE IF NOT EXISTS openhusky_schedule_quota_locks (
+    scope_type VARCHAR(16)  NOT NULL,
+    scope_key  VARCHAR(128) NOT NULL,
+    updated_at TIMESTAMP    NOT NULL,
+    PRIMARY KEY (scope_type, scope_key)
+);

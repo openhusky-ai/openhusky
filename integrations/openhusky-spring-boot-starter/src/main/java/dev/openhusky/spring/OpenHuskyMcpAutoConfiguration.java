@@ -108,7 +108,12 @@ public class OpenHuskyMcpAutoConfiguration {
         if (mcp.getRefreshTtl() != null) {
             builder.refreshTtl(mcp.getRefreshTtl());
         }
-        mcpAuthProvider.ifUnique(auth -> builder.authProviderFactory(server -> auth));
+        McpAuthProvider authProvider = SpringBeanResolution.resolveOptionalUnique(
+                mcpAuthProvider, McpAuthProvider.class,
+                "Mark the intended McpAuthProvider bean @Primary or remove the duplicate bean.");
+        if (authProvider != null) {
+            builder.authProviderFactory(server -> authProvider);
+        }
 
         builder.servers(resolvedServers.values());
         mcpClients.orderedStream().forEach(builder::client);

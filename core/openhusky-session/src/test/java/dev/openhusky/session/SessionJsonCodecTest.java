@@ -207,4 +207,35 @@ class SessionJsonCodecTest {
         assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeHeader("{\"id\":\"s1\"}"));
         assertThrows(SessionCorruptionException.class, () -> SessionJsonCodec.decodeEntry("   "));
     }
+
+    @Test
+    void roundTripsPendingApprovalStepInTurnAndFallsBackForLegacyJson() {
+        Instant t0 = Instant.parse("2026-12-12T05:00:00Z");
+        SessionEntry.PendingApprovalEntry explicit = new SessionEntry.PendingApprovalEntry(
+                "pa-1", "e-prev", t0, "appr-1", "run-1", 2, 5, 2,
+                SessionEntry.PendingApprovalEntry.STATUS_PENDING, "a1",
+                "tc-1", "refund", "{}", "Confirm",
+                List.of(), List.of(), Map.of(), Map.of(),
+                "claude-sonnet-4-5", "anthropic", "fp-1", Map.of());
+        String encoded = SessionJsonCodec.encodeEntry(explicit);
+        assertTrue(encoded.contains("\"stepInTurn\":2"));
+        SessionEntry.PendingApprovalEntry decoded = (SessionEntry.PendingApprovalEntry) SessionJsonCodec.decodeEntry(encoded);
+        assertEquals(explicit, decoded);
+        assertEquals(2, decoded.stepInTurn());
+
+        // Legacy JSON missing stepInTurn: turnIndex == 1 falls back to stepIndex; turnIndex > 1 falls back to 1
+        String legacyTurn1Json = "{\"entryType\":\"pending_approval\",\"id\":\"pa-leg-1\",\"parentId\":\"e0\","
+                + "\"timestamp\":\"2026-12-12T05:00:00Z\",\"approvalId\":\"a-leg-1\",\"runId\":\"r1\","
+                + "\"turnIndex\":1,\"stepIndex\":3,\"status\":\"PENDING\",\"assistantMessageEntryId\":\"a1\","
+                + "\"pendingToolCallId\":\"tc1\",\"pendingToolName\":\"t\",\"pendingToolArgumentsJson\":\"{}\"}";
+        SessionEntry.PendingApprovalEntry leg1 = (SessionEntry.PendingApprovalEntry) SessionJsonCodec.decodeEntry(legacyTurn1Json);
+        assertEquals(3, leg1.stepInTurn());
+
+        String legacyTurn2Json = "{\"entryType\":\"pending_approval\",\"id\":\"pa-leg-2\",\"parentId\":\"e0\","
+                + "\"timestamp\":\"2026-12-12T05:00:00Z\",\"approvalId\":\"a-leg-2\",\"runId\":\"r1\","
+                + "\"turnIndex\":2,\"stepIndex\":5,\"status\":\"PENDING\",\"assistantMessageEntryId\":\"a1\","
+                + "\"pendingToolCallId\":\"tc1\",\"pendingToolName\":\"t\",\"pendingToolArgumentsJson\":\"{}\"}";
+        SessionEntry.PendingApprovalEntry leg2 = (SessionEntry.PendingApprovalEntry) SessionJsonCodec.decodeEntry(legacyTurn2Json);
+        assertEquals(1, leg2.stepInTurn());
+    }
 }

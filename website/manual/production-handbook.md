@@ -17,22 +17,24 @@ This handbook covers running OpenHusky `0.7.0` reliably at scale: Kubernetes mul
 
 ## 2. PostgreSQL & MySQL `V1–V4` Migrations (Flyway / Liquibase)
 
-OpenHusky bundles tested, idempotent DDL scripts directly inside `openhusky-session-jdbc` and `openhusky-cluster-jdbc`:
+OpenHusky bundles tested, idempotent DDL scripts directly inside `openhusky-session-jdbc` and `openhusky-cluster-jdbc` using a single unified, collision-free `V1`–`V4` sequence across three flat sibling dialect directories:
 
-- `classpath:META-INF/openhusky/sql/postgresql/` (PostgreSQL 14+)
-- `classpath:META-INF/openhusky/sql/mysql/` (MySQL 8.0+)
+- `classpath:META-INF/openhusky/sql/postgresql` (PostgreSQL 14+)
+- `classpath:META-INF/openhusky/sql/mysql` (MySQL 8.0+)
+- `classpath:META-INF/openhusky/sql/generic` (portable standard SQL / H2)
+
+> **Important:** Always configure **one** dialect subdirectory in Flyway — **never** the parent `classpath:META-INF/openhusky/sql` root (Flyway scans recursively and would collide across sibling dialects).
 
 | Script | Module | Tables Created |
 | --- | --- | --- |
 | `V1__openhusky_session.sql` | `openhusky-session-jdbc` | Session headers & append-only tree entries. |
-| `V1__openhusky_cluster.sql` | `openhusky-cluster-jdbc` | Fencing leases, control plane commands, AG-UI event stream log, A2A tasks. |
-| `V2__openhusky_wakeup.sql` | `openhusky-cluster-jdbc` | Durable schedules & background subagent tasks. |
-| `V3__openhusky_wakeup_counters.sql` | `openhusky-cluster-jdbc` | Autonomous wakeup circuit-breaker counters. |
+| `V2__openhusky_cluster.sql` | `openhusky-cluster-jdbc` | Fencing leases, control plane commands, approval claims, AG-UI event stream log, A2A tasks. |
+| `V3__openhusky_scheduling.sql` | `openhusky-cluster-jdbc` | Background subagent tasks, durable schedules, autonomous wakeup circuit-breaker counters, and schedule quota serialization locks. |
 | `V4__openhusky_artifacts_and_memory.sql` | `openhusky-cluster-jdbc` | `JdbcArtifactStore` blobs/metadata & `JdbcMemoryStore` records. |
 
 ### Flyway Configuration Example (PostgreSQL)
 
-Copy the scripts into `src/main/resources/db/migration/` (adjusting version numbers if your app already has `V1..V4`), or point Flyway directly at a dedicated migration directory:
+Point Flyway directly at a single dialect classpath subdirectory (or copy the scripts into `src/main/resources/db/migration/` and renumber if your app already uses `V1..V4`):
 
 ```yaml
 spring:
@@ -40,6 +42,8 @@ spring:
     enabled: true
     locations:
       - classpath:db/migration
+      # Select ONE dialect subdirectory: postgresql, mysql, or generic (never the parent sql/ root)
+      - classpath:META-INF/openhusky/sql/postgresql
 ```
 
 Schedule periodic cleanup jobs (e.g., Spring `@Scheduled` or K8s `CronJob`) to purge expired records:

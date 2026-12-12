@@ -1,5 +1,6 @@
 package dev.openhusky.cluster.jdbc;
 
+import dev.openhusky.core.artifact.ArtifactException;
 import dev.openhusky.core.artifact.ArtifactListQuery;
 import dev.openhusky.core.artifact.ArtifactMetadata;
 import dev.openhusky.core.artifact.ArtifactPutRequest;
@@ -8,6 +9,7 @@ import dev.openhusky.core.artifact.ArtifactSlice;
 import dev.openhusky.core.artifact.ArtifactTooLargeException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -135,5 +137,33 @@ class JdbcArtifactStoreTest {
         assertThrows(IllegalArgumentException.class, () -> store.putText(
                 ArtifactPutRequest.builder(scope, "far.txt").ttl(Duration.ofDays(365L * 30)).build(),
                 "hello"));
+    }
+
+    @Test
+    void readSideScopeGuardsRejectCrossCaseTenantDataOnCaseInsensitiveDatabase() {
+        JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:art_ci_" + UUID.randomUUID().toString().replace("-", "")
+                + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;IGNORECASE=TRUE;DB_CLOSE_DELAY=-1");
+        ds.setUser("sa");
+        ds.setPassword("");
+
+        JdbcArtifactStore store = JdbcArtifactStore.builder(ds).schemaAutoInit(true).build();
+        ArtifactScope upperTenant = ArtifactScope.forSession(Principal.of("Alice", "Acme"), "sess-1");
+        ArtifactScope lowerTenant = ArtifactScope.forSession(Principal.of("Alice", "acme"), "sess-1");
+
+        ArtifactMetadata created = store.putText(
+                ArtifactPutRequest.builder(upperTenant, "report.txt").idempotencyKey("idem-1").build(),
+                "top secret");
+
+        assertEquals(1, store.list(upperTenant, ArtifactListQuery.defaults()).size());
+        assertTrue(store.list(lowerTenant, ArtifactListQuery.defaults()).isEmpty(),
+                "list() must reject cross-case tenant rows");
+        assertTrue(store.getMetadata(lowerTenant, created.id()).isEmpty());
+        assertTrue(store.openStream(lowerTenant, created.id()).isEmpty());
+
+        // Cross-case tenant using the same idempotencyKey must NEVER receive upperTenant's metadata
+        assertThrows(ArtifactException.class, () -> store.putText(
+                ArtifactPutRequest.builder(lowerTenant, "other.txt").idempotencyKey("idem-1").build(),
+                "other"));
     }
 }

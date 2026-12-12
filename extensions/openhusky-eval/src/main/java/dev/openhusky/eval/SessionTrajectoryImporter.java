@@ -58,6 +58,7 @@ public final class SessionTrajectoryImporter {
         List<RecordedStep> steps = new ArrayList<>();
         List<RecordedToolCall> toolCalls = new ArrayList<>();
         List<RecordedLifecycleEvent> lifecycleEvents = new ArrayList<>();
+        List<String> turnAssistantOutputs = new ArrayList<>();
         int stepIndex = 0;
 
         // Track pending tool calls from the latest AssistantMessage and state patches emitted before ToolMessage.
@@ -136,6 +137,10 @@ public final class SessionTrajectoryImporter {
                     for (ContentBlock.ToolCallBlock tc : am.toolCalls()) {
                         pendingToolCallsById.put(tc.id(), tc);
                     }
+                    String assistantText = am.plainText();
+                    if (!turnAssistantOutputs.isEmpty() && assistantText != null && !assistantText.isEmpty()) {
+                        turnAssistantOutputs.set(turnAssistantOutputs.size() - 1, assistantText);
+                    }
                     runningMessages.add(am);
                 } else if (msg instanceof Message.ToolMessage tm) {
                     Map<String, Map<String, Object>> detailsByCallId = extractNestedMap(tm.metadata(), "toolDetails");
@@ -185,6 +190,11 @@ public final class SessionTrajectoryImporter {
                     }
                     pendingStatePatches.clear();
                     runningMessages.add(tm);
+                } else if (msg instanceof Message.UserMessage um) {
+                    if (!EvalSetReport.isCompactionUserMessage(um)) {
+                        turnAssistantOutputs.add("");
+                    }
+                    runningMessages.add(msg);
                 } else {
                     runningMessages.add(msg);
                 }
@@ -195,6 +205,10 @@ public final class SessionTrajectoryImporter {
         metadata.put("importedFromSession", true);
         if (projection.title() != null) {
             metadata.put("sessionTitle", projection.title());
+        }
+        if (!turnAssistantOutputs.isEmpty()) {
+            metadata.put("turnCount", turnAssistantOutputs.size());
+            metadata.put("turnAssistantOutputs", List.copyOf(turnAssistantOutputs));
         }
 
         return TrajectoryCassette.builder("imported-" + sessionId, sessionId)

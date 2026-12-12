@@ -23,6 +23,7 @@ import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transport.ProviderConfig;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.NoUniqueBeanDefinitionException;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
@@ -30,6 +31,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
@@ -42,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -181,6 +184,106 @@ class SpringGuardrailAndQuotaTest {
                             .andExpect(status().isTooManyRequests())
                             .andExpect(header().string("Retry-After", "23"))
                             .andExpect(header().string("Access-Control-Expose-Headers", "Retry-After"));
+                });
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class ProviderOnlyConfig {
+        @Bean
+        LlmProvider mockProvider() {
+            return (req, sig, onEvent) -> new ChatResponse(
+                    Message.AssistantMessage.text("ok"),
+                    StopReason.END_TURN, new TokenUsage(5, 5, 0, 0), "gpt-4.1");
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class SingleRejectingQuotaConfig {
+        @Bean
+        QuotaPolicy rejectingQuotaPolicy() {
+            return req -> {
+                throw new QuotaExceededException("RPM", "single-quota-rejected", Duration.ofSeconds(5));
+            };
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DuplicateQuotaWithoutPrimaryConfig {
+        @Bean
+        QuotaPolicy quotaA() {
+            return QuotaPolicy.unlimited();
+        }
+
+        @Bean
+        QuotaPolicy quotaB() {
+            return req -> {
+                throw new QuotaExceededException("RPM", "quota-b-rejected", Duration.ofSeconds(5));
+            };
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DuplicateQuotaWithPrimaryConfig {
+        @Bean
+        QuotaPolicy secondaryQuota() {
+            return QuotaPolicy.unlimited();
+        }
+
+        @Bean
+        @Primary
+        QuotaPolicy primaryRejectingQuota() {
+            return req -> {
+                throw new QuotaExceededException("RPM", "primary-quota-rejected", Duration.ofSeconds(11));
+            };
+        }
+    }
+
+    @Test
+    void quotaPolicyResolutionHandlesZeroOneDuplicateWithoutPrimaryAndDuplicateWithPrimary() {
+        // 0 QuotaPolicy beans -> starts cleanly with null quotaPolicy
+        contextRunner
+                .withUserConfiguration(ProviderOnlyConfig.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.quotaPolicy()).isNull();
+                    assertThat(runtime.openSession("q-zero", Principal.anonymous()).prompt("hi").finalText())
+                            .isEqualTo("ok");
+                });
+
+        // 1 QuotaPolicy bean -> wired and rejects over-quota call
+        contextRunner
+                .withUserConfiguration(ProviderOnlyConfig.class, SingleRejectingQuotaConfig.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.quotaPolicy()).isNotNull();
+                    assertThatThrownBy(() -> runtime.openSession("q-one", Principal.anonymous()).prompt("hi"))
+                            .isInstanceOf(QuotaExceededException.class)
+                            .hasMessageContaining("single-quota-rejected");
+                });
+
+        // 2 QuotaPolicy beans without @Primary -> fails fast with actionable message & NoUniqueBeanDefinitionException
+        contextRunner
+                .withUserConfiguration(ProviderOnlyConfig.class, DuplicateQuotaWithoutPrimaryConfig.class)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    Throwable failure = context.getStartupFailure();
+                    assertThat(failure)
+                            .hasMessageContaining("QuotaPolicy")
+                            .hasMessageContaining("@Primary")
+                            .hasRootCauseInstanceOf(NoUniqueBeanDefinitionException.class);
+                });
+
+        // 2 QuotaPolicy beans with @Primary -> selects @Primary and rejects over-quota call
+        contextRunner
+                .withUserConfiguration(ProviderOnlyConfig.class, DuplicateQuotaWithPrimaryConfig.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThatThrownBy(() -> runtime.openSession("q-primary", Principal.anonymous()).prompt("hi"))
+                            .isInstanceOf(QuotaExceededException.class)
+                            .hasMessageContaining("primary-quota-rejected");
                 });
     }
 }

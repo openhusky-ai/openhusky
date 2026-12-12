@@ -1,6 +1,7 @@
 package dev.openhusky.core.runtime;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
@@ -8,6 +9,7 @@ import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
@@ -27,11 +29,14 @@ import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionProjection;
 import dev.openhusky.session.SessionProjector;
 import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.StaleSessionWriteException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Type;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -39,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -405,44 +411,268 @@ public final class AgentSession {
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("resumeApproval");
         AbortSignal parentSignal = externalSignal != null ? externalSignal : AbortSignal.none();
 
-        return runAdmission.runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
-                (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
-                    long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
-                    long versionBeforeLoad = externalMutationVersion.get();
-                    ActiveSessionWindow window = runtime.sessionStore().loadActiveWindow(sessionId)
-                            .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
-                    verifyAccess(window.header());
-                    RunWindowState windowState = RunWindowState.fromLoaded(
-                            runtime.sessionStore(), sessionId, externalMutationVersion::get, window, versionBeforeLoad);
-                    RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
-                    List<SessionEntry> branch = snap.branch();
-                    SessionProjection projection = snap.projection();
-                    StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
-                    SessionEntry.PendingApprovalEntry pending = projection.activePendingApproval()
-                            .filter(pa -> approvalId.equals(pa.approvalId()))
-                            .orElseThrow(() -> new IllegalStateException(
-                                    "No active pending approval found with id '" + approvalId
-                                            + "' for session '" + sessionId + "'"));
-                    if (!runtime.controlPlane().tryClaimApproval(sessionId, approvalId, runtime.instanceId())) {
-                        throw new IllegalStateException(
-                                "Approval '" + approvalId + "' has already been claimed or resolved");
+        AtomicBoolean hadUncancelledPending = new AtomicBoolean(false);
+        try {
+            return runAdmission.runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
+                    (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
+                        try {
+                            long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
+                            long versionBeforeLoad = externalMutationVersion.get();
+                            ActiveSessionWindow window = runtime.sessionStore().loadActiveWindow(sessionId)
+                                    .orElseThrow(() -> new IllegalStateException("Session not found: " + sessionId));
+                            verifyAccess(window.header());
+                            RunWindowState windowState = RunWindowState.fromLoaded(
+                                    runtime.sessionStore(), sessionId, externalMutationVersion::get, window, versionBeforeLoad);
+                            RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
+                            List<SessionEntry> branch = snap.branch();
+                            SessionProjection projection = snap.projection();
+                            StepProjectionSnapshot stepSnapshot = StepProjectionSnapshot.from(projection, policyGen);
+                            SessionEntry.PendingApprovalEntry pending = projection.activePendingApproval()
+                                    .filter(pa -> approvalId.equals(pa.approvalId()))
+                                    .orElseThrow(() -> new IllegalStateException(
+                                            "No active pending approval found with id '" + approvalId
+                                                    + "' for session '" + sessionId + "'"));
+                            return loop.resumeApproval(
+                                    windowState,
+                                    branch,
+                                    stepSnapshot,
+                                    pending,
+                                    decision,
+                                    runConfig,
+                                    controller,
+                                    activeRunId,
+                                    nudged,
+                                    drainRequested,
+                                    fencingToken,
+                                    Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, "RESUME_APPROVAL"),
+                                    broadcast
+                            );
+                        } finally {
+                            if (finalizeDeferredApprovalCancellationUnderLease(fencingToken)) {
+                                hadUncancelledPending.set(true);
+                            }
+                        }
+                    });
+        } finally {
+            if (hadUncancelledPending.get()) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
+        }
+    }
+
+    /**
+     * Durably cancels an active suspended HITL approval checkpoint (for example, when an upstream
+     * A2A task is canceled while {@code input-required}), appending a fenced {@code CANCELLED}
+     * checkpoint transition and closing the dangling tool batch with an error {@link Message.ToolMessage}.
+     *
+     * <p>If another operation (such as {@link #compactNow()}) currently holds the session lease,
+     * cancellation intent is durably recorded in {@link RunControlPlane#markApprovalCancelled} so
+     * the active lease holder finalizes {@code STATUS_CANCELLED} before releasing its lease (and
+     * {@link ApprovalCheckpointRecovery} self-heals on the next prompt if the holder crashes).</p>
+     *
+     * @return {@code true} if the specified {@code approvalId} was active and canceled (immediately
+     *         or durably deferred); {@code false} if no session or no matching active pending approval exists.
+     */
+    public boolean cancelPendingApproval(String approvalId, String reason) {
+        if (approvalId == null || approvalId.isBlank()) {
+            throw new IllegalArgumentException("approvalId must not be blank");
+        }
+        leaseRunner.ensureRuntimeAcceptingWork();
+        verifyAccessIfExists();
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Approval cancelled";
+
+        Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(sessionId);
+        if (headOpt.isEmpty()) {
+            return false;
+        }
+        verifyAccess(headOpt.get().header());
+        sessionVerifiedExists = true;
+        Optional<SessionEntry.PendingApprovalEntry> headPending = headOpt.get().snapshot().activePendingApproval();
+        if (headPending.isEmpty() || !approvalId.equals(headPending.get().approvalId())) {
+            return false;
+        }
+
+        boolean marked = runtime.controlPlane().markApprovalCancelled(sessionId, approvalId, runtime.instanceId());
+
+        Optional<SessionLease> leaseOpt = leaseRunner.tryAcquireLease("cancelPendingApproval");
+        if (leaseOpt.isPresent()) {
+            try (SessionLease lease = leaseOpt.get()) {
+                try {
+                    boolean applied = applyPendingApprovalCancellationUnderLease(
+                            lease.fencingToken(), approvalId, effectiveReason);
+                    if (applied && !marked) {
+                        runtime.controlPlane().tryClaimApproval(sessionId, approvalId, runtime.instanceId());
                     }
-                    return loop.resumeApproval(
-                            windowState,
-                            branch,
-                            stepSnapshot,
-                            pending,
-                            decision,
-                            runConfig,
-                            controller,
-                            activeRunId,
-                            nudged,
-                            drainRequested,
-                            fencingToken,
-                            Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, "RESUME_APPROVAL"),
-                            broadcast
-                    );
-                });
+                    return applied;
+                } finally {
+                    drainTrailingSessionAborts();
+                }
+            }
+        }
+
+        if (marked) {
+            return true;
+        }
+        throw new SessionBusyException(
+                sessionId,
+                "cancelPendingApproval",
+                "Session '" + sessionId + "' already has an active operation; cannot start 'cancelPendingApproval' concurrently");
+    }
+
+    private boolean applyPendingApprovalCancellationUnderLease(long fencingToken,
+                                                               String approvalId,
+                                                               String reason) {
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Approval cancelled";
+        Optional<ActiveSessionWindow> windowOpt = runtime.sessionStore().loadActiveWindow(sessionId);
+        if (windowOpt.isEmpty()) {
+            return false;
+        }
+        ActiveSessionWindow window = windowOpt.get();
+        verifyAccess(window.header());
+        sessionVerifiedExists = true;
+        List<SessionEntry> branch = window.entries();
+        SessionProjection projection = window.project();
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
+        if (pendingOpt.isEmpty() || !approvalId.equals(pendingOpt.get().approvalId())) {
+            return false;
+        }
+        SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
+        SessionStore store = runtime.sessionStore();
+        store.appendToLeafFenced(sessionId, fencingToken, parentId ->
+                new SessionEntry.PendingApprovalEntry(
+                        UUID.randomUUID().toString(),
+                        parentId,
+                        Instant.now(),
+                        pending.approvalId(),
+                        pending.runId(),
+                        pending.turnIndex(),
+                        pending.stepIndex(),
+                        pending.stepInTurn(),
+                        SessionEntry.PendingApprovalEntry.STATUS_CANCELLED,
+                        pending.assistantMessageEntryId(),
+                        pending.pendingToolCallId(),
+                        pending.pendingToolName(),
+                        pending.pendingToolArgumentsJson(),
+                        effectiveReason,
+                        pending.remainingToolCalls(),
+                        pending.completedResults(),
+                        pending.completedToolDetails(),
+                        pending.completedApprovalModifications(),
+                        pending.modelId(),
+                        pending.providerId(),
+                        pending.policyFingerprint(),
+                        pending.metadata()
+                ));
+        if (ApprovalCheckpointRecovery.hasUnclosedAssistantToolCallMessage(branch)) {
+            List<ContentBlock.ToolCallBlock> allCalls =
+                    ApprovalCheckpointRecovery.resolveOriginalToolCalls(branch, pending);
+            Map<String, ContentBlock.ToolResultBlock> completedById = new LinkedHashMap<>();
+            for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+                completedById.put(rb.toolCallId(), rb);
+            }
+            List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(allCalls.size());
+            for (ContentBlock.ToolCallBlock call : allCalls) {
+                ContentBlock.ToolResultBlock existing = completedById.get(call.id());
+                if (existing != null) {
+                    ordered.add(existing);
+                } else {
+                    ordered.add(ContentBlock.ToolResultBlock.text(
+                            call.id(), call.name(), "Approval cancelled: " + effectiveReason, true));
+                }
+            }
+            Map<String, Object> metadata = ApprovalCheckpointRecovery.buildToolMessageMetadata(
+                    pending.completedToolDetails(), pending.completedApprovalModifications());
+            store.appendToLeafFenced(sessionId, fencingToken, parentId ->
+                    new SessionEntry.MessageEntry(
+                            UUID.randomUUID().toString(),
+                            parentId,
+                            Instant.now(),
+                            new Message.ToolMessage(List.copyOf(ordered), metadata)));
+        }
+        externalMutationVersion.incrementAndGet();
+        AgentEvent.ApprovalResolved resolvedEvent = new AgentEvent.ApprovalResolved(
+                sessionId, pending.runId(), pending.approvalId(), pending.pendingToolName(),
+                false, effectiveReason, false, null, Instant.now());
+        broadcastToSubscribers(resolvedEvent);
+        return true;
+    }
+
+    private boolean finalizeDeferredApprovalCancellationUnderLease(SessionLease lease) {
+        if (lease == null) {
+            return false;
+        }
+        return finalizeDeferredApprovalCancellationUnderLease(lease.fencingToken());
+    }
+
+    private boolean finalizeDeferredApprovalCancellationUnderLease(long fencingToken) {
+        try {
+            Optional<SessionEntry.PendingApprovalEntry> pendingOpt = runtime.sessionStore().loadHead(sessionId)
+                    .flatMap(head -> head.snapshot().activePendingApproval());
+            if (pendingOpt.isEmpty()) {
+                return false;
+            }
+            String pendingApprovalId = pendingOpt.get().approvalId();
+            if (runtime.controlPlane().isApprovalCancelled(sessionId, pendingApprovalId)) {
+                applyPendingApprovalCancellationUnderLease(fencingToken, pendingApprovalId, "Approval cancelled");
+                return false;
+            }
+            return true;
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to finalize deferred approval cancellation for session '{}': {}",
+                    sessionId, ex.getMessage(), ex);
+            return false;
+        }
+    }
+
+    private void finalizeDeferredApprovalCancellationAfterLeaseRelease() {
+        try {
+            Optional<SessionEntry.PendingApprovalEntry> pendingOpt = runtime.sessionStore().loadHead(sessionId)
+                    .flatMap(head -> head.snapshot().activePendingApproval());
+            if (pendingOpt.isEmpty()) {
+                return;
+            }
+            finalizeDeferredApprovalCancellationForApprovalAfterLeaseRelease(pendingOpt.get().approvalId());
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to finalize post-release deferred approval cancellation for session '{}': {}",
+                    sessionId, ex.getMessage(), ex);
+        }
+    }
+
+    private void finalizeDeferredApprovalCancellationForApprovalAfterLeaseRelease(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return;
+        }
+        try {
+            if (!runtime.controlPlane().isApprovalCancelled(sessionId, approvalId)) {
+                return;
+            }
+            Optional<SessionLease> leaseOpt = leaseRunner.tryAcquireLease("cancelPendingApproval");
+            if (leaseOpt.isEmpty()) {
+                return;
+            }
+            try (SessionLease lease = leaseOpt.get()) {
+                try {
+                    applyPendingApprovalCancellationUnderLease(
+                            lease.fencingToken(), approvalId, "Approval cancelled");
+                } finally {
+                    drainTrailingSessionAborts();
+                }
+            }
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to finalize post-release deferred approval cancellation for session '{}': {}",
+                    sessionId, ex.getMessage(), ex);
+        }
+    }
+
+    private void drainTrailingSessionAborts() {
+        try {
+            while (runtime.controlPlane().pollAbort(sessionId, null).isPresent()) {
+                // Drain session-wide aborts targeting a non-loop leased operation before releasing its lease.
+            }
+        } catch (RuntimeException ex) {
+            LOG.warn("Failed to drain trailing session aborts for session '{}': {}",
+                    sessionId, ex.getMessage(), ex);
+        }
     }
 
     public <T> StructuredRunResult<T> promptStructured(String userPrompt, Class<T> responseType) {
@@ -556,23 +786,39 @@ public final class AgentSession {
                 codec, effectiveOptions.maxValidationRetries());
 
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("prompt");
-        AgentLoop.StructuredLoopOutcome<T> outcome = leaseRunner.executeUnderLease(
-                lease,
-                AbortSignal.none(),
-                runConfig,
-                perRunListener,
-                (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> loop.runStructured(
-                        userMessage,
-                        runConfig,
-                        controller,
-                        activeRunId,
-                        nudged,
-                        drainRequested,
-                        fencingToken,
-                        Map.of(),
-                        broadcast,
-                        task
-                ));
+        AtomicBoolean hadUncancelledPending = new AtomicBoolean(false);
+        AgentLoop.StructuredLoopOutcome<T> outcome;
+        try {
+            outcome = leaseRunner.executeUnderLease(
+                    lease,
+                    AbortSignal.none(),
+                    runConfig,
+                    perRunListener,
+                    (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> {
+                        try {
+                            return loop.runStructured(
+                                    userMessage,
+                                    runConfig,
+                                    controller,
+                                    activeRunId,
+                                    nudged,
+                                    drainRequested,
+                                    fencingToken,
+                                    Map.of(),
+                                    broadcast,
+                                    task
+                            );
+                        } finally {
+                            if (finalizeDeferredApprovalCancellationUnderLease(fencingToken)) {
+                                hadUncancelledPending.set(true);
+                            }
+                        }
+                    });
+        } finally {
+            if (hadUncancelledPending.get()) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
+        }
 
         RunResult runResult = outcome.runResult();
         if (outcome.hasValue()) {
@@ -618,8 +864,23 @@ public final class AgentSession {
         ensureSessionAuthorizedAndCreated();
 
         AbortSignal effectiveParent = parentSignal != null ? parentSignal : AbortSignal.none();
-        return runAdmission.executeOrAdmitPrompt(
-                userMessage, runConfig, effectiveParent, inheritedAttributes, perRunListener);
+        RunResult result = null;
+        Throwable failure = null;
+        try {
+            result = runAdmission.executeOrAdmitPrompt(
+                    userMessage, runConfig, effectiveParent, inheritedAttributes, perRunListener);
+            return result;
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            if (result != null && result.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+                result.pendingApproval().ifPresent(info ->
+                        finalizeDeferredApprovalCancellationForApprovalAfterLeaseRelease(info.approvalId()));
+            } else if (failure != null && !(failure instanceof StaleSessionWriteException)) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
+        }
     }
 
     RunResult executeUnderAcquiredLease(SessionLease lease,
@@ -642,12 +903,36 @@ public final class AgentSession {
             runConfig = resolveEffectiveRunConfig(runOptions);
             ensureSessionAuthorizedAndCreated();
         } catch (Throwable t) {
-            lease.close();
+            boolean hadUncancelled = false;
+            try {
+                hadUncancelled = finalizeDeferredApprovalCancellationUnderLease(lease);
+                drainTrailingSessionAborts();
+            } finally {
+                lease.close();
+            }
+            if (hadUncancelled) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
             throw t;
         }
-        return runAdmission.executePromptUnderLease(
-                lease, userMessage, runConfig, AbortSignal.none(),
-                inheritedAttributes != null ? inheritedAttributes : Map.of(), perRunListener);
+        RunResult result = null;
+        Throwable failure = null;
+        try {
+            result = runAdmission.executePromptUnderLease(
+                    lease, userMessage, runConfig, AbortSignal.none(),
+                    inheritedAttributes != null ? inheritedAttributes : Map.of(), perRunListener);
+            return result;
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            if (result != null && result.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL) {
+                result.pendingApproval().ifPresent(info ->
+                        finalizeDeferredApprovalCancellationForApprovalAfterLeaseRelease(info.approvalId()));
+            } else if (failure != null && !(failure instanceof StaleSessionWriteException)) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
+        }
     }
 
     /**
@@ -682,6 +967,9 @@ public final class AgentSession {
         }
         verifyAccessIfExists();
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("compact");
+        String observedPendingApprovalId = null;
+        boolean hadUncancelledPending = false;
+        boolean fencingLost = false;
         try (AbortSignal.Controller compactCtrl = AbortSignal.createLinked(effectiveSignal);
              SessionLeaseRunner.LeaseHeartbeat heartbeat = leaseRunner.startLeaseHeartbeat(lease, compactCtrl)) {
             verifyAccessIfExists();
@@ -698,6 +986,9 @@ public final class AgentSession {
             List<SessionEntry> branch = windowOpt.map(ActiveSessionWindow::entries).orElse(List.of());
             SessionProjection projection = windowOpt.map(ActiveSessionWindow::project)
                     .orElseGet(() -> SessionProjector.project(List.of()));
+            observedPendingApprovalId = projection.activePendingApproval()
+                    .map(SessionEntry.PendingApprovalEntry::approvalId)
+                    .orElse(null);
             EffectiveRunConfig compactConfig = resolveEffectiveRunConfig(opts);
             AgentProfile activeProfile = runtime.profiles().isEmpty()
                     ? null
@@ -754,8 +1045,31 @@ public final class AgentSession {
                     sessionId, null, prepared.messagesBefore(), prepared.messagesAfter(), Instant.now());
             broadcastToSubscribers(event);
             return true;
+        } catch (StaleSessionWriteException stale) {
+            fencingLost = true;
+            throw stale;
         } finally {
-            lease.close();
+            try {
+                if (!fencingLost && observedPendingApprovalId != null) {
+                    if (runtime.controlPlane().isApprovalCancelled(sessionId, observedPendingApprovalId)) {
+                        applyPendingApprovalCancellationUnderLease(
+                                lease.fencingToken(), observedPendingApprovalId, "Approval cancelled");
+                    } else {
+                        hadUncancelledPending = true;
+                    }
+                }
+                if (!fencingLost) {
+                    drainTrailingSessionAborts();
+                }
+            } catch (RuntimeException ex) {
+                LOG.warn("Failed to finalize deferred approval cancellation after compactNow for session '{}': {}",
+                        sessionId, ex.getMessage(), ex);
+            } finally {
+                lease.close();
+            }
+            if (hadUncancelledPending) {
+                finalizeDeferredApprovalCancellationForApprovalAfterLeaseRelease(observedPendingApprovalId);
+            }
         }
     }
 
@@ -876,10 +1190,22 @@ public final class AgentSession {
     public void rewindTo(String entryId) {
         leaseRunner.ensureRuntimeAcceptingWork();
         verifyAccessIfExists();
-        try (SessionLease ignoredLease = leaseRunner.acquireLeaseOrThrow("rewind")) {
+        SessionLease lease = leaseRunner.acquireLeaseOrThrow("rewind");
+        boolean hadUncancelledPending = false;
+        try {
             verifyAccessIfExists();
             runtime.sessionStore().setLeaf(sessionId, entryId);
             externalMutationVersion.incrementAndGet();
+        } finally {
+            try {
+                hadUncancelledPending = finalizeDeferredApprovalCancellationUnderLease(lease);
+                drainTrailingSessionAborts();
+            } finally {
+                lease.close();
+            }
+            if (hadUncancelledPending) {
+                finalizeDeferredApprovalCancellationAfterLeaseRelease();
+            }
         }
     }
 

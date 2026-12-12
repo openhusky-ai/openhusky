@@ -671,11 +671,36 @@ public class OpenHuskyAutoConfiguration {
         if (cluster.getLeaseTtl() != null) {
             builder.leaseTtl(cluster.getLeaseTtl());
         }
-        leaseManagerProvider.ifUnique(builder::leaseManager);
-        controlPlaneProvider.ifUnique(builder::controlPlane);
-        modelBindingResolverProvider.ifUnique(builder::modelBindingResolver);
-        wakeupRunOptionsResolverProvider.ifAvailable(builder::wakeupRunOptionsResolver);
-        contextStrategyProvider.ifUnique(builder::contextStrategy);
+        SessionLeaseManager leaseManager = SpringBeanResolution.resolveOptionalUnique(
+                leaseManagerProvider, SessionLeaseManager.class,
+                "Mark the intended SessionLeaseManager bean @Primary or remove the duplicate bean.");
+        if (leaseManager != null) {
+            builder.leaseManager(leaseManager);
+        }
+        RunControlPlane controlPlane = SpringBeanResolution.resolveOptionalUnique(
+                controlPlaneProvider, RunControlPlane.class,
+                "Mark the intended RunControlPlane bean @Primary or remove the duplicate bean.");
+        if (controlPlane != null) {
+            builder.controlPlane(controlPlane);
+        }
+        ModelBindingResolver modelBindingResolver = SpringBeanResolution.resolveOptionalUnique(
+                modelBindingResolverProvider, ModelBindingResolver.class,
+                "Mark the intended ModelBindingResolver bean @Primary or remove the duplicate bean.");
+        if (modelBindingResolver != null) {
+            builder.modelBindingResolver(modelBindingResolver);
+        }
+        WakeupRunOptionsResolver wakeupRunOptionsResolver = SpringBeanResolution.resolveOptionalUnique(
+                wakeupRunOptionsResolverProvider, WakeupRunOptionsResolver.class,
+                "Mark the intended WakeupRunOptionsResolver bean @Primary or remove the duplicate bean.");
+        if (wakeupRunOptionsResolver != null) {
+            builder.wakeupRunOptionsResolver(wakeupRunOptionsResolver);
+        }
+        ContextStrategy contextStrategy = SpringBeanResolution.resolveOptionalUnique(
+                contextStrategyProvider, ContextStrategy.class,
+                "Mark the intended ContextStrategy bean @Primary or remove the duplicate bean.");
+        if (contextStrategy != null) {
+            builder.contextStrategy(contextStrategy);
+        }
 
         ApprovalDecision.Handler effectiveApprovalHandler = approvalHandlerProvider.orderedStream()
                 .filter(handler -> !AGUI_BROKER_CLASS.equals(handler.getClass().getName()))
@@ -694,7 +719,9 @@ public class OpenHuskyAutoConfiguration {
                 : (artifactProps.getMaxInlineChars() != null
                         ? artifactProps.getMaxInlineChars()
                         : outputOffloadMaxBytes);
-        ArtifactStore artifactStore = artifactStoreProvider.getIfUnique();
+        ArtifactStore artifactStore = SpringBeanResolution.resolveOptionalUnique(
+                artifactStoreProvider, ArtifactStore.class,
+                "Mark the intended ArtifactStore bean @Primary or remove the duplicate bean.");
         if (effectiveOffloadChars > 0) {
             if (artifactStore != null) {
                 builder.toolInterceptor(OutputOffloadToolInterceptor.builder()
@@ -711,7 +738,12 @@ public class OpenHuskyAutoConfiguration {
         toolInterceptors.orderedStream().forEach(builder::toolInterceptor);
         inputGuardrails.orderedStream().forEach(builder::inputGuardrail);
         outputStreamGuardrails.orderedStream().forEach(builder::outputStreamGuardrail);
-        quotaPolicyProvider.ifUnique(builder::quotaPolicy);
+        QuotaPolicy quotaPolicy = SpringBeanResolution.resolveOptionalUnique(
+                quotaPolicyProvider, QuotaPolicy.class,
+                "Mark the intended QuotaPolicy bean @Primary or combine them into a single composite QuotaPolicy.");
+        if (quotaPolicy != null) {
+            builder.quotaPolicy(quotaPolicy);
+        }
 
         if (artifactStore != null && artifactProps.isRegisterToolkit()) {
             builder.tools(ArtifactToolkit.builder(artifactStore)
@@ -721,7 +753,9 @@ public class OpenHuskyAutoConfiguration {
                     .tools());
         }
 
-        MemoryStore memoryStore = memoryStoreProvider.getIfUnique();
+        MemoryStore memoryStore = SpringBeanResolution.resolveOptionalUnique(
+                memoryStoreProvider, MemoryStore.class,
+                "Mark the intended MemoryStore bean @Primary or remove the duplicate bean.");
         String memoryAgentId = memoryProps.isShareAcrossAgents()
                 ? MemoryScope.DEFAULT_AGENT_ID
                 : agentName;
@@ -737,21 +771,27 @@ public class OpenHuskyAutoConfiguration {
             builder.tools(memBuilder.build().tools());
         }
 
-        MemoryExtractor memoryExtractor = memoryExtractorProvider.getIfUnique();
+        MemoryExtractor memoryExtractor = SpringBeanResolution.resolveOptionalUnique(
+                memoryExtractorProvider, MemoryExtractor.class,
+                "Mark the intended MemoryExtractor bean @Primary or remove the duplicate bean.");
         if (memoryStore != null && memoryExtractor != null && memoryProps.isAsyncIngestionEnabled()) {
             AsyncMemoryIngestionListener listener = AsyncMemoryIngestionListener
                     .builder(sessionStore, memoryStore, memoryExtractor)
                     .agentId(memoryAgentId)
                     .namespace(memoryProps.getNamespace())
                     .build();
-            MemoryIngestionListenerRegistry registry = memoryIngestionRegistryProvider.getIfUnique();
+            MemoryIngestionListenerRegistry registry = SpringBeanResolution.resolveOptionalUnique(
+                    memoryIngestionRegistryProvider, MemoryIngestionListenerRegistry.class,
+                    "Mark the intended MemoryIngestionListenerRegistry bean @Primary or remove the duplicate bean.");
             if (registry != null) {
                 registry.register(listener);
             }
             builder.eventListener(listener);
         }
 
-        KnowledgeRetriever knowledgeRetriever = knowledgeRetrieverProvider.getIfUnique();
+        KnowledgeRetriever knowledgeRetriever = SpringBeanResolution.resolveOptionalUnique(
+                knowledgeRetrieverProvider, KnowledgeRetriever.class,
+                "Mark the intended KnowledgeRetriever bean @Primary or remove the duplicate bean.");
         if (knowledgeRetriever != null && knowledgeProps.isRegisterToolkit()) {
             KnowledgeToolkit.Builder kbBuilder = KnowledgeToolkit.builder(knowledgeRetriever)
                     .toolName(knowledgeProps.getToolName())
@@ -908,7 +948,12 @@ public class OpenHuskyAutoConfiguration {
         if (w.getSubagentCollectWindow() != null) {
             builder.collectWindow(w.getSubagentCollectWindow());
         }
-        scheduleStoreProvider.ifUnique(builder::scheduleStore);
+        ScheduleStore scheduleStore = SpringBeanResolution.resolveOptionalUnique(
+                scheduleStoreProvider, ScheduleStore.class,
+                "Mark the intended ScheduleStore bean @Primary or remove the duplicate bean.");
+        if (scheduleStore != null) {
+            builder.scheduleStore(scheduleStore);
+        }
         return builder.build();
     }
 
@@ -942,7 +987,12 @@ public class OpenHuskyAutoConfiguration {
         if (w.getDefaultTtl() != null) {
             builder.defaultTtl(w.getDefaultTtl());
         }
-        backgroundTaskStoreProvider.ifUnique(builder::backgroundTaskStore);
+        BackgroundTaskStore backgroundTaskStore = SpringBeanResolution.resolveOptionalUnique(
+                backgroundTaskStoreProvider, BackgroundTaskStore.class,
+                "Mark the intended BackgroundTaskStore bean @Primary or remove the duplicate bean.");
+        if (backgroundTaskStore != null) {
+            builder.backgroundTaskStore(backgroundTaskStore);
+        }
         return builder.build();
     }
 
@@ -954,8 +1004,12 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider
     ) {
         return new OpenHuskyWakeupLifecycle(
-                scheduleDispatcherProvider.getIfUnique(),
-                backgroundSubagentManagerProvider.getIfUnique()
+                SpringBeanResolution.resolveOptionalUnique(
+                        scheduleDispatcherProvider, ScheduleDispatcher.class,
+                        "Mark the intended ScheduleDispatcher bean @Primary or remove the duplicate bean."),
+                SpringBeanResolution.resolveOptionalUnique(
+                        backgroundSubagentManagerProvider, BackgroundSubagentManager.class,
+                        "Mark the intended BackgroundSubagentManager bean @Primary or remove the duplicate bean.")
         );
     }
 
@@ -967,7 +1021,9 @@ public class OpenHuskyAutoConfiguration {
             AgentRuntime agentRuntime,
             ObjectProvider<ScheduleStore> scheduleStoreProvider
     ) {
-        ScheduleStore scheduleStore = scheduleStoreProvider.getIfUnique();
+        ScheduleStore scheduleStore = SpringBeanResolution.resolveOptionalUnique(
+                scheduleStoreProvider, ScheduleStore.class,
+                "Mark the intended ScheduleStore bean @Primary or remove the duplicate bean.");
         if (scheduleStore == null) {
             return () -> {};
         }

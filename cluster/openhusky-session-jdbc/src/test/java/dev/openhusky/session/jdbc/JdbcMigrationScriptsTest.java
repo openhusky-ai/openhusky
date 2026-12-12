@@ -24,6 +24,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class JdbcMigrationScriptsTest {
 
     @Test
+    void genericMigrationScriptExecutesOnH2PostgresModeWithSchemaAutoInitFalse() throws Exception {
+        assertNull(
+                JdbcMigrationScriptsTest.class.getClassLoader()
+                        .getResource("META-INF/openhusky/sql/V1__openhusky_session.sql"),
+                "Root META-INF/openhusky/sql/V1__openhusky_session.sql must not exist; use generic/ sibling directory");
+        DataSource ds = JdbcSessionStoreTest.newPostgresModeDataSource(
+                "mig_generic_" + UUID.randomUUID().toString().replace("-", ""));
+        executeSqlScript(ds, "META-INF/openhusky/sql/generic/V1__openhusky_session.sql");
+        verifySessionStoreCrud(ds, JdbcDialect.POSTGRESQL);
+    }
+
+    @Test
     void postgresqlMigrationScriptExecutesOnH2PostgresModeWithSchemaAutoInitFalse() throws Exception {
         DataSource ds = JdbcSessionStoreTest.newPostgresModeDataSource(
                 "mig_pg_" + UUID.randomUUID().toString().replace("-", ""));
@@ -33,9 +45,16 @@ class JdbcMigrationScriptsTest {
 
     @Test
     void mysqlMigrationScriptExecutesOnH2MysqlModeWithSchemaAutoInitFalse() throws Exception {
+        String resourcePath = "META-INF/openhusky/sql/mysql/V1__openhusky_session.sql";
+        try (InputStream in = JdbcMigrationScriptsTest.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            assertNotNull(in, "Missing SQL script resource: " + resourcePath);
+            String sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(sql.contains("COLLATE=utf8mb4_bin"), "MySQL session DDL must use COLLATE=utf8mb4_bin");
+            assertFalse(sql.contains("utf8mb4_unicode_ci"), "MySQL session DDL must not use utf8mb4_unicode_ci");
+        }
         DataSource ds = JdbcSessionStoreTest.newMysqlModeDataSource(
                 "mig_mysql_" + UUID.randomUUID().toString().replace("-", ""));
-        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V1__openhusky_session.sql");
+        executeSqlScript(ds, resourcePath);
         verifySessionStoreCrud(ds, JdbcDialect.MYSQL);
     }
 

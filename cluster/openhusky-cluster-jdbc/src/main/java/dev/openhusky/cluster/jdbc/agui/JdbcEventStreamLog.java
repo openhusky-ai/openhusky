@@ -262,7 +262,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
 
-        JdbcSupport.inTransaction(
+        long finalLastSeq = JdbcSupport.inTransaction(
                 dataSource,
                 conn -> {
                     StreamMeta meta = lockStreamRow(conn, runId);
@@ -277,6 +277,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                             JdbcSupport.setTimestampUtc(ps, 4, nowTs);
                             ps.executeUpdate();
                         }
+                        return 0L;
                     } else {
                         String update = "UPDATE " + streamsTable
                                 + " SET is_terminal = " + dialect.booleanTrueLiteral() + ", terminal_at = ?, updated_at = ? WHERE run_id = ?";
@@ -294,15 +295,15 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                                 ps.executeUpdate();
                             }
                         }
+                        return meta.lastSeq();
                     }
-                    return null;
                 },
                 MAX_UPSERT_RETRIES,
                 this::isDuplicateKeyException,
                 "Failed to mark run terminal: " + runId,
                 () -> new IllegalStateException("Exceeded retries marking run terminal: " + runId));
 
-        poller.notifyLocalTerminalSubscribers(runId);
+        poller.onLocalTerminal(runId, finalLastSeq);
     }
 
     @Override
@@ -467,6 +468,14 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     @Override
     public void close() {
         poller.close();
+    }
+
+    void pausePollingForTest() {
+        poller.pausePollingForTest();
+    }
+
+    void resumePollingForTest() {
+        poller.resumePollingForTest();
     }
 
     static AgUiEvent decodeEvent(String eventTypeName, String payloadJson) {

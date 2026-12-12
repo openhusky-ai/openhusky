@@ -23,10 +23,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
@@ -50,6 +53,9 @@ public final class JdbcSessionStore implements SessionStore {
     private final String sessionsTable;
     private final String entriesTable;
     private final JdbcSessionQueryExecutor queryExecutor;
+    private final JdbcFencingGuard fencingGuard;
+    private final ReentrantLock pendingEpochsLock = new ReentrantLock();
+    private final Map<String, Long> pendingFencingEpochs = new HashMap<>();
 
     private JdbcSessionStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -58,6 +64,7 @@ public final class JdbcSessionStore implements SessionStore {
         this.sessionsTable = this.tablePrefix + "sessions";
         this.entriesTable = this.tablePrefix + "session_entries";
         this.queryExecutor = new JdbcSessionQueryExecutor(this.dataSource, this.dialect, this.sessionsTable, this.entriesTable);
+        this.fencingGuard = builder.fencingGuard;
         if (builder.schemaAutoInit) {
             initializeSchema();
         }
@@ -95,10 +102,17 @@ public final class JdbcSessionStore implements SessionStore {
         Objects.requireNonNull(header, "header");
         SessionHeader.requireSafeSessionId(header.id());
 
-        return inTransaction(conn -> {
+        long seededEpoch = inTransaction(conn -> {
+            long leaseEpoch = readGuardEpoch(conn, header.id());
+            SessionLockState state = lockSessionRow(conn, header.id());
+            if (state.exists()) {
+                throw new SessionException("Session already exists: " + header.id());
+            }
+            long initialEpoch = Math.max(pendingEpoch(header.id()), leaseEpoch);
             try {
-                insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, 0L);
-                return header;
+                insertSessionHeader(conn, header, header.createdAt(), null, null, 0L, null, 0L,
+                        EMPTY_SNAPSHOT_JSON, 0, initialEpoch);
+                return initialEpoch;
             } catch (SQLException e) {
                 if (dialect.isDuplicateKeyException(e)) {
                     throw new SessionException("Session already exists: " + header.id(), e);
@@ -106,6 +120,43 @@ public final class JdbcSessionStore implements SessionStore {
                 throw e;
             }
         }, "Failed to create session " + header.id());
+        clearPendingEpochIfAtMost(header.id(), seededEpoch);
+        return header;
+    }
+
+    @Override
+    public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+        SessionHeader.requireSafeSessionId(sessionId);
+        long floorPrev = Math.max(0L, minPreviousEpoch);
+
+        EpochAdvanceResult result = inTransaction(conn -> {
+            long leaseEpoch = readGuardEpoch(conn, sessionId);
+            SessionLockState state = lockSessionRow(conn, sessionId);
+            if (state.exists()) {
+                long next = Math.max(Math.max(state.fencingEpoch(), leaseEpoch), floorPrev) + 1L;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE " + sessionsTable + " SET fencing_epoch = ? WHERE session_id = ?")) {
+                    ps.setLong(1, next);
+                    ps.setString(2, sessionId);
+                    ps.executeUpdate();
+                }
+                return new EpochAdvanceResult(next, true);
+            }
+            long next;
+            pendingEpochsLock.lock();
+            try {
+                long pending = pendingFencingEpochs.getOrDefault(sessionId, 0L);
+                next = Math.max(Math.max(pending, leaseEpoch), floorPrev) + 1L;
+                pendingFencingEpochs.put(sessionId, next);
+            } finally {
+                pendingEpochsLock.unlock();
+            }
+            return new EpochAdvanceResult(next, false);
+        }, "Failed to advance fencing epoch for session " + sessionId);
+        if (result.persisted()) {
+            clearPendingEpochIfAtMost(sessionId, result.epoch());
+        }
+        return result.epoch();
     }
 
     @Override
@@ -126,26 +177,32 @@ public final class JdbcSessionStore implements SessionStore {
         Objects.requireNonNull(entry, "entry");
         String errorMessage = "Failed to append entry " + entry.id() + " to session " + sessionId;
 
-        return JdbcSupport.inTransaction(
+        AppendCommitResult committed = JdbcSupport.inTransaction(
                 dataSource,
                 conn -> {
+                    long leaseEpoch = readGuardEpoch(conn, sessionId);
                     SessionLockState state = lockSessionRow(conn, sessionId);
+                    long currentEpoch = Math.max(
+                            state.exists() ? state.fencingEpoch() : pendingEpoch(sessionId),
+                            leaseEpoch);
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, 0L);
+                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, currentEpoch);
                     }
                     long insertedSeq = insertEntry(conn, sessionId, entry);
                     if (state.exists() && !Objects.equals(entry.parentId(), state.activeLeafId())) {
-                        recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, state.fencingEpoch());
+                        recomputeAndUpdateSessionAfterBranchAppend(conn, sessionId, entry, insertedSeq, currentEpoch);
                     } else {
-                        updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, state, state.fencingEpoch(), false);
+                        updateSessionAfterAppend(conn, sessionId, entry, insertedSeq, state, currentEpoch, false);
                     }
-                    return entry;
+                    return new AppendCommitResult(entry, currentEpoch);
                 },
                 MAX_AUTO_CREATE_RETRIES,
                 this::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during append: " + sessionId));
+        clearPendingEpochIfAtMost(sessionId, committed.epoch());
+        return committed.entry();
     }
 
     @Override
@@ -177,12 +234,15 @@ public final class JdbcSessionStore implements SessionStore {
         Objects.requireNonNull(entryFactory, "entryFactory");
         String errorMessage = "Failed to append entry atomically to session " + sessionId;
 
-        return JdbcSupport.inTransaction(
+        AppendCommitResult committed = JdbcSupport.inTransaction(
                 dataSource,
                 conn -> {
+                    long leaseEpoch = expectedEpoch > 0L ? readGuardEpoch(conn, sessionId) : 0L;
                     SessionLockState state = lockSessionRow(conn, sessionId);
                     String currentLeaf = state.exists() ? state.activeLeafId() : null;
-                    long currentEpoch = state.exists() ? state.fencingEpoch() : 0L;
+                    long currentEpoch = Math.max(
+                            state.exists() ? state.fencingEpoch() : pendingEpoch(sessionId),
+                            leaseEpoch);
 
                     if (checkExpectedLeaf && !Objects.equals(currentLeaf, expectedLeafId)) {
                         throw new StaleSessionWriteException(sessionId, expectedLeafId, null,
@@ -202,25 +262,27 @@ public final class JdbcSessionStore implements SessionStore {
                                 + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
                     }
 
+                    long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
                     if (!state.exists()) {
                         insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, Math.max(0L, expectedEpoch));
+                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, targetEpoch);
                     }
 
                     long insertedSeq = insertEntry(conn, sessionId, entry);
-                    long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
                     int updated = updateSessionAfterAppend(
                             conn, sessionId, entry, insertedSeq, state, targetEpoch, expectedEpoch > 0L);
                     if (updated == 0 && expectedEpoch > 0L) {
                         throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
                                 "Fencing epoch advanced concurrently for session '" + sessionId + "'");
                     }
-                    return entry;
+                    return new AppendCommitResult(entry, targetEpoch);
                 },
                 MAX_AUTO_CREATE_RETRIES,
                 this::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during appendToLeaf: " + sessionId));
+        clearPendingEpochIfAtMost(sessionId, committed.epoch());
+        return committed.entry();
     }
 
     @Override
@@ -418,7 +480,7 @@ public final class JdbcSessionStore implements SessionStore {
     @Override
     public boolean delete(String sessionId) {
         SessionHeader.requireSafeSessionId(sessionId);
-        return inTransaction(conn -> {
+        boolean deleted = inTransaction(conn -> {
             try (PreparedStatement delEntries = conn.prepareStatement(
                     "DELETE FROM " + entriesTable + " WHERE session_id = ?")) {
                 delEntries.setString(1, sessionId);
@@ -430,6 +492,45 @@ public final class JdbcSessionStore implements SessionStore {
                 return delSession.executeUpdate() > 0;
             }
         }, "Failed to delete session " + sessionId);
+        clearPendingEpoch(sessionId);
+        return deleted;
+    }
+
+    private long readGuardEpoch(Connection conn, String sessionId) throws SQLException {
+        if (fencingGuard == null) {
+            return 0L;
+        }
+        return Math.max(0L, fencingGuard.lockAndReadAuthoritativeEpoch(conn, sessionId));
+    }
+
+    private long pendingEpoch(String sessionId) {
+        pendingEpochsLock.lock();
+        try {
+            return pendingFencingEpochs.getOrDefault(sessionId, 0L);
+        } finally {
+            pendingEpochsLock.unlock();
+        }
+    }
+
+    private void clearPendingEpoch(String sessionId) {
+        pendingEpochsLock.lock();
+        try {
+            pendingFencingEpochs.remove(sessionId);
+        } finally {
+            pendingEpochsLock.unlock();
+        }
+    }
+
+    private void clearPendingEpochIfAtMost(String sessionId, long floorEpoch) {
+        pendingEpochsLock.lock();
+        try {
+            Long existing = pendingFencingEpochs.get(sessionId);
+            if (existing != null && existing <= floorEpoch) {
+                pendingFencingEpochs.remove(sessionId);
+            }
+        } finally {
+            pendingEpochsLock.unlock();
+        }
     }
 
     private SessionLockState lockSessionRow(Connection conn, String sessionId) throws SQLException {
@@ -697,11 +798,16 @@ public final class JdbcSessionStore implements SessionStore {
             String headSnapshotJson
     ) {}
 
+    private record EpochAdvanceResult(long epoch, boolean persisted) {}
+
+    private record AppendCommitResult(SessionEntry entry, long epoch) {}
+
     public static final class Builder {
         private final DataSource dataSource;
         private SqlDialect dialect;
         private boolean schemaAutoInit = false;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
+        private JdbcFencingGuard fencingGuard;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -723,6 +829,11 @@ public final class JdbcSessionStore implements SessionStore {
 
         public Builder tablePrefix(String tablePrefix) {
             this.tablePrefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+            return this;
+        }
+
+        public Builder fencingGuard(JdbcFencingGuard fencingGuard) {
+            this.fencingGuard = fencingGuard;
             return this;
         }
 

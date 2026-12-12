@@ -139,6 +139,18 @@ public interface RunControlPlane {
     }
 
     /**
+     * Releases a previously consumed {@code commandId} from idempotency deduplication tracking
+     * so a caller can retry with the same {@code commandId} after a pre-step-1 transient failure.
+     */
+    default void releaseConsumedInject(String sessionId, String commandId) {}
+
+    /**
+     * Re-queues previously drained {@link Command.Inject} commands back into {@code sessionId}'s
+     * pending inject queue (preserving FIFO order) when an idle wakeup fails before step 1.
+     */
+    default void unclaimInjects(String sessionId, List<Command.Inject> injects) {}
+
+    /**
      * Atomically claims and removes the oldest pending {@link Command.FollowUp} command for {@code sessionId}.
      */
     Optional<Command.FollowUp> pollFollowUp(String sessionId);
@@ -154,6 +166,26 @@ public interface RunControlPlane {
      * Returns {@code true} ONLY for the first caller across the entire cluster.
      */
     boolean tryClaimApproval(String sessionId, String approvalId, String ownerId);
+
+    /**
+     * Durably marks {@code approvalId} as cancelled, atomically racing with
+     * {@link #tryClaimApproval(String, String, String)} so an already-claimed approval is not
+     * overwritten and subsequent {@code tryClaimApproval} calls fail.
+     *
+     * @return {@code true} if newly marked cancelled or already marked cancelled;
+     *         {@code false} if already claimed for execution by another runner.
+     */
+    default boolean markApprovalCancelled(String sessionId, String approvalId, String actorId) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code approvalId} was durably marked cancelled via
+     * {@link #markApprovalCancelled(String, String, String)}.
+     */
+    default boolean isApprovalCancelled(String sessionId, String approvalId) {
+        return false;
+    }
 
     /**
      * Subscribes to best-effort low-latency wakeups for {@code sessionId}.

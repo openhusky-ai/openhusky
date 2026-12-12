@@ -570,17 +570,7 @@ public final class LlmJudgeGrader implements TrajectoryGrader {
     }
 
     private static String extractFinalAssistantResponse(TrajectoryCassette cassette) {
-        List<RecordedStep> steps = cassette.steps();
-        for (int i = steps.size() - 1; i >= 0; i--) {
-            RecordedStep step = steps.get(i);
-            if (step != null && step.response() != null && step.response().message() != null) {
-                String text = step.response().message().plainText();
-                if (text != null && !text.isBlank()) {
-                    return text;
-                }
-            }
-        }
-        return "";
+        return EvalSetReport.extractFinalAssistantText(cassette);
     }
 
     private static String extractToolObservations(TrajectoryCassette cassette) {

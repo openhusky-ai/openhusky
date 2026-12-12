@@ -1,5 +1,7 @@
 package dev.openhusky.cluster.jdbc;
 
+import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.a2a.model.A2aMessage;
 import dev.openhusky.a2a.model.A2aPart;
 import dev.openhusky.a2a.model.A2aTask;
@@ -27,48 +29,396 @@ import dev.openhusky.core.subagent.BackgroundTaskStatus;
 import dev.openhusky.core.subagent.ParentClosePolicy;
 import dev.openhusky.core.subagent.SubagentDeliveryMode;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import dev.openhusky.session.jdbc.JdbcSessionStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
+import java.io.PrintWriter;
+import java.lang.reflect.Proxy;
+import java.net.JarURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcMigrationScriptsTest {
 
+    private static final Pattern FLYWAY_VERSION_PATTERN = Pattern.compile("^V(\\d+)__.+\\.sql$");
+
+    private static final List<String> EXPECTED_UNIFIED_SCRIPTS = List.of(
+            "V1__openhusky_session.sql",
+            "V2__openhusky_cluster.sql",
+            "V3__openhusky_scheduling.sql",
+            "V4__openhusky_artifacts_and_memory.sql"
+    );
+
+    private static final List<String> OBSOLETE_SCRIPTS = List.of(
+            "V1__openhusky_cluster.sql",
+            "V2__openhusky_wakeup.sql",
+            "V3__openhusky_wakeup_counters.sql",
+            "V5__openhusky_schedule_quota_locks.sql"
+    );
+
+    private static final String SQL_ROOT_DIR = "META-INF/openhusky/sql";
+
+    private static final List<String> MIGRATION_DIRS = List.of(
+            "META-INF/openhusky/sql/generic",
+            "META-INF/openhusky/sql/postgresql",
+            "META-INF/openhusky/sql/mysql"
+    );
+
     @Test
-    void postgresqlClusterMigrationScriptsExecuteAndPowerAllStoresWithSchemaAutoInitFalse() throws Exception {
-        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "mig_cluster_pg");
-        executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V1__openhusky_cluster.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V2__openhusky_wakeup.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V3__openhusky_wakeup_counters.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/V4__openhusky_artifacts_and_memory.sql");
-        verifyAllClusterStores(ds, JdbcDialect.POSTGRESQL);
+    void unifiedFlywayMigrationsHaveStrictlyUniqueVersionsAndNoObsoleteScriptsAcrossClasspath() throws Exception {
+        ClassLoader cl = JdbcMigrationScriptsTest.class.getClassLoader();
+
+        List<String> rootSqlFiles = discoverSqlFilesInDirectory(cl, SQL_ROOT_DIR, false);
+        assertTrue(rootSqlFiles.isEmpty(),
+                "Root " + SQL_ROOT_DIR + " directory must contain ZERO direct .sql files to avoid "
+                        + "Flyway recursive version collisions across dialect subdirectories, found: " + rootSqlFiles);
+        for (String script : EXPECTED_UNIFIED_SCRIPTS) {
+            assertNull(cl.getResource(SQL_ROOT_DIR + "/" + script),
+                    "SQL migration script must not live directly under root " + SQL_ROOT_DIR + ": " + script);
+        }
+        for (String obsolete : OBSOLETE_SCRIPTS) {
+            assertNull(cl.getResource(SQL_ROOT_DIR + "/" + obsolete),
+                    "Obsolete migration script must not exist under root " + SQL_ROOT_DIR + ": " + obsolete);
+        }
+
+        for (String dir : MIGRATION_DIRS) {
+            List<String> discovered = discoverSqlFilesInDirectory(cl, dir, true);
+            assertFalse(discovered.isEmpty(), "Expected SQL migration scripts in " + dir);
+
+            Map<Integer, String> byVersion = new TreeMap<>();
+            for (String fileName : discovered) {
+                Matcher matcher = FLYWAY_VERSION_PATTERN.matcher(fileName);
+                assertTrue(matcher.matches(),
+                        "SQL script must follow flat Flyway V<n>__<description>.sql naming in " + dir + ": " + fileName);
+                int version = Integer.parseInt(matcher.group(1));
+                String previous = byVersion.put(version, fileName);
+                assertNull(previous, "Duplicate Flyway migration version V" + version + " in " + dir
+                        + ": " + previous + " collides with " + fileName);
+            }
+
+            assertEquals(List.of(1, 2, 3, 4), new ArrayList<>(byVersion.keySet()),
+                    "Expected contiguous Flyway versions V1..V4 in " + dir);
+            assertEquals(EXPECTED_UNIFIED_SCRIPTS, new ArrayList<>(byVersion.values()),
+                    "Unexpected Flyway script set in " + dir);
+            assertEquals(EXPECTED_UNIFIED_SCRIPTS.size(), discovered.size(),
+                    "Duplicate SQL script filename discovered across classpath entries in " + dir + ": " + discovered);
+
+            for (String obsolete : OBSOLETE_SCRIPTS) {
+                assertNull(cl.getResource(dir + "/" + obsolete),
+                        "Obsolete migration script must not exist on classpath: " + dir + "/" + obsolete);
+            }
+        }
     }
 
     @Test
-    void mysqlClusterMigrationScriptsExecuteAndPowerAllStoresWithSchemaAutoInitFalse() throws Exception {
-        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.MYSQL, "mig_cluster_mysql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V1__openhusky_cluster.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V2__openhusky_wakeup.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V3__openhusky_wakeup_counters.sql");
-        executeSqlScript(ds, "META-INF/openhusky/sql/mysql/V4__openhusky_artifacts_and_memory.sql");
-        verifyAllClusterStores(ds, JdbcDialect.MYSQL);
+    void genericUnifiedMigrationScriptsExecuteAndPowerAllStoresWithSchemaAutoInitFalse() throws Exception {
+        String schedulingSql = readSqlResource("META-INF/openhusky/sql/generic/V3__openhusky_scheduling.sql");
+        assertTrue(schedulingSql.contains("openhusky_background_tasks"));
+        assertTrue(schedulingSql.contains("openhusky_schedules"));
+        assertTrue(schedulingSql.contains("openhusky_session_wakeup_counters"));
+        assertTrue(schedulingSql.contains("openhusky_schedule_quota_locks"));
+
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "mig_unified_generic");
+        for (String script : EXPECTED_UNIFIED_SCRIPTS) {
+            executeSqlScript(ds, "META-INF/openhusky/sql/generic/" + script);
+        }
+        verifyAllSessionAndClusterStores(ds, JdbcDialect.POSTGRESQL);
+        verifyConcurrentScheduleQuotas(ds);
     }
 
-    private static void verifyAllClusterStores(DataSource ds, JdbcDialect expectedDialect) {
+    @Test
+    void postgresqlUnifiedMigrationScriptsExecuteAndPowerAllStoresWithSchemaAutoInitFalse() throws Exception {
+        String schedulingSql = readSqlResource("META-INF/openhusky/sql/postgresql/V3__openhusky_scheduling.sql");
+        assertTrue(schedulingSql.contains("openhusky_schedule_quota_locks"));
+
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "mig_unified_pg");
+        for (String script : EXPECTED_UNIFIED_SCRIPTS) {
+            executeSqlScript(ds, "META-INF/openhusky/sql/postgresql/" + script);
+        }
+        verifyAllSessionAndClusterStores(ds, JdbcDialect.POSTGRESQL);
+        verifyConcurrentScheduleQuotas(ds);
+    }
+
+    @Test
+    void mysqlUnifiedMigrationScriptsExecuteAndPowerAllStoresWithSchemaAutoInitFalse() throws Exception {
+        for (String script : EXPECTED_UNIFIED_SCRIPTS) {
+            String path = "META-INF/openhusky/sql/mysql/" + script;
+            String sql = readSqlResource(path);
+            assertTrue(sql.contains("COLLATE=utf8mb4_bin"), "Expected COLLATE=utf8mb4_bin in " + path);
+            assertFalse(sql.contains("utf8mb4_unicode_ci"), "Must not contain utf8mb4_unicode_ci in " + path);
+        }
+        assertTrue(readSqlResource("META-INF/openhusky/sql/mysql/V3__openhusky_scheduling.sql")
+                .contains("openhusky_schedule_quota_locks"));
+
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.MYSQL, "mig_unified_mysql");
+        for (String script : EXPECTED_UNIFIED_SCRIPTS) {
+            executeSqlScript(ds, "META-INF/openhusky/sql/mysql/" + script);
+        }
+        verifyAllSessionAndClusterStores(ds, JdbcDialect.MYSQL);
+        verifyConcurrentScheduleQuotas(ds);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"generic", "postgresql", "mysql"})
+    void combinedFlywayLocationPassPowersAllStoresAndEnforcesConcurrentScheduleQuotas(String dialectDir)
+            throws Exception {
+        ClassLoader cl = JdbcMigrationScriptsTest.class.getClassLoader();
+        String dir = SQL_ROOT_DIR + "/" + dialectDir;
+        JdbcDialect dialect = "mysql".equals(dialectDir) ? JdbcDialect.MYSQL : JdbcDialect.POSTGRESQL;
+
+        List<String> discovered = discoverSqlFilesInDirectory(cl, dir, true);
+        Map<Integer, String> orderedByVersion = new TreeMap<>();
+        for (String fileName : discovered) {
+            Matcher m = FLYWAY_VERSION_PATTERN.matcher(fileName);
+            assertTrue(m.matches(), "Unexpected non-Flyway script: " + fileName);
+            int version = Integer.parseInt(m.group(1));
+            assertNull(orderedByVersion.put(version, fileName),
+                    "Duplicate Flyway version V" + version + " in " + dir);
+        }
+        assertEquals(EXPECTED_UNIFIED_SCRIPTS, new ArrayList<>(orderedByVersion.values()));
+
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(dialect, "mig_flyway_" + dialectDir);
+        for (String script : orderedByVersion.values()) {
+            executeSqlScript(ds, dir + "/" + script);
+        }
+
+        verifyAllSessionAndClusterStores(ds, dialect);
+        verifyConcurrentScheduleQuotas(ds);
+    }
+
+    @Test
+    void schemaAutoInitEmitsUtf8mb4BinCollationForAllClusterTablesOnMysqlDialect() {
+        DataSource rawDs = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.MYSQL, "cluster_collation");
+        List<String> executedDdl = new ArrayList<>();
+        DataSource capturingDs = captureStatementsDataSource(rawDs, executedDdl);
+
+        JdbcClusterSchema.initAll(capturingDs, JdbcDialect.MYSQL, JdbcDialect.DEFAULT_TABLE_PREFIX);
+
+        List<String> createTables = executedDdl.stream()
+                .filter(sql -> sql.toUpperCase().startsWith("CREATE TABLE"))
+                .toList();
+        assertTrue(createTables.size() >= 11, "Expected all cluster CREATE TABLE statements, got " + createTables.size());
+        for (String ddl : createTables) {
+            assertTrue(ddl.contains("COLLATE=utf8mb4_bin"), "Expected COLLATE=utf8mb4_bin in DDL: " + ddl);
+            assertFalse(ddl.contains("utf8mb4_unicode_ci"), "Must not emit utf8mb4_unicode_ci: " + ddl);
+        }
+    }
+
+    private static List<String> discoverSqlFilesInDirectory(ClassLoader cl, String dir, boolean recursive)
+            throws Exception {
+        String normalizedDir = dir.endsWith("/") ? dir.substring(0, dir.length() - 1) : dir;
+        String entryPrefix = normalizedDir + "/";
+        List<String> files = new ArrayList<>();
+        Set<String> seenRoots = new LinkedHashSet<>();
+
+        List<URL> urls = new ArrayList<>();
+        urls.addAll(Collections.list(cl.getResources(normalizedDir)));
+        urls.addAll(Collections.list(cl.getResources(entryPrefix)));
+
+        for (URL url : urls) {
+            String canonical = url.toString();
+            if (canonical.endsWith("/")) {
+                canonical = canonical.substring(0, canonical.length() - 1);
+            }
+            if (!seenRoots.add(canonical)) {
+                continue;
+            }
+            String protocol = url.getProtocol();
+            if ("file".equals(protocol)) {
+                Path dirPath = Path.of(url.toURI());
+                if (Files.isDirectory(dirPath)) {
+                    try (Stream<Path> stream = recursive ? Files.walk(dirPath) : Files.list(dirPath)) {
+                        stream.filter(Files::isRegularFile)
+                                .map(p -> recursive
+                                        ? dirPath.relativize(p).toString().replace('\\', '/')
+                                        : p.getFileName().toString())
+                                .filter(name -> name.endsWith(".sql"))
+                                .sorted()
+                                .forEach(files::add);
+                    }
+                }
+            } else if ("jar".equals(protocol)) {
+                JarURLConnection conn = (JarURLConnection) url.openConnection();
+                JarFile jarFile = conn.getJarFile();
+                List<String> jarSqlFiles = new ArrayList<>();
+                Enumeration<JarEntry> entries = jarFile.entries();
+                while (entries.hasMoreElements()) {
+                    JarEntry entry = entries.nextElement();
+                    if (entry.isDirectory()) {
+                        continue;
+                    }
+                    String name = entry.getName();
+                    if (name.startsWith(entryPrefix)) {
+                        String relative = name.substring(entryPrefix.length());
+                        if ((recursive || !relative.contains("/")) && relative.endsWith(".sql")) {
+                            jarSqlFiles.add(relative);
+                        }
+                    }
+                }
+                Collections.sort(jarSqlFiles);
+                files.addAll(jarSqlFiles);
+            } else {
+                fail("Unsupported classpath URL protocol for " + dir + ": " + url);
+            }
+        }
+        return files;
+    }
+
+    private static void verifyConcurrentScheduleQuotas(DataSource ds) throws Exception {
         Instant now = Instant.parse("2026-04-01T08:00:00Z");
         Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+        JdbcScheduleStore scheduleStore = JdbcScheduleStore.builder(ds)
+                .schemaAutoInit(false)
+                .clock(fixedClock)
+                .build();
+
+        int threads = 8;
+        CountDownLatch gate = new CountDownLatch(1);
+        ExecutorService exec = HuskyExecutors.newVirtualOrCachedExecutor();
+        try {
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                futures.add(exec.submit(() -> {
+                    gate.await();
+                    try {
+                        scheduleStore.create(
+                                new ScheduleRecord("sch-quota-" + idx, "s-quota-" + idx, "t-quota", "u-quota",
+                                        ScheduleKind.ONCE_DELAY, null, 60L, "UTC", "wake-" + idx,
+                                        ScheduleDeliveryMode.WAKEUP, OverlapPolicy.INJECT_AT_STEP,
+                                        false, false, TimerCondition.TYPE_NONE, null, ScheduleStatus.ACTIVE,
+                                        now.plusSeconds(60), null, 0, 1, now.plusSeconds(300), 0L, 0, 5, null,
+                                        null, null, null, Map.of(), now, now),
+                                new ScheduleQuotas(1, 1));
+                        return true;
+                    } catch (IllegalStateException quotaExceeded) {
+                        return false;
+                    }
+                }));
+            }
+            gate.countDown();
+            int winners = 0;
+            for (Future<Boolean> f : futures) {
+                if (Boolean.TRUE.equals(f.get(10, TimeUnit.SECONDS))) {
+                    winners++;
+                }
+            }
+            assertEquals(1, winners, "Exactly 1 concurrent create must win under ScheduleQuotas(1, 1)");
+            assertEquals(1, scheduleStore.countActiveByTenant("t-quota"),
+                    "Exact active schedule count must equal 1 under unified V1-V4 Flyway migration");
+        } finally {
+            HuskyExecutors.close(exec);
+        }
+    }
+
+    private static DataSource captureStatementsDataSource(DataSource delegate, List<String> executedSql) {
+        return new DataSource() {
+            @Override
+            public Connection getConnection() throws SQLException {
+                return wrapConnection(delegate.getConnection(), executedSql);
+            }
+
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                return wrapConnection(delegate.getConnection(username, password), executedSql);
+            }
+
+            @Override public PrintWriter getLogWriter() throws SQLException { return delegate.getLogWriter(); }
+            @Override public void setLogWriter(PrintWriter out) throws SQLException { delegate.setLogWriter(out); }
+            @Override public void setLoginTimeout(int seconds) throws SQLException { delegate.setLoginTimeout(seconds); }
+            @Override public int getLoginTimeout() throws SQLException { return delegate.getLoginTimeout(); }
+            @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException { return delegate.getParentLogger(); }
+            @Override public <T> T unwrap(Class<T> iface) throws SQLException { return delegate.unwrap(iface); }
+            @Override public boolean isWrapperFor(Class<?> iface) throws SQLException { return delegate.isWrapperFor(iface); }
+        };
+    }
+
+    private static Connection wrapConnection(Connection delegate, List<String> executedSql) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    try {
+                        Object res = method.invoke(delegate, args);
+                        if ("createStatement".equals(method.getName()) && res instanceof Statement st) {
+                            return wrapStatement(st, executedSql);
+                        }
+                        return res;
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getTargetException();
+                    }
+                });
+    }
+
+    private static Statement wrapStatement(Statement delegate, List<String> executedSql) {
+        return (Statement) Proxy.newProxyInstance(
+                Statement.class.getClassLoader(),
+                new Class<?>[]{Statement.class},
+                (proxy, method, args) -> {
+                    if ("execute".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String sql) {
+                        executedSql.add(sql);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getTargetException();
+                    }
+                });
+    }
+
+    private static void verifyAllSessionAndClusterStores(DataSource ds, JdbcDialect expectedDialect) {
+        Instant now = Instant.parse("2026-04-01T08:00:00Z");
+        Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+
+        JdbcSessionStore sessionStore = JdbcSessionStore.builder(ds)
+                .schemaAutoInit(false)
+                .build();
+        assertEquals(expectedDialect, sessionStore.dialect());
+        sessionStore.create(SessionHeader.builder("s1")
+                .tenantId("t1")
+                .principalId("u1")
+                .build());
+        sessionStore.appendToLeaf("s1", parentId -> new SessionEntry.MessageEntry(
+                "e1", parentId, now, Message.UserMessage.of("hello v1")));
+        assertEquals(1, sessionStore.getActiveBranch("s1").size());
+        assertTrue(sessionStore.loadHead("s1").isPresent());
 
         JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(ds)
                 .schemaAutoInit(false)
@@ -134,7 +484,7 @@ class JdbcMigrationScriptsTest {
                 null, 10L, "UTC", "wake", ScheduleDeliveryMode.WAKEUP, OverlapPolicy.INJECT_AT_STEP,
                 false, false, TimerCondition.TYPE_NONE, null, ScheduleStatus.ACTIVE,
                 now.minusSeconds(1), null, 0, 1, now.plusSeconds(60), 0L, 0, 5, null,
-                null, null, "d1", Map.of(), now, now), ScheduleQuotas.unlimited());
+                null, null, "d1", Map.of(), now, now), new ScheduleQuotas(10, 10));
         List<ScheduleRecord> claimed = scheduleStore.claimDue(now, "pod-1", Duration.ofSeconds(30), 5);
         assertEquals(1, claimed.size());
         assertTrue(scheduleStore.completeFire("sch-1", "pod-1", ScheduleStatus.COMPLETED, now, null, 1, now));
@@ -161,15 +511,19 @@ class JdbcMigrationScriptsTest {
         assertEquals(1, memoryStore.list(memScope, 10).size());
     }
 
-    private static void executeSqlScript(DataSource ds, String resourcePath) throws Exception {
-        String sql;
+    private static String readSqlResource(String resourcePath) throws Exception {
         try (InputStream in = JdbcMigrationScriptsTest.class.getClassLoader().getResourceAsStream(resourcePath)) {
             assertNotNull(in, "Missing SQL script resource: " + resourcePath);
-            sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
+    }
+
+    private static void executeSqlScript(DataSource ds, String resourcePath) throws Exception {
+        String sql = readSqlResource(resourcePath);
+        String stripped = sql.replaceAll("(?m)^--.*$", "");
         try (Connection conn = ds.getConnection();
              Statement st = conn.createStatement()) {
-            for (String stmt : sql.split(";")) {
+            for (String stmt : stripped.split(";")) {
                 String trimmed = stmt.trim();
                 if (!trimmed.isEmpty()) {
                     st.execute(trimmed);

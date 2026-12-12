@@ -82,6 +82,10 @@ public final class GoogleGeminiProvider implements LlmProvider {
             throw new TransientLlmException("Gemini stream ended without receiving any chunks",
                     config.providerId(), 0, null, null);
         }
+        if (state.finishReason == null || state.finishReason.isBlank()) {
+            throw new TransientLlmException("Gemini stream ended without finishReason",
+                    config.providerId(), 0, null, null);
+        }
 
         boolean hasToolCalls = blocks.stream().anyMatch(ContentBlock.ToolCallBlock.class::isInstance);
         StopReason stopReason = mapFinishReason(state.finishReason, hasToolCalls);

@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS openhusky_artifacts (
     created_at       TIMESTAMP(6) NOT NULL,
     expires_at       TIMESTAMP(6) NULL,
     CONSTRAINT uq_openhusky_artifacts_idem UNIQUE (tenant_id, principal_id, session_id, visibility, idempotency_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_openhusky_artifacts_scope
     ON openhusky_artifacts (tenant_id, visibility, principal_id, session_id, created_at DESC);
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS openhusky_memories (
     updated_at       TIMESTAMP(6)  NOT NULL,
     expires_at       TIMESTAMP(6)  NULL,
     CONSTRAINT uq_openhusky_memories_scope_key UNIQUE (tenant_id, principal_id, agent_id, namespace, memory_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX idx_openhusky_memories_scope_upd
     ON openhusky_memories (tenant_id, principal_id, agent_id, namespace, updated_at DESC);

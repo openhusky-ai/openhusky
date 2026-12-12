@@ -89,32 +89,98 @@ public final class ParallelFlowNode implements FlowNode {
                 return finalResult;
             }
 
-            ExecutorService executor = context.executor();
-            if (executor == null) {
-                ownedExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-flow-");
-                executor = ownedExecutor;
+            boolean runInline = context.isOnCallerExecutor() && context.executor() != null;
+            ExecutorService callerExecutor = context.executor();
+            ExecutorService executor = null;
+            boolean dispatchOnCallerExecutor = false;
+            if (!runInline) {
+                executor = callerExecutor;
+                dispatchOnCallerExecutor = callerExecutor != null;
+                if (executor == null) {
+                    ownedExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-flow-");
+                    executor = ownedExecutor;
+                }
             }
 
             try (AbortSignal.Controller parallelAbort = AbortSignal.createLinked(context.abortSignal())) {
                 AtomicReference<FlowResult> firstFailFastTrigger = new AtomicReference<>();
                 List<FlowContext> branchContexts = new ArrayList<>(branches.size());
-                List<Future<FlowResult>> futures = new ArrayList<>(branches.size());
-
-                for (int i = 0; i < branches.size(); i++) {
-                    FlowNode branch = branches.get(i);
-                    String childSessionId = context.deriveChildSessionId(branch.name(), i);
-                    FlowContext branchCtx = context.deriveForBranch(childSessionId, parallelAbort.signal());
-                    branchContexts.add(branchCtx);
-                    futures.add(executor.submit(() -> runBranch(branch, branchCtx, parallelAbort, firstFailFastTrigger)));
-                }
-
                 Map<String, FlowResult> branchResults = new LinkedHashMap<>(branches.size());
                 TokenUsage totalUsage = TokenUsage.ZERO;
-                for (int i = 0; i < branches.size(); i++) {
-                    FlowNode branch = branches.get(i);
-                    FlowResult branchRes = awaitBranchFuture(branch.name(), futures.get(i));
-                    branchResults.put(branch.name(), branchRes);
-                    totalUsage = totalUsage.plus(branchRes.totalUsage());
+
+                if (runInline) {
+                    for (int i = 0; i < branches.size(); i++) {
+                        FlowNode branch = branches.get(i);
+                        String childSessionId = context.deriveChildSessionId(branch.name(), i);
+                        FlowContext branchCtx = context.deriveForBranch(childSessionId, parallelAbort.signal(), true);
+                        branchContexts.add(branchCtx);
+
+                        if (failurePolicy == FailurePolicy.FAIL_FAST
+                                && (firstFailFastTrigger.get() != null || parallelAbort.signal().isAborted())) {
+                            FlowResult aborted = FlowResult.aborted(
+                                    branch.name(), Map.of(), TokenUsage.ZERO, 0L, null,
+                                    new AbortSignal.AbortedException(parallelAbort.signal().reason()));
+                            firstFailFastTrigger.compareAndSet(null, aborted);
+                            branchResults.put(branch.name(), aborted);
+                            continue;
+                        }
+                        if (failurePolicy == FailurePolicy.COLLECT_ALL && context.abortSignal().isAborted()) {
+                            FlowResult aborted = FlowResult.aborted(
+                                    branch.name(), Map.of(), TokenUsage.ZERO, 0L, null,
+                                    new AbortSignal.AbortedException(context.abortSignal().reason()));
+                            branchResults.put(branch.name(), aborted);
+                            continue;
+                        }
+
+                        FlowResult branchRes = runBranch(branch, branchCtx, parallelAbort, firstFailFastTrigger);
+                        branchResults.put(branch.name(), branchRes);
+                        totalUsage = totalUsage.plus(branchRes.totalUsage());
+                    }
+                } else {
+                    List<Future<FlowResult>> futures = new ArrayList<>(branches.size());
+                    RuntimeException submitError = null;
+                    int failedSubmitIndex = -1;
+
+                    for (int i = 0; i < branches.size(); i++) {
+                        FlowNode branch = branches.get(i);
+                        String childSessionId = context.deriveChildSessionId(branch.name(), i);
+                        FlowContext branchCtx = context.deriveForBranch(
+                                childSessionId, parallelAbort.signal(), dispatchOnCallerExecutor);
+                        branchContexts.add(branchCtx);
+                        try {
+                            futures.add(executor.submit(
+                                    () -> runBranch(branch, branchCtx, parallelAbort, firstFailFastTrigger)));
+                        } catch (RuntimeException ex) {
+                            submitError = ex;
+                            failedSubmitIndex = i;
+                            parallelAbort.abort(
+                                    "Parallel branch '" + branch.name() + "' submission failed: " + ex.getMessage());
+                            break;
+                        }
+                    }
+
+                    for (int i = 0; i < futures.size(); i++) {
+                        FlowNode branch = branches.get(i);
+                        FlowResult branchRes = awaitBranchFuture(branch.name(), futures.get(i));
+                        branchResults.put(branch.name(), branchRes);
+                        totalUsage = totalUsage.plus(branchRes.totalUsage());
+                    }
+
+                    if (submitError != null) {
+                        FlowNode failedBranch = branches.get(failedSubmitIndex);
+                        branchResults.put(failedBranch.name(), FlowResult.failed(
+                                failedBranch.name(), Map.of(), TokenUsage.ZERO, 0L, null, submitError));
+                        for (int i = failedSubmitIndex + 1; i < branches.size(); i++) {
+                            FlowNode skipped = branches.get(i);
+                            branchResults.put(skipped.name(), FlowResult.aborted(
+                                    skipped.name(), Map.of(), TokenUsage.ZERO, 0L, null,
+                                    new AbortSignal.AbortedException(parallelAbort.signal().reason())));
+                        }
+                        finalResult = new FlowResult(
+                                name, FlowStatus.FAILED, "", Map.of(), totalUsage, elapsedMs(startNanos),
+                                branchResults, null, null, null, null, submitError);
+                        return finalResult;
+                    }
                 }
 
                 finalResult = aggregateOutcome(
@@ -140,16 +206,21 @@ public final class ParallelFlowNode implements FlowNode {
                                  AtomicReference<FlowResult> firstFailFastTrigger) {
         long branchStart = System.nanoTime();
         FlowResult res;
-        try {
-            res = branch.execute(branchCtx);
-            if (res == null) {
-                res = FlowResult.failed(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null,
-                        new IllegalStateException("Branch '" + branch.name() + "' returned null FlowResult"));
+        if (branchCtx.abortSignal().isAborted()) {
+            res = FlowResult.aborted(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart),
+                    null, new AbortSignal.AbortedException(branchCtx.abortSignal().reason()));
+        } else {
+            try {
+                res = branch.execute(branchCtx);
+                if (res == null) {
+                    res = FlowResult.failed(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null,
+                            new IllegalStateException("Branch '" + branch.name() + "' returned null FlowResult"));
+                }
+            } catch (AbortSignal.AbortedException aborted) {
+                res = FlowResult.aborted(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null, aborted);
+            } catch (Throwable ex) {
+                res = FlowResult.failed(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null, ex);
             }
-        } catch (AbortSignal.AbortedException aborted) {
-            res = FlowResult.aborted(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null, aborted);
-        } catch (Throwable ex) {
-            res = FlowResult.failed(branch.name(), Map.of(), TokenUsage.ZERO, elapsedMs(branchStart), null, ex);
         }
         if (failurePolicy == FailurePolicy.FAIL_FAST && !res.isCompleted()) {
             if (firstFailFastTrigger.compareAndSet(null, res)) {
@@ -202,7 +273,8 @@ public final class ParallelFlowNode implements FlowNode {
             );
         }
 
-        // Merge localWrites of COMPLETED branches in deterministic declaration order, guarding against key collisions.
+        // Stage and validate localWrites of all COMPLETED branches before mutating parentContext.
+        Map<String, Object> stagedWrites = new LinkedHashMap<>();
         Map<String, Object> mergedOutputs = new LinkedHashMap<>();
         Set<String> seenDynamicKeys = new HashSet<>();
         FlowResult firstFailed = null;
@@ -214,16 +286,17 @@ public final class ParallelFlowNode implements FlowNode {
             FlowResult br = branchResults.get(branch.name());
             if (br.isCompleted()) {
                 Map<String, Object> localWrites = branchContexts.get(i).snapshotLocalWrites();
-                for (String key : localWrites.keySet()) {
+                for (Map.Entry<String, Object> entry : localWrites.entrySet()) {
+                    String key = entry.getKey();
                     if (!seenDynamicKeys.add(key)) {
                         IllegalArgumentException collision = new IllegalArgumentException(
                                 "Parallel node '" + name + "' sibling branches collided on output key '" + key + "'");
                         return new FlowResult(
-                                name, FlowStatus.FAILED, "", mergedOutputs, totalUsage, elapsedMs(startNanos),
+                                name, FlowStatus.FAILED, "", Map.of(), totalUsage, elapsedMs(startNanos),
                                 branchResults, null, null, null, null, collision);
                     }
+                    stagedWrites.put(key, entry.getValue());
                 }
-                parentContext.mergeBranchWrites(localWrites);
                 mergedOutputs.putAll(localWrites);
                 if (!br.outputs().isEmpty()) {
                     mergedOutputs.putAll(br.outputs());
@@ -235,6 +308,10 @@ public final class ParallelFlowNode implements FlowNode {
             } else if (br.isSuspended() && firstSuspended == null) {
                 firstSuspended = br;
             }
+        }
+
+        if (!stagedWrites.isEmpty()) {
+            parentContext.mergeBranchWrites(stagedWrites);
         }
 
         if ((parentContext.abortSignal().isAborted() || firstAborted != null) && firstFailed == null) {

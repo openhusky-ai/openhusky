@@ -80,7 +80,12 @@ final class ApprovalCheckpointRecovery {
         SessionProjection projection = snap.projection();
         Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
         if (pendingOpt.isPresent()) {
-            supersedeDanglingApproval(windowState, branch, pendingOpt.get(), runConfig, fencingToken);
+            SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
+            if (runtime.controlPlane().isApprovalCancelled(sessionId, pending.approvalId())) {
+                finalizeCancelledDanglingApproval(windowState, branch, pending, fencingToken);
+                return;
+            }
+            supersedeDanglingApproval(windowState, branch, pending, runConfig, fencingToken);
             return;
         }
         healUnclosedToolCallMessage(windowState, branch, fencingToken);
@@ -135,6 +140,7 @@ final class ApprovalCheckpointRecovery {
         ResumedApprovalInvocation invocation = new ResumedApprovalInvocation(
                 runId, windowState, pending, pendingCall, ledger, fencingToken, approvalWaitMs, System.nanoTime(), emitter);
         try {
+            controller.signal().throwIfAborted();
             ResumedPendingContext defaultOutcome = new ResumedPendingContext(
                     allOriginalCalls, ledger, binding, toolCatalog, effectiveRunConfig, null, handoffCount);
             if (tool == null) {
@@ -202,6 +208,12 @@ final class ApprovalCheckpointRecovery {
             }
             return defaultOutcome;
         } catch (AbortSignal.AbortedException aborted) {
+            Optional<SessionEntry.PendingApprovalEntry> activePending =
+                    windowState.projection().activePendingApproval();
+            if (activePending.isPresent() && pending.approvalId().equals(activePending.get().approvalId())) {
+                appendPendingApprovalTransition(
+                        windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_CANCELLED, fencingToken);
+            }
             ledger.closeAndPersistAborted(allOriginalCalls);
             throw aborted;
         } catch (Throwable ex) {
@@ -212,6 +224,44 @@ final class ApprovalCheckpointRecovery {
             }
             throw ex;
         }
+    }
+
+    private void finalizeCancelledDanglingApproval(RunWindowState windowState,
+                                                   List<SessionEntry> branch,
+                                                   SessionEntry.PendingApprovalEntry pending,
+                                                   long fencingToken) {
+        appendPendingApprovalTransition(
+                windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_CANCELLED, fencingToken);
+        if (hasUnclosedAssistantToolCallMessage(branch)) {
+            List<ContentBlock.ToolCallBlock> allCalls = resolveOriginalToolCalls(branch, pending);
+            Map<String, ContentBlock.ToolResultBlock> completedById = new LinkedHashMap<>();
+            for (ContentBlock.ToolResultBlock rb : pending.completedResults()) {
+                completedById.put(rb.toolCallId(), rb);
+            }
+            List<ContentBlock.ToolResultBlock> ordered = new ArrayList<>(allCalls.size());
+            for (ContentBlock.ToolCallBlock call : allCalls) {
+                ContentBlock.ToolResultBlock existing = completedById.get(call.id());
+                if (existing != null) {
+                    ordered.add(existing);
+                } else {
+                    ordered.add(ContentBlock.ToolResultBlock.text(
+                            call.id(), call.name(), "Approval cancelled", true));
+                }
+            }
+            Map<String, Object> metadata = buildToolMessageMetadata(
+                    pending.completedToolDetails(), pending.completedApprovalModifications());
+            appendMessage(windowState, new Message.ToolMessage(List.copyOf(ordered), metadata), fencingToken);
+        }
+    }
+
+    static boolean hasUnclosedAssistantToolCallMessage(List<SessionEntry> branch) {
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.MessageEntry me) {
+                return me.message() instanceof Message.AssistantMessage am && !am.toolCalls().isEmpty();
+            }
+        }
+        return false;
     }
 
     private void supersedeDanglingApproval(RunWindowState windowState,
@@ -425,6 +475,7 @@ final class ApprovalCheckpointRecovery {
                         source.runId(),
                         source.turnIndex(),
                         source.stepIndex(),
+                        source.stepInTurn(),
                         newStatus,
                         source.assistantMessageEntryId(),
                         source.pendingToolCallId(),

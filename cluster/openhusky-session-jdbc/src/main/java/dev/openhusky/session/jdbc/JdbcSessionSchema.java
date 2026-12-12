@@ -25,6 +25,7 @@ final class JdbcSessionSchema {
         String tsType = dialect.timestampTypeSql();
         String idPk = dialect.identityPrimaryKeySql();
         String createPrefix = dialect.createTableIfNotExistsPrefix();
+        String tableSuffix = dialect.createTableSuffixSql();
 
         try (Connection conn = dataSource.getConnection();
              Statement st = conn.createStatement()) {
@@ -48,7 +49,7 @@ final class JdbcSessionSchema {
                     + "metadata_json " + textType + ", "
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
-                    + ")");
+                    + ")" + tableSuffix);
 
             SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "sessions_tenant_updated",
@@ -75,7 +76,7 @@ final class JdbcSessionSchema {
                     + "created_at " + tsType + " NOT NULL, "
                     + "CONSTRAINT uq_" + tablePrefix + "entries_sid_eid UNIQUE (session_id, entry_id), "
                     + "FOREIGN KEY (session_id) REFERENCES " + sessionsTable + " (session_id) ON DELETE CASCADE"
-                    + ")");
+                    + ")" + tableSuffix);
 
             SqlDialect.createIndexIdempotent(st, dialect,
                     "idx_" + tablePrefix + "entries_session_seq",

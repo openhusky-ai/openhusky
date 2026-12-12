@@ -73,8 +73,12 @@ public final class AnthropicMessagesProvider implements LlmProvider {
                 sse -> handleSseEvent(sse, state, sink));
 
         effectiveSignal.throwIfAborted();
-        if (state.sawMessageStart && !state.sawMessageStop && state.stopReason == null) {
+        if (!state.sawMessageStop && (state.stopReason == null || state.stopReason.isBlank())) {
             throw new TransientLlmException("Anthropic stream ended before message_stop",
+                    config.providerId(), 0, null, null);
+        }
+        if (!state.sawMessageStop && state.hasUnclosedToolUseBlock()) {
+            throw new TransientLlmException("Anthropic stream ended with unclosed tool_use block before message_stop",
                     config.providerId(), 0, null, null);
         }
 
@@ -550,6 +554,15 @@ public final class AnthropicMessagesProvider implements LlmProvider {
 
         TokenUsage usage() {
             return new TokenUsage(inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+        }
+
+        boolean hasUnclosedToolUseBlock() {
+            for (BlockAcc acc : blocks.values()) {
+                if ("tool_use".equals(acc.kind) && !acc.toolEnded) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         void recordServerBlock(BlockAcc acc) {

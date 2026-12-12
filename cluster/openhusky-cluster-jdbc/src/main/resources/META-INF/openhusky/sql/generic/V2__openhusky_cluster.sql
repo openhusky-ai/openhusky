@@ -1,4 +1,6 @@
--- OpenHusky Cluster JDBC Schema (V1 — PostgreSQL 13+)
+-- OpenHusky Cluster JDBC Schema (V2)
+-- Standard SQL compatible with PostgreSQL 13+ and H2 (PostgreSQL/MySQL modes).
+-- For MySQL 8+, see mysql/V2__openhusky_cluster.sql.
 
 -- 1. Distributed active-run leases with strictly monotonic fencing token
 CREATE TABLE IF NOT EXISTS openhusky_session_leases (

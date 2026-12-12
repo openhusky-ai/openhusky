@@ -13,6 +13,7 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmProvider;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -57,6 +58,16 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                 sse -> handleSseEvent(sse, acc, sink));
 
         effectiveSignal.throwIfAborted();
+
+        boolean hasFinishReason = acc.finishReason != null && !acc.finishReason.isBlank();
+        if (!acc.sawDataChunk || (!hasFinishReason && !acc.sawDone)) {
+            throw new TransientLlmException(
+                    "OpenAI Chat Completions stream ended without finish_reason or [DONE]",
+                    config.providerId(), 0, null, null);
+        }
+        if (!hasFinishReason && acc.sawDone && !acc.toolCalls.isEmpty()) {
+            validateDoneOnlyToolArguments(acc);
+        }
 
         List<ContentBlock.ToolCallBlock> finalizedTools = acc.finalizeTools(sink);
         List<ContentBlock> blocks = new ArrayList<>();
@@ -148,7 +159,11 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
 
     private void handleSseEvent(SseReader.SseEvent sse, StreamAccumulator acc, Consumer<StreamEvent> sink) {
         String data = sse.data();
-        if (data == null || data.isBlank() || "[DONE]".equals(data.trim())) {
+        if (data == null || data.isBlank()) {
+            return;
+        }
+        if ("[DONE]".equals(data.trim())) {
+            acc.sawDone = true;
             return;
         }
         JsonNode chunk = TransportSupport.parseSseJson(config.providerId(), data, "OpenAI Chat");
@@ -162,6 +177,7 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
                     err.path("message").asText(err.toString()),
                     data);
         }
+        acc.sawDataChunk = true;
 
         if (chunk.hasNonNull("model") && !chunk.get("model").asText().isEmpty()) {
             acc.modelId = chunk.get("model").asText();
@@ -250,6 +266,27 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         }
     }
 
+    private void validateDoneOnlyToolArguments(StreamAccumulator acc) {
+        for (ToolCallAcc tc : acc.toolCalls.values()) {
+            if (tc.args.isEmpty()) {
+                continue;
+            }
+            String rawArgs = tc.args.toString();
+            try {
+                JsonNode parsed = TransportSupport.mapper().readTree(rawArgs);
+                if (parsed == null || !parsed.isObject()) {
+                    throw new TransientLlmException(
+                            "OpenAI Chat Completions stream ended with [DONE] and non-object tool arguments for '" + tc.name + "'",
+                            config.providerId(), 0, rawArgs, null);
+                }
+            } catch (IOException e) {
+                throw new TransientLlmException(
+                        "OpenAI Chat Completions stream ended with [DONE] and truncated tool arguments for '" + tc.name + "': " + e.getMessage(),
+                        config.providerId(), 0, rawArgs, e);
+            }
+        }
+    }
+
     private static TokenUsage parseUsage(JsonNode usageNode) {
         int promptTokens = usageNode.path("prompt_tokens").asInt(0);
         int outputTokens = usageNode.path("completion_tokens").asInt(0);
@@ -292,6 +329,8 @@ public final class OpenAiChatCompletionsProvider implements LlmProvider {
         TokenUsage usage;
         int fallbackIndex = 0;
         Integer activeToolIndex = null;
+        boolean sawDataChunk = false;
+        boolean sawDone = false;
 
         StreamAccumulator(String defaultModelId) {
             this.modelId = defaultModelId;

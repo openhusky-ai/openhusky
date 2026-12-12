@@ -250,7 +250,10 @@ public final class JdbcArtifactStore implements ArtifactStore {
             List<ArtifactMetadata> results = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    results.add(mapMetadata(rs));
+                    ArtifactMetadata meta = mapMetadata(rs);
+                    if (scope.equals(meta.scope())) {
+                        results.add(meta);
+                    }
                 }
             }
             return List.copyOf(results);
@@ -345,10 +348,13 @@ public final class JdbcArtifactStore implements ArtifactStore {
             ps.setString(4, scope.visibility().name());
             ps.setString(5, idempotencyKey);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return Optional.empty();
+                while (rs.next()) {
+                    ArtifactMetadata meta = mapMetadata(rs);
+                    if (scope.equals(meta.scope()) && Objects.equals(idempotencyKey, meta.idempotencyKey())) {
+                        return Optional.of(meta);
+                    }
                 }
-                return Optional.of(mapMetadata(rs));
+                return Optional.empty();
             }
         }
     }

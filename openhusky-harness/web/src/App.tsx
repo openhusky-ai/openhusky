@@ -35,6 +35,7 @@ import {
   savePreferences,
   type HarnessPreferences,
 } from './lib/preferences';
+import { createSessionStateGuard } from './lib/sessionStateGuard';
 import type {
   LiveApproval,
   LiveAssistantTurn,
@@ -98,6 +99,7 @@ export const App: React.FC = () => {
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
   const loadSeqRef = useRef(0);
+  const sessionGuardRef = useRef(createSessionStateGuard());
 
   const activeRun = activeSessionId ? liveRuns[activeSessionId] : undefined;
   const isRunning = Boolean(activeRun?.isRunning);
@@ -135,7 +137,8 @@ export const App: React.FC = () => {
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
   );
-  const [compacting, setCompacting] = useState(false);
+  const [compactingTokens, setCompactingTokens] = useState<Record<string, number>>({});
+  const compacting = activeSessionId !== null && activeSessionId in compactingTokens;
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [composerDraft, setComposerDraft] = useState<string | null>(null);
@@ -329,10 +332,12 @@ export const App: React.FC = () => {
   );
 
   const loadSession = useCallback(async (id: string) => {
-    const seq = ++loadSeqRef.current;
+    const seq = sessionGuardRef.current.beginView();
+    loadSeqRef.current = seq;
     setErrorBanner(null);
     const detail = await fetchSessionDetail(id);
-    if (seq !== loadSeqRef.current) return;
+    if (seq !== loadSeqRef.current || !sessionGuardRef.current.isCurrentView(seq)) return;
+    activeSessionIdRef.current = detail.id;
     setActiveSessionId(detail.id);
     setSessionDetail(detail);
     setSelectedProfileId(detail.profileId);
@@ -405,6 +410,13 @@ export const App: React.FC = () => {
         runAbortRefs.current.delete(id);
         void abortRun(id, 'Session deleted').catch(() => {});
       }
+      sessionGuardRef.current.clearSession(id);
+      setCompactingTokens((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setLiveRuns((prev) => {
         if (!(id in prev)) return prev;
         const next = { ...prev };
@@ -413,7 +425,7 @@ export const App: React.FC = () => {
       });
       await deleteSession(id);
       const updated = await refreshSessions();
-      if (id === activeSessionId) {
+      if (id === activeSessionIdRef.current) {
         if (updated.length > 0) {
           await loadSession(updated[0].id);
         } else {
@@ -426,50 +438,103 @@ export const App: React.FC = () => {
   };
 
   const handleChangeModel = async (modelId: string) => {
-    if (!activeSessionId) return;
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId) return;
+    const token = sessionGuardRef.current.beginMutation(targetSessionId, 'model');
     try {
-      const updated = await switchSessionModel(activeSessionId, { modelId });
-      setSessionDetail((prev) => (prev ? { ...prev, ...updated } : prev));
+      const updated = await switchSessionModel(targetSessionId, { modelId });
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        loadSeqRef.current === token.viewSeq &&
+        sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+      ) {
+        setSessionDetail((prev) =>
+          sessionGuardRef.current.applyFieldPatch(prev, updated, token, activeSessionIdRef.current),
+        );
+      }
       await refreshSessions();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to switch model');
+      if (activeSessionIdRef.current === targetSessionId && loadSeqRef.current === token.viewSeq) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to switch model');
+      }
     }
   };
 
   const handleChangeEffort = async (effort: ReasoningEffort) => {
-    if (!activeSessionId) return;
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId) return;
+    const token = sessionGuardRef.current.beginMutation(targetSessionId, 'effort');
     try {
-      const updated = await switchSessionModel(activeSessionId, { reasoningEffort: effort });
-      setSessionDetail((prev) => (prev ? { ...prev, ...updated } : prev));
+      const updated = await switchSessionModel(targetSessionId, { reasoningEffort: effort });
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        loadSeqRef.current === token.viewSeq &&
+        sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+      ) {
+        setSessionDetail((prev) =>
+          sessionGuardRef.current.applyFieldPatch(prev, updated, token, activeSessionIdRef.current),
+        );
+      }
       await refreshSessions();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to switch reasoning effort');
+      if (activeSessionIdRef.current === targetSessionId && loadSeqRef.current === token.viewSeq) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to switch reasoning effort');
+      }
     }
   };
 
   const handleChangePermission = async (mode: string) => {
-    if (!activeSessionId) return;
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId) return;
+    const token = sessionGuardRef.current.beginMutation(targetSessionId, 'permission');
     try {
-      const updated = await switchSessionPermission(activeSessionId, mode);
-      setSessionDetail((prev) => (prev ? { ...prev, ...updated } : prev));
+      const updated = await switchSessionPermission(targetSessionId, mode);
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        loadSeqRef.current === token.viewSeq &&
+        sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+      ) {
+        setSessionDetail((prev) =>
+          sessionGuardRef.current.applyFieldPatch(prev, updated, token, activeSessionIdRef.current),
+        );
+      }
       await refreshSessions();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to switch permission mode');
+      if (activeSessionIdRef.current === targetSessionId && loadSeqRef.current === token.viewSeq) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to switch permission mode');
+      }
     }
   };
 
   const handleCompact = async () => {
-    if (!activeSessionId || isRunning) return;
-    setCompacting(true);
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId || isRunning || compacting) return;
+    const token = sessionGuardRef.current.beginMutation(targetSessionId, 'detail');
+    setCompactingTokens((prev) => ({ ...prev, [targetSessionId]: token.seq }));
     try {
-      const res = await compactSession(activeSessionId);
-      setSessionDetail(res.session);
+      const res = await compactSession(targetSessionId);
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        loadSeqRef.current === token.viewSeq &&
+        sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+      ) {
+        setSessionDetail((prev) =>
+          sessionGuardRef.current.applyDetail(prev, res.session, token, activeSessionIdRef.current),
+        );
+        showToast(res.compacted ? t('toast.compacted') : t('toast.compactNotNeeded'));
+      }
       await refreshSessions();
-      showToast(res.compacted ? t('toast.compacted') : t('toast.compactNotNeeded'));
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Compaction failed');
+      if (activeSessionIdRef.current === targetSessionId && loadSeqRef.current === token.viewSeq) {
+        setErrorBanner(err instanceof Error ? err.message : 'Compaction failed');
+      }
     } finally {
-      setCompacting(false);
+      setCompactingTokens((prev) => {
+        if (prev[targetSessionId] !== token.seq) return prev;
+        const next = { ...prev };
+        delete next[targetSessionId];
+        return next;
+      });
     }
   };
 
@@ -527,42 +592,60 @@ export const App: React.FC = () => {
   };
 
   const handleConfirmDialog = async () => {
-    if (!pendingDialog || !activeSessionId || isRunning) return;
+    const targetSessionId = activeSessionIdRef.current;
+    if (!pendingDialog || !targetSessionId || isRunning) return;
+    const dialogSnapshot = pendingDialog;
     setDialogSubmitting(true);
     try {
-      if (pendingDialog.mode === 'fork') {
+      if (dialogSnapshot.mode === 'fork') {
+        const viewSeq = loadSeqRef.current;
         const title =
-          pendingDialog.branchTitle.trim() ||
+          dialogSnapshot.branchTitle.trim() ||
           t('dialog.fork.defaultPrefix', { title: sessionDetail?.title || t('common.newSession') });
-        const forked = await forkSession(activeSessionId, {
-          fromEntryId: pendingDialog.entryId,
+        const forked = await forkSession(targetSessionId, {
+          fromEntryId: dialogSnapshot.entryId,
           title,
         });
         setPendingDialog(null);
         await refreshSessions();
-        await loadSession(forked.id);
-        showToast(t('toast.forked'));
+        if (activeSessionIdRef.current === targetSessionId && loadSeqRef.current === viewSeq) {
+          await loadSession(forked.id);
+          showToast(t('toast.forked'));
+        }
       } else {
-        const detail = await rewindSession(activeSessionId, pendingDialog.targetRewindEntryId);
-        const restoredPrompt = pendingDialog.restorePromptText;
+        const token = sessionGuardRef.current.beginMutation(targetSessionId, 'detail');
+        const detail = await rewindSession(targetSessionId, dialogSnapshot.targetRewindEntryId);
+        const restoredPrompt = dialogSnapshot.restorePromptText;
         setPendingDialog(null);
-        setSessionDetail(detail);
+        const canApplyRewind =
+          activeSessionIdRef.current === targetSessionId &&
+          loadSeqRef.current === token.viewSeq &&
+          sessionGuardRef.current.canApply(token, activeSessionIdRef.current);
+        if (canApplyRewind) {
+          setSessionDetail((prev) =>
+            sessionGuardRef.current.applyDetail(prev, detail, token, activeSessionIdRef.current),
+          );
+        }
         await refreshSessions();
-        if (restoredPrompt != null) {
-          setComposerDraft(restoredPrompt);
-          showToast(t('toast.rewoundToEdit'));
-        } else {
-          showToast(t('toast.rewound'));
+        if (canApplyRewind && activeSessionIdRef.current === targetSessionId && loadSeqRef.current === token.viewSeq) {
+          if (restoredPrompt != null) {
+            setComposerDraft(restoredPrompt);
+            showToast(t('toast.rewoundToEdit'));
+          } else {
+            showToast(t('toast.rewound'));
+          }
         }
       }
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : pendingDialog.mode === 'fork'
-            ? 'Failed to fork session'
-            : 'Failed to rewind session',
-      );
+      if (activeSessionIdRef.current === targetSessionId) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : dialogSnapshot.mode === 'fork'
+              ? 'Failed to fork session'
+              : 'Failed to rewind session',
+        );
+      }
       setPendingDialog(null);
     } finally {
       setDialogSubmitting(false);
@@ -610,10 +693,20 @@ export const App: React.FC = () => {
       const updatedMeta = await fetchMeta();
       setMeta(updatedMeta);
       setSkillsByProfile(updatedMeta.skills);
-      if (activeSessionId) {
+      const targetSessionId = activeSessionIdRef.current;
+      if (targetSessionId) {
+        const token = sessionGuardRef.current.beginMutation(targetSessionId, 'detail');
         try {
-          const detail = await fetchSessionDetail(activeSessionId);
-          setSessionDetail(detail);
+          const detail = await fetchSessionDetail(targetSessionId);
+          if (
+            activeSessionIdRef.current === targetSessionId &&
+            loadSeqRef.current === token.viewSeq &&
+            sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+          ) {
+            setSessionDetail((prev) =>
+              sessionGuardRef.current.applyDetail(prev, detail, token, activeSessionIdRef.current),
+            );
+          }
         } catch {
           // ignore transient reload error
         }
@@ -623,7 +716,7 @@ export const App: React.FC = () => {
         showToast(toast);
       }
     },
-    [activeSessionId, refreshSessions, showToast],
+    [refreshSessions, showToast],
   );
 
   const applyAgUiEvent = useCallback(
@@ -1022,8 +1115,10 @@ export const App: React.FC = () => {
       snapshotEntries = [];
       baseProjectedState = {};
       baseUsage = EMPTY_USAGE;
-      setActiveSessionId(created.id);
+      const seq = sessionGuardRef.current.beginView();
+      loadSeqRef.current = seq;
       activeSessionIdRef.current = created.id;
+      setActiveSessionId(created.id);
     }
 
     const controller = new AbortController();
@@ -1107,12 +1202,22 @@ export const App: React.FC = () => {
         });
       };
       try {
-        const detail = await fetchSessionDetail(targetSessionId);
-        // Only swap sessionDetail if the user is still viewing this session; otherwise let background finish silently.
         if (activeSessionIdRef.current === targetSessionId) {
-          setActiveSessionId(detail.id);
-          setSessionDetail(detail);
-          setSelectedProfileId(detail.profileId);
+          const token = sessionGuardRef.current.beginMutation(targetSessionId, 'detail');
+          const detail = await fetchSessionDetail(targetSessionId);
+          // Only swap sessionDetail if the user is still viewing this session and view generation; otherwise let background finish silently.
+          if (
+            activeSessionIdRef.current === targetSessionId &&
+            loadSeqRef.current === token.viewSeq &&
+            sessionGuardRef.current.canApply(token, activeSessionIdRef.current)
+          ) {
+            activeSessionIdRef.current = detail.id;
+            setActiveSessionId(detail.id);
+            setSessionDetail((prev) =>
+              sessionGuardRef.current.applyDetail(prev, detail, token, activeSessionIdRef.current),
+            );
+            setSelectedProfileId(detail.profileId);
+          }
         }
         clearLiveRun();
       } catch {

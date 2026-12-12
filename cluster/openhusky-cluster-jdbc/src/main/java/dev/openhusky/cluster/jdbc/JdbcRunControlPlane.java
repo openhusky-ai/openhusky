@@ -51,6 +51,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private static final String TYPE_STEER = "STEER";
     private static final String TYPE_FOLLOW_UP = "FOLLOW_UP";
     private static final String TYPE_INJECT = "INJECT";
+    private static final String CANCELLED_OWNER_PREFIX = "cancelled:";
+    private static final int MAX_CLAIMED_BY_LENGTH = 128;
 
     private final DataSource dataSource;
     private final SqlDialect dialect;
@@ -270,6 +272,53 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     }
 
     @Override
+    public void releaseConsumedInject(String sessionId, String commandId) {
+        if (sessionId == null || sessionId.isBlank() || commandId == null || commandId.isBlank()) {
+            return;
+        }
+        String sql = "DELETE FROM " + commandsTable
+                + " WHERE session_id = ? AND command_id = ? AND command_type = ? AND claimed_at IS NOT NULL";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, commandId);
+            ps.setString(3, TYPE_INJECT);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error releasing consumed inject command " + commandId, e);
+        }
+    }
+
+    @Override
+    public void unclaimInjects(String sessionId, List<Command.Inject> injects) {
+        if (sessionId == null || sessionId.isBlank() || injects == null || injects.isEmpty()) {
+            return;
+        }
+        JdbcSupport.inTransaction(dataSource, conn -> {
+            String sql = "UPDATE " + commandsTable
+                    + " SET claimed_at = NULL"
+                    + " WHERE session_id = ? AND command_id = ? AND command_type = ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                boolean hasAny = false;
+                for (Command.Inject inject : injects) {
+                    if (inject == null || inject.commandId() == null || inject.commandId().isBlank()) {
+                        continue;
+                    }
+                    ps.setString(1, sessionId);
+                    ps.setString(2, inject.commandId());
+                    ps.setString(3, TYPE_INJECT);
+                    ps.addBatch();
+                    hasAny = true;
+                }
+                if (hasAny) {
+                    ps.executeBatch();
+                }
+            }
+            return null;
+        }, "Failed to unclaim inject commands for session " + sessionId);
+    }
+
+    @Override
     public Optional<Command.FollowUp> pollFollowUp(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
@@ -359,6 +408,57 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 return false;
             }
             throw new IllegalStateException("JDBC error claiming approval " + approvalId, e);
+        }
+    }
+
+    @Override
+    public boolean markApprovalCancelled(String sessionId, String approvalId, String actorId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(approvalId, "approvalId");
+        String effectiveActor = (actorId != null && !actorId.isBlank()) ? actorId.trim() : "unknown";
+        String claimedBy = CANCELLED_OWNER_PREFIX + effectiveActor;
+        if (claimedBy.length() > MAX_CLAIMED_BY_LENGTH) {
+            claimedBy = claimedBy.substring(0, MAX_CLAIMED_BY_LENGTH);
+        }
+
+        String sql = "INSERT INTO " + claimsTable
+                + " (approval_id, session_id, claimed_by, claimed_at) VALUES (?, ?, ?, ?)";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, approvalId);
+            ps.setString(2, sessionId);
+            ps.setString(3, claimedBy);
+            JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(clock.instant()));
+            ps.executeUpdate();
+            return true;
+        } catch (SQLException e) {
+            if (dialect.isDuplicateKeyException(e)) {
+                return isApprovalCancelled(sessionId, approvalId);
+            }
+            throw new IllegalStateException("JDBC error marking approval cancelled " + approvalId, e);
+        }
+    }
+
+    @Override
+    public boolean isApprovalCancelled(String sessionId, String approvalId) {
+        if (sessionId == null || sessionId.isBlank() || approvalId == null || approvalId.isBlank()) {
+            return false;
+        }
+        String sql = "SELECT claimed_by FROM " + claimsTable
+                + " WHERE approval_id = ? AND session_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, approvalId);
+            ps.setString(2, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return false;
+                }
+                String existing = rs.getString(1);
+                return existing != null && existing.startsWith(CANCELLED_OWNER_PREFIX);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error checking approval cancellation " + approvalId, e);
         }
     }
 

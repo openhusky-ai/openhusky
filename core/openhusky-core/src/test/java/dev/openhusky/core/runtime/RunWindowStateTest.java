@@ -95,6 +95,9 @@ class RunWindowStateTest {
         @Override public SessionEntry appendToLeafFenced(String sessionId, long expectedEpoch, Function<String, SessionEntry> factory) {
             return delegate.appendToLeafFenced(sessionId, expectedEpoch, factory);
         }
+        @Override public long advanceFencingEpoch(String sessionId, long minPreviousEpoch) {
+            return delegate.advanceFencingEpoch(sessionId, minPreviousEpoch);
+        }
         @Override public Optional<String> currentLeafId(String sessionId) { return delegate.currentLeafId(sessionId); }
         @Override public void setLeaf(String sessionId, String leafEntryId) { delegate.setLeaf(sessionId, leafEntryId); }
         @Override public List<SessionEntry> getBranch(String sessionId, String leafEntryId) { return delegate.getBranch(sessionId, leafEntryId); }

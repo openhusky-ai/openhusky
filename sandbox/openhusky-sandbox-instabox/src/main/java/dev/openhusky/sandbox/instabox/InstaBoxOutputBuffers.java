@@ -1,13 +1,17 @@
 package dev.openhusky.sandbox.instabox;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
  * Package-private bounded UTF-8 tail buffer and incremental line emitter used for exec output streams.
  */
 final class InstaBoxOutputBuffers {
+
+    static final int MAX_OUTPUT_LINE_BYTES = 16 * 1024;
+    private static final String LINE_TRUNCATED_SUFFIX = "... [truncated]";
 
     private InstaBoxOutputBuffers() {}
 
@@ -92,11 +96,28 @@ final class InstaBoxOutputBuffers {
     }
 
     static final class LineEmitter {
+        private final int maxLineBytes;
         private final Consumer<String> consumer;
-        private final ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
+        private byte[] buf;
+        private int len = 0;
+        private boolean pendingCarriageReturn = false;
+        private boolean discardingLine = false;
 
         LineEmitter(Consumer<String> consumer) {
-            this.consumer = consumer;
+            this(MAX_OUTPUT_LINE_BYTES, consumer);
+        }
+
+        LineEmitter(int maxLineBytes, Consumer<String> consumer) {
+            if (maxLineBytes <= 0) {
+                throw new IllegalArgumentException("maxLineBytes must be > 0");
+            }
+            this.maxLineBytes = maxLineBytes;
+            this.consumer = Objects.requireNonNull(consumer, "consumer");
+            this.buf = new byte[Math.min(maxLineBytes, 256)];
+        }
+
+        int capacity() {
+            return buf.length;
         }
 
         void accept(String chunk) {
@@ -104,31 +125,137 @@ final class InstaBoxOutputBuffers {
                 return;
             }
             byte[] bytes = chunk.getBytes(StandardCharsets.UTF_8);
-            for (byte b : bytes) {
-                if (b == '\n') {
-                    emitCurrent();
+            acceptBytes(bytes, 0, bytes.length);
+        }
+
+        private void acceptBytes(byte[] chunk, int offset, int length) {
+            int end = offset + length;
+            int pos = offset;
+            while (pos < end) {
+                if (discardingLine) {
+                    while (pos < end && chunk[pos] != '\n') {
+                        pos++;
+                    }
+                    if (pos < end) {
+                        discardingLine = false;
+                        pos++;
+                    }
+                    continue;
+                }
+                if (pendingCarriageReturn) {
+                    pendingCarriageReturn = false;
+                    if (chunk[pos] == '\n') {
+                        emitNormalLine();
+                        pos++;
+                        continue;
+                    }
+                    emitTruncatedLine();
+                    discardingLine = true;
+                    continue;
+                }
+
+                int nl = pos;
+                while (nl < end && chunk[nl] != '\n') {
+                    nl++;
+                }
+                int segLen = nl - pos;
+                boolean foundNewline = nl < end;
+                int remaining = maxLineBytes - len;
+
+                if (segLen <= remaining) {
+                    if (segLen > 0) {
+                        ensureCapacity(len + segLen);
+                        System.arraycopy(chunk, pos, buf, len, segLen);
+                        len += segLen;
+                    }
+                    if (foundNewline) {
+                        emitNormalLine();
+                        pos = nl + 1;
+                    } else {
+                        pos = end;
+                    }
                 } else {
-                    lineBuf.write(b);
+                    if (remaining > 0) {
+                        ensureCapacity(maxLineBytes);
+                        System.arraycopy(chunk, pos, buf, len, remaining);
+                        len = maxLineBytes;
+                        pos += remaining;
+                    }
+                    if (pos < end && chunk[pos] == '\r') {
+                        pendingCarriageReturn = true;
+                        pos++;
+                        continue;
+                    }
+                    emitTruncatedLine();
+                    discardingLine = true;
                 }
             }
         }
 
         void flush() {
-            if (lineBuf.size() > 0) {
-                emitCurrent();
+            if (!discardingLine && (len > 0 || pendingCarriageReturn)) {
+                pendingCarriageReturn = false;
+                emitNormalLine();
             }
         }
 
-        private void emitCurrent() {
-            byte[] raw = lineBuf.toByteArray();
-            lineBuf.reset();
-            int len = (raw.length > 0 && raw[raw.length - 1] == '\r') ? raw.length - 1 : raw.length;
-            String line = new String(raw, 0, len, StandardCharsets.UTF_8);
+        private void ensureCapacity(int needed) {
+            if (needed <= buf.length) {
+                return;
+            }
+            int newCap = Math.min(maxLineBytes, Math.max(needed, buf.length * 2));
+            buf = Arrays.copyOf(buf, newCap);
+        }
+
+        private void emitNormalLine() {
+            int effectiveLen = (len > 0 && buf[len - 1] == '\r') ? len - 1 : len;
+            String line = new String(buf, 0, effectiveLen, StandardCharsets.UTF_8);
+            len = 0;
+            deliver(line);
+        }
+
+        private void emitTruncatedLine() {
+            int safeLen = utf8SafePrefixLength(buf, len);
+            String line = new String(buf, 0, safeLen, StandardCharsets.UTF_8) + LINE_TRUNCATED_SUFFIX;
+            len = 0;
+            deliver(line);
+        }
+
+        private void deliver(String line) {
             try {
                 consumer.accept(line);
             } catch (Exception ignored) {
                 // Callback exceptions must not break stream draining.
             }
+        }
+
+        static int utf8SafePrefixLength(byte[] bytes, int length) {
+            if (length <= 0) {
+                return 0;
+            }
+            int last = bytes[length - 1] & 0xFF;
+            if ((last & 0x80) == 0) {
+                return length;
+            }
+            int i = length - 1;
+            int contBytes = 0;
+            while (i > 0 && (bytes[i] & 0xC0) == 0x80 && contBytes < 3) {
+                i--;
+                contBytes++;
+            }
+            int lead = bytes[i] & 0xFF;
+            int expectedLen;
+            if ((lead & 0xE0) == 0xC0) {
+                expectedLen = 2;
+            } else if ((lead & 0xF0) == 0xE0) {
+                expectedLen = 3;
+            } else if ((lead & 0xF8) == 0xF0) {
+                expectedLen = 4;
+            } else {
+                return length;
+            }
+            int available = length - i;
+            return available < expectedLen ? i : length;
         }
     }
 }

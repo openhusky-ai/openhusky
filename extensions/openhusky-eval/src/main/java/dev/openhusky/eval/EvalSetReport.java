@@ -1,6 +1,7 @@
 package dev.openhusky.eval;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import dev.openhusky.ai.model.Message;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -282,10 +283,31 @@ public record EvalSetReport(
         if (cassette == null) {
             return "";
         }
+        Object rawTurnOutputs = cassette.metadata().get("turnAssistantOutputs");
+        if (rawTurnOutputs instanceof List<?> turnOutputs && !turnOutputs.isEmpty()) {
+            Object last = turnOutputs.get(turnOutputs.size() - 1);
+            return last != null ? String.valueOf(last) : "";
+        }
         List<RecordedStep> steps = cassette.steps();
+        if (steps == null || steps.isEmpty()) {
+            return "";
+        }
+        RecordedStep lastStep = steps.get(steps.size() - 1);
+        int lastTurnUserCount = (lastStep != null && lastStep.request() != null && lastStep.request().messages() != null)
+                ? countNonCompactionUserMessages(lastStep.request().messages())
+                : -1;
         for (int i = steps.size() - 1; i >= 0; i--) {
             RecordedStep step = steps.get(i);
-            if (step != null && step.response() != null && step.response().message() != null) {
+            if (step == null) {
+                continue;
+            }
+            if (lastTurnUserCount >= 0 && step.request() != null && step.request().messages() != null) {
+                int stepUserCount = countNonCompactionUserMessages(step.request().messages());
+                if (stepUserCount < lastTurnUserCount) {
+                    break;
+                }
+            }
+            if (step.response() != null && step.response().message() != null) {
                 String text = step.response().message().plainText();
                 if (text != null && !text.isEmpty()) {
                     return text;
@@ -293,6 +315,24 @@ public record EvalSetReport(
             }
         }
         return "";
+    }
+
+    static boolean isCompactionUserMessage(Message.UserMessage um) {
+        if (um.metadata() != null && um.metadata().containsKey("compactionEntryId")) {
+            return true;
+        }
+        String text = um.plainText();
+        return text != null && text.trim().startsWith("<compacted_history>");
+    }
+
+    private static int countNonCompactionUserMessages(List<Message> messages) {
+        int count = 0;
+        for (Message msg : messages) {
+            if (msg instanceof Message.UserMessage um && !isCompactionUserMessage(um)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static long median(long[] durations) {

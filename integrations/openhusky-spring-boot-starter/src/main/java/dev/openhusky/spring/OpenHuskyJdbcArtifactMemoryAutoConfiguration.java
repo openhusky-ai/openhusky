@@ -55,7 +55,12 @@ public class OpenHuskyJdbcArtifactMemoryAutoConfiguration {
         if (tablePrefix != null) {
             builder.tablePrefix(tablePrefix);
         }
-        sqlDialectProvider.ifUnique(builder::dialect);
+        SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                sqlDialectProvider, SqlDialect.class,
+                "Mark the intended SqlDialect bean @Primary or remove the duplicate SqlDialect bean.");
+        if (dialect != null) {
+            builder.dialect(dialect);
+        }
         return builder.build();
     }
 
@@ -78,7 +83,12 @@ public class OpenHuskyJdbcArtifactMemoryAutoConfiguration {
         if (tablePrefix != null) {
             builder.tablePrefix(tablePrefix);
         }
-        sqlDialectProvider.ifUnique(builder::dialect);
+        SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                sqlDialectProvider, SqlDialect.class,
+                "Mark the intended SqlDialect bean @Primary or remove the duplicate SqlDialect bean.");
+        if (dialect != null) {
+            builder.dialect(dialect);
+        }
         return builder.build();
     }
 

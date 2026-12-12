@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Shell execution implementation backing {@link SandboxToolkit.ShellExecTool}.
@@ -58,23 +59,27 @@ final class SandboxShellRunner {
         }
         int timeoutSeconds = SandboxToolArgs.clamp(rawTimeout != null ? rawTimeout : defaultSec, 1, maxSec);
 
-        AtomicLong lastProgressNanos = new AtomicLong(0L);
+        Consumer<String> onOutputLine = null;
+        if (context != null && context.hasProgressEmitter()) {
+            AtomicLong lastProgressNanos = new AtomicLong(0L);
+            onOutputLine = line -> {
+                if (line == null || line.isBlank()) {
+                    return;
+                }
+                long now = System.nanoTime();
+                long prev = lastProgressNanos.get();
+                if ((prev == 0L || now - prev >= PROGRESS_THROTTLE_NANOS)
+                        && lastProgressNanos.compareAndSet(prev, now)) {
+                    context.emitProgress(OutputTruncator.truncateLine(line, 240).text());
+                }
+            };
+        }
         ExecRequest req = ExecRequest.builder(command)
                 .workingDirectory(cwd == null ? SandboxPaths.ROOT : cwd)
                 .timeout(Duration.ofSeconds(timeoutSeconds))
                 .abortSignal(context != null ? context.abortSignal() : null)
                 .maxOutputBytes(maxOutputBytes)
-                .onOutputLine(line -> {
-                    if (context == null || line == null || line.isBlank()) {
-                        return;
-                    }
-                    long now = System.nanoTime();
-                    long prev = lastProgressNanos.get();
-                    if ((prev == 0L || now - prev >= PROGRESS_THROTTLE_NANOS)
-                            && lastProgressNanos.compareAndSet(prev, now)) {
-                        context.emitProgress(OutputTruncator.truncateLine(line, 240).text());
-                    }
-                })
+                .onOutputLine(onOutputLine)
                 .build();
 
         final ExecResult result;

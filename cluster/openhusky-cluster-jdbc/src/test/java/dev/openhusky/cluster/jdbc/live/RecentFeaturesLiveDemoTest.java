@@ -552,8 +552,11 @@ class RecentFeaturesLiveDemoTest {
     void demo5_unifiedAsyncSubagentWaitSecondsAndAgUiWakeupBridge() throws Exception {
         LiveEnv env = requireLiveEnv();
         JdbcDataSource ds = newH2PgDataSource("live_demo_5");
-        JdbcSessionStore sessionStore = JdbcSessionStore.builder(ds).schemaAutoInit(true).build();
         JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(ds).schemaAutoInit(true).build();
+        JdbcSessionStore sessionStore = JdbcSessionStore.builder(ds)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseManager.fencingGuard())
+                .build();
         JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
         JdbcBackgroundTaskStore taskStore = JdbcBackgroundTaskStore.builder(ds).schemaAutoInit(true).build();
         JdbcEventStreamLog eventStreamLog = JdbcEventStreamLog.builder(ds).schemaAutoInit(true).build();
@@ -702,8 +705,11 @@ class RecentFeaturesLiveDemoTest {
     void demo6_durableScheduledWakeupTimerConditionAndHitlSuspendSafety() throws Exception {
         LiveEnv env = requireLiveEnv();
         JdbcDataSource ds = newH2PgDataSource("live_demo_6");
-        JdbcSessionStore sessionStore = JdbcSessionStore.builder(ds).schemaAutoInit(true).build();
         JdbcSessionLeaseManager leaseManager = JdbcSessionLeaseManager.builder(ds).schemaAutoInit(true).build();
+        JdbcSessionStore sessionStore = JdbcSessionStore.builder(ds)
+                .schemaAutoInit(true)
+                .fencingGuard(leaseManager.fencingGuard())
+                .build();
         JdbcRunControlPlane controlPlane = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
         JdbcScheduleStore scheduleStore = JdbcScheduleStore.builder(ds).schemaAutoInit(true).build();
         JdbcBackgroundTaskStore taskStore = JdbcBackgroundTaskStore.builder(ds).schemaAutoInit(true).build();

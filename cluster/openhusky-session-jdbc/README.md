@@ -21,10 +21,10 @@ Pure-JDBC `SessionStore` implementation for **PostgreSQL**, **MySQL**, **H2**, a
 - **Built-in & Extensible `SqlDialect` SPI**:
   - Built-in `JdbcDialect`: `POSTGRESQL`, `MYSQL`, `H2` (auto-detected from `DataSource` metadata).
   - Enterprise dialects (Oracle, SQL Server, Dameng DM8, OceanBase, KingbaseES, etc.): implement `dev.openhusky.session.jdbc.SqlDialect` and register via `META-INF/services/dev.openhusky.session.jdbc.SqlDialect` or pass `.dialect(myDialect)`.
-- **Versioned Flyway / Liquibase SQL Migrations**:
-  - `META-INF/openhusky/sql/postgresql/V1__openhusky_session.sql`
-  - `META-INF/openhusky/sql/mysql/V1__openhusky_session.sql`
-  - `META-INF/openhusky/sql/V1__openhusky_session.sql` (portable default)
+- **Versioned Flyway / Liquibase SQL Migrations** (select **one** flat sibling dialect directory — never the parent `META-INF/openhusky/sql/` root):
+  - `classpath:META-INF/openhusky/sql/postgresql` (`V1__openhusky_session.sql`)
+  - `classpath:META-INF/openhusky/sql/mysql` (`V1__openhusky_session.sql`)
+  - `classpath:META-INF/openhusky/sql/generic` (`V1__openhusky_session.sql`, portable standard SQL)
 - **Virtual-Thread Safe**: Never holds `synchronized` locks across database I/O.
 
 ## Quickstart

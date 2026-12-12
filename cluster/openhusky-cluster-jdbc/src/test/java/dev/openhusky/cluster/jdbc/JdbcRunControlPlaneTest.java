@@ -186,4 +186,93 @@ class JdbcRunControlPlaneTest {
             assertTrue(podB.drainInject("s-inj").isEmpty());
         }
     }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void releaseConsumedInjectAndUnclaimInjectsManageInjectLifecycleCleanly(JdbcDialect mode) {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_inj_lifecycle");
+        try (JdbcRunControlPlane podA = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
+             JdbcRunControlPlane podB = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build()) {
+
+            Instant t0 = Instant.parse("2026-12-10T12:00:00Z");
+            RunControlPlane.Command.Inject inj1 = new RunControlPlane.Command.Inject(
+                    "inj-lc-1", "s-lc", "first", "SCHEDULE", Map.of(), false, "scheduler", t0);
+            RunControlPlane.Command.Inject inj2 = new RunControlPlane.Command.Inject(
+                    "inj-lc-2", "s-lc", "second", "SUBAGENT", Map.of(), false, "subagent", t0.plusSeconds(1));
+            RunControlPlane.Command.Inject unclaimed = new RunControlPlane.Command.Inject(
+                    "inj-lc-3", "s-lc", "still-unclaimed", "EXTERNAL", Map.of(), false, "u1", t0.plusSeconds(2));
+
+            assertTrue(podA.publishIdempotent(inj1));
+            assertTrue(podA.publishIdempotent(inj2));
+
+            // Drain claims inj1 and inj2
+            List<RunControlPlane.Command.Inject> drained = podA.drainInject("s-lc");
+            assertEquals(List.of("inj-lc-1", "inj-lc-2"),
+                    drained.stream().map(RunControlPlane.Command.Inject::commandId).toList());
+            assertTrue(podB.drainInject("s-lc").isEmpty());
+
+            // unclaimInjects restores inj1 & inj2 so Pod B can drain them again in FIFO order
+            podA.unclaimInjects("s-lc", drained);
+            List<RunControlPlane.Command.Inject> redrained = podB.drainInject("s-lc");
+            assertEquals(List.of("inj-lc-1", "inj-lc-2"),
+                    redrained.stream().map(RunControlPlane.Command.Inject::commandId).toList());
+
+            // Publish an unclaimed inject and verify releaseConsumedInject does NOT delete unclaimed rows
+            assertTrue(podA.publishIdempotent(unclaimed));
+            podA.releaseConsumedInject("s-lc", "inj-lc-3");
+            assertEquals(List.of("inj-lc-3"),
+                    podB.drainInject("s-lc").stream().map(RunControlPlane.Command.Inject::commandId).toList());
+
+            // While inj-lc-1 is claimed, duplicate publishIdempotent returns false
+            assertFalse(podA.publishIdempotent(inj1));
+
+            // releaseConsumedInject deletes the claimed row so commandId is no longer retained
+            podB.releaseConsumedInject("s-lc", "inj-lc-1");
+            assertTrue(podA.publishIdempotent(inj1), "Released consumed inject commandId should be re-publishable");
+            assertEquals(List.of("inj-lc-1"),
+                    podA.drainInject("s-lc").stream().map(RunControlPlane.Command.Inject::commandId).toList());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void markApprovalCancelledRacesAtomicallyWithTryClaimApprovalAcrossPods(JdbcDialect mode) {
+        DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_cancel_approval");
+        try (JdbcRunControlPlane podA = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build();
+             JdbcRunControlPlane podB = JdbcRunControlPlane.builder(ds).schemaAutoInit(true).build()) {
+
+            // 1. Initially not cancelled
+            assertFalse(podA.isApprovalCancelled("s-1", "apr-1"));
+            assertFalse(podB.isApprovalCancelled("s-1", "apr-1"));
+
+            // 2. Marking cancelled succeeds and is visible across pods
+            assertTrue(podA.markApprovalCancelled("s-1", "apr-1", "actor-a"));
+            assertTrue(podA.isApprovalCancelled("s-1", "apr-1"));
+            assertTrue(podB.isApprovalCancelled("s-1", "apr-1"));
+
+            // 3. Subsequent tryClaimApproval fails (cannot claim a cancelled approval)
+            assertFalse(podB.tryClaimApproval("s-1", "apr-1", "pod-b"));
+            assertTrue(podB.isApprovalCancelled("s-1", "apr-1"));
+
+            // 4. Repeated markApprovalCancelled is idempotent across pods
+            assertTrue(podB.markApprovalCancelled("s-1", "apr-1", "actor-b"));
+            assertTrue(podA.isApprovalCancelled("s-1", "apr-1"));
+
+            // 5. Different approvalId or different sessionId does NOT match
+            assertFalse(podA.isApprovalCancelled("s-1", "apr-other"));
+            assertFalse(podA.isApprovalCancelled("s-other", "apr-1"));
+
+            // 6. Already-claimed approval is NOT overwritten by markApprovalCancelled
+            assertTrue(podA.tryClaimApproval("s-1", "apr-claimed", "pod-a"));
+            assertFalse(podB.markApprovalCancelled("s-1", "apr-claimed", "actor-cancel"));
+            assertFalse(podA.isApprovalCancelled("s-1", "apr-claimed"));
+            assertFalse(podB.isApprovalCancelled("s-1", "apr-claimed"));
+
+            // 7. Long actorId is safely truncated to fit VARCHAR(128)
+            String longActor = "x".repeat(200);
+            assertTrue(podA.markApprovalCancelled("s-1", "apr-long", longActor));
+            assertTrue(podB.isApprovalCancelled("s-1", "apr-long"));
+            assertFalse(podB.tryClaimApproval("s-1", "apr-long", "pod-b"));
+        }
+    }
 }

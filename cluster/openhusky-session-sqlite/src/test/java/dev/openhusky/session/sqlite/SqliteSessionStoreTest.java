@@ -11,6 +11,7 @@ import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.SessionStoreContractTest;
 import dev.openhusky.session.SessionSummary;
+import dev.openhusky.session.StaleSessionWriteException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.SQLiteDataSource;
@@ -180,6 +181,67 @@ class SqliteSessionStoreTest extends SessionStoreContractTest {
             assertEquals("billing", SessionProjector.project(window.entries()).activeProfileId());
             assertEquals(List.of("s-prof"), store.list(SessionQuery.builder().tenantId("t1").textQuery("billing").build())
                     .stream().map(SessionSummary::id).toList());
+        }
+    }
+
+    @Test
+    void advancesFencingEpochMonotonicallyAcrossReopensWithoutPhantomRows(@TempDir Path tempDir) {
+        Path dbPath = tempDir.resolve("fencing-reopen.db");
+        Instant t0 = Instant.parse("2026-12-12T05:00:00Z");
+
+        long epochAfterRun1;
+        try (SqliteSessionStore store1 = SqliteSessionStore.open(dbPath)) {
+            // Advancing before session exists MUST NOT insert a phantom row
+            long preCreateEpoch = store1.advanceFencingEpoch("s-fence", 0L);
+            assertEquals(1L, preCreateEpoch);
+            assertTrue(store1.getHeader("s-fence").isEmpty(), "advanceFencingEpoch must not create a phantom row");
+
+            // Advancing again increases pending epoch and stale token is rejected even before row creation
+            long secondPending = store1.advanceFencingEpoch("s-fence", preCreateEpoch);
+            assertEquals(2L, secondPending);
+            assertThrows(StaleSessionWriteException.class, () ->
+                    store1.appendToLeafFenced("s-fence", 1L,
+                            p -> new SessionEntry.MessageEntry("stale-0", p, t0, Message.UserMessage.of("stale"))));
+            assertTrue(store1.getHeader("s-fence").isEmpty());
+
+            // Explicit create seeds the pending epoch into the persisted row
+            store1.create(SessionHeader.builder("s-fence").createdAt(t0).tenantId("t1").build());
+            assertEquals(2L, store1.loadHead("s-fence").orElseThrow().fencingEpoch());
+
+            store1.appendToLeafFenced("s-fence", secondPending,
+                    p -> new SessionEntry.MessageEntry("e1", p, t0.plusSeconds(1), Message.UserMessage.of("turn1")));
+            epochAfterRun1 = store1.advanceFencingEpoch("s-fence", secondPending);
+            assertEquals(3L, epochAfterRun1);
+            store1.appendToLeafFenced("s-fence", epochAfterRun1,
+                    p -> new SessionEntry.MessageEntry("e2", p, t0.plusSeconds(2), Message.AssistantMessage.text("reply1")));
+        }
+
+        // Reopen DB (simulating process restart where in-memory counters reset to 0)
+        long epochAfterRestart1;
+        try (SqliteSessionStore store2 = SqliteSessionStore.open(dbPath)) {
+            epochAfterRestart1 = store2.advanceFencingEpoch("s-fence", 0L);
+            assertTrue(epochAfterRestart1 > epochAfterRun1,
+                    "Post-restart epoch must advance strictly past persisted epoch");
+            // Old pre-restart token is rejected
+            assertThrows(StaleSessionWriteException.class, () ->
+                    store2.appendToLeafFenced("s-fence", epochAfterRun1,
+                            p -> new SessionEntry.MessageEntry("stale-1", p, t0.plusSeconds(3), Message.UserMessage.of("zombie"))));
+            // New post-restart token succeeds and preserves history
+            store2.appendToLeafFenced("s-fence", epochAfterRestart1,
+                    p -> new SessionEntry.MessageEntry("e3", p, t0.plusSeconds(4), Message.UserMessage.of("turn2")));
+            assertEquals(3, store2.getActiveBranch("s-fence").size());
+        }
+
+        // Second reopen
+        try (SqliteSessionStore store3 = SqliteSessionStore.open(dbPath)) {
+            long epochAfterRestart2 = store3.advanceFencingEpoch("s-fence", 0L);
+            assertTrue(epochAfterRestart2 > epochAfterRestart1);
+            assertThrows(StaleSessionWriteException.class, () ->
+                    store3.appendToLeafFenced("s-fence", epochAfterRestart1,
+                            p -> new SessionEntry.MessageEntry("stale-2", p, t0.plusSeconds(5), Message.UserMessage.of("zombie2"))));
+            store3.appendToLeafFenced("s-fence", epochAfterRestart2,
+                    p -> new SessionEntry.MessageEntry("e4", p, t0.plusSeconds(6), Message.AssistantMessage.text("reply2")));
+            assertEquals(4, store3.getActiveBranch("s-fence").size());
         }
     }
 }

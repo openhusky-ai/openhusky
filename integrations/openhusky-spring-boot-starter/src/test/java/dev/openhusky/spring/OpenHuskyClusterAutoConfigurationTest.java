@@ -17,6 +17,7 @@ import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
@@ -27,7 +28,10 @@ import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.RuntimeShuttingDownException;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.StaleSessionWriteException;
+import dev.openhusky.session.jdbc.JdbcFencingGuard;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -38,6 +42,7 @@ import org.springframework.context.SmartLifecycle;
 
 import javax.sql.DataSource;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -251,6 +256,49 @@ class OpenHuskyClusterAutoConfigurationTest {
                     // New runs are immediately rejected with RuntimeShuttingDownException
                     assertThatThrownBy(() -> runtime.openSession("s-life-2", Principal.anonymous()).prompt("after stop"))
                             .isInstanceOf(RuntimeShuttingDownException.class);
+                });
+    }
+
+    @Test
+    void jdbcClusterAutoWiresFencingGuardAndCustomSessionTablePrefixEndToEnd() {
+        DataSource ds = newH2DataSource("jdbc_fencing_wiring");
+        contextRunner
+                .withPropertyValues(
+                        "openhusky.cluster.mode=jdbc",
+                        "openhusky.cluster.schema-auto-init=true",
+                        "openhusky.cluster.table-prefix=cl_pref_",
+                        "openhusky.session.jdbc.table-prefix=sess_pref_"
+                )
+                .withBean(DataSource.class, () -> ds)
+                .withBean(LlmProvider.class, OpenHuskyClusterAutoConfigurationTest::echoProvider)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(JdbcFencingGuard.class);
+
+                    JdbcSessionStore store = context.getBean(JdbcSessionStore.class);
+                    JdbcSessionLeaseManager leaseManager = context.getBean(JdbcSessionLeaseManager.class);
+                    assertThat(store.tablePrefix()).isEqualTo("sess_pref_");
+                    assertThat(leaseManager.tablePrefix()).isEqualTo("cl_pref_");
+                    assertThat(leaseManager.sessionTablePrefix()).isEqualTo("sess_pref_");
+
+                    // Acquire lease 1 (no write), release, acquire lease 2 (no write) -> stale token 1 rejected via wired JdbcFencingGuard!
+                    String sid = "spring-fenced-s1";
+                    SessionLease lease1 = leaseManager.tryAcquire(sid, "pod-1", "prompt", Duration.ofSeconds(30)).orElseThrow();
+                    assertThat(lease1.fencingToken()).isEqualTo(1L);
+                    lease1.close();
+
+                    SessionLease lease2 = leaseManager.tryAcquire(sid, "pod-2", "prompt", Duration.ofSeconds(30)).orElseThrow();
+                    assertThat(lease2.fencingToken()).isEqualTo(2L);
+
+                    assertThatThrownBy(() -> store.appendToLeafFenced(sid, 1L, parent ->
+                            new SessionEntry.MessageEntry("e-stale", parent, Instant.now(), Message.UserMessage.of("stale"))))
+                            .isInstanceOf(StaleSessionWriteException.class);
+                    assertThat(store.getHeader(sid)).isEmpty();
+
+                    store.appendToLeafFenced(sid, 2L, parent ->
+                            new SessionEntry.MessageEntry("e-ok", parent, Instant.now(), Message.UserMessage.of("valid")));
+                    assertThat(store.currentLeafId(sid)).contains("e-ok");
+                    lease2.close();
                 });
     }
 }
