@@ -263,6 +263,7 @@ class ParallelFlowNestedAndAtomicMergeTest {
     void rejectedSubmissionAbortsAndAwaitsAlreadySubmittedFuturesWithoutShuttingDownCallerExecutor() {
         ExecutorService backing = Executors.newFixedThreadPool(2);
         AtomicInteger submissions = new AtomicInteger();
+        CountDownLatch firstStarted = new CountDownLatch(1);
         ExecutorService rejectingOnSecond = new AbstractExecutorService() {
             @Override
             public void shutdown() { backing.shutdown(); }
@@ -279,6 +280,11 @@ class ParallelFlowNestedAndAtomicMergeTest {
             @Override
             public void execute(Runnable command) {
                 if (submissions.incrementAndGet() == 2) {
+                    try {
+                        firstStarted.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                     throw new RejectedExecutionException("queue full");
                 }
                 backing.execute(command);
@@ -294,6 +300,7 @@ class ParallelFlowNestedAndAtomicMergeTest {
 
                 @Override
                 public FlowResult execute(FlowContext context) {
+                    firstStarted.countDown();
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
                     while (!context.abortSignal().isAborted() && System.nanoTime() < deadline) {
                         Thread.onSpinWait();
