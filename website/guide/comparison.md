@@ -1,10 +1,10 @@
 # Framework Comparison
 
-OpenHusky `0.7.0` is built as an **embeddable Agent Runtime & Harness** rather than a prompt-chaining SDK or a Spring-coupled abstraction layer. This page compares OpenHusky honestly against the leading Java agent ecosystems so you can pick the right tool for your workload.
+OpenHusky `0.7.1` is built as an **embeddable Agent Runtime & Harness** rather than a prompt-chaining SDK or a Spring-coupled abstraction layer. This page compares OpenHusky honestly against the leading Java agent ecosystems so you can pick the right tool for your workload.
 
 ## Side-by-Side Capability Matrix
 
-| Capability | OpenHusky `0.7.0` | Spring AI | LangChain4j | Google ADK (Java) | AgentScope Java |
+| Capability | OpenHusky `0.7.1` | Spring AI | LangChain4j | Google ADK (Java) | AgentScope Java |
 | --- | --- | --- | --- | --- | --- |
 | **Core Framework Coupling** | Zero-framework core (JDK 17+, Jackson, SLF4J); optional Spring Boot 3.x starter | Tightly coupled to Spring Boot / Spring ecosystem | Zero-framework core + Spring Boot starter | RxJava 3 reactive core | Reactor / Netty oriented |
 | **Concurrency Model** | Native JDK 21+ Virtual Threads (JDK 17 fallback via `HuskyExecutors`) | Servlet / WebFlux (Reactor) | Blocking threads / optional async | RxJava `Flowable` / `Single` | Reactive streams |

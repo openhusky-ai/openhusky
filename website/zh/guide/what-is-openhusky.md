@@ -57,6 +57,6 @@ core/openhusky-ai ◄── core/openhusky-session ◄── core/openhusky-core
 
 ## 下一步
 
-- [快速开始](/zh/guide/getting-started) — 5 分钟引入 `0.7.0` BOM，运行首个流式 Agent 并打开嵌入式 DevUI
+- [快速开始](/zh/guide/getting-started) — 5 分钟引入 `0.7.1` BOM，运行首个流式 Agent 并打开嵌入式 DevUI
 - [框架选型对比](/zh/guide/comparison) — 客观对比 OpenHusky 与主流 Java Agent 框架的设计取舍
 - [模型与云网关](/zh/guide/providers) — 深入了解统一模型接入、动态鉴权与企业级容错

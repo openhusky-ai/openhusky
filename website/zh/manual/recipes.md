@@ -221,7 +221,7 @@ void candidateMustNotRegressAgainstBaseline() {
 
 ```java
 McpServer server = McpServer.builder()
-        .serverInfo("acme-platform-mcp", "0.7.0")
+        .serverInfo("acme-platform-mcp", "0.7.1")
         .instructions("使用 lookup_sku 查询商品，使用 pricing_advisor 咨询折扣策略。")
         .toolsFrom(new CatalogMcpTools())
         .agentTool("pricing_advisor", "咨询内置企业定价专家 Agent", advisorRuntime)

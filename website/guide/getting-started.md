@@ -8,7 +8,7 @@ Build a streaming tool-calling agent in pure Java 17+ (native Virtual Threads on
 - **Maven 3.9+** or **Gradle 8+**
 - An API key for OpenAI, Anthropic, Google Gemini, Azure OpenAI, or any OpenAI-compatible gateway (or run completely offline with a stub `LlmProvider`)
 
-## 1. Add the OpenHusky BOM (`0.7.0`)
+## 1. Add the OpenHusky BOM (`0.7.1`)
 
 Import `openhusky-bom` so every module version stays aligned. Add `openhusky-core` for the runtime and `openhusky-devui` for the one-line visual inspector.
 
@@ -20,7 +20,7 @@ Import `openhusky-bom` so every module version stays aligned. Add `openhusky-cor
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.0</version>
+            <version>0.7.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -41,7 +41,7 @@ Import `openhusky-bom` so every module version stays aligned. Add `openhusky-cor
 
 ```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.7.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.1"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-devui")
 }

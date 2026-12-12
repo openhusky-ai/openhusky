@@ -1,6 +1,6 @@
 # 快速开始
 
-本指南带你用 5 分钟接入 OpenHusky `0.7.0`：通过 Maven BOM 引入核心依赖、编写一个带 `@Tool` 工具的流式 Agent，并用一行代码拉起嵌入式 DevUI 进行实时对话与链路观测。
+本指南带你用 5 分钟接入 OpenHusky `0.7.1`：通过 Maven BOM 引入核心依赖、编写一个带 `@Tool` 工具的流式 Agent，并用一行代码拉起嵌入式 DevUI 进行实时对话与链路观测。
 
 ## 环境要求
 
@@ -20,7 +20,7 @@
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.0</version>
+            <version>0.7.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -44,7 +44,7 @@
 
 ```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.7.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.1"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-devui") // 可选：嵌入式 DevUI
 }

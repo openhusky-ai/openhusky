@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS Architecture Manual
 
-Building a B2B or consumer SaaS agent requires strict boundaries between tenants across every layer: HTTP auth, session history, dynamic tools, MCP sessions, LLM API keys (BYOK), guardrails, quotas, artifacts, memories, RAG retrieval, and GDPR erasure. This manual walks through the complete OpenHusky `0.7.0` multi-tenant architecture.
+Building a B2B or consumer SaaS agent requires strict boundaries between tenants across every layer: HTTP auth, session history, dynamic tools, MCP sessions, LLM API keys (BYOK), guardrails, quotas, artifacts, memories, RAG retrieval, and GDPR erasure. This manual walks through the complete OpenHusky `0.7.1` multi-tenant architecture.
 
 ## Architecture Overview
 

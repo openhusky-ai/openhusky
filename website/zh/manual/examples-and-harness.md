@@ -1,6 +1,6 @@
 # 示例项目与 Harness 工作台
 
-OpenHusky 仓库自带开箱即用的 **Coding Agent Harness 工作台（`openhusky-harness`）** 以及 **6 套覆盖全部 `0.7.0` 核心能力的端到端可运行示例（`openhusky-examples`）**。所有示例默认自带确定性离线演示模式，无需配置任何云端 API Key 即可一键运行体验。
+OpenHusky 仓库自带开箱即用的 **Coding Agent Harness 工作台（`openhusky-harness`）** 以及 **6 套覆盖全部 `0.7.1` 核心能力的端到端可运行示例（`openhusky-examples`）**。所有示例默认自带确定性离线演示模式，无需配置任何云端 API Key 即可一键运行体验。
 
 ## 快速克隆与编译
 

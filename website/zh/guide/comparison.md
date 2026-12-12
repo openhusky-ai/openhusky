@@ -1,10 +1,10 @@
 # 框架选型对比
 
-Java 生态已经涌现出多个优秀的 AI 与 Agent 框架。不同的框架在定位、依赖模型和运行时假设上各有侧重。本文基于 OpenHusky `0.7.0` 的真实能力，从架构和生产工程视角给出客观对比，帮助你做出最适合团队的选型。
+Java 生态已经涌现出多个优秀的 AI 与 Agent 框架。不同的框架在定位、依赖模型和运行时假设上各有侧重。本文基于 OpenHusky `0.7.1` 的真实能力，从架构和生产工程视角给出客观对比，帮助你做出最适合团队的选型。
 
 ## 核心能力全景对比
 
-| 维度 | OpenHusky `0.7.0` | Spring AI | LangChain4j | Google ADK for Java | AgentScope Java |
+| 维度 | OpenHusky `0.7.1` | Spring AI | LangChain4j | Google ADK for Java | AgentScope Java |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **核心定位** | 零框架可嵌入 Agent 运行时 & Harness | Spring 生态 AI 抽象层与 Starter 集 | 通用 Java LLM 应用开发工具箱 | Google 出品的多 Agent 开发套件（偏 Gemini/Vertex） | 面向多智能体消息协作的 Actor 风格框架 |
 | **框架与运行时依赖** | 零框架核心（JDK 17+，JDK 21+ 原生虚拟线程）；无 Reactor/Netty 强绑 | 强绑定 Spring Framework / Spring Boot | 独立库，各扩展引入对应 HTTP/SDK 依赖 | 依赖 RxJava / Vert.x 等异步栈与 Google 生态组件 | 依赖 Project Reactor 响应式栈 |

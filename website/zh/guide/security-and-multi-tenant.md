@@ -63,7 +63,7 @@ RunResult resumed = session.resumeApproval(approvalId, modified);
 
 ## 4. 内核级安全护栏：输入与流式输出
 
-OpenHusky `0.7.0` 在内核提供了无需外部网关即可生效的输入与输出安全护栏，触发时统一发出 `AgentEvent.GuardrailTriggered`（AG-UI 映射为 `openhusky:guardrail_triggered`）并计入 OTel 指标：
+OpenHusky `0.7.1` 在内核提供了无需外部网关即可生效的输入与输出安全护栏，触发时统一发出 `AgentEvent.GuardrailTriggered`（AG-UI 映射为 `openhusky:guardrail_triggered`）并计入 OTel 指标：
 
 ### 输入护栏：`InputGuardrail`
 

@@ -1,8 +1,8 @@
 # 模块矩阵与依赖边界
 
-OpenHusky `0.7.0` 仓库共包含 **21 个 Maven Reactor 模块**（含根父 POM `openhusky-parent` 与 20 个子模块），对外通过 `openhusky-bom` 统一发布 **18 个 Maven 制品**（BOM 本身 + 17 个可组合库模块）。所有模块间的依赖方向与零框架约束均由 ArchUnit 守卫测试在每次构建时自动强制校验。
+OpenHusky `0.7.1` 仓库共包含 **21 个 Maven Reactor 模块**（含根父 POM `openhusky-parent` 与 20 个子模块），对外通过 `openhusky-bom` 统一发布 **18 个 Maven 制品**（BOM 本身 + 17 个可组合库模块）。所有模块间的依赖方向与零框架约束均由 ArchUnit 守卫测试在每次构建时自动强制校验。
 
-## 21 模块完整矩阵（`0.7.0`）
+## 21 模块完整矩阵（`0.7.1`）
 
 | 模块路径 | ArtifactId | 层级 | BOM 发布 | 职责与核心依赖 |
 | :--- | :--- | :--- | :---: | :--- |
@@ -48,7 +48,7 @@ OpenHusky `0.7.0` 仓库共包含 **21 个 Maven Reactor 模块**（含根父 PO
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.0</version>
+            <version>0.7.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -58,7 +58,7 @@ OpenHusky `0.7.0` 仓库共包含 **21 个 Maven Reactor 模块**（含根父 PO
 
 ```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.7.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.1"))
     implementation("dev.openhusky:openhusky-core")
     // 按需追加其他模块，无需填写版本号
 }

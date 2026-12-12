@@ -1,4 +1,4 @@
-# `openhusky-examples` (OpenHusky `0.7.0`)
+# `openhusky-examples` (OpenHusky `0.7.1`)
 
 Runnable, 100% offline-tested reference agents and end-to-end walkthroughs built on `openhusky-core`, `openhusky-flow`, `openhusky-eval`, `openhusky-devui`, `openhusky-mcp`, `openhusky-agui`, `openhusky-skills`, `openhusky-otel`, `openhusky-session`, and `openhusky-ai`.
 
@@ -52,7 +52,7 @@ Every CLI example below uses a deterministic scripted offline `LlmProvider` so y
 ./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.ecommerce.EcommerceGuideExample
 ```
 
-### 2.2 Enterprise Operations Assistant (`0.7.0`: RFC-020, RFC-022, RFC-024, RFC-025)
+### 2.2 Enterprise Operations Assistant (`0.7.1`: RFC-020, RFC-022, RFC-024, RFC-025)
 **File**: [EnterpriseAssistantExample.java](src/main/java/dev/openhusky/examples/enterprise/EnterpriseAssistantExample.java)
 - Dynamic `ToolProvider` + `ToolContext.state(...)` + compile-time type-safe `ToolContextKey<T>`
 - Kernel guardrails: `RegexPiiGuardrail` (`InputGuardrail` input PII redaction) & `KeywordBlocklistGuardrail` (`OutputStreamGuardrail` split-chunk streaming masking)
@@ -66,7 +66,7 @@ Every CLI example below uses a deterministic scripted offline `LlmProvider` so y
 ./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.enterprise.EnterpriseAssistantExample
 ```
 
-### 2.3 Multi-Agent Handoffs & Deterministic Flow (`0.7.0`: RFC-025)
+### 2.3 Multi-Agent Handoffs & Deterministic Flow (`0.7.1`: RFC-025)
 **File**: [MultiAgentHandoffAndFlowExample.java](src/main/java/dev/openhusky/examples/multiagent/MultiAgentHandoffAndFlowExample.java)
 - **Part 1 — Same-Session Handoffs**: `AgentProfile` personas (`triage` → `billing` / `technical`) transferring control within one turn with zero user re-narration, emitting `AgentEvent.AgentHandoff`, persisting `SessionEntry.ProfileChangeEntry`, and swapping tool catalogs & prompts
 - **Part 2 — Deterministic Flow Orchestration (`openhusky-flow`)**: Composes `Flows.sequential`, `Flows.parallel` (isolated derived child sessions + `outputKey` blackboard join), `Flows.route`, `Flows.loop` (`maxIterations`), `Flows.step`, and `FlowObserver`
@@ -75,7 +75,7 @@ Every CLI example below uses a deterministic scripted offline `LlmProvider` so y
 ./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.multiagent.MultiAgentHandoffAndFlowExample
 ```
 
-### 2.4 Embedded DevUI & Continuous Eval Loop (`0.7.0`: RFC-026)
+### 2.4 Embedded DevUI & Continuous Eval Loop (`0.7.1`: RFC-026)
 **File**: [DevUiAndEvalLoopExample.java](src/main/java/dev/openhusky/examples/evaldevui/DevUiAndEvalLoopExample.java)
 - **Part 1 — Embedded DevUI**: Launches `OpenHuskyDevUi.serve(runtime, 0)` on `127.0.0.1`, runs a live session, inspects `GET /api/meta` and `GET /api/agents/default/sessions/{id}` (Trace Waterfall, State Diff, Plan), and exports a regression `EvalSet` via `GET .../export/evalset`
 - **Part 2 — Eval & A/B Diff**: Runs a declarative `EvalSet` via `EvalSetRunner` with fast-fail deterministic checks chained with 3-vote `LlmJudgeGrader` rubric grading, computes `EvalSetDiff` between Baseline and Candidate reports, and renders a self-contained offline HTML diff via `HtmlEvalReportRenderer.renderDiff(...)`
@@ -84,7 +84,7 @@ Every CLI example below uses a deterministic scripted offline `LlmProvider` so y
 ./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.evaldevui.DevUiAndEvalLoopExample
 ```
 
-### 2.5 Bidirectional Pure-JDK MCP Server & Client (`0.7.0`: RFC-027)
+### 2.5 Bidirectional Pure-JDK MCP Server & Client (`0.7.1`: RFC-027)
 **File**: [McpBidirectionalExample.java](src/main/java/dev/openhusky/examples/mcp/McpBidirectionalExample.java)
 - **Server Side**: Pure-JDK Stateless `McpServer` hosted on `McpHttpServer` (`127.0.0.1:0`) exposing `@Tool` beans (`toolsFrom`), an embedded `AgentRuntime` (`agentTool`), a static `McpServerResource`, an RFC 6570 `McpServerResourceTemplate`, and an `McpServerPrompt` under `PermissionPolicy.allowAll()`
 - **Client Side**: Connects `McpClient` + `StreamableHttpMcpTransport` (`STATELESS`) + `McpToolkit` + `McpResourceToolkit` + `McpPromptMapper`, demonstrating `serverInstructions()`, `tools/call` with live `ProgressNotification`s, `mcp__list_resources` / `mcp__read_resource`, and `McpPromptMapper.toMessages(...)`

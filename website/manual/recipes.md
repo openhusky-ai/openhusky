@@ -1,6 +1,6 @@
 # End-to-End Production Recipes
 
-Five verified, copy-paste architectural recipes built directly on OpenHusky `0.7.0` APIs. Each recipe solves a real production scenario cleanly without boilerplate.
+Five verified, copy-paste architectural recipes built directly on OpenHusky `0.7.1` APIs. Each recipe solves a real production scenario cleanly without boilerplate.
 
 ---
 
@@ -229,7 +229,7 @@ Turn your existing Java domain services and specialist agents into a compliant M
 import dev.openhusky.mcp.server.*;
 
 McpServer mcpServer = McpServer.builder()
-        .serverInfo("acme-platform-mcp", "0.7.0")
+        .serverInfo("acme-platform-mcp", "0.7.1")
         .instructions("Use catalog tools for SKU lookups and pricing_advisor for volume quotes.")
         .toolsFrom(new CatalogTools())
         .agentTool("pricing_advisor", "Consult Acme's enterprise pricing agent.", pricingRuntime)

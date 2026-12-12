@@ -1,6 +1,6 @@
 # Memory, Artifacts & Knowledge
 
-Production agents routinely handle oversized tool outputs, remember user preferences across sessions, and cite authoritative enterprise documents. OpenHusky `0.7.0` solves all three cleanly inside `openhusky-core` (with JDBC persistence in `openhusky-cluster-jdbc`) while preserving prompt caching and strict multi-tenant isolation.
+Production agents routinely handle oversized tool outputs, remember user preferences across sessions, and cite authoritative enterprise documents. OpenHusky `0.7.1` solves all three cleanly inside `openhusky-core` (with JDBC persistence in `openhusky-cluster-jdbc`) while preserving prompt caching and strict multi-tenant isolation.
 
 ## 1. Artifacts & Large Output Offloading (`ArtifactStore`)
 

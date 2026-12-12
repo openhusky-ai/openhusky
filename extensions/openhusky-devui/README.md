@@ -8,18 +8,18 @@ Publishable, zero-Node, zero-framework embedded developer workbench for OpenHusk
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-devui</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 
 <!-- Optional: add openhusky-eval to unlock 1-click Cassette (.jsonl) & EvalSet (.json) export -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-eval</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Capabilities
 

@@ -37,7 +37,7 @@ import java.util.UUID;
  */
 public final class DevUiApiService {
 
-    public static final String VERSION = "0.7.0";
+    public static final String VERSION = "0.7.1";
 
     private static final ObjectMapper JSON_MAPPER = ProviderConfig.sharedObjectMapper()
             .copy()

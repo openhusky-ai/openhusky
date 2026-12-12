@@ -28,7 +28,7 @@ A2aTaskRunner taskRunner = A2aTaskRunner.builder(runtime)
         .agentCard(AgentCard.builder()
                 .name("billing-specialist")
                 .description("负责企业发票核验与账单争议处理的专职代理")
-                .version("0.7.0")
+                .version("0.7.1")
                 .url("https://agents.acme.internal/a2a")
                 .build())
         .build();

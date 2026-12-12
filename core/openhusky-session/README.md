@@ -8,11 +8,11 @@ Append-only tree-structured session log, non-destructive compaction, deeply froz
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Transitively included by `openhusky-core`. Version managed by `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Transitively included by `openhusky-core`. Version managed by `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Core Concepts
 

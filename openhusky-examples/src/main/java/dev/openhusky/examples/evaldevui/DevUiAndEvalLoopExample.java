@@ -56,7 +56,7 @@ import java.util.function.Consumer;
 /**
  * Runnable reference example: Embedded DevUI Inspection &amp; Continuous Eval Loop (RFC-026).
  *
- * <p>Demonstrates the complete OpenHusky 0.7.0 inspect &rarr; export &rarr; evaluate &rarr; diff loop
+ * <p>Demonstrates the complete OpenHusky 0.7.1 inspect &rarr; export &rarr; evaluate &rarr; diff loop
  * in pure Java 17+ (100% offline, zero API keys):</p>
  * <ol>
  *   <li>Starts {@link OpenHuskyDevUi#serve(AgentRuntime, int)} on an ephemeral loopback port, runs a live

@@ -74,7 +74,7 @@ import dev.openhusky.mcp.McpModels;
 import dev.openhusky.mcp.server.*;
 
 McpServer mcpServer = McpServer.builder()
-        .serverInfo("husky-catalog-mcp", "0.7.0")
+        .serverInfo("husky-catalog-mcp", "0.7.1")
         .instructions("Use catalog tools for SKU pricing and read runbook:// resources for SLA policies.")
         .toolsFrom(new CatalogMcpTools())                  // Standard @Tool / @ToolParam beans
         .agentTool("pricing_advisor",                      // Expose an entire AgentRuntime as an MCP tool!

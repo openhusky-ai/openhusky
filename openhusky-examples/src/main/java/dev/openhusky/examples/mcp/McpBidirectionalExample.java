@@ -106,7 +106,7 @@ public final class McpBidirectionalExample {
                 .build()) {
 
             McpServer mcpServer = McpServer.builder()
-                    .serverInfo("husky-catalog-mcp", "0.7.0")
+                    .serverInfo("husky-catalog-mcp", "0.7.1")
                     .instructions("Use catalog tools for SKU pricing and read runbook:// resources for SLA policies.")
                     .toolsFrom(new CatalogMcpTools())
                     .agentTool(

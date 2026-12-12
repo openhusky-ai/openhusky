@@ -1,6 +1,6 @@
 # Core Runtime, AI, Flow & Eval API Reference
 
-Concise reference of the primary public types across `openhusky-ai`, `openhusky-core`, `openhusky-flow`, and `openhusky-eval` in OpenHusky `0.7.0`.
+Concise reference of the primary public types across `openhusky-ai`, `openhusky-core`, `openhusky-flow`, and `openhusky-eval` in OpenHusky `0.7.1`.
 
 ## 1. `openhusky-ai` (`dev.openhusky.ai.*`)
 

@@ -79,7 +79,7 @@ import dev.openhusky.mcp.McpModels;
 import dev.openhusky.mcp.server.*;
 
 McpServer mcpServer = McpServer.builder()
-        .serverInfo("acme-catalog-mcp", "0.7.0")
+        .serverInfo("acme-catalog-mcp", "0.7.1")
         .instructions("使用 catalog 工具查询 SKU 价格，使用 runbook:// 资源读取 SLA。")
         .toolsFrom(new CatalogTools())
         .agentTool("pricing_advisor", "咨询内置企业定价专家 Agent", advisorRuntime)

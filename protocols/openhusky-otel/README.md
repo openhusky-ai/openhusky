@@ -10,11 +10,11 @@ Optional OpenTelemetry GenAI 2025–2026 semantic-convention **distributed traci
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-otel</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Usage
 

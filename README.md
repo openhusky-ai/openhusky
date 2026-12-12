@@ -54,7 +54,7 @@
 
 OpenHusky complements general LLM/RAG SDKs such as **Spring AI** and **LangChain4j** (you can wrap any existing `VectorStore` / `EmbeddingStore` as a `KnowledgeRetriever` or `PARALLEL_SAFE` `@Tool`):
 
-| Capability | OpenHusky (`0.7.0`) | General Java LLM SDKs (Spring AI / LangChain4j) |
+| Capability | OpenHusky (`0.7.1`) | General Java LLM SDKs (Spring AI / LangChain4j) |
 |---|---|---|
 | **Core Focus** | **Production Agent Harness & Runtime** (durable loop, guardrails, quotas, multi-pod state, handoff/flow, protocols, replay/eval, DevUI) | Model clients, prompt templates, RAG & `VectorStore` / `EmbeddingStore` pipelines |
 | **Framework Coupling** | **Zero** across core, protocol, sandbox, cluster, eval, flow & devui (**15 ArchUnit suites**) + thin multi-agent Spring Boot starter | Coupled to Spring or toolkit-specific abstractions |
@@ -144,27 +144,27 @@ flowchart TD
 
 ### 1. Add Maven Dependencies
 
-Pick only the modules your agent needs (`dev.openhusky:0.7.0` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
+Pick only the modules your agent needs (`dev.openhusky:0.7.1` on Maven Central; **JDK 17+** compatible, with native Virtual Threads automatically enabled on **JDK 21+**):
 
 ```xml
 <!-- Core agent runtime (transitively brings openhusky-ai and openhusky-session) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 
 <!-- Optional: SQLite WAL + FTS5 persistence (or openhusky-session-jdbc + openhusky-cluster-jdbc for multi-pod K8s) -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 
 <!-- Optional: Add openhusky-otel, openhusky-sandbox, openhusky-sandbox-instabox, openhusky-mcp, openhusky-skills, openhusky-agui, openhusky-a2a, openhusky-eval, openhusky-flow, openhusky-devui, or openhusky-spring-boot-starter -->
 ```
 
-> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.7.0` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, multi-model/multi-agent registries, AOP-safe `@OpenHuskyTools` scanning, MCP/Skills/Micrometer/DevUI wiring, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
+> **Using Spring Boot 3.4+ or managing multiple OpenHusky modules?** Import `dev.openhusky:openhusky-bom:0.7.1` and add `dev.openhusky:openhusky-spring-boot-starter` for thin auto-configuration, multi-model/multi-agent registries, AOP-safe `@OpenHuskyTools` scanning, MCP/Skills/Micrometer/DevUI wiring, and fail-closed AG-UI / A2A Spring MVC streaming. See [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md).
 
 ### 2. Embed a Production Agent with Dual-Track UI & Zero-Round-Trip Presentation Tools
 
@@ -223,7 +223,7 @@ Need enterprise cloud auth, guardrails, multi-agent orchestration, embedded DevU
 - **Bidirectional MCP Client & Pure-JDK Server (RFC-027)**: Consume MCP resources (`McpResourceToolkit`), `serverInstructions()`, and prompts (`McpPromptMapper`) on the client side, or expose your `@Tool`s, `AgentRuntime`s, resources, and prompts via Stateless-first `McpServer` over `StdioMcpServerTransport` or `McpHttpServer` (zero Servlet / zero Spring).
 - **BYOK Multi-Tenancy, Cluster, A2A & Sandboxes**: Compose per-run `RunOptions`, `ApprovalMode.SUSPEND` + `Last-Event-ID` resumable AG-UI SSE (`openhusky-session-jdbc` + `openhusky-cluster-jdbc`), `A2aToolkit` / `A2aTaskRunner`, and vendor-neutral L0–L4 `SandboxToolkit` (`LocalOsSandbox`, `DockerSandbox`, `openhusky-sandbox-instabox`).
 
-> **Explore runnable `0.7.0` examples**: See [openhusky-examples/README.md](openhusky-examples/README.md) for **`EnterpriseAssistantExample`**, **`MultiAgentHandoffAndFlowExample`**, **`DevUiAndEvalLoopExample`**, and **`McpBidirectionalExample`** alongside the interactive Showcase web app!
+> **Explore runnable `0.7.1` examples**: See [openhusky-examples/README.md](openhusky-examples/README.md) for **`EnterpriseAssistantExample`**, **`MultiAgentHandoffAndFlowExample`**, **`DevUiAndEvalLoopExample`**, and **`McpBidirectionalExample`** alongside the interactive Showcase web app!
 
 ### 3. Build Locally or Try the Interactive Demos
 
@@ -266,7 +266,7 @@ Modules are grouped by capability domain in the repository (`core/`, `protocols/
 | **Integrations (`integrations/`)** | **`openhusky-spring-boot-starter`** | `integrations/openhusky-spring-boot-starter` | Thin Spring Boot 3.4+ auto-configuration: multi-model/Fallback & multi-agent registries, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, standalone JDBC/SQLite/Cluster/Artifacts/Memory, MCP/Skills/OTel/Micrometer/DevUI/AG-UI/A2A auto-configuration, and `SmartLifecycle` graceful shutdown. | [README](integrations/openhusky-spring-boot-starter/README.md) |
 | **BOM & Apps (top-level)** | **`openhusky-bom`** | `openhusky-bom` | Maven Bill of Materials managing compatible versions across all **18 published artifacts** (17 libraries + BOM; **21 reactor modules** total). | [POM](openhusky-bom/pom.xml) |
 | **BOM & Apps (top-level)** | **`openhusky-harness`** | `openhusky-harness` | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management (not published to Maven Central). | [README](openhusky-harness/README.md) |
-| **BOM & Apps (top-level)** | **`openhusky-examples`** | `openhusky-examples` | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk**) plus runnable `0.7.0` CLI examples (`EnterpriseAssistantExample`, `MultiAgentHandoffAndFlowExample`, `DevUiAndEvalLoopExample`, `McpBidirectionalExample`; not published to Maven Central). | [README](openhusky-examples/README.md) |
+| **BOM & Apps (top-level)** | **`openhusky-examples`** | `openhusky-examples` | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk**) plus runnable `0.7.1` CLI examples (`EnterpriseAssistantExample`, `MultiAgentHandoffAndFlowExample`, `DevUiAndEvalLoopExample`, `McpBidirectionalExample`; not published to Maven Central). | [README](openhusky-examples/README.md) |
 
 ---
 

@@ -3,6 +3,29 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.7.1] - 2026-12-12
+
+### Added
+- **Unified Pure-JDBC Cluster Facade (`JdbcCluster`) & Transactional Fencing SPI (`JdbcFencingGuard`)**:
+  - Added `dev.openhusky.cluster.jdbc.JdbcCluster` (`AutoCloseable`) wiring `JdbcSessionLeaseManager`, `JdbcSessionStore` (always bound with `.fencingGuard(leaseManager.fencingGuard())` and aligned `sessionTablePrefix`), and lazy `JdbcRunControlPlane` / `JdbcScheduleStore` / `JdbcBackgroundTaskStore` / `JdbcArtifactStore` / `JdbcMemoryStore` from a single `DataSource`.
+  - Added pure-JDBC `dev.openhusky.session.jdbc.JdbcFencingGuard` SPI in `openhusky-session-jdbc` and automatic Spring Boot wiring in `OpenHuskyClusterAutoConfiguration` / `OpenHuskyJdbcSessionAutoConfiguration`.
+- **Durable HITL Approval Cancellation (`AgentSession.cancelPendingApproval` & `RunControlPlane.markApprovalCancelled`)**:
+  - Added durable, lease- and fencing-protected `AgentSession.cancelPendingApproval(approvalId, reason)` and atomic `RunControlPlane.markApprovalCancelled` / `isApprovalCancelled` across `InMemoryRunControlPlane` and `JdbcRunControlPlane` (zero schema changes), ensuring cancellations during concurrent `compactNow()` or active runs converge cleanly without leaving orphaned checkpoints.
+
+### Changed
+- **Unified Collision-Free Flyway Migration Layout (`META-INF/openhusky/sql/{generic,postgresql,mysql}/V1..V4__*.sql`)**:
+  - Reorganized JDBC SQL migrations into three flat sibling dialect directories (`generic/`, `postgresql/`, `mysql/`) with strictly unique version numbers across `openhusky-session-jdbc` and `openhusky-cluster-jdbc`: `V1__openhusky_session.sql`, `V2__openhusky_cluster.sql`, `V3__openhusky_scheduling.sql` (consolidating background tasks, schedules, wakeup counters, and `openhusky_schedule_quota_locks`), and `V4__openhusky_artifacts_and_memory.sql`.
+  - Standardized all MySQL DDL scripts and `JdbcDialect.MYSQL` auto-init tables on `COLLATE=utf8mb4_bin` to match Java/PostgreSQL case-sensitive multi-tenant identifier semantics, paired with read-side exact-scope guards in `JdbcMemoryStore` and `JdbcArtifactStore`.
+- **Fail-Fast Ambiguous Single-Slot Bean Wiring in Spring Boot Starter**:
+  - Replaced silent-skip `ObjectProvider.ifUnique` on `QuotaPolicy` and other single-slot coordination, security, storage, and `SqlDialect` beans in `openhusky-spring-boot-starter` with `SpringBeanResolution.resolveOptionalUnique(...)` so multiple candidates without `@Primary` fail startup with an actionable error instead of silently disabling protections.
+
+### Fixed
+- **Session Fencing & Multi-Pod Lease Takeover (R01, R02)**: Added `SessionStore.advanceFencingEpoch(...)` across memory, JSONL, SQLite, and JDBC stores (with per-session `ReentrantLock` in `InMemorySessionLeaseManager` and `WeakReference` in `SessionExecutionCoordinator`) so restarted runtimes resume monotonic epochs without rejecting the first write, and enforced strict `leases -> sessions` lock order so zombie pods are rejected immediately upon takeover even before the new holder's first write or before a session row exists.
+- **HITL Approval Admission, Turn Budgets & A2A Task Lifecycle (R03, R04, R12, R18)**: Moved `tryClaimApproval` after `acquireQuotaLease` so quota rejections stay retryable; deferred A2A `WORKING` transition on approval resume until `AgentEvent.RunStarted` so `QuotaExceededException` / `SessionBusyException` keep `INPUT_REQUIRED` without getting stuck; cleaned up canceled approvals and trailing control-plane aborts on all exit paths; preserved typed `stepInTurn` on `SessionEntry.PendingApprovalEntry` across suspend/resume; and tightened `A2aApprovalParser` so ordinary business `DataPart` payloads are not misclassified as approvals.
+- **Schedule Concurrency, Idle Wakeups & Event Ordering (R05, R06, R13)**: Serialized concurrent `JdbcScheduleStore.create(...)` via `openhusky_schedule_quota_locks` before any snapshot read; deferred step-1 user message persistence past step-1 quota admission, classified 0-step quota/abort wakeups as `FAILED_TRANSIENT`, and released/unclaimed consumed injects cleanly; fixed `JdbcEventStreamPoller` local delivery to detect sequence gaps, catch up from DB (compatible with retention trimming), and defer `onTerminal` until subscribers drain all events.
+- **Streaming Providers, MCP Transport & Sandbox Line Buffering (R07, R08, R09, R17)**: Rejected truncated/unterminated SSE streams before `Done` across `OpenAiChatCompletionsProvider`, `GoogleGeminiProvider`, and `AnthropicMessagesProvider`; bounded `StreamableHttpMcpTransport` with a single shared deadline, async stream-close watchdog, immediate SSE match-and-stop, and unified JSON-RPC `id` correlation; bounded progress line buffers (`16 KiB` UTF-8-safe truncation) in `ProcessRunner` and `InstaBoxOutputBuffers` with zero allocation when no progress emitter is attached.
+- **Flow, Eval/DevUI & Harness Web UI (R11, R14, R15, R16)**: Prevented thread-starvation deadlock on nested `ParallelFlowNode` using a bounded caller executor by running nested branches inline; staged branch writes in `LinkedHashMap` for atomic conflict-free merging; fixed multi-turn final assistant extraction in `EvalSetReport`, `LlmJudgeGrader`, `SessionTrajectoryImporter`, and `DevUiEvalExporter`; and added `SessionStateGuard` in `openhusky-harness/web` preventing stale cross-session or out-of-order async responses from overwriting the active session detail.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

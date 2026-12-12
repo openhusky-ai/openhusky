@@ -1,6 +1,6 @@
 # Production Operations & SRE Handbook
 
-This handbook covers running OpenHusky `0.7.0` reliably at scale: Kubernetes multi-Pod checklists, Flyway/Liquibase `V1–V4` migrations, extending `SqlDialect` for enterprise databases, `SIGTERM` graceful drain, PromQL / Grafana alerting across all 13 metrics, and systematic latency & token-cost optimization.
+This handbook covers running OpenHusky `0.7.1` reliably at scale: Kubernetes multi-Pod checklists, Flyway/Liquibase `V1–V4` migrations, extending `SqlDialect` for enterprise databases, `SIGTERM` graceful drain, PromQL / Grafana alerting across all 13 metrics, and systematic latency & token-cost optimization.
 
 ## 1. Kubernetes Multi-Pod Readiness Checklist
 

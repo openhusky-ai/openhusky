@@ -87,7 +87,7 @@ All table names support custom prefixes via `.tablePrefix("custom_")` (or `openh
 
 ## Extensible `SqlDialect` SPI (`ServiceLoader`)
 
-Beyond the built-in PostgreSQL, MySQL, and H2 dialects (`JdbcDialect`), OpenHusky `0.7.0` exposes `dev.openhusky.session.jdbc.SqlDialect` as a standard Java `ServiceLoader` SPI. Support Oracle, SQL Server, Dameng (DM), or OceanBase without modifying OpenHusky:
+Beyond the built-in PostgreSQL, MySQL, and H2 dialects (`JdbcDialect`), OpenHusky `0.7.1` exposes `dev.openhusky.session.jdbc.SqlDialect` as a standard Java `ServiceLoader` SPI. Support Oracle, SQL Server, Dameng (DM), or OceanBase without modifying OpenHusky:
 
 1. Implement `SqlDialect` (overriding DDL types like `longTextTypeSql()`, `binaryTypeSql()`, `booleanTypeSql()`, pagination `appendLimitOffset(...)`, row locking `appendForUpdateSkipLocked(...)`, and `isDuplicateKeyException(SQLException)`).
 2. Register your class in `META-INF/services/dev.openhusky.session.jdbc.SqlDialect`.

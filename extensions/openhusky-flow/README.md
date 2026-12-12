@@ -8,11 +8,11 @@ Pure JDK 17+ (native JDK 21+ Virtual Threads via `HuskyExecutors`) lightweight d
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-flow</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Primitives
 

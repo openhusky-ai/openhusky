@@ -4,7 +4,7 @@
 
 ## 1. BOM & Starter Dependencies
 
-Import `openhusky-bom` (`0.7.0`) and add `openhusky-spring-boot-starter` plus only the optional modules your application needs:
+Import `openhusky-bom` (`0.7.1`) and add `openhusky-spring-boot-starter` plus only the optional modules your application needs:
 
 ```xml
 <dependencyManagement>
@@ -12,7 +12,7 @@ Import `openhusky-bom` (`0.7.0`) and add `openhusky-spring-boot-starter` plus on
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.0</version>
+            <version>0.7.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>

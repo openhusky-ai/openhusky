@@ -58,9 +58,9 @@ server.start();
 | `POST /agui/abort` | Cancels an in-flight run (`AbortSignal`). |
 | `POST /agui/approve` | Submits an `ApprovalDecision` (including optional edited arguments) for `BLOCKING` or `SUSPEND` HITL. |
 
-## Event Mapping & OpenHusky Extensions (`0.7.0`)
+## Event Mapping & OpenHusky Extensions (`0.7.1`)
 
-Beyond standard AG-UI text, tool, and `RUN_*` frames, `AgUiEventMapper` surfaces every `0.7.0` runtime feature:
+Beyond standard AG-UI text, tool, and `RUN_*` frames, `AgUiEventMapper` surfaces every `0.7.1` runtime feature:
 
 | Runtime Signal | AG-UI Wire Event | Payload Highlights |
 | --- | --- | --- |

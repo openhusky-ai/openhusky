@@ -54,7 +54,7 @@
 
 OpenHusky 与 **Spring AI**、**LangChain4j** 等通用 LLM/RAG SDK 天然互补（可将既有 `VectorStore` / `EmbeddingStore` 直接包装为 `KnowledgeRetriever` 或 `PARALLEL_SAFE` `@Tool`）：
 
-| 能力维度 | OpenHusky (`0.7.0`) | 通用 Java LLM SDK（Spring AI / LangChain4j） |
+| 能力维度 | OpenHusky (`0.7.1`) | 通用 Java LLM SDK（Spring AI / LangChain4j） |
 |---|---|---|
 | **核心定位** | **生产级 Agent Harness 与运行时**（持久循环、护栏配额、多 Pod 状态、Handoff/Flow、开放协议、回放评测、DevUI） | 模型客户端、Prompt 模板、RAG 与 `VectorStore` / `EmbeddingStore` 管线 |
 | **框架耦合度** | 核心、协议、沙箱、集群、评测、编排与 DevUI **零框架依赖**（**15 套 ArchUnit 守卫**）+ 多 Agent Spring Boot Starter | 绑定 Spring 或工具链自有抽象 |
@@ -144,27 +144,27 @@ flowchart TD
 
 ### 1. 引入 Maven 依赖
 
-按需引入所需模块（Maven Central `dev.openhusky:0.7.0`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
+按需引入所需模块（Maven Central `dev.openhusky:0.7.1`；支持 **JDK 17+** 编译运行，在 **JDK 21+** 上自动启用原生虚拟线程）：
 
 ```xml
 <!-- 核心运行时内核（自动传递引入 openhusky-ai 与 openhusky-session） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 
 <!-- 可选：SQLite WAL + FTS5 持久化插件（多 Pod 部署可换用 openhusky-session-jdbc + openhusky-cluster-jdbc） -->
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-sqlite</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 
 <!-- 按需追加：openhusky-otel / openhusky-sandbox / openhusky-sandbox-instabox / openhusky-mcp / openhusky-skills / openhusky-agui / openhusky-a2a / openhusky-eval / openhusky-flow / openhusky-devui / openhusky-spring-boot-starter -->
 ```
 
-> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.7.0` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得多模型/多 Agent 注册中心、支持 AOP 代理的 `@OpenHuskyTools` 扫描、MCP/Skills/Micrometer/DevUI 自动装配与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
+> **在 Spring Boot 3.4+ 中集成或同时引入多个模块？** 引入 `dev.openhusky:openhusky-bom:0.7.1` 与超薄 `dev.openhusky:openhusky-spring-boot-starter`，即可获得多模型/多 Agent 注册中心、支持 AOP 代理的 `@OpenHuskyTools` 扫描、MCP/Skills/Micrometer/DevUI 自动装配与默认拒绝的 AG-UI / A2A Spring MVC SSE 桥接。详见 [integrations/openhusky-spring-boot-starter/README.md](integrations/openhusky-spring-boot-starter/README.md)。
 
 ### 2. 在 Java 应用中嵌入支持双轨 UI 与零额外轮次展示工具的 Agent
 
@@ -223,7 +223,7 @@ try (SqliteSessionStore store = SqliteSessionStore.open(Path.of("sessions.db"));
 - **双向 MCP 客户端与纯 JDK 服务端（RFC-027）**：客户端支持 `McpResourceToolkit`、`serverInstructions()` 与 `McpPromptMapper`；服务端提供零 Servlet/零 Spring、Stateless 优先的 `McpServer`（Stdio 与 `McpHttpServer` Streamable HTTP），一键暴露 `@Tool`、`AgentRuntime`、资源与提示词。
 - **多租户 BYOK、集群、A2A 与执行沙箱**：自由组合单次覆盖 `RunOptions`、`ApprovalMode.SUSPEND` + `Last-Event-ID` 可续传 SSE（`openhusky-session-jdbc` + `openhusky-cluster-jdbc`）、`A2aToolkit` / `A2aTaskRunner` 与厂商中立 L0–L4 `SandboxToolkit`（`LocalOsSandbox`、`DockerSandbox`、`openhusky-sandbox-instabox`）。
 
-> **体验可运行的 `0.7.0` 全景样例**：详见 [openhusky-examples/README.md](openhusky-examples/README.md)，包含 **`EnterpriseAssistantExample`**、**`MultiAgentHandoffAndFlowExample`**、**`DevUiAndEvalLoopExample`**、**`McpBidirectionalExample`** 以及统一交互式 Web Showcase！
+> **体验可运行的 `0.7.1` 全景样例**：详见 [openhusky-examples/README.md](openhusky-examples/README.md)，包含 **`EnterpriseAssistantExample`**、**`MultiAgentHandoffAndFlowExample`**、**`DevUiAndEvalLoopExample`**、**`McpBidirectionalExample`** 以及统一交互式 Web Showcase！
 
 ### 3. 本地构建测试或启动交互式演示
 
@@ -266,7 +266,7 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **框架集成 (`integrations/`)** | **`openhusky-spring-boot-starter`** | `integrations/openhusky-spring-boot-starter` | 超薄 Spring Boot 3.4+ 自动装配：多模型/Fallback 与多 Agent 注册中心、`@OpenHuskyTools` AOP 扫描、`AgentRuntimeCustomizer`、独立 JDBC/SQLite/集群/Artifacts/Memory、MCP/Skills/OTel/Micrometer/DevUI/AG-UI/A2A 自动装配与 `SmartLifecycle` 优雅停机。 | [README](integrations/openhusky-spring-boot-starter/README.md) |
 | **BOM 与参考应用（顶层）** | **`openhusky-bom`** | `openhusky-bom` | 统一管理全部 **18 个可发布 Maven 产物**（17 个库模块 + BOM；Reactor 共 **21 个模块**）版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **BOM 与参考应用（顶层）** | **`openhusky-harness`** | `openhusky-harness` | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理（不发布至 Maven Central）。 | [README](openhusky-harness/README.md) |
-| **BOM 与参考应用（顶层）** | **`openhusky-examples`** | `openhusky-examples` | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**）及 `0.7.0` 可运行 CLI 样例（`EnterpriseAssistantExample`、`MultiAgentHandoffAndFlowExample`、`DevUiAndEvalLoopExample`、`McpBidirectionalExample`；不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
+| **BOM 与参考应用（顶层）** | **`openhusky-examples`** | `openhusky-examples` | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**）及 `0.7.1` 可运行 CLI 样例（`EnterpriseAssistantExample`、`MultiAgentHandoffAndFlowExample`、`DevUiAndEvalLoopExample`、`McpBidirectionalExample`；不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 
 ---
 

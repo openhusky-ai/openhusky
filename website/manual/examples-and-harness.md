@@ -10,7 +10,7 @@ Build the reactor once from the repository root:
 ./mvnw -B -ntp test-compile
 ```
 
-| Example Class | Key `0.7.0` Capabilities Demonstrated | Run Command |
+| Example Class | Key `0.7.1` Capabilities Demonstrated | Run Command |
 | --- | --- | --- |
 | **`EnterpriseAssistantExample`** | `ToolContextKey`, dynamic `ToolProvider`, `RegexPiiGuardrail`, `KeywordBlocklistGuardrail`, `InMemoryTenantQuotaPolicy`, `OutputOffloadToolInterceptor` + `ArtifactToolkit`, `MemoryToolkit`, `KnowledgeRetriever` + `Citation`, `PlanToolkit`. | `./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.enterprise.EnterpriseAssistantExample` |
 | **`MultiAgentHandoffAndFlowExample`** | Same-session `AgentProfile` handoff (`triage` → `billing`, `ProfileChangeEntry`, 0 DDL) + `openhusky-flow` (`sequential`, `parallel` isolated child sessions, `route`, `loop`, `step`, `FlowObserver`). | `./mvnw -pl openhusky-examples exec:java -Dexec.mainClass=dev.openhusky.examples.multiagent.MultiAgentHandoffAndFlowExample` |

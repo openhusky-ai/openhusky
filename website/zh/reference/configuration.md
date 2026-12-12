@@ -1,6 +1,6 @@
 # Spring Boot 配置参考
 
-本页完整列出 `openhusky-spring-boot-starter` 中 `OpenHuskyProperties`（前缀 `openhusky.*`）的全部配置项、类型、默认值与安全说明，覆盖 RFC-001 至 RFC-027 全部 `0.7.0` 能力。
+本页完整列出 `openhusky-spring-boot-starter` 中 `OpenHuskyProperties`（前缀 `openhusky.*`）的全部配置项、类型、默认值与安全说明，覆盖 RFC-001 至 RFC-027 全部 `0.7.1` 能力。
 
 ## 顶层开关与默认路由
 

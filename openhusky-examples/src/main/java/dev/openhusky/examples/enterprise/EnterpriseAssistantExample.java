@@ -56,7 +56,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Runnable reference example: Enterprise Operations Assistant showcasing OpenHusky 0.7.0
+ * Runnable reference example: Enterprise Operations Assistant showcasing OpenHusky 0.7.1
  * core platform capabilities (RFC-020, RFC-022, RFC-024, RFC-025).
  *
  * <p>Demonstrates in pure Java 17+ (zero Spring, zero Reactor, 100% offline):</p>

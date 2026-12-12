@@ -8,11 +8,11 @@ Pure-JDBC distributed runtime coordination, resumable event streaming, wakeup sc
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-cluster-jdbc</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Transitively brings `openhusky-session-jdbc` and `openhusky-core`. Optional integrations for `openhusky-agui` and `openhusky-a2a` activate only when those modules are on the classpath. Version managed by `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Transitively brings `openhusky-session-jdbc` and `openhusky-core`. Optional integrations for `openhusky-agui` and `openhusky-a2a` activate only when those modules are on the classpath. Version managed by `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Components
 

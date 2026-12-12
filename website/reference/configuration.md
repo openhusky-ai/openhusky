@@ -1,6 +1,6 @@
 # Spring Boot Configuration Reference (`openhusky.*`)
 
-Exhaustive reference for `OpenHuskyProperties` (`openhusky-spring-boot-starter`, version `0.7.0`). All `Duration` properties accept standard Spring Boot duration syntax (e.g., `200ms`, `30s`, `5m`, `24h`).
+Exhaustive reference for `OpenHuskyProperties` (`openhusky-spring-boot-starter`, version `0.7.1`). All `Duration` properties accept standard Spring Boot duration syntax (e.g., `200ms`, `30s`, `5m`, `24h`).
 
 ## Top-Level Properties
 

@@ -58,7 +58,7 @@ server.start();
 2. 客户端重连时只需请求 `GET /agui/runs/{runId}/events` 并携带 `Last-Event-ID: <lastSeq>`（或通过 `afterSeq` 查询参数）。
 3. 任意 Pod 上的 `AgUiRunStreamTailer` 自动从断点之后补发漏掉的事件并平滑衔接实时流，直到 `RUN_FINISHED` 或 `RUN_ERROR`。
 
-## 0.7.0 协议映射与治理特性
+## 0.7.1 协议映射与治理特性
 
 ### 标准事件与 OpenHusky 扩展自定义事件
 

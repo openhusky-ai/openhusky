@@ -8,11 +8,11 @@ Zero-framework Java 17+ (native JDK 21+ Virtual Threads via `HuskyExecutors`) Ag
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-core</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ## Core Capabilities
 

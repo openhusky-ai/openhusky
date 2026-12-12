@@ -1,6 +1,6 @@
 # Multi-Agent & Flow Orchestration
 
-OpenHusky `0.7.0` provides **four distinct multi-agent mechanisms** — each engineered for a specific ownership, isolation, and latency pattern. Picking the right primitive prevents unnecessary token overhead and keeps session state clean.
+OpenHusky `0.7.1` provides **four distinct multi-agent mechanisms** — each engineered for a specific ownership, isolation, and latency pattern. Picking the right primitive prevents unnecessary token overhead and keeps session state clean.
 
 ## Decision Guide
 

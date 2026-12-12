@@ -11,11 +11,11 @@ Pure JDK 17+ extension module for **lossless trajectory recording**, **fail-clos
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-eval</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.0`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
 
 ---
 

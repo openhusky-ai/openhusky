@@ -1,8 +1,8 @@
-# Module Matrix (`0.7.0`)
+# Module Matrix (`0.7.1`)
 
-OpenHusky `0.7.0` consists of **21 reactor modules** (`openhusky-parent` + 20 child modules), with **18 published Maven artifacts** managed cleanly through **`openhusky-bom`**. Every dependency boundary is enforced automatically at test time via ArchUnit.
+OpenHusky `0.7.1` consists of **21 reactor modules** (`openhusky-parent` + 20 child modules), with **18 published Maven artifacts** managed cleanly through **`openhusky-bom`**. Every dependency boundary is enforced automatically at test time via ArchUnit.
 
-## Importing the BOM (`0.7.0`)
+## Importing the BOM (`0.7.1`)
 
 ::: code-group
 
@@ -12,7 +12,7 @@ OpenHusky `0.7.0` consists of **21 reactor modules** (`openhusky-parent` + 20 ch
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.0</version>
+            <version>0.7.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -22,7 +22,7 @@ OpenHusky `0.7.0` consists of **21 reactor modules** (`openhusky-parent` + 20 ch
 
 ```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.7.0"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.1"))
 }
 ```
 
