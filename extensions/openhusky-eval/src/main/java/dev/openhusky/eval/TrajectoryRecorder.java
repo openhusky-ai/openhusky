@@ -384,6 +384,30 @@ public final class TrajectoryRecorder {
                 attrs.put("handoffCount", ah.handoffCount());
                 active.addLifecycleEvent("AgentHandoff", ah.timestamp(), attrs);
             }
+        } else if (event instanceof AgentEvent.TurnRecovered tr) {
+            ActiveTrajectory active = tr.runId() != null ? activeRuns.get(tr.runId()) : null;
+            if (active != null) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                attrs.put("executionGeneration", tr.executionGeneration());
+                attrs.put("recoveryAttempt", tr.recoveryAttempt());
+                attrs.put("continuationPhase", tr.continuationPhase());
+                active.addLifecycleEvent("TurnRecovered", tr.timestamp(), attrs);
+            }
+        } else if (event instanceof AgentEvent.TurnSuspendedUnknownEffect ue) {
+            ActiveTrajectory active = ue.runId() != null ? activeRuns.get(ue.runId()) : null;
+            if (active != null) {
+                Map<String, Object> attrs = new LinkedHashMap<>();
+                if (ue.toolCallId() != null) {
+                    attrs.put("toolCallId", ue.toolCallId());
+                }
+                if (ue.toolName() != null) {
+                    attrs.put("toolName", ue.toolName());
+                }
+                if (ue.durableIdempotencyKey() != null) {
+                    attrs.put("durableIdempotencyKey", ue.durableIdempotencyKey());
+                }
+                active.addLifecycleEvent("TurnSuspendedUnknownEffect", ue.timestamp(), attrs);
+            }
         } else if (event instanceof AgentEvent.RunError re) {
             ActiveTrajectory active = activeRuns.get(re.runId());
             if (active != null) {

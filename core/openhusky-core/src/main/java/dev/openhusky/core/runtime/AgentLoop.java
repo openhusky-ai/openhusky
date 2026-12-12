@@ -12,6 +12,10 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.HeuristicTokenEstimator;
 import dev.openhusky.core.context.TokenEstimator;
+import dev.openhusky.core.durable.ApprovalDecisionKind;
+import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.guardrail.GuardrailAction;
 import dev.openhusky.core.guardrail.GuardrailDirection;
@@ -182,6 +186,29 @@ final class AgentLoop {
                 windowState, runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
                 drainRequested, fencingToken, inheritedAttributes, emitter);
         Runnable claimApproval = () -> {
+            ApprovalStore approvalStore = runtime.approvalStore();
+            if (approvalStore != null) {
+                DurableApprovalRecord incoming = DurableApprovalRecord.fromDecision(
+                        pending.approvalId(), sessionId, null, decision,
+                        principal.id(), pending.policyFingerprint(), Instant.now());
+                Optional<DurableApprovalRecord> existing = approvalStore.getDecision(sessionId, pending.approvalId());
+                if (existing.isPresent()) {
+                    DurableApprovalRecord prev = existing.get();
+                    if (prev.decisionKind() == ApprovalDecisionKind.CANCELLED) {
+                        throw new IllegalStateException(
+                                "Approval '" + pending.approvalId() + "' has already been cancelled");
+                    }
+                    if (!prev.matchesDecision(incoming)) {
+                        throw new DurableSessionConflictException(sessionId,
+                                "Approval '" + pending.approvalId() + "' already finalized with a conflicting decision");
+                    }
+                    // Idempotent inline recovery: previous pod persisted openhusky_approvals and crashed
+                    // before appending PendingApprovalEntry(RESOLVED); proceed without duplicate-claim failure.
+                    return;
+                }
+                approvalStore.recordDecision(incoming);
+                return;
+            }
             if (!runtime.controlPlane().tryClaimApproval(sessionId, pending.approvalId(), runtime.instanceId())) {
                 throw new IllegalStateException(
                         "Approval '" + pending.approvalId() + "' has already been claimed or resolved");
@@ -1014,7 +1041,10 @@ final class AgentLoop {
         if (state.finalStopReason == StopReason.ERROR && eagerDispatcher != null) {
             eagerDispatcher.cancelAndDiscard();
         }
-        SessionEntry assistantEntry = appendMessage(state.lastAssistant, ctx);
+        String assistantEntryId = (stepResult.assistantMessageEntryId() != null && !stepResult.assistantMessageEntryId().isBlank())
+                ? stepResult.assistantMessageEntryId()
+                : UUID.randomUUID().toString();
+        SessionEntry assistantEntry = appendMessageWithId(assistantEntryId, state.lastAssistant, ctx);
         emit(ctx.emitter(), new AgentEvent.StepFinished(
                 sessionId, state.runId, state.totalSteps, response.usage(),
                 stepResult.ttftMs(), stepResult.generationMs(), stepResult.totalMs(), Instant.now()));
@@ -1278,8 +1308,12 @@ final class AgentLoop {
     }
 
     private SessionEntry appendMessage(Message message, RunExecutionContext ctx) {
+        return appendMessageWithId(UUID.randomUUID().toString(), message, ctx);
+    }
+
+    private SessionEntry appendMessageWithId(String entryId, Message message, RunExecutionContext ctx) {
         return ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
-                new SessionEntry.MessageEntry(UUID.randomUUID().toString(), parentId, Instant.now(), message));
+                new SessionEntry.MessageEntry(entryId, parentId, Instant.now(), message));
     }
 
     private static CancelTiming buildCancelTiming(AbortSignal signal, Instant outputStoppedAt) {

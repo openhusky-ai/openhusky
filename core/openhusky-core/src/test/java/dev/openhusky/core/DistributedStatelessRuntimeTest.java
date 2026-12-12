@@ -1044,6 +1044,7 @@ class DistributedStatelessRuntimeTest {
         List<List<Message>> requestsSeen = new CopyOnWriteArrayList<>();
         AtomicReference<String> observedIdempotencyKey = new AtomicReference<>();
         AtomicReference<String> observedRunId = new AtomicReference<>();
+        AtomicReference<String> observedAssistantEntryId = new AtomicReference<>();
         AtomicInteger step = new AtomicInteger();
 
         LlmProvider provider = (req, sig, onEvent) -> {
@@ -1062,6 +1063,7 @@ class DistributedStatelessRuntimeTest {
         AgentTool chargeCard = tool("charge_card", ToolExecutionMode.SEQUENTIAL, true, (ctx, args) -> {
             observedIdempotencyKey.set(ctx.idempotencyKey());
             observedRunId.set(ctx.runId());
+            observedAssistantEntryId.set(ctx.assistantMessageEntryId());
             return ToolResult.ok("charged");
         });
 
@@ -1084,8 +1086,13 @@ class DistributedStatelessRuntimeTest {
             assertTrue(healed.toolResults().stream().allMatch(ContentBlock.ToolResultBlock::isError));
             assertTrue(healed.toolResults().get(0).plainText().contains("worker failure"));
 
-            // Verify deterministic ToolContext.idempotencyKey() = sessionId:runId:toolCallId
-            assertEquals("case8-crash:" + observedRunId.get() + ":fresh-call-99", observedIdempotencyKey.get());
+            // Verify deterministic bounded 69-char canonical ToolContext.idempotencyKey() (RFC-028 §1, §3.1)
+            assertNotNull(observedAssistantEntryId.get());
+            String expectedKey = dev.openhusky.core.durable.ToolInvocationId.computeIdempotencyKey(
+                    "case8-crash", observedRunId.get(), observedAssistantEntryId.get(), "fresh-call-99");
+            assertEquals(69, expectedKey.length());
+            assertTrue(expectedKey.startsWith("ohv1:"));
+            assertEquals(expectedKey, observedIdempotencyKey.get());
         }
     }
 

@@ -55,9 +55,16 @@ final class ConcurrentRunAdmission {
                                    Consumer<AgentEvent> perRunListener) {
         Optional<SessionLease> acquired = leaseRunner.tryAcquireLease("prompt");
         if (acquired.isPresent()) {
+            try {
+                runtime.rejectIfDurableOrQuarantined(sessionId);
+            } catch (RuntimeException ex) {
+                acquired.get().close();
+                throw ex;
+            }
             return executePromptUnderLease(acquired.get(), userMessage, runConfig, effectiveParent,
                     inheritedAttributes, perRunListener);
         }
+        runtime.rejectIfDurableOrQuarantined(sessionId);
 
         ConcurrentRunPolicy policy = runConfig.concurrentRunPolicy();
         if (policy == ConcurrentRunPolicy.REJECT) {
@@ -232,6 +239,12 @@ final class ConcurrentRunAdmission {
                                       AbortSignal parentSignal,
                                       Map<String, Object> inheritedAttributes,
                                       Consumer<AgentEvent> perRunListener) {
+        try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
+        } catch (RuntimeException ex) {
+            lease.close();
+            throw ex;
+        }
         return runWithTailFollowUpHandoff(lease, parentSignal, runConfig, perRunListener,
                 (controller, activeRunId, nudged, drainRequested, fencingToken, broadcast) -> loop.run(
                         userMessage,

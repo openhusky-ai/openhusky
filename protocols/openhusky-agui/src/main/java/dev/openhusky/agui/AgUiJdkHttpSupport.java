@@ -130,9 +130,20 @@ final class AgUiJdkHttpSupport {
 
     static boolean isKnownPostRoute(String relPath) {
         return switch (relPath) {
-            case "", "/", "/run", "/steer", "/follow-up", "/abort", "/approve" -> true;
+            case "", "/", "/run", "/steer", "/follow-up", "/abort", "/approve", "/turns" -> true;
             default -> false;
         };
+    }
+
+    static String matchSingleSegmentPrefix(String relPath, String prefix) {
+        if (relPath == null || !relPath.startsWith(prefix)) {
+            return null;
+        }
+        String segment = relPath.substring(prefix.length());
+        if (segment.isBlank() || segment.indexOf('/') >= 0) {
+            return null;
+        }
+        return URLDecoder.decode(segment, StandardCharsets.UTF_8);
     }
 
     static String matchSegmentRoute(String relPath, String prefix, String suffix) {

@@ -174,27 +174,29 @@ public final class AgentSession {
      */
     public void setModel(ModelSpec model) {
         Objects.requireNonNull(model, "model");
-        ensureSessionAuthorizedAndCreated();
-        BindingState updated = bindingState.updateAndGet(current -> {
-            ModelBinding prev = current.binding();
-            if (prev.client() == null || prev.model() == null) {
-                throw new IllegalStateException(
-                        "Cannot switch model on an unbound BYOK session without an LlmClient; use setModel(model, client) or RunOptions");
-            }
-            if (prev.model().protocol() != model.protocol()
-                    || !Objects.equals(prev.model().provider(), model.provider())) {
-                throw new IllegalArgumentException(
-                        "Cannot switch model from provider '" + prev.model().provider()
-                                + "' (" + prev.model().protocol() + ") to provider '"
-                                + model.provider() + "' (" + model.protocol()
-                                + ") without supplying a matching LlmClient via setModel(model, client) or setModel(model, client, effort)");
-            }
-            return new BindingState(
-                    new ModelBinding(model, prev.client(), prev.reasoningEffort()),
-                    new EventContext(sessionId, principal, model)
-            );
+        executeGuardedConfigMutation("setModel", () -> {
+            ensureSessionAuthorizedAndCreated();
+            BindingState updated = bindingState.updateAndGet(current -> {
+                ModelBinding prev = current.binding();
+                if (prev.client() == null || prev.model() == null) {
+                    throw new IllegalStateException(
+                            "Cannot switch model on an unbound BYOK session without an LlmClient; use setModel(model, client) or RunOptions");
+                }
+                if (prev.model().protocol() != model.protocol()
+                        || !Objects.equals(prev.model().provider(), model.provider())) {
+                    throw new IllegalArgumentException(
+                            "Cannot switch model from provider '" + prev.model().provider()
+                                    + "' (" + prev.model().protocol() + ") to provider '"
+                                    + model.provider() + "' (" + model.protocol()
+                                    + ") without supplying a matching LlmClient via setModel(model, client) or setModel(model, client, effort)");
+                }
+                return new BindingState(
+                        new ModelBinding(model, prev.client(), prev.reasoningEffort()),
+                        new EventContext(sessionId, principal, model)
+                );
+            });
+            persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
         });
-        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
     }
 
     /**
@@ -204,12 +206,14 @@ public final class AgentSession {
     public void setModel(ModelSpec model, LlmClient client) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(client, "client");
-        ensureSessionAuthorizedAndCreated();
-        BindingState updated = bindingState.updateAndGet(current -> new BindingState(
-                new ModelBinding(model, client, current.binding().reasoningEffort()),
-                new EventContext(sessionId, principal, model)
-        ));
-        persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+        executeGuardedConfigMutation("setModel", () -> {
+            ensureSessionAuthorizedAndCreated();
+            BindingState updated = bindingState.updateAndGet(current -> new BindingState(
+                    new ModelBinding(model, client, current.binding().reasoningEffort()),
+                    new EventContext(sessionId, principal, model)
+            ));
+            persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+        });
     }
 
     /**
@@ -219,11 +223,13 @@ public final class AgentSession {
     public void setModel(ModelSpec model, LlmClient client, ReasoningEffort effort) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(client, "client");
-        ensureSessionAuthorizedAndCreated();
-        ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
-        ModelBinding updated = new ModelBinding(model, client, effectiveEffort);
-        bindingState.set(new BindingState(updated, new EventContext(sessionId, principal, model)));
-        persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+        executeGuardedConfigMutation("setModel", () -> {
+            ensureSessionAuthorizedAndCreated();
+            ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
+            ModelBinding updated = new ModelBinding(model, client, effectiveEffort);
+            bindingState.set(new BindingState(updated, new EventContext(sessionId, principal, model)));
+            persistAndEmitModelChange(updated.model(), updated.reasoningEffort());
+        });
     }
 
     /**
@@ -242,17 +248,19 @@ public final class AgentSession {
     }
 
     public void setReasoningEffort(ReasoningEffort effort) {
-        ensureSessionAuthorizedAndCreated();
-        ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
-        BindingState updated = bindingState.updateAndGet(current -> new BindingState(
-                new ModelBinding(current.binding().model(), current.binding().client(), effectiveEffort),
-                current.eventContext()
-        ));
-        if (updated.binding().model() != null) {
-            persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
-        } else {
-            externalMutationVersion.incrementAndGet();
-        }
+        executeGuardedConfigMutation("setReasoningEffort", () -> {
+            ensureSessionAuthorizedAndCreated();
+            ReasoningEffort effectiveEffort = effort != null ? effort : ReasoningEffort.NONE;
+            BindingState updated = bindingState.updateAndGet(current -> new BindingState(
+                    new ModelBinding(current.binding().model(), current.binding().client(), effectiveEffort),
+                    current.eventContext()
+            ));
+            if (updated.binding().model() != null) {
+                persistAndEmitModelChange(updated.binding().model(), updated.binding().reasoningEffort());
+            } else {
+                externalMutationVersion.incrementAndGet();
+            }
+        });
     }
 
     public PermissionPolicy activePermissionPolicy() {
@@ -283,23 +291,25 @@ public final class AgentSession {
         } else if (runtime.profile(normalized).isEmpty()) {
             throw new IllegalArgumentException("Unknown AgentProfile id: " + normalized);
         }
-        ensureSessionAuthorizedAndCreated();
-        String previousProfileId = activeProfileId().orElse(null);
-        boolean sticky = normalized == null
-                || runtime.profile(normalized).map(AgentProfile::sticky).orElse(true);
-        runtime.sessionStore().appendToLeaf(sessionId, parentId -> new SessionEntry.ProfileChangeEntry(
-                UUID.randomUUID().toString(),
-                parentId,
-                Instant.now(),
-                normalized,
-                previousProfileId,
-                "manual",
-                sticky
-        ));
-        externalMutationVersion.incrementAndGet();
-        AgentEvent.AgentHandoff event = new AgentEvent.AgentHandoff(
-                sessionId, null, previousProfileId, normalized, "manual", sticky, 0, Instant.now());
-        broadcastToSubscribers(event);
+        executeGuardedConfigMutation("setActiveProfile", () -> {
+            ensureSessionAuthorizedAndCreated();
+            String previousProfileId = activeProfileId().orElse(null);
+            boolean sticky = normalized == null
+                    || runtime.profile(normalized).map(AgentProfile::sticky).orElse(true);
+            runtime.sessionStore().appendToLeaf(sessionId, parentId -> new SessionEntry.ProfileChangeEntry(
+                    UUID.randomUUID().toString(),
+                    parentId,
+                    Instant.now(),
+                    normalized,
+                    previousProfileId,
+                    "manual",
+                    sticky
+            ));
+            externalMutationVersion.incrementAndGet();
+            AgentEvent.AgentHandoff event = new AgentEvent.AgentHandoff(
+                    sessionId, null, previousProfileId, normalized, "manual", sticky, 0, Instant.now());
+            broadcastToSubscribers(event);
+        });
     }
 
     PolicyState currentPolicyState() {
@@ -313,27 +323,29 @@ public final class AgentSession {
     public void setPermissionPolicy(PermissionPolicy policy, String modeName) {
         Objects.requireNonNull(policy, "policy");
         String effectiveModeName = (modeName == null || modeName.isBlank()) ? "custom" : modeName.trim();
-        policyState.updateAndGet(
-                prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
-        this.loop.clearSessionApprovedTools();
-        SessionStore store = runtime.sessionStore();
-        Optional<SessionHead> headOpt = store.loadHead(sessionId);
-        if (headOpt.isPresent() && !headOpt.get().snapshot().approvedToolsByPolicy().isEmpty()) {
-            store.appendToLeaf(sessionId, parentId -> new SessionEntry.ApprovalGrantEntry(
-                    UUID.randomUUID().toString(), parentId, Instant.now(), null, "", true));
-            // Must bump externalMutationVersion BEFORE advancing policyState so any concurrent step
-            // observing the new policyGeneration is guaranteed by happens-before to reload RunWindowState.
-            externalMutationVersion.incrementAndGet();
-            // 落盘后再无条件推高一次代际（保留最新 policy），避免并发 setPermissionPolicy 时 CAS 失败导致旧快照漏失效
-            policyState.updateAndGet(prev -> new PolicyState(
-                    policyGenerationSeq.incrementAndGet(), prev.policy(), prev.perRunOverride()));
+        executeGuardedConfigMutation("setPermissionPolicy", () -> {
+            policyState.updateAndGet(
+                    prev -> new PolicyState(policyGenerationSeq.incrementAndGet(), policy, false));
             this.loop.clearSessionApprovedTools();
-        } else {
-            externalMutationVersion.incrementAndGet();
-        }
-        AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
-                sessionId, null, effectiveModeName, Instant.now());
-        broadcastToSubscribers(event);
+            SessionStore store = runtime.sessionStore();
+            Optional<SessionHead> headOpt = store.loadHead(sessionId);
+            if (headOpt.isPresent() && !headOpt.get().snapshot().approvedToolsByPolicy().isEmpty()) {
+                store.appendToLeaf(sessionId, parentId -> new SessionEntry.ApprovalGrantEntry(
+                        UUID.randomUUID().toString(), parentId, Instant.now(), null, "", true));
+                // Must bump externalMutationVersion BEFORE advancing policyState so any concurrent step
+                // observing the new policyGeneration is guaranteed by happens-before to reload RunWindowState.
+                externalMutationVersion.incrementAndGet();
+                // 落盘后再无条件推高一次代际（保留最新 policy），避免并发 setPermissionPolicy 时 CAS 失败导致旧快照漏失效
+                policyState.updateAndGet(prev -> new PolicyState(
+                        policyGenerationSeq.incrementAndGet(), prev.policy(), prev.perRunOverride()));
+                this.loop.clearSessionApprovedTools();
+            } else {
+                externalMutationVersion.incrementAndGet();
+            }
+            AgentEvent.PermissionPolicyChanged event = new AgentEvent.PermissionPolicyChanged(
+                    sessionId, null, effectiveModeName, Instant.now());
+            broadcastToSubscribers(event);
+        });
     }
 
     public AutoCloseable subscribe(Consumer<AgentEvent> listener) {
@@ -399,6 +411,7 @@ public final class AgentSession {
         }
         Objects.requireNonNull(decision, "decision");
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
 
         if (!sessionVerifiedExists) {
             SessionHead head = runtime.sessionStore().loadHead(sessionId)
@@ -409,6 +422,12 @@ public final class AgentSession {
 
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("resumeApproval");
+        try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
+        } catch (RuntimeException ex) {
+            lease.close();
+            throw ex;
+        }
         AbortSignal parentSignal = externalSignal != null ? externalSignal : AbortSignal.none();
 
         AtomicBoolean hadUncancelledPending = new AtomicBoolean(false);
@@ -478,6 +497,7 @@ public final class AgentSession {
             throw new IllegalArgumentException("approvalId must not be blank");
         }
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
         verifyAccessIfExists();
         String effectiveReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Approval cancelled";
 
@@ -493,11 +513,20 @@ public final class AgentSession {
         }
 
         boolean marked = runtime.controlPlane().markApprovalCancelled(sessionId, approvalId, runtime.instanceId());
+        if (runtime.approvalStore() != null) {
+            boolean storeMarked = runtime.approvalStore().markCancelledIfNotDecided(
+                    sessionId, approvalId, null, principal.id(), null);
+            if (!storeMarked) {
+                return false;
+            }
+            marked = true;
+        }
 
         Optional<SessionLease> leaseOpt = leaseRunner.tryAcquireLease("cancelPendingApproval");
         if (leaseOpt.isPresent()) {
             try (SessionLease lease = leaseOpt.get()) {
                 try {
+                    runtime.rejectIfDurableOrQuarantined(sessionId);
                     boolean applied = applyPendingApprovalCancellationUnderLease(
                             lease.fencingToken(), approvalId, effectiveReason);
                     if (applied && !marked) {
@@ -778,6 +807,7 @@ public final class AgentSession {
                                                                  Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
         ensureSessionAuthorizedAndCreated();
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         StructuredOutputOptions effectiveOptions = options != null ? options : StructuredOutputOptions.defaults();
@@ -786,6 +816,12 @@ public final class AgentSession {
                 codec, effectiveOptions.maxValidationRetries());
 
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("prompt");
+        try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
+        } catch (RuntimeException ex) {
+            lease.close();
+            throw ex;
+        }
         AtomicBoolean hadUncancelledPending = new AtomicBoolean(false);
         AgentLoop.StructuredLoopOutcome<T> outcome;
         try {
@@ -860,6 +896,7 @@ public final class AgentSession {
                                             Consumer<AgentEvent> perRunListener) {
         Objects.requireNonNull(userMessage, "userMessage");
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
         EffectiveRunConfig runConfig = resolveEffectiveRunConfig(runOptions);
         ensureSessionAuthorizedAndCreated();
 
@@ -958,6 +995,7 @@ public final class AgentSession {
      */
     public boolean compactNow(RunOptions runOptions, AbortSignal signal) {
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
         RunOptions opts = runOptions != null ? runOptions : RunOptions.empty();
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
         ModelBinding preflight = resolveEffectiveModelBinding(opts);
@@ -967,6 +1005,12 @@ public final class AgentSession {
         }
         verifyAccessIfExists();
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("compact");
+        try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
+        } catch (RuntimeException ex) {
+            lease.close();
+            throw ex;
+        }
         String observedPendingApprovalId = null;
         boolean hadUncancelledPending = false;
         boolean fencingLost = false;
@@ -1189,10 +1233,12 @@ public final class AgentSession {
 
     public void rewindTo(String entryId) {
         leaseRunner.ensureRuntimeAcceptingWork();
+        runtime.rejectIfDurableOrQuarantined(sessionId);
         verifyAccessIfExists();
         SessionLease lease = leaseRunner.acquireLeaseOrThrow("rewind");
         boolean hadUncancelledPending = false;
         try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
             verifyAccessIfExists();
             runtime.sessionStore().setLeaf(sessionId, entryId);
             externalMutationVersion.incrementAndGet();
@@ -1336,6 +1382,21 @@ public final class AgentSession {
         AgentEvent.ModelChanged event = new AgentEvent.ModelChanged(
                 sessionId, null, model.provider(), model.id(), effort.name(), Instant.now());
         broadcastToSubscribers(event);
+    }
+
+    private void executeGuardedConfigMutation(String operation, Runnable action) {
+        if (runtime.turnStore() == null) {
+            action.run();
+            return;
+        }
+        runtime.rejectIfDurableOrQuarantined(sessionId);
+        SessionLease lease = leaseRunner.acquireLeaseOrThrow(operation);
+        try {
+            runtime.rejectIfDurableOrQuarantined(sessionId);
+            action.run();
+        } finally {
+            lease.close();
+        }
     }
 
     private void broadcastToSubscribers(AgentEvent event) {

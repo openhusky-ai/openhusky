@@ -850,22 +850,26 @@ class JdbcMultiPodClusterIntegrationTest {
     @Test
     void packagedV2ClusterSqlMigrationExecutesCleanlyAndSupportsSchemaAutoInitFalse() throws Exception {
         DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v2_cluster_mig");
-        String sql;
-        try (InputStream is = getClass().getResourceAsStream("/META-INF/openhusky/sql/generic/V2__openhusky_cluster.sql")) {
-            assertNotNull(is, "generic/V2__openhusky_cluster.sql resource must exist");
-            sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-        }
-        try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
-            for (String stmt : sql.split(";")) {
-                StringBuilder cleaned = new StringBuilder();
-                for (String line : stmt.split("\n")) {
-                    if (!line.strip().startsWith("--")) {
-                        cleaned.append(line).append('\n');
+        for (String resource : List.of(
+                "/META-INF/openhusky/sql/generic/V2__openhusky_cluster.sql",
+                "/META-INF/openhusky/sql/generic/V5__openhusky_durable_turns.sql")) {
+            String sql;
+            try (InputStream is = getClass().getResourceAsStream(resource)) {
+                assertNotNull(is, resource + " resource must exist");
+                sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+                for (String stmt : sql.split(";")) {
+                    StringBuilder cleaned = new StringBuilder();
+                    for (String line : stmt.split("\n")) {
+                        if (!line.strip().startsWith("--")) {
+                            cleaned.append(line).append('\n');
+                        }
                     }
-                }
-                String exec = cleaned.toString().strip();
-                if (!exec.isEmpty()) {
-                    st.execute(exec);
+                    String exec = cleaned.toString().strip();
+                    if (!exec.isEmpty()) {
+                        st.execute(exec);
+                    }
                 }
             }
         }

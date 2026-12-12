@@ -118,21 +118,26 @@ class JdbcSessionLeaseManagerTest {
         assertTrue(leaseB.isValid(), "Stale owner close() must never release a newer owner's lease");
         assertTrue(podA.isLeased("s1"));
 
-        // Pod B closes cleanly -> next acquisition gets strictly monotonic token == 3
+        // Pod B closes cleanly -> RFC-028 immediately advances fencing_token (2 -> 3),
+        // so the next acquisition gets strictly monotonic token == 4!
         leaseB.close();
         assertFalse(leaseB.isValid());
         assertFalse(podA.isLeased("s1"));
 
         SessionLease leaseA2 = podA.tryAcquire("s1", "pod-a", "prompt", Duration.ofSeconds(30)).orElseThrow();
-        assertEquals(3L, leaseA2.fencingToken());
+        assertEquals(4L, leaseA2.fencingToken());
 
-        // releaseAllForOwner releases only that owner's sessions
+        // releaseAllForOwner releases only that owner's sessions and immediately advances fencing_token
         SessionLease leaseB2 = podB.tryAcquire("s2", "pod-b", "prompt", Duration.ofSeconds(30)).orElseThrow();
         podA.releaseAllForOwner("pod-a");
         assertFalse(podA.isLeased("s1"));
         assertFalse(leaseA2.isValid());
         assertTrue(podB.isLeased("s2"));
         assertTrue(leaseB2.isValid());
+        SessionLease leaseAfterReleaseAll = podB.tryAcquire("s1", "pod-b", "prompt", Duration.ofSeconds(30)).orElseThrow();
+        assertEquals(6L, leaseAfterReleaseAll.fencingToken(),
+                "releaseAllForOwner must advance fencing_token (4 -> 5) before next acquire (6)");
+        leaseAfterReleaseAll.close();
         leaseB2.close();
     }
 

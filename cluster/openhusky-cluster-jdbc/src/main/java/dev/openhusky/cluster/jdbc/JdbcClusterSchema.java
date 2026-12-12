@@ -16,12 +16,13 @@ import java.util.Objects;
  * directory ({@code classpath:META-INF/openhusky/sql/postgresql},
  * {@code classpath:META-INF/openhusky/sql/mysql}, or the portable generic
  * {@code classpath:META-INF/openhusky/sql/generic} — never the parent
- * {@code classpath:META-INF/openhusky/sql} root) to apply the unified {@code V1}–{@code V4}
+ * {@code classpath:META-INF/openhusky/sql} root) to apply the unified {@code V1}–{@code V5}
  * sequence spanning {@code openhusky-session-jdbc} and {@code openhusky-cluster-jdbc}:
  * {@code V1__openhusky_session.sql},
  * {@code V2__openhusky_cluster.sql},
- * {@code V3__openhusky_scheduling.sql}, and
- * {@code V4__openhusky_artifacts_and_memory.sql}, and leave
+ * {@code V3__openhusky_scheduling.sql},
+ * {@code V4__openhusky_artifacts_and_memory.sql}, and
+ * {@code V5__openhusky_durable_turns.sql}, and leave
  * {@code schemaAutoInit(false)}.</p>
  */
 public final class JdbcClusterSchema {
@@ -43,6 +44,7 @@ public final class JdbcClusterSchema {
         initA2aTaskTable(dataSource, dialect, tablePrefix);
         initWakeupTables(dataSource, dialect, tablePrefix);
         initArtifactsAndMemoryTables(dataSource, dialect, tablePrefix);
+        initDurableTurnTables(dataSource, dialect, tablePrefix);
     }
 
     public static void initLeaseTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
@@ -91,7 +93,6 @@ public final class JdbcClusterSchema {
         String textType = effectiveDialect.longTextTypeSql();
         String tsType = effectiveDialect.timestampTypeSql();
         String commandsTable = prefix + "control_commands";
-        String claimsTable = prefix + "approval_claims";
 
         try (Connection conn = dataSource.getConnection();
              Statement st = conn.createStatement()) {
@@ -100,9 +101,12 @@ public final class JdbcClusterSchema {
                     + "command_id VARCHAR(128) NOT NULL UNIQUE, "
                     + "session_id VARCHAR(128) NOT NULL, "
                     + "run_id VARCHAR(128), "
+                    + "target_turn_id VARCHAR(96), "
                     + "command_type VARCHAR(32) NOT NULL, "
                     + "actor_id VARCHAR(128), "
                     + "payload_json " + textType + ", "
+                    + "claim_state VARCHAR(16) NOT NULL DEFAULT 'PENDING', "
+                    + "claimed_generation BIGINT, "
                     + "claimed_at " + tsType + ", "
                     + "created_at " + tsType + " NOT NULL"
                     + ")" + tableSuffix);
@@ -110,15 +114,51 @@ public final class JdbcClusterSchema {
                     "idx_" + prefix + "ctrl_session_unclaimed",
                     commandsTable,
                     "session_id, command_type, seq_no");
-
-            st.execute(createPrefix + claimsTable + " ("
-                    + "approval_id VARCHAR(128) PRIMARY KEY, "
-                    + "session_id VARCHAR(128) NOT NULL, "
-                    + "claimed_by VARCHAR(128) NOT NULL, "
-                    + "claimed_at " + tsType + " NOT NULL"
-                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "ctrl_turn_state",
+                    commandsTable,
+                    "session_id, target_turn_id, claim_state, seq_no");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC control-plane schema", e);
+        }
+        initApprovalTable(dataSource, effectiveDialect, prefix);
+    }
+
+    public static void initApprovalTable(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initApprovalTable(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initApprovalTable(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
+        String textType = effectiveDialect.longTextTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String approvalsTable = prefix + "approvals";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + approvalsTable + " ("
+                    + "approval_id VARCHAR(128) PRIMARY KEY, "
+                    + "session_id VARCHAR(128) NOT NULL, "
+                    + "turn_id VARCHAR(96), "
+                    + "decision_kind VARCHAR(16) NOT NULL, "
+                    + "reason " + textType + ", "
+                    + "modified_arguments_json " + textType + ", "
+                    + "grant_scope VARCHAR(32) NOT NULL DEFAULT 'ONCE', "
+                    + "actor_principal_id VARCHAR(128) NOT NULL, "
+                    + "policy_fingerprint VARCHAR(128), "
+                    + "applied_entry_id VARCHAR(128), "
+                    + "decided_at " + tsType + " NOT NULL"
+                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "approvals_turn",
+                    approvalsTable,
+                    "turn_id, approval_id");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC approvals schema", e);
         }
     }
 
@@ -148,6 +188,8 @@ public final class JdbcClusterSchema {
                     + "trimmed_through_seq BIGINT NOT NULL DEFAULT 0, "
                     + "is_terminal " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
                     + "terminal_at " + tsType + ", "
+                    + "writer_generation BIGINT NOT NULL DEFAULT 0, "
+                    + "open_spans_json " + textType + ", "
                     + "created_at " + tsType + " NOT NULL, "
                     + "updated_at " + tsType + " NOT NULL"
                     + ")" + tableSuffix);
@@ -159,6 +201,10 @@ public final class JdbcClusterSchema {
                     "idx_" + prefix + "run_streams_terminal",
                     streamsTable,
                     "is_terminal, terminal_at");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "run_streams_stale",
+                    streamsTable,
+                    "is_terminal, updated_at");
 
             st.execute(createPrefix + eventsTable + " ("
                     + "run_id VARCHAR(128) NOT NULL, "
@@ -499,5 +545,160 @@ public final class JdbcClusterSchema {
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize JDBC memory schema", e);
         }
+    }
+
+    public static void initDurableTurnTables(DataSource dataSource, JdbcDialect dialect, String tablePrefix) {
+        initDurableTurnTables(dataSource, (SqlDialect) dialect, tablePrefix);
+    }
+
+    public static void initDurableTurnTables(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
+        String idPk = effectiveDialect.identityPrimaryKeySql();
+        String textType = effectiveDialect.longTextTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String boolType = effectiveDialect.booleanTypeSql();
+        String boolTrue = effectiveDialect.booleanTrueLiteral();
+        String boolFalse = effectiveDialect.booleanFalseLiteral();
+
+        String queuesTable = prefix + "durable_session_queues";
+        String turnsTable = prefix + "turns";
+        String toolExecTable = prefix + "turn_tool_executions";
+        String auditTable = prefix + "turn_reconciliation_audit";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + queuesTable + " ("
+                    + "session_id VARCHAR(128) PRIMARY KEY, "
+                    + "active_turn_id VARCHAR(96), "
+                    + "next_seq_no BIGINT NOT NULL DEFAULT 1, "
+                    + "durable_mode " + boolType + " NOT NULL DEFAULT " + boolTrue + ", "
+                    + "quarantined " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
+                    + "quarantine_reason " + textType + ", "
+                    + "updated_at " + tsType + " NOT NULL"
+                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "durable_queues_active",
+                    queuesTable,
+                    "quarantined, active_turn_id");
+
+            st.execute(createPrefix + turnsTable + " ("
+                    + "turn_id VARCHAR(96) PRIMARY KEY, "
+                    + "session_id VARCHAR(128) NOT NULL, "
+                    + "seq_no BIGINT NOT NULL, "
+                    + "tenant_id VARCHAR(128), "
+                    + "principal_id VARCHAR(128), "
+                    + "idempotency_key VARCHAR(128), "
+                    + "payload_digest VARCHAR(64) NOT NULL, "
+                    + "status VARCHAR(32) NOT NULL, "
+                    + "continuation_phase VARCHAR(32) NOT NULL, "
+                    + "input_json " + textType + " NOT NULL, "
+                    + "source VARCHAR(64) NOT NULL DEFAULT 'USER_PROMPT', "
+                    + "model_id VARCHAR(128), "
+                    + "provider_id VARCHAR(128), "
+                    + "profile_id VARCHAR(128), "
+                    + "metadata_json " + textType + ", "
+                    + "checkpoint_json " + textType + ", "
+                    + "execution_generation BIGINT NOT NULL DEFAULT 0, "
+                    + "recovery_attempts INT NOT NULL DEFAULT 0, "
+                    + "max_attempts INT NOT NULL DEFAULT 3, "
+                    + "yield_count INT NOT NULL DEFAULT 0, "
+                    + "max_yields INT NOT NULL DEFAULT 5, "
+                    + "turn_index INT NOT NULL DEFAULT 1, "
+                    + "total_steps INT NOT NULL DEFAULT 0, "
+                    + "step_in_turn INT NOT NULL DEFAULT 0, "
+                    + "active_step_in_progress " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
+                    + "handoff_count INT NOT NULL DEFAULT 0, "
+                    + "active_profile_id VARCHAR(128), "
+                    + "last_committed_entry_id VARCHAR(128), "
+                    + "active_assistant_entry_id VARCHAR(128), "
+                    + "active_approval_id VARCHAR(128), "
+                    + "unknown_tool_call_id VARCHAR(128), "
+                    + "input_tokens BIGINT NOT NULL DEFAULT 0, "
+                    + "output_tokens BIGINT NOT NULL DEFAULT 0, "
+                    + "total_tokens BIGINT NOT NULL DEFAULT 0, "
+                    + "total_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, "
+                    + "deadline_at " + tsType + ", "
+                    + "owner_instance_id VARCHAR(128), "
+                    + "lease_fencing_token BIGINT NOT NULL DEFAULT 0, "
+                    + "lease_heartbeat_at " + tsType + ", "
+                    + "next_attempt_at " + tsType + " NOT NULL, "
+                    + "cancel_requested " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
+                    + "cancel_reason " + textType + ", "
+                    + "termination_reason VARCHAR(64), "
+                    + "final_output_text " + textType + ", "
+                    + "error_code VARCHAR(64), "
+                    + "error_message " + textType + ", "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "started_at " + tsType + ", "
+                    + "completed_at " + tsType + ", "
+                    + "CONSTRAINT uq_" + prefix + "turns_session_seq UNIQUE (session_id, seq_no), "
+                    + "CONSTRAINT uq_" + prefix + "turns_idem UNIQUE (session_id, idempotency_key)"
+                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turns_queued_due",
+                    turnsTable,
+                    "status, next_attempt_at, session_id, seq_no");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turns_session_status_seq",
+                    turnsTable,
+                    "session_id, status, seq_no");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turns_running_hb",
+                    turnsTable,
+                    "status, lease_heartbeat_at");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turns_tenant_status",
+                    turnsTable,
+                    "tenant_id, status");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turns_terminal_cleanup",
+                    turnsTable,
+                    "status, completed_at");
+
+            st.execute(createPrefix + toolExecTable + " ("
+                    + "turn_id VARCHAR(96) NOT NULL, "
+                    + "assistant_message_entry_id VARCHAR(128) NOT NULL, "
+                    + "tool_call_id VARCHAR(128) NOT NULL, "
+                    + "step_index INT NOT NULL, "
+                    + "tool_name VARCHAR(128) NOT NULL, "
+                    + "approval_id VARCHAR(128), "
+                    + "effective_arguments_json " + textType + ", "
+                    + "effective_args_digest VARCHAR(64) NOT NULL, "
+                    + "durable_idempotency_key VARCHAR(128) NOT NULL, "
+                    + "recovery_policy_snapshot VARCHAR(32) NOT NULL, "
+                    + "status VARCHAR(32) NOT NULL, "
+                    + "execution_generation BIGINT NOT NULL, "
+                    + "lease_fencing_token BIGINT NOT NULL, "
+                    + "state_patch_entry_id VARCHAR(128), "
+                    + "state_patch_applied " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
+                    + "result_payload_json " + textType + ", "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "updated_at " + tsType + " NOT NULL, "
+                    + "PRIMARY KEY (turn_id, assistant_message_entry_id, tool_call_id)"
+                    + ")" + tableSuffix);
+
+            st.execute(createPrefix + auditTable + " ("
+                    + "audit_id " + idPk + ", "
+                    + "turn_id VARCHAR(96) NOT NULL, "
+                    + "assistant_message_entry_id VARCHAR(128) NOT NULL, "
+                    + "tool_call_id VARCHAR(128) NOT NULL, "
+                    + "resolution_type VARCHAR(32) NOT NULL, "
+                    + "operator_principal_id VARCHAR(128) NOT NULL, "
+                    + "audit_reason " + textType + " NOT NULL, "
+                    + "created_at " + tsType + " NOT NULL"
+                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "turn_recon_audit_turn",
+                    auditTable,
+                    "turn_id, created_at");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC durable turn schema", e);
+        }
+        initApprovalTable(dataSource, effectiveDialect, prefix);
     }
 }

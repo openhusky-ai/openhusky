@@ -359,6 +359,68 @@ class JdbcSessionStoreTest {
     }
 
     @Test
+    void appendToLeafFencedInTransactionHonorsCallerRollbackAndFencingGuard() throws Exception {
+        DataSource ds = newPostgresModeDataSource("tx_fenced_" + UUID.randomUUID().toString().replace("-", ""));
+        AtomicLong authoritativeEpoch = new AtomicLong(3L);
+        JdbcSessionStore store = JdbcSessionStore.builder(ds)
+                .schemaAutoInit(true)
+                .fencingGuard((conn, sessionId) -> authoritativeEpoch.get())
+                .build();
+
+        String sid = "tx-atomic-session";
+        Instant t0 = Instant.parse("2026-12-12T10:00:00Z");
+
+        // 1. Caller-managed rollback leaves zero entries and zero session rows
+        try (Connection conn = ds.getConnection()) {
+            conn.setAutoCommit(false);
+            SessionEntry appended = store.appendToLeafFencedInTransaction(conn, sid, 3L, parent ->
+                    new SessionEntry.StatePatchEntry("sp-rolled-back", parent, t0, "cart",
+                            Map.of("items", 1), "turn-1", "turn-1:asst-1:call_0"));
+            assertEquals("sp-rolled-back", appended.id());
+            conn.rollback();
+            conn.setAutoCommit(true);
+        }
+        assertTrue(store.getHeader(sid).isEmpty(), "Rolled-back transaction must leave no session row");
+        assertTrue(store.getAllEntries(sid).isEmpty(), "Rolled-back transaction must leave no entries");
+
+        // 2. Caller-managed commit persists multiple chained entries atomically
+        try (Connection conn = ds.getConnection()) {
+            conn.setAutoCommit(false);
+            SessionEntry first = store.appendToLeafFencedInTransaction(conn, sid, 3L, parent ->
+                    new SessionEntry.StatePatchEntry("sp-1", parent, t0.plusSeconds(1), "cart",
+                            Map.of("items", 2), "turn-1", "turn-1:asst-1:call_0"));
+            SessionEntry second = store.appendToLeafFencedInTransaction(conn, sid, 3L, parent -> {
+                assertEquals("sp-1", parent);
+                return new SessionEntry.ProfileChangeEntry("pc-1", parent, t0.plusSeconds(2),
+                        "billing", null, "handoff", true);
+            });
+            assertEquals("pc-1", second.id());
+            conn.commit();
+            conn.setAutoCommit(true);
+        }
+        assertEquals("pc-1", store.currentLeafId(sid).orElseThrow());
+        assertEquals(2, store.getActiveBranch(sid).size());
+        SessionEntry.StatePatchEntry persistedPatch = (SessionEntry.StatePatchEntry) store.getActiveBranch(sid).get(0);
+        assertEquals("turn-1", persistedPatch.turnId());
+        assertEquals("turn-1:asst-1:call_0", persistedPatch.invocationId());
+        assertEquals("billing", store.loadHead(sid).orElseThrow().snapshot().activeProfileId());
+
+        // 3. Stale fencing epoch rejected inside caller-managed TX without mutating session
+        authoritativeEpoch.set(4L);
+        try (Connection conn = ds.getConnection()) {
+            conn.setAutoCommit(false);
+            assertThrows(StaleSessionWriteException.class, () ->
+                    store.appendToLeafFencedInTransaction(conn, sid, 3L, parent ->
+                            new SessionEntry.StatePatchEntry("sp-stale", parent, t0.plusSeconds(3), "cart",
+                                    Map.of("items", 99), "turn-1", "turn-1:asst-1:call_1")));
+            conn.rollback();
+            conn.setAutoCommit(true);
+        }
+        assertEquals("pc-1", store.currentLeafId(sid).orElseThrow());
+        assertEquals(2, store.getActiveBranch(sid).size());
+    }
+
+    @Test
     void schemaAutoInitEmitsUtf8mb4BinCollationForMysqlDialect() {
         DataSource rawDs = newMysqlModeDataSource("mysql_collation_" + UUID.randomUUID().toString().replace("-", ""));
         List<String> executedDdl = new ArrayList<>();

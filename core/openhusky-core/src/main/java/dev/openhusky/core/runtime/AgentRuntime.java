@@ -17,6 +17,10 @@ import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableSessionConflictException;
+import dev.openhusky.core.durable.ToolExecutionJournal;
+import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.guardrail.InputGuardrail;
@@ -146,6 +150,10 @@ public final class AgentRuntime implements AutoCloseable {
     private final PendingApprovalPolicy pendingApprovalPolicy;
     private final ModelBindingResolver modelBindingResolver;
     private final WakeupRunOptionsResolver wakeupRunOptionsResolver;
+    private final RunOptionsResolver runOptionsResolver;
+    private final TurnStore turnStore;
+    private final ToolExecutionJournal toolExecutionJournal;
+    private final ApprovalStore approvalStore;
     private final boolean eagerToolExecution;
     private final List<InputGuardrail> inputGuardrails;
     private final List<OutputStreamGuardrail> outputStreamGuardrails;
@@ -233,6 +241,10 @@ public final class AgentRuntime implements AutoCloseable {
                 : PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         this.modelBindingResolver = builder.modelBindingResolver;
         this.wakeupRunOptionsResolver = builder.wakeupRunOptionsResolver;
+        this.runOptionsResolver = builder.runOptionsResolver;
+        this.turnStore = builder.turnStore;
+        this.toolExecutionJournal = builder.toolExecutionJournal;
+        this.approvalStore = builder.approvalStore;
         this.eagerToolExecution = builder.eagerToolExecution;
         this.inputGuardrails = List.copyOf(builder.inputGuardrails);
         this.outputStreamGuardrails = List.copyOf(builder.outputStreamGuardrails);
@@ -337,6 +349,10 @@ public final class AgentRuntime implements AutoCloseable {
                 .pendingApprovalPolicy(pendingApprovalPolicy)
                 .modelBindingResolver(modelBindingResolver)
                 .wakeupRunOptionsResolver(wakeupRunOptionsResolver)
+                .runOptionsResolver(runOptionsResolver)
+                .turnStore(turnStore)
+                .toolExecutionJournal(toolExecutionJournal)
+                .approvalStore(approvalStore)
                 .eagerToolExecution(eagerToolExecution)
                 .bufferOutputUntilParallelGuardrailsPass(bufferOutputUntilParallelGuardrailsPass)
                 .quotaPolicy(quotaPolicy);
@@ -369,6 +385,39 @@ public final class AgentRuntime implements AutoCloseable {
 
     public AgentSession openSession(String sessionId, Principal principal) {
         return new AgentSession(this, sessionId, principal);
+    }
+
+    /**
+     * Returns a narrow public {@link DurableExecutionBridge} allowing {@code dev.openhusky.core.durable}
+     * (or external durable orchestrators) to drive 11-phase durable turn continuation without exposing
+     * package-private loop internals (RFC-028 §3.1, §3.3).
+     */
+    public DurableExecutionBridge durableExecutionBridge() {
+        return new DurableExecutionBridge(this);
+    }
+
+    /**
+     * Session-mode isolation guard (RFC-028 §3.2): zero-overhead no-op in Direct Mode
+     * ({@code turnStore == null}); rejects with {@link DurableSessionConflictException} whenever
+     * {@code sessionId} is in durable mode or quarantined.
+     */
+    void rejectIfDurableOrQuarantined(String sessionId) {
+        if (turnStore == null || sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        if (turnStore.isQuarantined(sessionId)) {
+            String reason = turnStore.getQuarantineReason(sessionId).orElse("session quarantined");
+            throw new DurableSessionConflictException(
+                    sessionId,
+                    "Session '" + sessionId + "' is quarantined (" + reason
+                            + "); direct inline mutations are rejected");
+        }
+        if (turnStore.isDurableMode(sessionId)) {
+            throw new DurableSessionConflictException(
+                    sessionId,
+                    "Session '" + sessionId + "' is in durable mode; direct inline mutations are rejected "
+                            + "(submit turns via DurableTurnRuntime instead)");
+        }
     }
 
     /**
@@ -416,6 +465,10 @@ public final class AgentRuntime implements AutoCloseable {
         // Pre-flight zombie-session protection: NEVER resurrect a deleted session.
         if (sessionStore.getHeader(sessionId).isEmpty()) {
             return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.skippedSessionDeleted()));
+        }
+        // Session-mode isolation guard (RFC-028 §3.2): never trigger non-durable inline idle wakeup on durable/quarantined sessions.
+        if (wakeOnIdle && turnStore != null) {
+            rejectIfDurableOrQuarantined(sessionId);
         }
         // Fail fast before publishing an orphaned unclaimed command if this pod is shutting down.
         if (wakeOnIdle && isShuttingDown()) {
@@ -497,6 +550,8 @@ public final class AgentRuntime implements AutoCloseable {
         List<RunControlPlane.Command.Inject> piggybackedInjects = List.of();
         AtomicBoolean stepStarted = new AtomicBoolean(false);
         try {
+            // Double-check session-mode isolation under the acquired session lease lock (RFC-028 §3.2).
+            rejectIfDurableOrQuarantined(sessionId);
             if (sessionStore.getHeader(sessionId).isEmpty()) {
                 return WakeupOutcome.skippedSessionDeleted();
             }
@@ -525,15 +580,16 @@ public final class AgentRuntime implements AutoCloseable {
                 return WakeupOutcome.deliveredToActive();
             }
             RunOptions runOptions = RunOptions.empty();
-            if (wakeupRunOptionsResolver != null) {
+            RunOptionsResolver effectiveResolver = effectiveRunOptionsResolver();
+            if (effectiveResolver != null) {
                 try {
-                    RunOptions resolved = wakeupRunOptionsResolver.resolve(new WakeupRunOptionsResolver.WakeupContext(
+                    RunOptions resolved = effectiveResolver.resolve(RunOptionsResolver.ResolveContext.forWakeup(
                             sessionId, principal, batch.primarySource(), batch.metadata()));
                     if (resolved != null) {
                         runOptions = resolved;
                     }
                 } catch (Throwable ex) {
-                    LOG.warn("WakeupRunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
+                    LOG.warn("RunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
                     WakeupOutcome resolverOutcome = classifyWakeupFailure(ex, true);
                     if (resolverOutcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
                         rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
@@ -967,6 +1023,20 @@ public final class AgentRuntime implements AutoCloseable {
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
     public WakeupRunOptionsResolver wakeupRunOptionsResolver() { return wakeupRunOptionsResolver; }
+    public RunOptionsResolver runOptionsResolver() { return effectiveRunOptionsResolver(); }
+    public TurnStore turnStore() { return turnStore; }
+    public ToolExecutionJournal toolExecutionJournal() { return toolExecutionJournal; }
+    public ApprovalStore approvalStore() { return approvalStore; }
+
+    RunOptionsResolver effectiveRunOptionsResolver() {
+        if (runOptionsResolver != null) {
+            return runOptionsResolver;
+        }
+        if (wakeupRunOptionsResolver != null) {
+            return RunOptionsResolver.fromWakeupResolver(wakeupRunOptionsResolver);
+        }
+        return null;
+    }
     public boolean eagerToolExecution() { return eagerToolExecution; }
     public List<InputGuardrail> inputGuardrails() { return inputGuardrails; }
     public List<OutputStreamGuardrail> outputStreamGuardrails() { return outputStreamGuardrails; }
@@ -1016,6 +1086,10 @@ public final class AgentRuntime implements AutoCloseable {
         private PendingApprovalPolicy pendingApprovalPolicy = PendingApprovalPolicy.SUPERSEDE_AND_CONTINUE;
         private ModelBindingResolver modelBindingResolver;
         private WakeupRunOptionsResolver wakeupRunOptionsResolver;
+        private RunOptionsResolver runOptionsResolver;
+        private TurnStore turnStore;
+        private ToolExecutionJournal toolExecutionJournal;
+        private ApprovalStore approvalStore;
         private boolean eagerToolExecution = false;
         private final List<InputGuardrail> inputGuardrails = new ArrayList<>();
         private final List<OutputStreamGuardrail> outputStreamGuardrails = new ArrayList<>();
@@ -1320,6 +1394,26 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder wakeupRunOptionsResolver(WakeupRunOptionsResolver wakeupRunOptionsResolver) {
             this.wakeupRunOptionsResolver = wakeupRunOptionsResolver;
+            return this;
+        }
+
+        public Builder runOptionsResolver(RunOptionsResolver runOptionsResolver) {
+            this.runOptionsResolver = runOptionsResolver;
+            return this;
+        }
+
+        public Builder turnStore(TurnStore turnStore) {
+            this.turnStore = turnStore;
+            return this;
+        }
+
+        public Builder toolExecutionJournal(ToolExecutionJournal toolExecutionJournal) {
+            this.toolExecutionJournal = toolExecutionJournal;
+            return this;
+        }
+
+        public Builder approvalStore(ApprovalStore approvalStore) {
+            this.approvalStore = approvalStore;
             return this;
         }
 

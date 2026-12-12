@@ -6,6 +6,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableInfrastructureException;
+import dev.openhusky.core.durable.DurableSessionConflictException;
+import dev.openhusky.core.durable.HandoffCommitSpec;
+import dev.openhusky.core.durable.JournalCommitResult;
+import dev.openhusky.core.durable.JournalEntryStatus;
+import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.StaleTurnOwnershipException;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
+import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
@@ -14,6 +24,7 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
+import dev.openhusky.session.StaleSessionWriteException;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -56,10 +67,47 @@ final class ToolInvocationRunner {
 
     record SingleToolOutcome(
             ContentBlock.ToolResultBlock resultBlock,
-            SuspendRequest suspendRequest
+            SuspendRequest suspendRequest,
+            boolean handoffProfileAlreadyCommitted
     ) {
+        SingleToolOutcome(ContentBlock.ToolResultBlock resultBlock, SuspendRequest suspendRequest) {
+            this(resultBlock, suspendRequest, false);
+        }
+
         boolean isSuspended() {
             return suspendRequest != null;
+        }
+    }
+
+    static boolean isDurableEscapeException(Throwable t) {
+        return t instanceof DurableInfrastructureException
+                || t instanceof StaleTurnOwnershipException
+                || t instanceof StaleSessionWriteException
+                || t instanceof ToolUnknownEffectException
+                || t instanceof DurableSessionConflictException;
+    }
+
+    static final class DurableDispatchState {
+        volatile boolean dispatched;
+        volatile boolean markedUnknownFailToModel;
+        volatile String effectiveArgsJson;
+        volatile String effectiveArgsDigest;
+        final ToolInvocationId invocationId;
+        final ToolRecoveryPolicy policySnapshot;
+        final boolean skipWriteAhead;
+        final boolean retryApproved;
+        final String approvalId;
+
+        DurableDispatchState(ToolInvocationId invocationId,
+                             ToolRecoveryPolicy policySnapshot,
+                             boolean skipWriteAhead,
+                             boolean retryApproved,
+                             String approvalId) {
+            this.invocationId = invocationId;
+            this.policySnapshot = policySnapshot;
+            this.skipWriteAhead = skipWriteAhead;
+            this.retryApproved = retryApproved;
+            this.approvalId = approvalId;
         }
     }
 
@@ -113,6 +161,25 @@ final class ToolInvocationRunner {
                                         long fencingToken,
                                         String activeProfileId,
                                         int handoffCount) {
+        return executeSingleTool(runId, windowState, null, call, stepSnapshot, toolCatalog, runConfig,
+                signal, inheritedAttributes, emitter, ledger, fencingToken, activeProfileId, handoffCount, null);
+    }
+
+    SingleToolOutcome executeSingleTool(String runId,
+                                        RunWindowState windowState,
+                                        String assistantMessageEntryId,
+                                        ContentBlock.ToolCallBlock call,
+                                        StepProjectionSnapshot stepSnapshot,
+                                        ResolvedToolCatalog toolCatalog,
+                                        EffectiveRunConfig runConfig,
+                                        AbortSignal signal,
+                                        Map<String, Object> inheritedAttributes,
+                                        Consumer<AgentEvent> emitter,
+                                        BatchResultLedger ledger,
+                                        long fencingToken,
+                                        String activeProfileId,
+                                        int handoffCount,
+                                        DurableToolContext durableCtx) {
         signal.throwIfAborted();
         long startNanos = System.nanoTime();
         String toolName = call.name();
@@ -123,8 +190,9 @@ final class ToolInvocationRunner {
         AgentTool tool = toolCatalog.get(toolName);
         if (tool == null) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(runId, call, ToolResult.error("Unknown tool: " + toolName),
-                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
+                    commitPreDispatchError(runId, windowState, call, null,
+                            ToolResult.error("Unknown tool: " + toolName),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
 
@@ -133,8 +201,9 @@ final class ToolInvocationRunner {
         PermissionPolicy.Decision decision = evaluatePermission(beforePolicy.policy(), tool);
         if (decision == PermissionPolicy.Decision.DENY) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(runId, call, ToolResult.error("Permission denied for tool: " + toolName),
-                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
+                    commitPreDispatchError(runId, windowState, call, tool,
+                            ToolResult.error("Permission denied for tool: " + toolName),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
 
@@ -143,20 +212,18 @@ final class ToolInvocationRunner {
             parsedArgs = parseArgsStrict(call.argumentsJson());
         } catch (Exception ex) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(runId, call,
+                    commitPreDispatchError(runId, windowState, call, tool,
                             ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
-                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
 
         if (tool instanceof HandoffTool && handoffCount >= runtime.maxHandoffsPerRun()) {
             return new SingleToolOutcome(
-                    ledger.commitAndEmit(
-                            runId,
-                            call,
+                    commitPreDispatchError(runId, windowState, call, tool,
                             ToolResult.error("Handoff limit reached (" + runtime.maxHandoffsPerRun()
                                     + " handoffs in this run). Continue answering directly without transferring."),
-                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
 
@@ -170,18 +237,21 @@ final class ToolInvocationRunner {
                     runId, windowState, call, tool, parsedArgs, beforePolicy, stepSnapshot, runConfig, signal,
                     emitter, ledger, fencingToken, startNanos);
             if (!approvalOutcome.proceed()) {
-                return approvalOutcome.terminalOutcome();
+                SingleToolOutcome term = approvalOutcome.terminalOutcome();
+                if (durableCtx != null && !term.isSuspended() && term.resultBlock() != null) {
+                    recordPreCommittedRejectionIfDurable(call, tool, term.resultBlock(), durableCtx);
+                }
+                return term;
             }
             effectiveArgs = approvalOutcome.effectiveArgs();
             modifiedCanonicalJson = approvalOutcome.modifiedCanonicalJson();
             approvalWaitMs = approvalOutcome.approvalWaitMs();
         }
 
-        ContentBlock.ToolResultBlock resultBlock = executeValidatedTool(
-                runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
-                requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
-                startNanos, approvalWaitMs, activeProfileId, handoffCount);
-        return new SingleToolOutcome(resultBlock, null);
+        return executeValidatedToolOutcome(
+                runId, windowState, assistantMessageEntryId, call, tool, effectiveArgs, modifiedCanonicalJson,
+                beforePolicy, requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
+                startNanos, approvalWaitMs, activeProfileId, handoffCount, durableCtx, toolCatalog);
     }
 
     ContentBlock.ToolResultBlock executeValidatedTool(String runId,
@@ -198,12 +268,14 @@ final class ToolInvocationRunner {
                                                       BatchResultLedger ledger,
                                                       long startNanos,
                                                       long approvalWaitMs) {
-        return executeValidatedTool(runId, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
+        return executeValidatedTool(runId, null, null, call, tool, effectiveArgs, modifiedCanonicalJson, beforePolicy,
                 requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
-                startNanos, approvalWaitMs, null, 0);
+                startNanos, approvalWaitMs, null, 0, null, null);
     }
 
     ContentBlock.ToolResultBlock executeValidatedTool(String runId,
+                                                      RunWindowState windowState,
+                                                      String assistantMessageEntryId,
                                                       ContentBlock.ToolCallBlock call,
                                                       AgentTool tool,
                                                       Map<String, Object> effectiveArgs,
@@ -218,18 +290,51 @@ final class ToolInvocationRunner {
                                                       long startNanos,
                                                       long approvalWaitMs,
                                                       String activeProfileId,
-                                                      int handoffCount) {
+                                                      int handoffCount,
+                                                      DurableToolContext durableCtx,
+                                                      ResolvedToolCatalog toolCatalog) {
+        return executeValidatedToolOutcome(
+                runId, windowState, assistantMessageEntryId, call, tool, effectiveArgs, modifiedCanonicalJson,
+                beforePolicy, requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
+                startNanos, approvalWaitMs, activeProfileId, handoffCount, durableCtx, toolCatalog).resultBlock();
+    }
+
+    SingleToolOutcome executeValidatedToolOutcome(String runId,
+                                                  RunWindowState windowState,
+                                                  String assistantMessageEntryId,
+                                                  ContentBlock.ToolCallBlock call,
+                                                  AgentTool tool,
+                                                  Map<String, Object> effectiveArgs,
+                                                  String modifiedCanonicalJson,
+                                                  AgentSession.PolicyState beforePolicy,
+                                                  boolean requiresApproval,
+                                                  EffectiveRunConfig runConfig,
+                                                  AbortSignal signal,
+                                                  Map<String, Object> inheritedAttributes,
+                                                  Consumer<AgentEvent> emitter,
+                                                  BatchResultLedger ledger,
+                                                  long startNanos,
+                                                  long approvalWaitMs,
+                                                  String activeProfileId,
+                                                  int handoffCount,
+                                                  DurableToolContext durableCtx,
+                                                  ResolvedToolCatalog toolCatalog) {
         long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
         String toolName = call.name();
+        String effectiveAssistantEntryId = assistantMessageEntryId != null
+                ? assistantMessageEntryId
+                : (durableCtx != null ? durableCtx.assistantMessageEntryId() : null);
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         Map<String, Map<String, Object>> projectedState = ledger.snapshotProjectedState();
 
         // Finding 3 Check #1: verify policy right before invoking tool execution (after ApprovalResolved).
         String preExecPolicyError = verifyPolicyBeforeExecution(tool, beforePolicy, requiresApproval, policyStateSupplier);
         if (preExecPolicyError != null) {
-            return ledger.commitAndEmit(runId, call, ToolResult.error(preExecPolicyError),
-                    Math.max(safeApprovalWaitMs, AbortableTaskExecutor.elapsedMillis(startNanos)),
-                    safeApprovalWaitMs, 0L, false, emitter);
+            return new SingleToolOutcome(
+                    commitPreDispatchError(runId, windowState, call, tool, ToolResult.error(preExecPolicyError),
+                            Math.max(safeApprovalWaitMs, AbortableTaskExecutor.elapsedMillis(startNanos)),
+                            safeApprovalWaitMs, emitter, ledger, durableCtx),
+                    null);
         }
 
         Map<String, Object> attrs = buildToolAttributes(
@@ -241,6 +346,7 @@ final class ToolInvocationRunner {
             attrs.put(ToolContext.ATTR_INTERNAL_HANDOFF_COUNT, handoffCount + 1);
         }
 
+        DurableDispatchState dispatchState = createDispatchState(durableCtx, call, tool, modifiedCanonicalJson);
         Duration effectiveTimeout = tool.timeout() != null ? tool.timeout() : runConfig.toolTimeout();
         long execStartNanos = System.nanoTime();
         try (AbortSignal.Controller toolAbort = AbortSignal.createLinked(signal)) {
@@ -253,42 +359,319 @@ final class ToolInvocationRunner {
                     msg -> AgentLoop.emit(emitter, new AgentEvent.ToolCallProgress(
                             sessionId, runId, call.id(), toolName, msg, Instant.now())),
                     attrs,
-                    projectedState
+                    projectedState,
+                    effectiveAssistantEntryId
             );
 
             execStartNanos = System.nanoTime();
             ToolResult result = invokeWithOptionalTimeout(
                     tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
-                    beforePolicy, requiresApproval, policyStateSupplier);
+                    beforePolicy, requiresApproval, policyStateSupplier, durableCtx, dispatchState);
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             if (modifiedCanonicalJson != null) {
                 result = prependModifiedArgsNote(result, modifiedCanonicalJson);
             }
             long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
             // Commit completed tool's real ToolResult BEFORE checking signal.throwIfAborted() so we never discard completed work.
-            ContentBlock.ToolResultBlock committed = ledger.commitAndEmit(
-                    runId, call, result, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+            boolean handoffCommitted = false;
+            ContentBlock.ToolResultBlock committed;
+            if (durableCtx != null) {
+                if (dispatchState != null && dispatchState.markedUnknownFailToModel) {
+                    committed = ledger.commitExternallyPersistedAndEmit(
+                            runId, call, result, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+                } else {
+                    JournalCommitResult jcr = persistDurableToolFinished(
+                            windowState, call, tool, effectiveArgs, modifiedCanonicalJson, result,
+                            activeProfileId, durableCtx, dispatchState, toolCatalog);
+                    handoffCommitted = jcr.committedProfileChange() != null;
+                    committed = ledger.commitExternallyPersistedAndEmit(
+                            runId, call, result, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+                }
+            } else {
+                committed = ledger.commitAndEmit(
+                        runId, call, result, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+            }
             signal.throwIfAborted();
-            return committed;
+            return new SingleToolOutcome(committed, null, handoffCommitted);
         } catch (AbortSignal.AbortedException aborted) {
             if (signal.isAborted()) {
                 throw aborted;
             }
+            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                    && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
+                return handleDispatchedUncertainInterrupt(
+                        runId, call, toolName, "Tool '" + toolName + "' aborted: " + aborted.getMessage(),
+                        startNanos, execStartNanos, safeApprovalWaitMs, emitter, ledger, durableCtx, dispatchState);
+            }
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
-            return ledger.commitAndEmit(runId, call,
-                    ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage()),
-                    totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+            ToolResult err = ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage());
+            ContentBlock.ToolResultBlock block = commitFailedExecutionResult(
+                    runId, windowState, call, tool, effectiveArgs, modifiedCanonicalJson, err,
+                    totalDurationMs, safeApprovalWaitMs, executionMs, emitter, ledger, durableCtx, dispatchState);
+            return new SingleToolOutcome(block, null);
         } catch (Exception ex) {
+            // RFC-028 §6.2: DurableInfrastructureException, StaleTurnOwnershipException, ToolUnknownEffectException,
+            // DurableSessionConflictException (and StaleSessionWriteException in durable mode) MUST escape unwrapped!
+            if (isDurableEscapeException(ex) && (durableCtx != null || !(ex instanceof StaleSessionWriteException))) {
+                throw (RuntimeException) ex;
+            }
             if (signal.isAborted()) {
                 throw new AbortSignal.AbortedException(signal.reason());
             }
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
-            return ledger.commitAndEmit(runId, call,
-                    ToolResult.error("Tool execution failed: " + ex.getMessage()),
-                    totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+            ToolResult err = ToolResult.error("Tool execution failed: " + ex.getMessage());
+            ContentBlock.ToolResultBlock block = commitFailedExecutionResult(
+                    runId, windowState, call, tool, effectiveArgs, modifiedCanonicalJson, err,
+                    totalDurationMs, safeApprovalWaitMs, executionMs, emitter, ledger, durableCtx, dispatchState);
+            return new SingleToolOutcome(block, null);
         }
+    }
+
+    DurableDispatchState createDispatchState(DurableToolContext durableCtx,
+                                             ContentBlock.ToolCallBlock call,
+                                             AgentTool tool,
+                                             String modifiedCanonicalJson) {
+        if (durableCtx == null) {
+            return null;
+        }
+        ToolInvocationId invId = durableCtx.invocationIdFor(call.id());
+        ToolRecoveryPolicy policySnapshot = tool != null ? tool.recoveryPolicy() : ToolRecoveryPolicy.AUTO_RETRY;
+        boolean retryApproved = durableCtx.isRetryApproved(call.id());
+        String approvalId = durableCtx.activeApprovalId();
+        // RFC-028 §6.1: Skip pre-execution DISPATCHED ONLY for trusted readOnly && AUTO_RETRY without approval/modification.
+        boolean skipWriteAhead = !retryApproved
+                && tool != null
+                && tool.readOnly()
+                && policySnapshot == ToolRecoveryPolicy.AUTO_RETRY
+                && modifiedCanonicalJson == null
+                && approvalId == null;
+        return new DurableDispatchState(invId, policySnapshot, skipWriteAhead, retryApproved, approvalId);
+    }
+
+    JournalCommitResult persistDurableToolFinished(RunWindowState windowState,
+                                                   ContentBlock.ToolCallBlock call,
+                                                   AgentTool tool,
+                                                   Map<String, Object> fallbackArgs,
+                                                   String modifiedCanonicalJson,
+                                                   ToolResult result,
+                                                   String activeProfileId,
+                                                   DurableToolContext durableCtx,
+                                                   DurableDispatchState dispatchState,
+                                                   ResolvedToolCatalog toolCatalog) {
+        ToolInvocationId invId = dispatchState != null
+                ? dispatchState.invocationId
+                : durableCtx.invocationIdFor(call.id());
+        ToolRecoveryPolicy policySnapshot = dispatchState != null
+                ? dispatchState.policySnapshot
+                : (tool != null ? tool.recoveryPolicy() : ToolRecoveryPolicy.AUTO_RETRY);
+        String argsJson = dispatchState != null && dispatchState.effectiveArgsJson != null
+                ? dispatchState.effectiveArgsJson
+                : safeSerializeArgs(fallbackArgs, call.argumentsJson());
+        String argsDigest = dispatchState != null && dispatchState.effectiveArgsDigest != null
+                ? dispatchState.effectiveArgsDigest
+                : ToolInvocationId.sha256LowerHex(argsJson);
+        String approvalId = dispatchState != null ? dispatchState.approvalId : durableCtx.activeApprovalId();
+
+        JournalResultPayload payload = JournalResultPayload.fromToolResult(result, modifiedCanonicalJson);
+        JournalEntryStatus termStatus = result.isError() ? JournalEntryStatus.FAILED : JournalEntryStatus.COMPLETED;
+
+        HandoffCommitSpec handoffSpec = null;
+        if (tool instanceof HandoffTool ht && !result.isError()) {
+            String reason = HandoffTool.extractReason(fallbackArgs);
+            List<ContentBlock.ToolCallBlock> remaining = durableCtx.remainingCallsAfter(call.id());
+            List<HandoffCommitSpec.SkippedToolSpec> skippedSpecs = new ArrayList<>(remaining.size());
+            String skipMsg = "Skipped because conversation was handed off to '" + ht.targetProfileId() + "'.";
+            for (ContentBlock.ToolCallBlock rem : remaining) {
+                AgentTool remTool = toolCatalog != null ? toolCatalog.get(rem.name()) : null;
+                ToolRecoveryPolicy remPolicy = remTool != null
+                        ? remTool.recoveryPolicy()
+                        : ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION;
+                String remArgs = rem.argumentsJson() != null ? rem.argumentsJson() : "{}";
+                ToolInvocationId remInvId = durableCtx.invocationIdFor(rem.id());
+                skippedSpecs.add(new HandoffCommitSpec.SkippedToolSpec(
+                        remInvId,
+                        durableCtx.stepIndex(),
+                        rem.name(),
+                        remArgs,
+                        ToolInvocationId.sha256LowerHex(remArgs),
+                        remInvId.durableIdempotencyKey(sessionId),
+                        remPolicy,
+                        skipMsg
+                ));
+            }
+            handoffSpec = new HandoffCommitSpec(
+                    ht.targetProfileId(),
+                    activeProfileId,
+                    reason,
+                    ht.targetProfile().sticky(),
+                    skippedSpecs
+            );
+        }
+
+        JournalCommitResult committed = durableCtx.journal().recordFinishedAtomic(
+                sessionId,
+                durableCtx.ownership(),
+                invId,
+                durableCtx.stepIndex(),
+                call.name(),
+                approvalId,
+                argsJson,
+                argsDigest,
+                policySnapshot,
+                termStatus,
+                payload,
+                handoffSpec,
+                null
+        );
+        // RFC-028 §6.2: Synchronize RunWindowState STRICTLY post-commit!
+        if (windowState != null) {
+            if (committed.committedStatePatch() != null) {
+                windowState.recordExternallyCommittedEntry(committed.committedStatePatch());
+            }
+            if (committed.committedProfileChange() != null) {
+                windowState.recordExternallyCommittedEntry(committed.committedProfileChange());
+            }
+        }
+        return committed;
+    }
+
+    private ContentBlock.ToolResultBlock commitPreDispatchError(String runId,
+                                                                RunWindowState windowState,
+                                                                ContentBlock.ToolCallBlock call,
+                                                                AgentTool tool,
+                                                                ToolResult errResult,
+                                                                long totalDurationMs,
+                                                                long approvalWaitMs,
+                                                                Consumer<AgentEvent> emitter,
+                                                                BatchResultLedger ledger,
+                                                                DurableToolContext durableCtx) {
+        if (durableCtx != null) {
+            String argsJson = call.argumentsJson() != null ? call.argumentsJson() : "";
+            ToolInvocationId invId = durableCtx.invocationIdFor(call.id());
+            ToolRecoveryPolicy policySnapshot = tool != null ? tool.recoveryPolicy() : ToolRecoveryPolicy.AUTO_RETRY;
+            durableCtx.journal().recordFinishedAtomic(
+                    sessionId,
+                    durableCtx.ownership(),
+                    invId,
+                    durableCtx.stepIndex(),
+                    call.name(),
+                    durableCtx.activeApprovalId(),
+                    argsJson,
+                    ToolInvocationId.sha256LowerHex(argsJson),
+                    policySnapshot,
+                    JournalEntryStatus.FAILED,
+                    JournalResultPayload.fromToolResult(errResult, null),
+                    null,
+                    null
+            );
+            return ledger.commitExternallyPersistedAndEmit(
+                    runId, call, errResult, totalDurationMs, approvalWaitMs, 0L, false, emitter);
+        }
+        return ledger.commitAndEmit(runId, call, errResult, totalDurationMs, approvalWaitMs, 0L, false, emitter);
+    }
+
+    private void recordPreCommittedRejectionIfDurable(ContentBlock.ToolCallBlock call,
+                                                      AgentTool tool,
+                                                      ContentBlock.ToolResultBlock resultBlock,
+                                                      DurableToolContext durableCtx) {
+        String argsJson = call.argumentsJson() != null ? call.argumentsJson() : "";
+        ToolInvocationId invId = durableCtx.invocationIdFor(call.id());
+        ToolResult res = new ToolResult(resultBlock.content(), resultBlock.isError(), null, Map.of(), Map.of());
+        durableCtx.journal().recordFinishedAtomic(
+                sessionId,
+                durableCtx.ownership(),
+                invId,
+                durableCtx.stepIndex(),
+                call.name(),
+                durableCtx.activeApprovalId(),
+                argsJson,
+                ToolInvocationId.sha256LowerHex(argsJson),
+                tool != null ? tool.recoveryPolicy() : ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
+                resultBlock.isError() ? JournalEntryStatus.FAILED : JournalEntryStatus.COMPLETED,
+                JournalResultPayload.fromToolResult(res, null),
+                null,
+                null
+        );
+    }
+
+    private ContentBlock.ToolResultBlock commitFailedExecutionResult(String runId,
+                                                                     RunWindowState windowState,
+                                                                     ContentBlock.ToolCallBlock call,
+                                                                     AgentTool tool,
+                                                                     Map<String, Object> effectiveArgs,
+                                                                     String modifiedCanonicalJson,
+                                                                     ToolResult errResult,
+                                                                     long totalDurationMs,
+                                                                     long approvalWaitMs,
+                                                                     long executionMs,
+                                                                     Consumer<AgentEvent> emitter,
+                                                                     BatchResultLedger ledger,
+                                                                     DurableToolContext durableCtx,
+                                                                     DurableDispatchState dispatchState) {
+        if (durableCtx != null) {
+            persistDurableToolFinished(
+                    windowState, call, tool, effectiveArgs, modifiedCanonicalJson, errResult,
+                    null, durableCtx, dispatchState, null);
+            return ledger.commitExternallyPersistedAndEmit(
+                    runId, call, errResult, totalDurationMs, approvalWaitMs, executionMs, false, emitter);
+        }
+        return ledger.commitAndEmit(
+                runId, call, errResult, totalDurationMs, approvalWaitMs, executionMs, false, emitter);
+    }
+
+    private SingleToolOutcome handleDispatchedUncertainInterrupt(String runId,
+                                                                 ContentBlock.ToolCallBlock call,
+                                                                 String toolName,
+                                                                 String reasonMessage,
+                                                                 long startNanos,
+                                                                 long execStartNanos,
+                                                                 long safeApprovalWaitMs,
+                                                                 Consumer<AgentEvent> emitter,
+                                                                 BatchResultLedger ledger,
+                                                                 DurableToolContext durableCtx,
+                                                                 DurableDispatchState dispatchState) {
+        ToolResult uncertainResult = markDispatchedUnknownOrThrow(toolName, reasonMessage, durableCtx, dispatchState);
+        long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
+        long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
+        ContentBlock.ToolResultBlock committed = ledger.commitExternallyPersistedAndEmit(
+                runId, call, uncertainResult, totalDurationMs, safeApprovalWaitMs, executionMs, false, emitter);
+        return new SingleToolOutcome(committed, null);
+    }
+
+    ToolResult markDispatchedUnknownOrThrow(String toolName,
+                                            String reasonMessage,
+                                            DurableToolContext durableCtx,
+                                            DurableDispatchState dispatchState) {
+        durableCtx.journal().markUnknown(sessionId, durableCtx.ownership(), dispatchState.invocationId, null);
+        String idemKey = dispatchState.invocationId.durableIdempotencyKey(sessionId);
+        if (dispatchState.policySnapshot == ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION) {
+            Instant now = Instant.now();
+            UnknownEffectInfo info = new UnknownEffectInfo(
+                    dispatchState.invocationId,
+                    sessionId,
+                    durableCtx.stepIndex(),
+                    toolName,
+                    idemKey,
+                    dispatchState.effectiveArgsJson,
+                    dispatchState.effectiveArgsDigest != null ? dispatchState.effectiveArgsDigest : "",
+                    dispatchState.approvalId,
+                    dispatchState.policySnapshot,
+                    JournalEntryStatus.UNKNOWN,
+                    now,
+                    now
+            );
+            throw new ToolUnknownEffectException(info, reasonMessage);
+        }
+        dispatchState.markedUnknownFailToModel = true;
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("openhusky.uncertainEffect", Boolean.TRUE);
+        details.put("durableIdempotencyKey", idemKey);
+        return ToolResult.error(
+                "Tool '" + toolName + "' interrupted with uncertain external effect (idempotencyKey="
+                        + idemKey + "): " + reasonMessage,
+                details);
     }
 
     private ToolResult invokeWithOptionalTimeout(AgentTool tool,
@@ -299,7 +682,9 @@ final class ToolInvocationRunner {
                                                  AbortSignal parentSignal,
                                                  AgentSession.PolicyState initialPolicy,
                                                  boolean approvedForInitialGeneration,
-                                                 Supplier<AgentSession.PolicyState> policyStateSupplier) {
+                                                 Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                                 DurableToolContext durableCtx,
+                                                 DurableDispatchState dispatchState) {
         parentSignal.throwIfAborted();
         if (!AbortableTaskExecutor.hasPositiveTimeout(effectiveTimeout)) {
             // Do NOT discard a returned ToolResult on abort; caller commits it first and checks abort after.
@@ -308,7 +693,9 @@ final class ToolInvocationRunner {
                             new ToolInterceptor.Invocation(tool, toolContext, parsedArgs),
                             initialPolicy,
                             approvedForInitialGeneration,
-                            policyStateSupplier));
+                            policyStateSupplier,
+                            durableCtx,
+                            dispatchState));
         }
 
         String toolName = tool.spec().name();
@@ -324,7 +711,9 @@ final class ToolInvocationRunner {
                         new ToolInterceptor.Invocation(tool, toolContext, parsedArgs),
                         initialPolicy,
                         approvedForInitialGeneration,
-                        policyStateSupplier),
+                        policyStateSupplier,
+                        durableCtx,
+                        dispatchState),
                 new AbortableTaskExecutor.OutcomeMapper<ToolResult, ToolResult>() {
                     @Override
                     public ToolResult onSuccess(ToolResult result, long executionMs) {
@@ -338,6 +727,11 @@ final class ToolInvocationRunner {
 
                     @Override
                     public ToolResult onTimeout(String timeoutMessage, long elapsedMs) {
+                        if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                                && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY
+                                && !parentSignal.isAborted()) {
+                            return markDispatchedUnknownOrThrow(toolName, timeoutMessage, durableCtx, dispatchState);
+                        }
                         return ToolResult.error(timeoutMessage);
                     }
 
@@ -352,10 +746,20 @@ final class ToolInvocationRunner {
             if (parentSignal.isAborted()) {
                 throw new AbortSignal.AbortedException(parentSignal.reason());
             }
+            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                    && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
+                return markDispatchedUnknownOrThrow(
+                        toolName, "Tool '" + toolName + "' cancelled", durableCtx, dispatchState);
+            }
             return ToolResult.error("Tool '" + toolName + "' cancelled");
         } catch (AbortableTaskExecutor.TaskInterruptedException tie) {
             if (parentSignal.isAborted()) {
                 throw new AbortSignal.AbortedException(parentSignal.reason());
+            }
+            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                    && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
+                return markDispatchedUnknownOrThrow(
+                        toolName, "Tool '" + toolName + "' interrupted", durableCtx, dispatchState);
             }
             return ToolResult.error("Tool '" + toolName + "' interrupted");
         }
@@ -382,12 +786,59 @@ final class ToolInvocationRunner {
                                AgentSession.PolicyState initialPolicy,
                                boolean approvedForInitialGeneration,
                                Supplier<AgentSession.PolicyState> policyStateSupplier) {
+        return invokeToolChain(invocation, initialPolicy, approvedForInitialGeneration, policyStateSupplier, null, null);
+    }
+
+    ToolResult invokeToolChain(ToolInterceptor.Invocation invocation,
+                               AgentSession.PolicyState initialPolicy,
+                               boolean approvedForInitialGeneration,
+                               Supplier<AgentSession.PolicyState> policyStateSupplier,
+                               DurableToolContext durableCtx,
+                               DurableDispatchState dispatchState) {
         ToolInterceptor.Chain terminal = inv -> {
             // Finding 3 Check #2: verify policy right before inv.tool().execute(...) after queue wait & interceptors.
             String blockedMsg = verifyPolicyBeforeExecution(
                     inv.tool(), initialPolicy, approvedForInitialGeneration, policyStateSupplier);
             if (blockedMsg != null) {
                 return ToolResult.error(blockedMsg);
+            }
+            // RFC-028 §6.1: Innermost terminal write-ahead DISPATCHED / CAS RETRY_APPROVED -> DISPATCHED
+            // strictly after ToolInterceptor withArguments(...) transforms and final permission check!
+            if (durableCtx != null && dispatchState != null) {
+                String canonicalArgs = safeSerializeArgs(inv.arguments(), "{}");
+                String argsDigest = ToolInvocationId.sha256LowerHex(canonicalArgs);
+                dispatchState.effectiveArgsJson = canonicalArgs;
+                dispatchState.effectiveArgsDigest = argsDigest;
+                if (dispatchState.retryApproved) {
+                    boolean claimed = durableCtx.journal().casRetryApprovedToDispatched(
+                            sessionId,
+                            durableCtx.ownership(),
+                            dispatchState.invocationId,
+                            inv.tool().spec().name(),
+                            argsDigest,
+                            null
+                    );
+                    if (!claimed) {
+                        throw new DurableSessionConflictException(sessionId,
+                                "Atomic CAS RETRY_APPROVED -> DISPATCHED failed for " + dispatchState.invocationId
+                                        + " (toolName or effectiveArgsDigest mismatch)");
+                    }
+                    dispatchState.dispatched = true;
+                } else if (!dispatchState.skipWriteAhead) {
+                    durableCtx.journal().recordDispatched(
+                            sessionId,
+                            durableCtx.ownership(),
+                            dispatchState.invocationId,
+                            durableCtx.stepIndex(),
+                            inv.tool().spec().name(),
+                            dispatchState.approvalId,
+                            canonicalArgs,
+                            argsDigest,
+                            dispatchState.policySnapshot,
+                            null
+                    );
+                    dispatchState.dispatched = true;
+                }
             }
             return inv.tool().execute(inv.context(), inv.arguments());
         };
@@ -399,6 +850,17 @@ final class ToolInvocationRunner {
             chain = inv -> interceptor.intercept(inv, next);
         }
         return chain.proceed(invocation);
+    }
+
+    static String safeSerializeArgs(Map<String, Object> args, String fallback) {
+        if (args == null) {
+            return fallback != null ? fallback : "{}";
+        }
+        try {
+            return dev.openhusky.core.durable.DurableJsonCodec.encodeCanonicalJson(args);
+        } catch (Exception ignored) {
+            return fallback != null ? fallback : "{}";
+        }
     }
 
     static Map<String, Object> buildToolAttributes(Map<String, Object> inheritedAttributes,

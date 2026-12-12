@@ -342,6 +342,18 @@ class JdbcClusterTest {
         assertThrows(IllegalStateException.class, uninitializedControlCluster::backgroundTaskStore);
         assertThrows(IllegalStateException.class, uninitializedControlCluster::artifactStore);
         assertThrows(IllegalStateException.class, uninitializedControlCluster::memoryStore);
+        assertThrows(IllegalStateException.class, uninitializedControlCluster::approvalStore);
+        assertThrows(IllegalStateException.class, uninitializedControlCluster::turnStore);
+        assertThrows(IllegalStateException.class, uninitializedControlCluster::toolExecutionJournal);
+
+        // Production default leaves JdbcSessionLeaseManager on DB clock (null explicit clock)
+        try (JdbcCluster dbClockCluster = JdbcCluster.builder(ds).schemaAutoInit(true).build()) {
+            assertNull(dbClockCluster.leaseManager().clock(),
+                    "Production JdbcCluster must not inject JVM Clock.systemUTC() into JdbcSessionLeaseManager");
+            assertNotNull(dbClockCluster.approvalStore());
+            assertNotNull(dbClockCluster.turnStore());
+            assertNotNull(dbClockCluster.toolExecutionJournal());
+        }
 
         // Immutable config accessors remain safe to read after close
         assertSame(ds, uninitializedControlCluster.dataSource());

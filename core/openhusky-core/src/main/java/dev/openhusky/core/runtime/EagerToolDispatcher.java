@@ -42,6 +42,7 @@ final class EagerToolDispatcher {
     private final AgentRuntime runtime;
     private final String sessionId;
     private final String runId;
+    private final String assistantMessageEntryId;
     private final Principal principal;
     private final ToolInvocationRunner toolRunner;
     private final ResolvedToolCatalog toolCatalog;
@@ -59,6 +60,7 @@ final class EagerToolDispatcher {
     EagerToolDispatcher(AgentRuntime runtime,
                         String sessionId,
                         String runId,
+                        String assistantMessageEntryId,
                         Principal principal,
                         ToolInvocationRunner toolRunner,
                         ResolvedToolCatalog toolCatalog,
@@ -70,6 +72,7 @@ final class EagerToolDispatcher {
         this.runtime = runtime;
         this.sessionId = sessionId;
         this.runId = runId;
+        this.assistantMessageEntryId = assistantMessageEntryId;
         this.principal = principal;
         this.toolRunner = toolRunner;
         this.toolCatalog = toolCatalog;
@@ -286,7 +289,8 @@ final class EagerToolDispatcher {
                     toolAbort.signal(),
                     this::onProgress,
                     attrs,
-                    projectedState
+                    projectedState,
+                    assistantMessageEntryId
             );
 
             AbortableTaskExecutor.TimedTaskHandle<EagerOutcome> handle = AbortableTaskExecutor.submitTimedTask(

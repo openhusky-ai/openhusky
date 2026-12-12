@@ -1,6 +1,7 @@
 package dev.openhusky.core.tool;
 
 import dev.openhusky.ai.model.ToolSpec;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
 
 import java.time.Duration;
 import java.util.Map;
@@ -22,6 +23,18 @@ public interface AgentTool {
      */
     default boolean readOnly() {
         return false;
+    }
+
+    /**
+     * Durable crash/timeout recovery policy for this tool (RFC-028 §6.1).
+     *
+     * <p>Fail-closed default: {@link ToolRecoveryPolicy#AUTO_RETRY} is used by default ONLY when
+     * {@link #readOnly()} is {@code true} (respecting trust flags on adapters such as
+     * {@code McpToolAdapter}); all non-readOnly tools default to
+     * {@link ToolRecoveryPolicy#SUSPEND_FOR_RECONCILIATION}.</p>
+     */
+    default ToolRecoveryPolicy recoveryPolicy() {
+        return readOnly() ? ToolRecoveryPolicy.AUTO_RETRY : ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION;
     }
 
     /**

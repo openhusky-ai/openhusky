@@ -39,7 +39,7 @@ public final class JdbcCluster implements AutoCloseable {
     private final String sessionTablePrefix;
     private final boolean schemaAutoInit;
     private final Clock clock;
-    private final Clock scheduleClock;
+    private final Clock explicitClock;
     private final Duration controlPollInterval;
     private final String pgNotifyChannel;
     private final Supplier<Connection> pgListenConnectionSupplier;
@@ -49,7 +49,10 @@ public final class JdbcCluster implements AutoCloseable {
 
     private final ReentrantLock lock = new ReentrantLock();
     private volatile boolean closed;
+    private volatile JdbcApprovalStore approvalStore;
     private volatile JdbcRunControlPlane controlPlane;
+    private volatile JdbcTurnStore turnStore;
+    private volatile JdbcToolExecutionJournal toolExecutionJournal;
     private volatile JdbcScheduleStore scheduleStore;
     private volatile JdbcBackgroundTaskStore backgroundTaskStore;
     private volatile JdbcArtifactStore artifactStore;
@@ -64,18 +67,20 @@ public final class JdbcCluster implements AutoCloseable {
                 : this.tablePrefix;
         this.schemaAutoInit = builder.schemaAutoInit;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
-        this.scheduleClock = builder.clock;
+        this.explicitClock = builder.clock;
         this.controlPollInterval = builder.controlPollInterval;
         this.pgNotifyChannel = builder.pgNotifyChannel;
         this.pgListenConnectionSupplier = builder.pgListenConnectionSupplier;
 
-        this.leaseManager = JdbcSessionLeaseManager.builder(this.dataSource)
+        JdbcSessionLeaseManager.Builder leaseBuilder = JdbcSessionLeaseManager.builder(this.dataSource)
                 .dialect(this.dialect)
                 .tablePrefix(this.tablePrefix)
                 .sessionTablePrefix(this.sessionTablePrefix)
-                .schemaAutoInit(this.schemaAutoInit)
-                .clock(this.clock)
-                .build();
+                .schemaAutoInit(this.schemaAutoInit);
+        if (this.explicitClock != null) {
+            leaseBuilder.clock(this.explicitClock);
+        }
+        this.leaseManager = leaseBuilder.build();
         this.sessionStore = JdbcSessionStore.builder(this.dataSource)
                 .dialect(this.dialect)
                 .tablePrefix(this.sessionTablePrefix)
@@ -134,6 +139,29 @@ public final class JdbcCluster implements AutoCloseable {
     }
 
     /**
+     * Lazily creates and returns the unified cluster {@link JdbcApprovalStore}.
+     *
+     * @throws IllegalStateException if this {@code JdbcCluster} has been closed
+     */
+    public JdbcApprovalStore approvalStore() {
+        JdbcApprovalStore existing = approvalStore;
+        if (existing != null) {
+            ensureOpen();
+            return existing;
+        }
+        lock.lock();
+        try {
+            ensureOpen();
+            if (approvalStore == null) {
+                approvalStore = buildApprovalStoreLocked();
+            }
+            return approvalStore;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Lazily creates and returns the cluster {@link JdbcRunControlPlane}.
      *
      * @throws IllegalStateException if this {@code JdbcCluster} has been closed
@@ -148,11 +176,17 @@ public final class JdbcCluster implements AutoCloseable {
         try {
             ensureOpen();
             if (controlPlane == null) {
+                if (approvalStore == null) {
+                    approvalStore = buildApprovalStoreLocked();
+                }
                 JdbcRunControlPlane.Builder builder = JdbcRunControlPlane.builder(dataSource)
                         .dialect(dialect)
                         .tablePrefix(tablePrefix)
                         .schemaAutoInit(schemaAutoInit)
-                        .clock(clock);
+                        .approvalStore(approvalStore);
+                if (explicitClock != null) {
+                    builder.clock(explicitClock);
+                }
                 if (controlPollInterval != null) {
                     builder.pollInterval(controlPollInterval);
                 }
@@ -168,6 +202,96 @@ public final class JdbcCluster implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Lazily creates and returns the cluster {@link JdbcTurnStore} wired with {@link #leaseManager()},
+     * {@link #sessionStore()}, and {@link #approvalStore()}.
+     *
+     * @throws IllegalStateException if this {@code JdbcCluster} has been closed
+     */
+    public JdbcTurnStore turnStore() {
+        JdbcTurnStore existing = turnStore;
+        if (existing != null) {
+            ensureOpen();
+            return existing;
+        }
+        lock.lock();
+        try {
+            ensureOpen();
+            if (turnStore == null) {
+                if (approvalStore == null) {
+                    approvalStore = buildApprovalStoreLocked();
+                }
+                turnStore = buildTurnStoreLocked(approvalStore);
+            }
+            return turnStore;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Lazily creates and returns the cluster {@link JdbcToolExecutionJournal} wired with
+     * {@link #turnStore()} and {@link #sessionStore()}.
+     *
+     * @throws IllegalStateException if this {@code JdbcCluster} has been closed
+     */
+    public JdbcToolExecutionJournal toolExecutionJournal() {
+        JdbcToolExecutionJournal existing = toolExecutionJournal;
+        if (existing != null) {
+            ensureOpen();
+            return existing;
+        }
+        lock.lock();
+        try {
+            ensureOpen();
+            if (toolExecutionJournal == null) {
+                if (approvalStore == null) {
+                    approvalStore = buildApprovalStoreLocked();
+                }
+                if (turnStore == null) {
+                    turnStore = buildTurnStoreLocked(approvalStore);
+                }
+                JdbcToolExecutionJournal.Builder builder = JdbcToolExecutionJournal.builder(dataSource, turnStore)
+                        .dialect(dialect)
+                        .tablePrefix(tablePrefix)
+                        .schemaAutoInit(schemaAutoInit)
+                        .sessionStore(sessionStore);
+                if (explicitClock != null) {
+                    builder.clock(explicitClock);
+                }
+                toolExecutionJournal = builder.build();
+            }
+            return toolExecutionJournal;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private JdbcApprovalStore buildApprovalStoreLocked() {
+        JdbcApprovalStore.Builder builder = JdbcApprovalStore.builder(dataSource)
+                .dialect(dialect)
+                .tablePrefix(tablePrefix)
+                .schemaAutoInit(schemaAutoInit);
+        if (explicitClock != null) {
+            builder.clock(explicitClock);
+        }
+        return builder.build();
+    }
+
+    private JdbcTurnStore buildTurnStoreLocked(JdbcApprovalStore store) {
+        JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
+                .dialect(dialect)
+                .tablePrefix(tablePrefix)
+                .schemaAutoInit(schemaAutoInit)
+                .leaseManager(leaseManager)
+                .approvalStore(store)
+                .sessionStore(sessionStore);
+        if (explicitClock != null) {
+            builder.clock(explicitClock);
+        }
+        return builder.build();
     }
 
     /**
@@ -193,8 +317,8 @@ public final class JdbcCluster implements AutoCloseable {
                         .dialect(dialect)
                         .tablePrefix(tablePrefix)
                         .schemaAutoInit(schemaAutoInit);
-                if (scheduleClock != null) {
-                    builder.clock(scheduleClock);
+                if (explicitClock != null) {
+                    builder.clock(explicitClock);
                 }
                 scheduleStore = builder.build();
             }

@@ -10,6 +10,8 @@ import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.agui.ThreadStatus;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.durable.ReconciliationOutcome;
+import dev.openhusky.core.durable.TurnView;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
@@ -356,7 +358,17 @@ public class OpenHuskyAgUiMvcController {
             throw ex;
         }
 
-        // 1. Active local blocking approval takes precedence when present.
+        // 1. Durable turn approval routing when DurableTurnRuntime is wired (RFC-028 §6.3, §7.2).
+        if (targetRunner.durableTurnRuntime() != null) {
+            String durableTurnId = (req.turnId() != null && !req.turnId().isBlank())
+                    ? req.turnId()
+                    : targetRunner.findDurableTurnIdForApproval(req.threadId(), req.approvalId()).orElse(null);
+            if (durableTurnId != null) {
+                return handleDurableApprove(targetRunner, request, response, durableTurnId, req.approvalId(), req.decision(), principal);
+            }
+        }
+
+        // 2. Active local blocking approval takes precedence when present.
         if (targetRunner.approvalBroker() != null && targetRunner.approvalBroker().hasPending(req.approvalId())) {
             try {
                 boolean resolved = principal != null
@@ -503,6 +515,354 @@ public class OpenHuskyAgUiMvcController {
             @PathVariable("threadId") String threadId
     ) {
         return threadStatusInternal(null, request, threadId);
+    }
+
+    // =========================================================================
+    // Durable Turn Endpoints (Opt-in when DurableTurnRuntime is wired — RFC-028 §7.2)
+    // =========================================================================
+
+    @PostMapping("/turns")
+    public Object submitTurn(
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        return submitTurnInternal(null, request, response);
+    }
+
+    @PostMapping("/{agentName}/turns")
+    public Object submitTurnForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        return submitTurnInternal(agentName, request, response);
+    }
+
+    private Object submitTurnInternal(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response
+    ) throws IOException {
+        final Principal principal;
+        final AgUiRunner targetRunner;
+        final TurnView submitted;
+        try {
+            principal = authenticate(request);
+            targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return notFoundEntity(agentName);
+            }
+            if (targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Durable turn runtime is not enabled"));
+            }
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
+            AgUiHttpProtocol.SubmitTurnRequest req = AgUiHttpProtocol.parseSubmitTurnRequest(
+                    AgUiHttpProtocol.parseJsonObject(rawBody));
+            submitted = targetRunner.submitTurn(principal, req.submission());
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return payloadTooLargeEntity(ex);
+        } catch (RuntimeException ex) {
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return error;
+            }
+            throw ex;
+        }
+
+        if (AgUiHttpProtocol.wantsEventStream(request.getHeader("Accept"))) {
+            return streamTurnEventsEmitter(targetRunner, response, submitted.turnId(), submitted.sessionId(), principal, 0L);
+        }
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(submitted);
+    }
+
+    @GetMapping("/turns/{turnId}")
+    public ResponseEntity<Object> getTurn(
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) {
+        return getTurnInternal(null, request, turnId);
+    }
+
+    @GetMapping("/{agentName}/turns/{turnId}")
+    public ResponseEntity<Object> getTurnForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) {
+        return getTurnInternal(agentName, request, turnId);
+    }
+
+    private ResponseEntity<Object> getTurnInternal(
+            String agentName,
+            HttpServletRequest request,
+            String turnId
+    ) {
+        try {
+            Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", unknownAgentMessage(agentName)));
+            }
+            if (targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Durable turn runtime is not enabled"));
+            }
+            Optional<TurnView> view = targetRunner.getTurn(principal, turnId);
+            if (view.isEmpty()) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Turn not found: " + turnId));
+            }
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(view.get());
+        } catch (RuntimeException ex) {
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return ResponseEntity.status(error.getStatusCode())
+                        .headers(error.getHeaders())
+                        .body(error.getBody());
+            }
+            throw ex;
+        }
+    }
+
+    @GetMapping("/turns/{turnId}/events")
+    public SseEmitter streamTurnEvents(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            @PathVariable("turnId") String turnId,
+            @RequestParam(name = "afterSeq", required = false) String afterSeqParam,
+            @RequestHeader(name = "Last-Event-ID", required = false) String lastEventIdHeader
+    ) throws IOException {
+        return streamTurnEventsInternal(null, request, response, turnId, afterSeqParam, lastEventIdHeader);
+    }
+
+    @GetMapping("/{agentName}/turns/{turnId}/events")
+    public SseEmitter streamTurnEventsForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            @PathVariable("turnId") String turnId,
+            @RequestParam(name = "afterSeq", required = false) String afterSeqParam,
+            @RequestHeader(name = "Last-Event-ID", required = false) String lastEventIdHeader
+    ) throws IOException {
+        return streamTurnEventsInternal(agentName, request, response, turnId, afterSeqParam, lastEventIdHeader);
+    }
+
+    private SseEmitter streamTurnEventsInternal(
+            String agentName,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            String turnId,
+            String afterSeqParam,
+            String lastEventIdHeader
+    ) throws IOException {
+        final Principal principal;
+        final AgUiRunner targetRunner;
+        final long afterSeq;
+        final TurnView view;
+        try {
+            principal = authenticate(request);
+            targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, unknownAgentMessage(agentName));
+                return null;
+            }
+            if (targetRunner.durableTurnRuntime() == null) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, "Durable turn runtime is not enabled");
+                return null;
+            }
+            afterSeq = AgUiHttpProtocol.parseAfterSequenceId(lastEventIdHeader, afterSeqParam);
+            Optional<TurnView> found = targetRunner.getTurn(principal, turnId);
+            if (found.isEmpty()) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, "Turn not found: " + turnId);
+                return null;
+            }
+            view = found.get();
+        } catch (RuntimeException ex) {
+            if (writeMappedError(response, ex)) {
+                return null;
+            }
+            throw ex;
+        }
+        return streamTurnEventsEmitter(targetRunner, response, turnId, view.sessionId(), principal, afterSeq);
+    }
+
+    @PostMapping("/turns/{turnId}/cancel")
+    public ResponseEntity<Object> cancelTurn(
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return cancelTurnInternal(null, request, turnId);
+    }
+
+    @PostMapping("/{agentName}/turns/{turnId}/cancel")
+    public ResponseEntity<Object> cancelTurnForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return cancelTurnInternal(agentName, request, turnId);
+    }
+
+    private ResponseEntity<Object> cancelTurnInternal(
+            String agentName,
+            HttpServletRequest request,
+            String turnId
+    ) throws IOException {
+        try {
+            Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", unknownAgentMessage(agentName)));
+            }
+            if (targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Durable turn runtime is not enabled"));
+            }
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
+            AgUiHttpProtocol.CancelTurnRequest req = AgUiHttpProtocol.parseCancelTurnRequest(rawBody);
+            TurnView cancelled = targetRunner.cancelTurn(principal, turnId, req.reason());
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(cancelled);
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("error", ex.getMessage()));
+        } catch (RuntimeException ex) {
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return ResponseEntity.status(error.getStatusCode())
+                        .headers(error.getHeaders())
+                        .body(error.getBody());
+            }
+            throw ex;
+        }
+    }
+
+    @PostMapping("/turns/{turnId}/reconcile")
+    public ResponseEntity<Object> reconcileTurn(
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return reconcileTurnInternal(null, request, turnId);
+    }
+
+    @PostMapping("/{agentName}/turns/{turnId}/reconcile")
+    public ResponseEntity<Object> reconcileTurnForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return reconcileTurnInternal(agentName, request, turnId);
+    }
+
+    private ResponseEntity<Object> reconcileTurnInternal(
+            String agentName,
+            HttpServletRequest request,
+            String turnId
+    ) throws IOException {
+        try {
+            Principal principal = authenticate(request);
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", unknownAgentMessage(agentName)));
+            }
+            if (targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Durable turn runtime is not enabled"));
+            }
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
+            AgUiHttpProtocol.ReconcileTurnRequest req = AgUiHttpProtocol.parseReconcileTurnRequest(
+                    turnId, AgUiHttpProtocol.parseJsonObject(rawBody));
+            ReconciliationOutcome outcome = targetRunner.reconcileTurn(
+                    principal, turnId, req.invocationId(), req.resolution());
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(AgUiHttpProtocol.buildReconcilePayload(outcome));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("error", ex.getMessage()));
+        } catch (RuntimeException ex) {
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return ResponseEntity.status(error.getStatusCode())
+                        .headers(error.getHeaders())
+                        .body(error.getBody());
+            }
+            throw ex;
+        }
+    }
+
+    private Object handleDurableApprove(
+            AgUiRunner targetRunner,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            String turnId,
+            String approvalId,
+            ApprovalDecision decision,
+            Principal principal
+    ) {
+        final TurnView resumed;
+        try {
+            resumed = targetRunner.resumeDurableApproval(principal, turnId, approvalId, decision);
+        } catch (RuntimeException ex) {
+            ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
+            if (error != null) {
+                return error;
+            }
+            throw ex;
+        }
+        if (AgUiHttpProtocol.wantsEventStream(request.getHeader("Accept"))) {
+            return streamTurnEventsEmitter(targetRunner, response, resumed.turnId(), resumed.sessionId(), principal, 0L);
+        }
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(AgUiHttpProtocol.buildDurableApprovePayload(resumed));
+    }
+
+    private SseEmitter streamTurnEventsEmitter(
+            AgUiRunner targetRunner,
+            HttpServletResponse response,
+            String turnId,
+            String sessionId,
+            Principal principal,
+            long afterSeq
+    ) {
+        response.setHeader("X-Accel-Buffering", "no");
+        SpringMvcSseBridge bridge = newAgUiBridge(
+                sessionId != null ? sessionId : turnId,
+                OpenHuskyProperties.Agui.Mvc.DisconnectPolicy.ABORT,
+                false);
+        bridge.startHeartbeat();
+
+        ASYNC_EXECUTOR.execute(() -> {
+            try (AbortSignal.Controller controller = bridge.signalController()) {
+                targetRunner.streamTurn(turnId, principal, afterSeq, controller.signal(), sequencedSink(bridge));
+            } catch (Exception ex) {
+                log.debug("AG-UI durable turn stream failed for turnId={}", turnId, ex);
+                emitRunErrorIfNeeded(bridge, ex);
+            } finally {
+                bridge.finish();
+            }
+        });
+        return bridge.emitter();
     }
 
     @GetMapping("/{agentName}/threads/{threadId}/status")

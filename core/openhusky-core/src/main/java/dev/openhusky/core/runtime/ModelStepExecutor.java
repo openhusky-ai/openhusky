@@ -94,6 +94,7 @@ final class ModelStepExecutor {
 
     record ModelStepResult(
             ChatResponse response,
+            String assistantMessageEntryId,
             long ttftMs,
             long generationMs,
             long totalMs,
@@ -147,6 +148,28 @@ final class ModelStepExecutor {
                                      ParallelGuardrailGate parallelGate,
                                      StepUsageRecorder stepUsageRecorder,
                                      String activeProfileId) {
+        return executeModelStep(runId, turnIndex, stepIndex, windowState, binding, runConfig,
+                forceNoTools, responseFormat, signal, steeringPending, inheritedAttributes,
+                emitter, fencingToken, parallelGate, stepUsageRecorder, activeProfileId, false);
+    }
+
+    ModelStepResult executeModelStep(String runId,
+                                     int turnIndex,
+                                     int stepIndex,
+                                     RunWindowState windowState,
+                                     AgentSession.ModelBinding binding,
+                                     EffectiveRunConfig runConfig,
+                                     boolean forceNoTools,
+                                     ResponseFormat responseFormat,
+                                     AbortSignal signal,
+                                     BooleanSupplier steeringPending,
+                                     Map<String, Object> inheritedAttributes,
+                                     Consumer<AgentEvent> emitter,
+                                     long fencingToken,
+                                     ParallelGuardrailGate parallelGate,
+                                     StepUsageRecorder stepUsageRecorder,
+                                     String activeProfileId,
+                                     boolean disableEagerExecution) {
         signal.throwIfAborted();
         AgentProfile activeProfile = ProfileResolver.resolveActiveProfile(runtime, activeProfileId);
         EffectiveRunConfig stepRunConfig;
@@ -209,9 +232,9 @@ final class ModelStepExecutor {
         try {
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, request,
-                    stepRunConfig, stepBinding, forceNoTools, signal, steeringPending, inheritedAttributes,
-                    resolutionAttrs, projection.state(), emitter, stepEstimator, stepSnapshot, toolCatalog,
-                    parallelGate, stepUsageRecorder);
+                    stepRunConfig, stepBinding, forceNoTools, disableEagerExecution, signal, steeringPending,
+                    inheritedAttributes, resolutionAttrs, projection.state(), emitter, stepEstimator,
+                    stepSnapshot, toolCatalog, parallelGate, stepUsageRecorder);
         } catch (ContextOverflowException overflow) {
             signal.throwIfAborted();
             if (parallelGate != null) {
@@ -270,9 +293,9 @@ final class ModelStepExecutor {
                     model, effort, stepRunConfig, retrySystemPrompt, visibleTools, forceNoTools, emergencySafeMessages, responseFormat);
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, retriedRequest,
-                    stepRunConfig, stepBinding, forceNoTools, signal, steeringPending, inheritedAttributes,
-                    resolutionAttrs, retryState, emitter, stepEstimator, retrySnapshot, toolCatalog,
-                    parallelGate, stepUsageRecorder);
+                    stepRunConfig, stepBinding, forceNoTools, disableEagerExecution, signal, steeringPending,
+                    inheritedAttributes, resolutionAttrs, retryState, emitter, stepEstimator, retrySnapshot,
+                    toolCatalog, parallelGate, stepUsageRecorder);
         }
     }
 
@@ -343,6 +366,7 @@ final class ModelStepExecutor {
                                     EffectiveRunConfig runConfig,
                                     AgentSession.ModelBinding binding,
                                     boolean forceNoTools,
+                                    boolean disableEagerExecution,
                                     AbortSignal runSignal,
                                     BooleanSupplier steeringPending,
                                     Map<String, Object> inheritedAttributes,
@@ -357,6 +381,9 @@ final class ModelStepExecutor {
         TokenEstimator effectiveEstimator = estimator == null ? HeuristicTokenEstimator.DEFAULT : estimator;
         List<OutputStreamGuardrail> outputGuardrails = runConfig.outputStreamGuardrails();
         boolean hasOutputGuardrails = !outputGuardrails.isEmpty();
+        // Pre-allocate assistantMessageEntryId BEFORE streaming begins so inline EagerToolDispatcher
+        // and the later-persisted MessageEntry(AssistantMessage) share the exact same ID (RFC-028 §3.1).
+        String assistantMessageEntryId = UUID.randomUUID().toString();
 
         Map<String, String> activeToolNames = new ConcurrentHashMap<>();
         AtomicLong attemptStartNanos = new AtomicLong(System.nanoTime());
@@ -371,9 +398,10 @@ final class ModelStepExecutor {
 
         try (AbortSignal.Controller stepAbortCtrl = AbortSignal.createLinked(runSignal)) {
             AbortSignal stepSignal = stepAbortCtrl.signal();
-            EagerToolDispatcher eagerDispatcher = (runConfig.eagerToolExecution() && !forceNoTools)
-                    ? new EagerToolDispatcher(runtime, sessionId, runId, principal, toolRunner, toolCatalog, runConfig,
-                            projectedState, stepSignal, steeringPending, inheritedAttributes)
+            EagerToolDispatcher eagerDispatcher = (!disableEagerExecution && runConfig.eagerToolExecution() && !forceNoTools)
+                    ? new EagerToolDispatcher(runtime, sessionId, runId, assistantMessageEntryId, principal,
+                            toolRunner, toolCatalog, runConfig, projectedState, stepSignal, steeringPending,
+                            inheritedAttributes)
                     : null;
 
             if (parallelGate != null) {
@@ -749,7 +777,7 @@ final class ModelStepExecutor {
                 ChatResponse enriched = withStepMetadata(
                         effectiveResponse, ttftMs, generationMs, Math.max(1L, totalMs), sentRequestTokens, sentEstimatorId);
                 return new ModelStepResult(
-                        enriched, ttftMs, generationMs, totalMs, doomLoopBroken.get(),
+                        enriched, assistantMessageEntryId, ttftMs, generationMs, totalMs, doomLoopBroken.get(),
                         false, null, eagerDispatcher, projectionSnapshot, toolCatalog, runConfig, binding);
             } catch (ContextOverflowException overflow) {
                 if (eagerDispatcher != null) {
@@ -833,7 +861,7 @@ final class ModelStepExecutor {
         long generationMs = Math.max(0L, totalMs - ttftMs);
 
         return new ModelStepResult(
-                response, ttftMs, generationMs, totalMs, false,
+                response, UUID.randomUUID().toString(), ttftMs, generationMs, totalMs, false,
                 true, null, null, projectionSnapshot, toolCatalog, runConfig, binding);
     }
 
@@ -857,7 +885,7 @@ final class ModelStepExecutor {
         TokenUsage safeUsage = usage != null ? usage : TokenUsage.ZERO;
         Message.AssistantMessage empty = new Message.AssistantMessage(List.of(), StopReason.END_TURN, safeUsage, Map.of());
         ChatResponse resp = new ChatResponse(empty, StopReason.END_TURN, safeUsage, model != null ? model.id() : null);
-        return new ModelStepResult(resp, 0L, 0L, 0L, false, false, blockOutcome, null,
+        return new ModelStepResult(resp, UUID.randomUUID().toString(), 0L, 0L, 0L, false, false, blockOutcome, null,
                 projectionSnapshot, toolCatalog, runConfig, binding);
     }
 

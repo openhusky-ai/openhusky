@@ -97,11 +97,98 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
                 if (current != null && ownerId.equals(current.ownerId)) {
                     current.released = true;
                     activeLeases.remove(sid);
+                    advanceEpochLocked(sid);
                 }
             } finally {
                 lock.unlock();
             }
         }
+    }
+
+    /**
+     * Returns the current monotonic fencing token for {@code sessionId}, or {@code 0} if never leased.
+     */
+    public long currentFencingToken(String sessionId) {
+        if (sessionId == null) {
+            return 0L;
+        }
+        return fencingTokens.getOrDefault(sessionId, 0L);
+    }
+
+    /**
+     * Renews an active lease identified by {@code (sessionId, ownerId, fencingToken)}.
+     */
+    public boolean renewForOwner(String sessionId, String ownerId, long fencingToken, Duration ttl) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(ownerId, "ownerId");
+        Objects.requireNonNull(ttl, "ttl");
+        if (ttl.isZero() || ttl.isNegative()) {
+            throw new IllegalArgumentException("ttl must be positive: " + ttl);
+        }
+        Instant now = clock.instant();
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(sessionId);
+            if (current != null
+                    && !current.released
+                    && ownerId.equals(current.ownerId)
+                    && current.fencingToken == fencingToken
+                    && current.expiresAt.isAfter(now)) {
+                current.expiresAt = now.plus(ttl);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Atomically releases any matching lease and advances the fencing epoch by {@code +1} (RFC-028 §4.1).
+     * When {@code requireExpired} is {@code true}, returns {@code -1L} if an active lease has not yet expired
+     * (evaluated against {@code nowOverride != null ? nowOverride : clock.instant()}).
+     */
+    public long advanceFencingEpoch(
+            String sessionId,
+            String expectedOwnerId,
+            long expectedFencingToken,
+            boolean requireExpired,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Instant now = nowOverride != null ? nowOverride : clock.instant();
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(sessionId);
+            long currentToken = fencingTokens.getOrDefault(sessionId, 0L);
+            if (expectedFencingToken > 0L && currentToken != expectedFencingToken) {
+                return -1L;
+            }
+            if (expectedOwnerId != null && (current == null || !expectedOwnerId.equals(current.ownerId))) {
+                return -1L;
+            }
+            if (requireExpired && current != null && !current.released && current.expiresAt.isAfter(now)) {
+                return -1L;
+            }
+            if (current != null) {
+                current.released = true;
+                activeLeases.remove(sessionId);
+            }
+            return advanceEpochLocked(sessionId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private long advanceEpochLocked(String sessionId) {
+        long prev = fencingTokens.getOrDefault(sessionId, 0L);
+        long next = sessionStore != null
+                ? sessionStore.advanceFencingEpoch(sessionId, prev)
+                : (prev + 1L);
+        fencingTokens.put(sessionId, next);
+        return next;
     }
 
     private boolean renewLease(InMemoryLease lease, Duration ttl) {
@@ -134,11 +221,13 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
         lock.lock();
         try {
             InMemoryLease current = activeLeases.get(lease.sessionId);
-            if (current == lease) {
+            if (current == lease && !lease.released) {
                 lease.released = true;
                 activeLeases.remove(lease.sessionId);
+                advanceEpochLocked(lease.sessionId);
+            } else {
+                lease.released = true;
             }
-            lease.released = true;
         } finally {
             lock.unlock();
         }

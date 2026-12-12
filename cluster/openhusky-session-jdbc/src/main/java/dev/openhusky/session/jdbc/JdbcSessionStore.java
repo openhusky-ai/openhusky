@@ -223,6 +223,35 @@ public final class JdbcSessionStore implements SessionStore {
         return appendToLeafAtomic(sessionId, false, null, expectedEpoch, entryFactory);
     }
 
+    /**
+     * Fenced append participating in a caller-managed JDBC transaction (RFC-028 §3.1).
+     *
+     * <p>Executes entirely on {@code conn} without committing, rolling back, or closing it, so
+     * callers such as {@code JdbcToolExecutionJournal} can atomically commit a tool journal row
+     * together with a {@link SessionEntry.StatePatchEntry} or {@link SessionEntry.ProfileChangeEntry}
+     * in a single database transaction.</p>
+     *
+     * @throws StaleSessionWriteException if {@code expectedEpoch > 0} and the authoritative fencing
+     *                                    epoch is already greater than {@code expectedEpoch}
+     */
+    public SessionEntry appendToLeafFencedInTransaction(
+            Connection conn,
+            String sessionId,
+            long expectedEpoch,
+            Function<String, SessionEntry> entryFactory
+    ) {
+        Objects.requireNonNull(conn, "conn");
+        SessionHeader.requireSafeSessionId(sessionId);
+        Objects.requireNonNull(entryFactory, "entryFactory");
+        try {
+            return appendToLeafOnConnection(conn, sessionId, false, null, expectedEpoch, entryFactory).entry();
+        } catch (SessionException se) {
+            throw se;
+        } catch (Exception e) {
+            throw wrapException("Failed to append entry in transaction to session " + sessionId, e);
+        }
+    }
+
     private SessionEntry appendToLeafAtomic(
             String sessionId,
             boolean checkExpectedLeaf,
@@ -236,53 +265,63 @@ public final class JdbcSessionStore implements SessionStore {
 
         AppendCommitResult committed = JdbcSupport.inTransaction(
                 dataSource,
-                conn -> {
-                    long leaseEpoch = expectedEpoch > 0L ? readGuardEpoch(conn, sessionId) : 0L;
-                    SessionLockState state = lockSessionRow(conn, sessionId);
-                    String currentLeaf = state.exists() ? state.activeLeafId() : null;
-                    long currentEpoch = Math.max(
-                            state.exists() ? state.fencingEpoch() : pendingEpoch(sessionId),
-                            leaseEpoch);
-
-                    if (checkExpectedLeaf && !Objects.equals(currentLeaf, expectedLeafId)) {
-                        throw new StaleSessionWriteException(sessionId, expectedLeafId, null,
-                                "Active leaf changed concurrently (expected=" + expectedLeafId
-                                        + ", actual=" + currentLeaf + ")");
-                    }
-                    if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
-                        throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
-                                "Stale fencing epoch for session '" + sessionId
-                                        + "' (expected=" + expectedEpoch + ", current=" + currentEpoch + ")");
-                    }
-
-                    SessionEntry entry = Objects.requireNonNull(
-                            entryFactory.apply(currentLeaf), "entryFactory returned null");
-                    if (!Objects.equals(currentLeaf, entry.parentId())) {
-                        throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
-                                + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
-                    }
-
-                    long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
-                    if (!state.exists()) {
-                        insertSessionHeader(conn, SessionHeader.defaults(sessionId),
-                                entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, targetEpoch);
-                    }
-
-                    long insertedSeq = insertEntry(conn, sessionId, entry);
-                    int updated = updateSessionAfterAppend(
-                            conn, sessionId, entry, insertedSeq, state, targetEpoch, expectedEpoch > 0L);
-                    if (updated == 0 && expectedEpoch > 0L) {
-                        throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
-                                "Fencing epoch advanced concurrently for session '" + sessionId + "'");
-                    }
-                    return new AppendCommitResult(entry, targetEpoch);
-                },
+                conn -> appendToLeafOnConnection(
+                        conn, sessionId, checkExpectedLeaf, expectedLeafId, expectedEpoch, entryFactory),
                 MAX_AUTO_CREATE_RETRIES,
                 this::isDuplicateKeyException,
                 e -> wrapException(errorMessage, e),
                 () -> new SessionException("Exceeded retries auto-creating session during appendToLeaf: " + sessionId));
         clearPendingEpochIfAtMost(sessionId, committed.epoch());
         return committed.entry();
+    }
+
+    private AppendCommitResult appendToLeafOnConnection(
+            Connection conn,
+            String sessionId,
+            boolean checkExpectedLeaf,
+            String expectedLeafId,
+            long expectedEpoch,
+            Function<String, SessionEntry> entryFactory
+    ) throws SQLException {
+        long leaseEpoch = expectedEpoch > 0L ? readGuardEpoch(conn, sessionId) : 0L;
+        SessionLockState state = lockSessionRow(conn, sessionId);
+        String currentLeaf = state.exists() ? state.activeLeafId() : null;
+        long currentEpoch = Math.max(
+                state.exists() ? state.fencingEpoch() : pendingEpoch(sessionId),
+                leaseEpoch);
+
+        if (checkExpectedLeaf && !Objects.equals(currentLeaf, expectedLeafId)) {
+            throw new StaleSessionWriteException(sessionId, expectedLeafId, null,
+                    "Active leaf changed concurrently (expected=" + expectedLeafId
+                            + ", actual=" + currentLeaf + ")");
+        }
+        if (expectedEpoch > 0L && expectedEpoch < currentEpoch) {
+            throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
+                    "Stale fencing epoch for session '" + sessionId
+                            + "' (expected=" + expectedEpoch + ", current=" + currentEpoch + ")");
+        }
+
+        SessionEntry entry = Objects.requireNonNull(
+                entryFactory.apply(currentLeaf), "entryFactory returned null");
+        if (!Objects.equals(currentLeaf, entry.parentId())) {
+            throw new SessionException("appendToLeaf expected parentId '" + currentLeaf
+                    + "' but factory produced '" + entry.parentId() + "' for session " + sessionId);
+        }
+
+        long targetEpoch = Math.max(currentEpoch, Math.max(0L, expectedEpoch));
+        if (!state.exists()) {
+            insertSessionHeader(conn, SessionHeader.defaults(sessionId),
+                    entry.timestamp(), null, null, 0L, null, 0L, EMPTY_SNAPSHOT_JSON, 0, targetEpoch);
+        }
+
+        long insertedSeq = insertEntry(conn, sessionId, entry);
+        int updated = updateSessionAfterAppend(
+                conn, sessionId, entry, insertedSeq, state, targetEpoch, expectedEpoch > 0L);
+        if (updated == 0 && expectedEpoch > 0L) {
+            throw new StaleSessionWriteException(sessionId, null, expectedEpoch,
+                    "Fencing epoch advanced concurrently for session '" + sessionId + "'");
+        }
+        return new AppendCommitResult(entry, targetEpoch);
     }
 
     @Override

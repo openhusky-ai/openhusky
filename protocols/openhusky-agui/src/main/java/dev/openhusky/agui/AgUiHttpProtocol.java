@@ -1,6 +1,21 @@
 package dev.openhusky.agui;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.core.durable.DurableException;
+import dev.openhusky.core.durable.DurableSessionConflictException;
+import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.ReconciliationOutcome;
+import dev.openhusky.core.durable.ReconciliationResolution;
+import dev.openhusky.core.durable.ReconciliationResolutionType;
+import dev.openhusky.core.durable.SessionQuarantinedException;
+import dev.openhusky.core.durable.StaleTurnOwnershipException;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.TurnIdempotencyConflictException;
+import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.durable.TurnView;
+import dev.openhusky.core.durable.ReconciliationDeniedException;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
@@ -15,6 +30,7 @@ import dev.openhusky.session.SessionCorruptionException;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -36,7 +52,17 @@ public final class AgUiHttpProtocol {
 
     public record AbortRequest(String threadId, String runId, String reason) {}
 
-    public record ApproveRequest(String approvalId, String threadId, ApprovalDecision decision) {}
+    public record ApproveRequest(String approvalId, String threadId, String turnId, ApprovalDecision decision) {
+        public ApproveRequest(String approvalId, String threadId, ApprovalDecision decision) {
+            this(approvalId, threadId, null, decision);
+        }
+    }
+
+    public record SubmitTurnRequest(TurnSubmission submission) {}
+
+    public record CancelTurnRequest(String reason) {}
+
+    public record ReconcileTurnRequest(ToolInvocationId invocationId, ReconciliationResolution resolution) {}
 
     public record HttpError(int statusCode, String message, Map<String, String> headers) {
         public HttpError {
@@ -149,7 +175,199 @@ public final class AgUiHttpProtocol {
             default -> throw new IllegalArgumentException("Invalid decision: " + decisionRaw);
         }
         String threadId = textOrNull(node, "threadId");
-        return new ApproveRequest(approvalId, threadId, decision);
+        String turnId = textOrNull(node, "turnId");
+        return new ApproveRequest(approvalId, threadId, turnId, decision);
+    }
+
+    /**
+     * Parses and validates a {@code POST /turns} durable turn submission JSON payload.
+     */
+    public static SubmitTurnRequest parseSubmitTurnRequest(JsonNode node) {
+        requireJsonObject(node);
+        String sessionId = firstNonBlank(textOrNull(node, "sessionId"), textOrNull(node, "threadId"));
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new IllegalArgumentException("Field 'sessionId' (or 'threadId') is required");
+        }
+        String promptText = firstNonBlank(
+                textOrNull(node, "prompt"),
+                textOrNull(node, "message"),
+                textOrNull(node, "text"),
+                textOrNull(node, "input"));
+        if ((promptText == null || promptText.isBlank()) && node.has("messages") && node.get("messages").isArray()) {
+            JsonNode messages = node.get("messages");
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                JsonNode msg = messages.get(i);
+                if (msg != null && msg.isObject() && "user".equalsIgnoreCase(textOrNull(msg, "role"))) {
+                    String content = textOrNull(msg, "content");
+                    if (content != null && !content.isBlank()) {
+                        promptText = content;
+                        break;
+                    }
+                }
+            }
+        }
+        if (promptText == null || promptText.isBlank()) {
+            throw new IllegalArgumentException("Field 'prompt' (or 'message'/'messages') is required");
+        }
+
+        TurnSubmission.Builder builder = TurnSubmission.builder(sessionId, promptText);
+        String turnId = textOrNull(node, "turnId");
+        if (turnId != null && !turnId.isBlank()) {
+            builder.turnId(turnId);
+        }
+        String idempotencyKey = textOrNull(node, "idempotencyKey");
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            builder.idempotencyKey(idempotencyKey);
+        }
+        String source = textOrNull(node, "source");
+        if (source != null && !source.isBlank()) {
+            builder.source(source);
+        }
+        String modelId = textOrNull(node, "modelId");
+        if (modelId != null && !modelId.isBlank()) {
+            builder.modelId(modelId);
+        }
+        String providerId = textOrNull(node, "providerId");
+        if (providerId != null && !providerId.isBlank()) {
+            builder.providerId(providerId);
+        }
+        String profileId = textOrNull(node, "profileId");
+        if (profileId != null && !profileId.isBlank()) {
+            builder.profileId(profileId);
+        }
+        if (node.has("maxAttempts") && node.get("maxAttempts").isIntegralNumber()) {
+            builder.maxAttempts(node.get("maxAttempts").asInt());
+        }
+        if (node.has("maxYields") && node.get("maxYields").isIntegralNumber()) {
+            builder.maxYields(node.get("maxYields").asInt());
+        }
+        if (node.has("metadata") && !node.get("metadata").isNull()) {
+            if (!node.get("metadata").isObject()) {
+                throw new IllegalArgumentException("Field 'metadata' must be a JSON object");
+            }
+            Map<String, Object> metadata = AgUiSseCodec.objectMapper().convertValue(
+                    node.get("metadata"), new TypeReference<Map<String, Object>>() {});
+            builder.metadata(metadata);
+        }
+        return new SubmitTurnRequest(builder.build());
+    }
+
+    /**
+     * Parses an optional {@code POST /turns/{turnId}/cancel} JSON body.
+     */
+    public static CancelTurnRequest parseCancelTurnRequest(String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) {
+            return new CancelTurnRequest("Cancelled by client");
+        }
+        JsonNode node = parseJsonObject(rawBody);
+        String reason = textOrNull(node, "reason");
+        return new CancelTurnRequest((reason == null || reason.isBlank()) ? "Cancelled by client" : reason.trim());
+    }
+
+    /**
+     * Parses and validates a {@code POST /turns/{turnId}/reconcile} JSON payload.
+     */
+    public static ReconcileTurnRequest parseReconcileTurnRequest(String turnId, JsonNode node) {
+        requireJsonObject(node);
+        String assistantMessageEntryId = textOrNull(node, "assistantMessageEntryId");
+        String toolCallId = textOrNull(node, "toolCallId");
+        String typeRaw = firstNonBlank(textOrNull(node, "resolutionType"), textOrNull(node, "type"));
+        String auditReason = firstNonBlank(textOrNull(node, "auditReason"), textOrNull(node, "reason"));
+        if (assistantMessageEntryId == null || assistantMessageEntryId.isBlank()) {
+            throw new IllegalArgumentException("Field 'assistantMessageEntryId' is required");
+        }
+        if (toolCallId == null || toolCallId.isBlank()) {
+            throw new IllegalArgumentException("Field 'toolCallId' is required");
+        }
+        if (typeRaw == null || typeRaw.isBlank()) {
+            throw new IllegalArgumentException("Field 'resolutionType' is required");
+        }
+        if (auditReason == null || auditReason.isBlank()) {
+            throw new IllegalArgumentException("Field 'auditReason' is required");
+        }
+        final ReconciliationResolutionType type;
+        try {
+            type = ReconciliationResolutionType.valueOf(typeRaw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid resolutionType: " + typeRaw, ex);
+        }
+
+        ToolInvocationId invocationId = new ToolInvocationId(turnId, assistantMessageEntryId.trim(), toolCallId.trim());
+        final ReconciliationResolution resolution;
+        if (type == ReconciliationResolutionType.SUPPLY_RESULT) {
+            String resultText = firstNonBlank(textOrNull(node, "resultText"), textOrNull(node, "output"));
+            boolean isError = node.has("isError") && node.get("isError").asBoolean(false);
+            String stateNamespace = textOrNull(node, "stateNamespace");
+            Map<String, Object> stateDelta = null;
+            if (node.has("stateDelta") && !node.get("stateDelta").isNull()) {
+                if (!node.get("stateDelta").isObject()) {
+                    throw new IllegalArgumentException("Field 'stateDelta' must be a JSON object");
+                }
+                stateDelta = AgUiSseCodec.objectMapper().convertValue(
+                        node.get("stateDelta"), new TypeReference<Map<String, Object>>() {});
+            }
+            Map<String, Object> details = null;
+            if (node.has("details") && !node.get("details").isNull()) {
+                if (!node.get("details").isObject()) {
+                    throw new IllegalArgumentException("Field 'details' must be a JSON object");
+                }
+                details = AgUiSseCodec.objectMapper().convertValue(
+                        node.get("details"), new TypeReference<Map<String, Object>>() {});
+            }
+            JournalResultPayload payload = new JournalResultPayload(
+                    JournalResultPayload.CURRENT_VERSION,
+                    List.of(new ContentBlock.TextBlock(resultText != null ? resultText : "")),
+                    isError,
+                    stateNamespace,
+                    stateDelta,
+                    details,
+                    null,
+                    null
+            );
+            resolution = ReconciliationResolution.supplyResult(payload, auditReason);
+        } else if (type == ReconciliationResolutionType.ALLOW_RETRY) {
+            resolution = ReconciliationResolution.allowRetry(auditReason);
+        } else if (type == ReconciliationResolutionType.FAIL_TO_MODEL) {
+            String failureMsg = firstNonBlank(textOrNull(node, "failureMessage"), textOrNull(node, "errorMessage"));
+            resolution = ReconciliationResolution.failToModel(failureMsg, auditReason);
+        } else {
+            resolution = ReconciliationResolution.cancelTurn(auditReason);
+        }
+        return new ReconcileTurnRequest(invocationId, resolution);
+    }
+
+    /**
+     * Builds the sanitized JSON response payload for {@code POST /turns/{turnId}/reconcile}.
+     */
+    public static Map<String, Object> buildReconcilePayload(ReconciliationOutcome outcome) {
+        Objects.requireNonNull(outcome, "outcome");
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("turn", TurnView.from(outcome.turn()));
+        payload.put("turnResumed", outcome.turnResumed());
+        payload.put("journalStatus", outcome.journalEntry().status().name());
+        payload.put("auditId", outcome.auditEntry().auditId());
+        return payload;
+    }
+
+    /**
+     * Builds the sanitized JSON response payload for {@code POST /approve} routed to a durable turn.
+     */
+    public static Map<String, Object> buildDurableApprovePayload(TurnView turnView) {
+        Objects.requireNonNull(turnView, "turnView");
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("resolved", true);
+        payload.put("turn", turnView);
+        return payload;
+    }
+
+    /**
+     * Returns {@code true} when an HTTP {@code Accept} header explicitly requests SSE ({@code text/event-stream}).
+     */
+    public static boolean wantsEventStream(String acceptHeader) {
+        if (acceptHeader == null || acceptHeader.isBlank()) {
+            return false;
+        }
+        return acceptHeader.toLowerCase(Locale.ROOT).contains("text/event-stream");
     }
 
     /**
@@ -313,14 +531,32 @@ public final class AgUiHttpProtocol {
         }
         if (ex instanceof ConcurrentRunException
                 || ex instanceof PendingApprovalConflictException
-                || ex instanceof ApprovalConflictException) {
+                || ex instanceof ApprovalConflictException
+                || ex instanceof TurnIdempotencyConflictException
+                || ex instanceof DurableSessionConflictException
+                || ex instanceof SessionQuarantinedException
+                || ex instanceof StaleTurnOwnershipException) {
             return new HttpError(409, messageOrDefault(ex, "Conflict"));
         }
         if (ex instanceof ApprovalNotFoundException) {
             return new HttpError(404, messageOrDefault(ex, "Not Found"));
         }
-        if (ex instanceof SessionAccessDeniedException) {
+        if (ex instanceof SessionAccessDeniedException
+                || ex instanceof ReconciliationDeniedException) {
             return new HttpError(403, messageOrDefault(ex, "Forbidden"));
+        }
+        if (ex instanceof DurableException durableEx) {
+            String code = durableEx.errorCode();
+            if ("TURN_NOT_FOUND".equals(code) || "JOURNAL_ENTRY_NOT_FOUND".equals(code)) {
+                return new HttpError(404, messageOrDefault(durableEx, "Not Found"));
+            }
+            if ("TURN_QUOTA_EXCEEDED".equals(code)) {
+                return new HttpError(429, messageOrDefault(durableEx, "Too Many Requests"));
+            }
+            if ("APPROVAL_CONFLICT".equals(code) || "INVALID_TURN_STATE".equals(code)) {
+                return new HttpError(409, messageOrDefault(durableEx, "Conflict"));
+            }
+            return new HttpError(400, messageOrDefault(durableEx, "Bad Request"));
         }
         if (ex instanceof AgUiAuthException authEx) {
             return new HttpError(authEx.statusCode(), messageOrDefault(authEx, "Unauthorized"));

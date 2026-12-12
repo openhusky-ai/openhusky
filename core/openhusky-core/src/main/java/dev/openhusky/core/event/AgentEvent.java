@@ -46,6 +46,8 @@ public sealed interface AgentEvent permits
         AgentEvent.ModelRetryScheduled,
         AgentEvent.GuardrailTriggered,
         AgentEvent.QuotaExceeded,
+        AgentEvent.TurnRecovered,
+        AgentEvent.TurnSuspendedUnknownEffect,
         AgentEvent.TurnFinished,
         AgentEvent.RunFinished,
         AgentEvent.RunError {
@@ -265,6 +267,45 @@ public sealed interface AgentEvent permits
             if (retryAfter != null && retryAfter.isNegative()) {
                 retryAfter = Duration.ZERO;
             }
+            timestamp = timestamp != null ? timestamp : Instant.now();
+        }
+    }
+
+    /**
+     * Emitted when a durable turn is recovered/resumed by a worker pod under a new execution
+     * generation (RFC-028 §5.2, §7.2).
+     */
+    record TurnRecovered(
+            String sessionId,
+            String runId,
+            long executionGeneration,
+            int recoveryAttempt,
+            String continuationPhase,
+            Instant timestamp
+    ) implements AgentEvent {
+        public TurnRecovered {
+            executionGeneration = Math.max(0L, executionGeneration);
+            recoveryAttempt = Math.max(0, recoveryAttempt);
+            continuationPhase = continuationPhase != null ? continuationPhase : "";
+            timestamp = timestamp != null ? timestamp : Instant.now();
+        }
+    }
+
+    /**
+     * Emitted when a durable turn suspends fail-closed because a dispatched non-readOnly tool
+     * invocation experienced an interrupted/unknown external side effect awaiting operator
+     * reconciliation (RFC-028 §6.2).
+     */
+    record TurnSuspendedUnknownEffect(
+            String sessionId,
+            String runId,
+            String assistantMessageEntryId,
+            String toolCallId,
+            String toolName,
+            String durableIdempotencyKey,
+            Instant timestamp
+    ) implements AgentEvent {
+        public TurnSuspendedUnknownEffect {
             timestamp = timestamp != null ? timestamp : Instant.now();
         }
     }

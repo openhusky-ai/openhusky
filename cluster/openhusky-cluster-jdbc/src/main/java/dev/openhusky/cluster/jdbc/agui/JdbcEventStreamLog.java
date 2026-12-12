@@ -4,6 +4,8 @@ import dev.openhusky.agui.AgUiEvent;
 import dev.openhusky.agui.AgUiSseCodec;
 import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.agui.InMemoryEventStreamLog;
+import dev.openhusky.agui.StaleStreamWriteException;
+import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.cluster.jdbc.JdbcClusterSchema;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
@@ -98,6 +100,374 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
 
     public Duration retentionTtl() {
         return retentionTtl;
+    }
+
+    @Override
+    public WriterClaimResult claimWriterGeneration(String runId, String threadId, long writerGeneration) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        String validThreadId = (threadId == null || threadId.isBlank()) ? null : threadId;
+        Instant now = clock.instant();
+        Timestamp nowTs = Timestamp.from(now);
+
+        return JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    StreamMeta meta = lockStreamRow(conn, validRunId);
+                    if (!meta.exists()) {
+                        String insert = "INSERT INTO " + streamsTable
+                                + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at,"
+                                + " writer_generation, open_spans_json, created_at, updated_at)"
+                                + " VALUES (?, ?, 0, 0, " + dialect.booleanFalseLiteral() + ", NULL, ?, NULL, ?, ?)";
+                        try (PreparedStatement ps = conn.prepareStatement(insert)) {
+                            ps.setString(1, validRunId);
+                            ps.setString(2, validThreadId);
+                            ps.setLong(3, writerGeneration);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+                            ps.executeUpdate();
+                        }
+                        return new WriterClaimResult(writerGeneration, 0L, OpenSpansSnapshot.EMPTY, false);
+                    }
+                    if (isExpired(meta, now)) {
+                        try (PreparedStatement del = conn.prepareStatement(
+                                "DELETE FROM " + eventsTable + " WHERE run_id = ?")) {
+                            del.setString(1, validRunId);
+                            del.executeUpdate();
+                        }
+                        String reset = "UPDATE " + streamsTable
+                                + " SET thread_id = COALESCE(?, thread_id), last_seq = 0, trimmed_through_seq = 0,"
+                                + " is_terminal = " + dialect.booleanFalseLiteral()
+                                + ", terminal_at = NULL, writer_generation = ?, open_spans_json = NULL, updated_at = ?"
+                                + " WHERE run_id = ?";
+                        try (PreparedStatement ps = conn.prepareStatement(reset)) {
+                            ps.setString(1, validThreadId);
+                            ps.setLong(2, writerGeneration);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                            ps.setString(4, validRunId);
+                            ps.executeUpdate();
+                        }
+                        return new WriterClaimResult(writerGeneration, 0L, OpenSpansSnapshot.EMPTY, false);
+                    }
+                    if (writerGeneration < meta.writerGeneration()) {
+                        throw new StaleStreamWriteException(validRunId, writerGeneration, meta.writerGeneration());
+                    }
+                    String update = "UPDATE " + streamsTable
+                            + " SET writer_generation = ?, thread_id = COALESCE(thread_id, ?), updated_at = ?"
+                            + " WHERE run_id = ?";
+                    try (PreparedStatement ps = conn.prepareStatement(update)) {
+                        ps.setLong(1, writerGeneration);
+                        ps.setString(2, validThreadId);
+                        JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                        ps.setString(4, validRunId);
+                        ps.executeUpdate();
+                    }
+                    return new WriterClaimResult(
+                            writerGeneration,
+                            meta.lastSeq(),
+                            decodeOpenSpans(meta.openSpansJson()),
+                            meta.terminal()
+                    );
+                },
+                MAX_UPSERT_RETRIES,
+                this::isDuplicateKeyException,
+                "Failed to claim writer generation for runId=" + validRunId,
+                () -> new IllegalStateException("Exceeded retries claiming writer generation for runId=" + validRunId));
+    }
+
+    @Override
+    public long appendFenced(String runId,
+                             long writerGeneration,
+                             AgUiEvent event,
+                             OpenSpansSnapshot openSpans) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        Objects.requireNonNull(event, "event");
+
+        if ((appendCounter.incrementAndGet() % PRUNE_EVERY_N_APPENDS) == 0) {
+            try {
+                pruneExpired();
+            } catch (RuntimeException ex) {
+                LOG.debug("Background TTL prune failed: {}", ex.getMessage(), ex);
+            }
+        }
+
+        String payloadJson = AgUiSseCodec.encodeJson(event);
+        String eventType = event.type().name();
+        String encodedOpenSpans = openSpans != null ? encodeOpenSpans(openSpans) : null;
+        boolean updateOpenSpans = openSpans != null;
+        Instant now = clock.instant();
+        Timestamp nowTs = Timestamp.from(now);
+
+        long seq = JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    StreamMeta meta = lockStreamRow(conn, validRunId);
+                    long nextSeq;
+                    long trimmedThrough;
+
+                    if (!meta.exists()) {
+                        nextSeq = 1L;
+                        trimmedThrough = 0L;
+                        String insertStream = "INSERT INTO " + streamsTable
+                                + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at,"
+                                + " writer_generation, open_spans_json, created_at, updated_at)"
+                                + " VALUES (?, NULL, 1, 0, " + dialect.booleanFalseLiteral() + ", NULL, ?, ?, ?, ?)";
+                        try (PreparedStatement ps = conn.prepareStatement(insertStream)) {
+                            ps.setString(1, validRunId);
+                            ps.setLong(2, writerGeneration);
+                            ps.setString(3, encodedOpenSpans);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+                            ps.executeUpdate();
+                        }
+                    } else if (isExpired(meta, now)) {
+                        try (PreparedStatement del = conn.prepareStatement(
+                                "DELETE FROM " + eventsTable + " WHERE run_id = ?")) {
+                            del.setString(1, validRunId);
+                            del.executeUpdate();
+                        }
+                        nextSeq = 1L;
+                        trimmedThrough = 0L;
+                        String resetStream = "UPDATE " + streamsTable
+                                + " SET last_seq = 1, trimmed_through_seq = 0, is_terminal = "
+                                + dialect.booleanFalseLiteral()
+                                + ", terminal_at = NULL, writer_generation = ?, open_spans_json = ?, updated_at = ?"
+                                + " WHERE run_id = ?";
+                        try (PreparedStatement ps = conn.prepareStatement(resetStream)) {
+                            ps.setLong(1, writerGeneration);
+                            ps.setString(2, encodedOpenSpans);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                            ps.setString(4, validRunId);
+                            ps.executeUpdate();
+                        }
+                    } else {
+                        if (writerGeneration < meta.writerGeneration()) {
+                            throw new StaleStreamWriteException(validRunId, writerGeneration, meta.writerGeneration());
+                        }
+                        nextSeq = meta.lastSeq() + 1L;
+                        trimmedThrough = meta.trimmedThroughSeq();
+                        String updateStream = updateOpenSpans
+                                ? "UPDATE " + streamsTable
+                                        + " SET last_seq = ?, writer_generation = ?, open_spans_json = ?, updated_at = ?"
+                                        + " WHERE run_id = ?"
+                                : "UPDATE " + streamsTable
+                                        + " SET last_seq = ?, writer_generation = ?, updated_at = ?"
+                                        + " WHERE run_id = ?";
+                        try (PreparedStatement ps = conn.prepareStatement(updateStream)) {
+                            ps.setLong(1, nextSeq);
+                            ps.setLong(2, writerGeneration);
+                            if (updateOpenSpans) {
+                                ps.setString(3, encodedOpenSpans);
+                                JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                                ps.setString(5, validRunId);
+                            } else {
+                                JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                                ps.setString(4, validRunId);
+                            }
+                            ps.executeUpdate();
+                        }
+                    }
+
+                    String insertEvent = "INSERT INTO " + eventsTable
+                            + " (run_id, seq_id, event_type, payload_json, is_terminal, created_at)"
+                            + " VALUES (?, ?, ?, ?, " + dialect.booleanFalseLiteral() + ", ?)";
+                    try (PreparedStatement ps = conn.prepareStatement(insertEvent)) {
+                        ps.setString(1, validRunId);
+                        ps.setLong(2, nextSeq);
+                        ps.setString(3, eventType);
+                        ps.setString(4, payloadJson);
+                        JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+                        ps.executeUpdate();
+                    }
+
+                    if ((nextSeq - trimmedThrough) > maxEventsPerRun) {
+                        long newTrimmed = nextSeq - maxEventsPerRun;
+                        try (PreparedStatement del = conn.prepareStatement(
+                                "DELETE FROM " + eventsTable + " WHERE run_id = ? AND seq_id <= ?")) {
+                            del.setString(1, validRunId);
+                            del.setLong(2, newTrimmed);
+                            del.executeUpdate();
+                        }
+                        try (PreparedStatement upd = conn.prepareStatement(
+                                "UPDATE " + streamsTable + " SET trimmed_through_seq = ? WHERE run_id = ?")) {
+                            upd.setLong(1, newTrimmed);
+                            upd.setString(2, validRunId);
+                            upd.executeUpdate();
+                        }
+                    }
+                    return nextSeq;
+                },
+                MAX_UPSERT_RETRIES,
+                this::isDuplicateKeyException,
+                "Failed to append fenced AG-UI event for runId=" + validRunId,
+                () -> new IllegalStateException("Exceeded retries appending fenced event for runId=" + validRunId));
+
+        poller.deliverToLocalSubscribers(validRunId, new SequencedEvent(seq, event));
+        return seq;
+    }
+
+    @Override
+    public void updateOpenSpans(String runId, long writerGeneration, OpenSpansSnapshot openSpans) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        String encoded = encodeOpenSpans(openSpans);
+        Instant now = clock.instant();
+        Timestamp nowTs = Timestamp.from(now);
+
+        JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    StreamMeta meta = lockStreamRow(conn, validRunId);
+                    if (!meta.exists()) {
+                        String insert = "INSERT INTO " + streamsTable
+                                + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at,"
+                                + " writer_generation, open_spans_json, created_at, updated_at)"
+                                + " VALUES (?, NULL, 0, 0, " + dialect.booleanFalseLiteral() + ", NULL, ?, ?, ?, ?)";
+                        try (PreparedStatement ps = conn.prepareStatement(insert)) {
+                            ps.setString(1, validRunId);
+                            ps.setLong(2, writerGeneration);
+                            ps.setString(3, encoded);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+                            ps.executeUpdate();
+                        }
+                        return null;
+                    }
+                    if (writerGeneration < meta.writerGeneration()) {
+                        throw new StaleStreamWriteException(validRunId, writerGeneration, meta.writerGeneration());
+                    }
+                    String update = "UPDATE " + streamsTable
+                            + " SET writer_generation = ?, open_spans_json = ?, updated_at = ? WHERE run_id = ?";
+                    try (PreparedStatement ps = conn.prepareStatement(update)) {
+                        ps.setLong(1, writerGeneration);
+                        ps.setString(2, encoded);
+                        JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                        ps.setString(4, validRunId);
+                        ps.executeUpdate();
+                    }
+                    return null;
+                },
+                MAX_UPSERT_RETRIES,
+                this::isDuplicateKeyException,
+                "Failed to update open spans for runId=" + validRunId,
+                null);
+    }
+
+    @Override
+    public OpenSpansSnapshot loadOpenSpans(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return OpenSpansSnapshot.EMPTY;
+        }
+        Instant now = clock.instant();
+        try (Connection conn = dataSource.getConnection()) {
+            StreamMeta meta = readStreamMeta(conn, runId);
+            if (!meta.exists() || isExpired(meta, now)) {
+                return OpenSpansSnapshot.EMPTY;
+            }
+            return decodeOpenSpans(meta.openSpansJson());
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error reading open spans for runId=" + runId, e);
+        }
+    }
+
+    @Override
+    public long writerGeneration(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return 0L;
+        }
+        Instant now = clock.instant();
+        try (Connection conn = dataSource.getConnection()) {
+            StreamMeta meta = readStreamMeta(conn, runId);
+            if (!meta.exists() || isExpired(meta, now)) {
+                return 0L;
+            }
+            return meta.writerGeneration();
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error reading writer_generation for runId=" + runId, e);
+        }
+    }
+
+    @Override
+    public void markTerminalFenced(String runId, long writerGeneration) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        Instant now = clock.instant();
+        Timestamp nowTs = Timestamp.from(now);
+
+        long finalLastSeq = JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    StreamMeta meta = lockStreamRow(conn, validRunId);
+                    if (!meta.exists()) {
+                        String insert = "INSERT INTO " + streamsTable
+                                + " (run_id, thread_id, last_seq, trimmed_through_seq, is_terminal, terminal_at,"
+                                + " writer_generation, open_spans_json, created_at, updated_at)"
+                                + " VALUES (?, NULL, 0, 0, " + dialect.booleanTrueLiteral() + ", ?, ?, NULL, ?, ?)";
+                        try (PreparedStatement ps = conn.prepareStatement(insert)) {
+                            ps.setString(1, validRunId);
+                            JdbcSupport.setTimestampUtc(ps, 2, nowTs);
+                            ps.setLong(3, writerGeneration);
+                            JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+                            ps.executeUpdate();
+                        }
+                        return 0L;
+                    }
+                    if (writerGeneration < meta.writerGeneration()) {
+                        throw new StaleStreamWriteException(validRunId, writerGeneration, meta.writerGeneration());
+                    }
+                    String update = "UPDATE " + streamsTable
+                            + " SET is_terminal = " + dialect.booleanTrueLiteral()
+                            + ", terminal_at = ?, writer_generation = ?, open_spans_json = NULL, updated_at = ?"
+                            + " WHERE run_id = ?";
+                    try (PreparedStatement ps = conn.prepareStatement(update)) {
+                        JdbcSupport.setTimestampUtc(ps, 1, nowTs);
+                        ps.setLong(2, writerGeneration);
+                        JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                        ps.setString(4, validRunId);
+                        ps.executeUpdate();
+                    }
+                    if (meta.lastSeq() > 0L) {
+                        try (PreparedStatement ps = conn.prepareStatement(
+                                "UPDATE " + eventsTable + " SET is_terminal = " + dialect.booleanTrueLiteral()
+                                        + " WHERE run_id = ? AND seq_id = ?")) {
+                            ps.setString(1, validRunId);
+                            ps.setLong(2, meta.lastSeq());
+                            ps.executeUpdate();
+                        }
+                    }
+                    return meta.lastSeq();
+                },
+                MAX_UPSERT_RETRIES,
+                this::isDuplicateKeyException,
+                "Failed to mark fenced run terminal: " + validRunId,
+                () -> new IllegalStateException("Exceeded retries marking fenced run terminal: " + validRunId));
+
+        poller.onLocalTerminal(validRunId, finalLastSeq);
+    }
+
+    @Override
+    public int purgeStaleUnterminated(Instant updatedBefore) {
+        Objects.requireNonNull(updatedBefore, "updatedBefore");
+        Timestamp cutoffTs = Timestamp.from(updatedBefore);
+        return JdbcSupport.inTransaction(dataSource, conn -> {
+            String deleteEvents = "DELETE FROM " + eventsTable + " WHERE run_id IN ("
+                    + "SELECT run_id FROM " + streamsTable
+                    + " WHERE is_terminal = " + dialect.booleanFalseLiteral()
+                    + " AND updated_at < ?)";
+            try (PreparedStatement ps = conn.prepareStatement(deleteEvents)) {
+                JdbcSupport.setTimestampUtc(ps, 1, cutoffTs);
+                ps.executeUpdate();
+            }
+            String deleteStreams = "DELETE FROM " + streamsTable
+                    + " WHERE is_terminal = " + dialect.booleanFalseLiteral()
+                    + " AND updated_at < ?";
+            try (PreparedStatement ps = conn.prepareStatement(deleteStreams)) {
+                JdbcSupport.setTimestampUtc(ps, 1, cutoffTs);
+                return ps.executeUpdate();
+            }
+        }, "Failed to purge stale unterminated JDBC run streams");
     }
 
     @Override
@@ -280,7 +650,8 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                         return 0L;
                     } else {
                         String update = "UPDATE " + streamsTable
-                                + " SET is_terminal = " + dialect.booleanTrueLiteral() + ", terminal_at = ?, updated_at = ? WHERE run_id = ?";
+                                + " SET is_terminal = " + dialect.booleanTrueLiteral()
+                                + ", terminal_at = ?, open_spans_json = NULL, updated_at = ? WHERE run_id = ?";
                         try (PreparedStatement ps = conn.prepareStatement(update)) {
                             JdbcSupport.setTimestampUtc(ps, 1, nowTs);
                             JdbcSupport.setTimestampUtc(ps, 2, nowTs);
@@ -496,7 +867,8 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     }
 
     private StreamMeta lockStreamRow(Connection conn, String runId) throws SQLException {
-        StringBuilder sql = new StringBuilder("SELECT last_seq, trimmed_through_seq, is_terminal, terminal_at FROM ")
+        StringBuilder sql = new StringBuilder(
+                "SELECT last_seq, trimmed_through_seq, is_terminal, terminal_at, writer_generation, open_spans_json FROM ")
                 .append(SqlDialect.formatTableWithLockHint(streamsTable, dialect))
                 .append(" WHERE run_id = ?");
         dialect.appendForUpdate(sql);
@@ -504,8 +876,8 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     }
 
     private StreamMeta readStreamMeta(Connection conn, String runId) throws SQLException {
-        String sql = "SELECT last_seq, trimmed_through_seq, is_terminal, terminal_at FROM " + streamsTable
-                + " WHERE run_id = ?";
+        String sql = "SELECT last_seq, trimmed_through_seq, is_terminal, terminal_at, writer_generation, open_spans_json FROM "
+                + streamsTable + " WHERE run_id = ?";
         return readStreamMetaWithSql(conn, runId, sql);
     }
 
@@ -517,8 +889,39 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                     return StreamMeta.ABSENT;
                 }
                 return new StreamMeta(true, rs.getLong(1), rs.getLong(2), rs.getBoolean(3),
-                        JdbcSupport.getInstantUtc(rs, 4));
+                        JdbcSupport.getInstantUtc(rs, 4), rs.getLong(5), rs.getString(6));
             }
+        }
+    }
+
+    private static String encodeOpenSpans(OpenSpansSnapshot snapshot) {
+        if (snapshot == null || !snapshot.hasOpenSpans()) {
+            return null;
+        }
+        try {
+            return ProviderConfig.sharedObjectMapper().writeValueAsString(snapshot);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to encode OpenSpansSnapshot JSON", ex);
+        }
+    }
+
+    private static OpenSpansSnapshot decodeOpenSpans(String json) {
+        if (json == null || json.isBlank()) {
+            return OpenSpansSnapshot.EMPTY;
+        }
+        try {
+            OpenSpansSnapshot parsed = ProviderConfig.sharedObjectMapper()
+                    .readValue(json, OpenSpansSnapshot.class);
+            return parsed != null ? parsed : OpenSpansSnapshot.EMPTY;
+        } catch (Exception ex) {
+            LOG.warn("Failed to decode persisted open_spans_json, falling back to empty: {}", ex.getMessage());
+            return OpenSpansSnapshot.EMPTY;
+        }
+    }
+
+    private static void requirePositiveGeneration(long writerGeneration) {
+        if (writerGeneration <= 0L) {
+            throw new IllegalArgumentException("writerGeneration must be positive: " + writerGeneration);
         }
     }
 
@@ -544,9 +947,11 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
             long lastSeq,
             long trimmedThroughSeq,
             boolean terminal,
-            Instant terminalAt
+            Instant terminalAt,
+            long writerGeneration,
+            String openSpansJson
     ) {
-        static final StreamMeta ABSENT = new StreamMeta(false, 0L, 0L, false, null);
+        static final StreamMeta ABSENT = new StreamMeta(false, 0L, 0L, false, null, 0L, null);
     }
 
     public static final class Builder {

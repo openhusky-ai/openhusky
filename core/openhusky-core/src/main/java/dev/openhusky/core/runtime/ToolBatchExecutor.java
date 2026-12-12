@@ -3,6 +3,11 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.durable.JournalEntryStatus;
+import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
+import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
@@ -90,15 +95,57 @@ final class ToolBatchExecutor {
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, Math.max(1, stepInTurn), assistantMessageEntryId,
                 calls, ledger, stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal,
-                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount);
+                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount, null);
+        return runBatchWithPartition(ctx, calls, eagerDispatcher);
+    }
+
+    ToolBatchOutcome executeDurableToolBatch(String runId,
+                                             RunWindowState windowState,
+                                             int turnIndex,
+                                             int stepIndex,
+                                             int stepInTurn,
+                                             String assistantMessageEntryId,
+                                             List<ContentBlock.ToolCallBlock> allOriginalCalls,
+                                             List<ContentBlock.ToolCallBlock> callsToExecute,
+                                             BatchResultLedger preSeededLedger,
+                                             StepProjectionSnapshot stepSnapshot,
+                                             ResolvedToolCatalog toolCatalog,
+                                             EffectiveRunConfig runConfig,
+                                             AgentSession.ModelBinding binding,
+                                             Supplier<String> steeringDrainer,
+                                             AbortSignal signal,
+                                             Map<String, Object> inheritedAttributes,
+                                             Consumer<AgentEvent> emitter,
+                                             long fencingToken,
+                                             String activeProfileId,
+                                             int handoffCount,
+                                             DurableToolContext durableCtx) {
+        Objects.requireNonNull(windowState, "windowState");
+        Objects.requireNonNull(preSeededLedger, "preSeededLedger");
+        Objects.requireNonNull(stepSnapshot, "stepSnapshot");
+        Objects.requireNonNull(toolCatalog, "toolCatalog");
+        Objects.requireNonNull(durableCtx, "durableCtx");
+        BatchContext ctx = new BatchContext(
+                runId, windowState, turnIndex, stepIndex, Math.max(1, stepInTurn), assistantMessageEntryId,
+                allOriginalCalls, preSeededLedger, stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer,
+                signal, inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount, durableCtx);
+        // Durable turns disable EagerToolDispatcher (RFC-028 §2, §5.2).
+        return runBatchWithPartition(ctx, callsToExecute != null ? callsToExecute : List.of(), null);
+    }
+
+    private ToolBatchOutcome runBatchWithPartition(BatchContext ctx,
+                                                   List<ContentBlock.ToolCallBlock> callsToRun,
+                                                   EagerToolDispatcher eagerDispatcher) {
+        BatchResultLedger ledger = ctx.ledger();
+        List<ContentBlock.ToolCallBlock> allCalls = ctx.allCalls();
         try {
-            ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, eagerDispatcher);
+            ToolBatchOutcome earlySteered = trySkipBatchOnEarlySteering(ctx, callsToRun, eagerDispatcher);
             if (earlySteered != null) {
                 return earlySteered;
             }
-            int firstHandoffIdx = findFirstHandoffIndex(calls, toolCatalog);
+            int firstHandoffIdx = findFirstHandoffIndex(callsToRun, ctx.toolCatalog());
             if (firstHandoffIdx < 0) {
-                EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, calls);
+                EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, callsToRun);
                 CallPartition partition = partitionRemainingCalls(ctx, claimed.remainingCalls());
 
                 if (!claimed.matchedEager().isEmpty()) {
@@ -111,9 +158,9 @@ final class ToolBatchExecutor {
             }
 
             List<ContentBlock.ToolCallBlock> prefixCalls = firstHandoffIdx > 0
-                    ? calls.subList(0, firstHandoffIdx)
+                    ? callsToRun.subList(0, firstHandoffIdx)
                     : List.of();
-            List<ContentBlock.ToolCallBlock> suffixCalls = calls.subList(firstHandoffIdx, calls.size());
+            List<ContentBlock.ToolCallBlock> suffixCalls = callsToRun.subList(firstHandoffIdx, callsToRun.size());
 
             EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, prefixCalls);
             CallPartition prefixPartition = partitionRemainingCalls(ctx, claimed.remainingCalls());
@@ -130,18 +177,30 @@ final class ToolBatchExecutor {
             combinedSequential.addAll(prefixPartition.sequential());
             combinedSequential.addAll(suffixCalls);
             return executeSequentialCalls(ctx, combinedSequential);
+        } catch (ToolUnknownEffectException uee) {
+            ledger.closeWithoutPersisting();
+            return new ToolBatchOutcome(
+                    List.of(), Map.of(), null, 0, null, null, null, ctx.handoffCount(), uee.unknownEffect());
         } catch (StaleSessionWriteException stale) {
             ledger.closeWithoutPersisting();
             throw stale;
         } catch (AbortSignal.AbortedException aborted) {
+            if (ctx.durableCtx() != null) {
+                ledger.closeWithoutPersisting();
+                throw aborted;
+            }
             // Atomically close ledger and persist real results for already-completed tools so late workers
             // can never overwrite results or leak post-RunFinished writes/events.
-            ledger.closeAndPersistAborted(calls);
+            ledger.closeAndPersistAborted(allCalls);
             throw aborted;
         } catch (Throwable ex) {
+            if (ToolInvocationRunner.isDurableEscapeException(ex) || ctx.durableCtx() != null) {
+                ledger.closeWithoutPersisting();
+                throw ex;
+            }
             // Ensure no unexpected exception can leave the ledger open or leave persisted ToolCallBlocks
             // without a matching ToolMessage.
-            ledger.closeAndPersistAborted(calls);
+            ledger.closeAndPersistAborted(allCalls);
             throw ex;
         } finally {
             if (eagerDispatcher != null) {
@@ -176,7 +235,7 @@ final class ToolBatchExecutor {
         BatchContext ctx = new BatchContext(
                 runId, windowState, turnIndex, stepIndex, Math.max(1, stepInTurn), assistantMessageEntryId,
                 allOriginalCalls, ledger, stepSnapshot, toolCatalog, runConfig, binding, steeringDrainer, signal,
-                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount);
+                inheritedAttributes, emitter, fencingToken, activeProfileId, handoffCount, null);
         try {
             return executeSequentialCalls(ctx, remainingCalls != null ? remainingCalls : List.of());
         } catch (StaleSessionWriteException stale) {
@@ -186,6 +245,10 @@ final class ToolBatchExecutor {
             ledger.closeAndPersistAborted(allOriginalCalls);
             throw aborted;
         } catch (Throwable ex) {
+            if (ToolInvocationRunner.isDurableEscapeException(ex)) {
+                ledger.closeWithoutPersisting();
+                throw ex;
+            }
             ledger.closeAndPersistAborted(allOriginalCalls);
             throw ex;
         }
@@ -201,23 +264,25 @@ final class ToolBatchExecutor {
         return -1;
     }
 
-    private ToolBatchOutcome trySkipBatchOnEarlySteering(BatchContext ctx, EagerToolDispatcher eagerDispatcher) {
+    private ToolBatchOutcome trySkipBatchOnEarlySteering(BatchContext ctx,
+                                                         List<ContentBlock.ToolCallBlock> callsToRun,
+                                                         EagerToolDispatcher eagerDispatcher) {
         ctx.signal().throwIfAborted();
         String earlySteering = ctx.steeringDrainer().get();
-        if (earlySteering == null || ctx.allCalls().isEmpty()) {
+        if (earlySteering == null || callsToRun.isEmpty()) {
             return null;
         }
         if (eagerDispatcher != null) {
             eagerDispatcher.cancelAndDiscard();
         }
-        for (ContentBlock.ToolCallBlock call : ctx.allCalls()) {
+        for (ContentBlock.ToolCallBlock call : callsToRun) {
             ctx.ledger().recordSkipped(call);
         }
         return new ToolBatchOutcome(
                 ctx.ledger().snapshotOrdered(ctx.allCalls()),
                 ctx.ledger().snapshotMetadata(),
                 earlySteering,
-                ctx.allCalls().size(),
+                callsToRun.size(),
                 null,
                 null,
                 ctx.handoffCount());
@@ -338,14 +403,12 @@ final class ToolBatchExecutor {
         ctx.signal().throwIfAborted();
 
         if (tool == null) {
-            ctx.ledger().commitAndEmit(ctx.runId(), call, ToolResult.error("Unknown tool: " + toolName),
-                    AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, ctx.emitter());
+            commitParallelPreDispatchError(ctx, call, null, ToolResult.error("Unknown tool: " + toolName), startNanos);
             ctx.signal().throwIfAborted();
             return;
         }
         if (decision == PermissionPolicy.Decision.DENY) {
-            ctx.ledger().commitAndEmit(ctx.runId(), call, ToolResult.error("Permission denied for tool: " + toolName),
-                    AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, ctx.emitter());
+            commitParallelPreDispatchError(ctx, call, tool, ToolResult.error("Permission denied for tool: " + toolName), startNanos);
             ctx.signal().throwIfAborted();
             return;
         }
@@ -354,9 +417,8 @@ final class ToolBatchExecutor {
         try {
             parsedArgs = ToolInvocationRunner.parseArgsStrict(call.argumentsJson());
         } catch (Exception ex) {
-            ctx.ledger().commitAndEmit(ctx.runId(), call,
-                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
-                    AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, ctx.emitter());
+            commitParallelPreDispatchError(ctx, call, tool,
+                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()), startNanos);
             ctx.signal().throwIfAborted();
             return;
         }
@@ -395,9 +457,9 @@ final class ToolBatchExecutor {
             }
             ContentBlock.ToolCallBlock call = sequential.get(i);
             ToolInvocationRunner.SingleToolOutcome outcome = toolRunner.executeSingleTool(
-                    ctx.runId(), ctx.windowState(), call, ctx.stepSnapshot(), ctx.toolCatalog(), ctx.runConfig(),
-                    ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(), ctx.ledger(), ctx.fencingToken(),
-                    ctx.activeProfileId(), ctx.handoffCount());
+                    ctx.runId(), ctx.windowState(), ctx.assistantMessageEntryId(), call, ctx.stepSnapshot(),
+                    ctx.toolCatalog(), ctx.runConfig(), ctx.signal(), ctx.inheritedAttributes(), ctx.emitter(),
+                    ctx.ledger(), ctx.fencingToken(), ctx.activeProfileId(), ctx.handoffCount(), ctx.durableCtx());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
             }
@@ -413,15 +475,17 @@ final class ToolBatchExecutor {
                 String reason = extractReasonFromLedgerOrCall(ctx.ledger(), call);
                 boolean sticky = ht.targetProfile().sticky();
 
-                ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
-                        new SessionEntry.ProfileChangeEntry(
-                                UUID.randomUUID().toString(),
-                                parentId,
-                                Instant.now(),
-                                targetProfileId,
-                                fromProfileId,
-                                reason,
-                                sticky));
+                if (!outcome.handoffProfileAlreadyCommitted()) {
+                    ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
+                            new SessionEntry.ProfileChangeEntry(
+                                    UUID.randomUUID().toString(),
+                                    parentId,
+                                    Instant.now(),
+                                    targetProfileId,
+                                    fromProfileId,
+                                    reason,
+                                    sticky));
+                }
                 AgentLoop.emit(ctx.emitter(), new AgentEvent.AgentHandoff(
                         sessionId, ctx.runId(), fromProfileId, targetProfileId,
                         reason, sticky, nextHandoffCount, Instant.now()));
@@ -485,7 +549,7 @@ final class ToolBatchExecutor {
                 ? Map.of("handoffCount", ctx.handoffCount())
                 : Map.of();
 
-        ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
+        SessionEntry pendingEntry = ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.PendingApprovalEntry(
                         UUID.randomUUID().toString(),
                         parentId,
@@ -516,7 +580,7 @@ final class ToolBatchExecutor {
                 sr.call().argumentsJson(), sr.reason(), Instant.now()));
         PendingApprovalInfo info = new PendingApprovalInfo(
                 approvalId, ctx.runId(), sr.call().id(), sr.call().name(), sr.call().argumentsJson(), sr.reason());
-        return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info, null, ctx.handoffCount());
+        return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info, pendingEntry.id(), null, ctx.handoffCount(), null);
     }
 
     private void dispatchParallelCalls(BatchContext ctx,
@@ -566,8 +630,7 @@ final class ToolBatchExecutor {
         String preDispatchPolicyErr = toolRunner.verifyPolicyBeforeExecution(
                 prep.tool(), prep.beforePolicy(), false, policyStateSupplier);
         if (preDispatchPolicyErr != null) {
-            ctx.ledger().commitAndEmit(
-                    ctx.runId(), prep.call(), ToolResult.error(preDispatchPolicyErr), prep.startNanos(), ctx.emitter());
+            commitParallelPreDispatchError(ctx, prep.call(), prep.tool(), ToolResult.error(preDispatchPolicyErr), prep.startNanos());
             ctx.signal().throwIfAborted();
             return null;
         }
@@ -579,6 +642,8 @@ final class ToolBatchExecutor {
         Map<String, Object> attrs = ToolInvocationRunner.buildToolAttributes(
                 ctx.inheritedAttributes(), ctx.runConfig().toolAttributes(), projectedState, 0L, false);
 
+        ToolInvocationRunner.DurableDispatchState dispatchState =
+                toolRunner.createDispatchState(ctx.durableCtx(), call, tool, null);
         AbortSignal.Controller toolAbort = AbortSignal.createLinked(ctx.signal());
         ToolContext toolContext = new ToolContext(
                 sessionId,
@@ -589,7 +654,8 @@ final class ToolBatchExecutor {
                 msg -> AgentLoop.emit(ctx.emitter(), new AgentEvent.ToolCallProgress(
                         sessionId, ctx.runId(), call.id(), toolName, msg, Instant.now())),
                 attrs,
-                projectedState
+                projectedState,
+                ctx.assistantMessageEntryId()
         );
 
         // Single-layer submission onto runtime.toolExecutor() — never nests another submit!
@@ -605,46 +671,128 @@ final class ToolBatchExecutor {
                         new ToolInterceptor.Invocation(tool, toolContext, prep.parsedArgs()),
                         prep.beforePolicy(),
                         false,
-                        policyStateSupplier),
-                parallelOutcomeMapper(ctx, prep, toolName));
+                        policyStateSupplier,
+                        ctx.durableCtx(),
+                        dispatchState),
+                parallelOutcomeMapper(ctx, prep, toolName, dispatchState));
+    }
+
+    private void commitParallelPreDispatchError(BatchContext ctx,
+                                                ContentBlock.ToolCallBlock call,
+                                                AgentTool tool,
+                                                ToolResult err,
+                                                long startNanos) {
+        if (ctx.durableCtx() != null) {
+            String argsJson = call.argumentsJson() != null ? call.argumentsJson() : "";
+            ToolInvocationId invId = ctx.durableCtx().invocationIdFor(call.id());
+            ToolRecoveryPolicy policySnapshot = tool != null ? tool.recoveryPolicy() : ToolRecoveryPolicy.AUTO_RETRY;
+            ctx.durableCtx().journal().recordFinishedAtomic(
+                    sessionId,
+                    ctx.durableCtx().ownership(),
+                    invId,
+                    ctx.durableCtx().stepIndex(),
+                    call.name(),
+                    ctx.durableCtx().activeApprovalId(),
+                    argsJson,
+                    ToolInvocationId.sha256LowerHex(argsJson),
+                    policySnapshot,
+                    JournalEntryStatus.FAILED,
+                    JournalResultPayload.fromToolResult(err, null),
+                    null,
+                    null
+            );
+            ctx.ledger().commitExternallyPersistedAndEmit(
+                    ctx.runId(), call, err, AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, ctx.emitter());
+            return;
+        }
+        ctx.ledger().commitAndEmit(
+                ctx.runId(), call, err, AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, ctx.emitter());
     }
 
     private AbortableTaskExecutor.OutcomeMapper<ToolResult, ContentBlock.ToolResultBlock> parallelOutcomeMapper(
             BatchContext ctx,
             PreparedParallelCall prep,
-            String toolName) {
+            String toolName,
+            ToolInvocationRunner.DurableDispatchState dispatchState) {
         ContentBlock.ToolCallBlock call = prep.call();
+        DurableToolContext durableCtx = ctx.durableCtx();
         return new AbortableTaskExecutor.OutcomeMapper<ToolResult, ContentBlock.ToolResultBlock>() {
             @Override
             public ContentBlock.ToolResultBlock onSuccess(ToolResult result, long executionMs) {
                 long durationMs = Math.max(executionMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos()));
+                ToolResult effective = result != null ? result : ToolResult.ok("");
+                if (durableCtx != null) {
+                    toolRunner.persistDurableToolFinished(
+                            ctx.windowState(), call, prep.tool(), prep.parsedArgs(), null, effective,
+                            ctx.activeProfileId(), durableCtx, dispatchState, ctx.toolCatalog());
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, effective, durationMs, 0L, executionMs, false, ctx.emitter());
+                }
                 return ctx.ledger().commitAndEmit(
-                        ctx.runId(), call, result, durationMs, 0L, executionMs, false, ctx.emitter());
+                        ctx.runId(), call, effective, durationMs, 0L, executionMs, false, ctx.emitter());
             }
 
             @Override
-            public ContentBlock.ToolResultBlock onWorkerFailure(Throwable ex, long executionMs) {
+            public ContentBlock.ToolResultBlock onWorkerFailure(Throwable ex, long executionMs) throws Throwable {
+                // RFC-028 §6.2: Durable infrastructure/ownership/unknown-effect exceptions MUST escape unwrapped!
+                if (ToolInvocationRunner.isDurableEscapeException(ex)) {
+                    throw ex;
+                }
                 long durationMs = Math.max(executionMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos()));
                 String errorMsg = ex instanceof AbortSignal.AbortedException aborted
                         ? "Tool '" + toolName + "' aborted: " + aborted.getMessage()
                         : "Tool execution failed: " + ex.getMessage();
+                ToolResult err = ToolResult.error(errorMsg);
+                if (durableCtx != null) {
+                    toolRunner.persistDurableToolFinished(
+                            ctx.windowState(), call, prep.tool(), prep.parsedArgs(), null, err,
+                            ctx.activeProfileId(), durableCtx, dispatchState, ctx.toolCatalog());
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, err, durationMs, 0L, executionMs, false, ctx.emitter());
+                }
                 return ctx.ledger().commitAndEmit(
-                        ctx.runId(), call, ToolResult.error(errorMsg),
-                        durationMs, 0L, executionMs, false, ctx.emitter());
+                        ctx.runId(), call, err, durationMs, 0L, executionMs, false, ctx.emitter());
             }
 
             @Override
             public ContentBlock.ToolResultBlock onTimeout(String timeoutMsg, long elapsedMs) {
+                if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                        && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY
+                        && !ctx.signal().isAborted()) {
+                    ToolResult uncertain = toolRunner.markDispatchedUnknownOrThrow(
+                            toolName, timeoutMsg, durableCtx, dispatchState);
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, uncertain,
+                            Math.max(elapsedMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos())),
+                            0L, elapsedMs, false, ctx.emitter());
+                }
+                ToolResult err = ToolResult.error(timeoutMsg);
+                if (durableCtx != null) {
+                    toolRunner.persistDurableToolFinished(
+                            ctx.windowState(), call, prep.tool(), prep.parsedArgs(), null, err,
+                            ctx.activeProfileId(), durableCtx, dispatchState, ctx.toolCatalog());
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, err,
+                            Math.max(elapsedMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos())),
+                            0L, elapsedMs, false, ctx.emitter());
+                }
                 return ctx.ledger().commitAndEmit(
-                        ctx.runId(), call, ToolResult.error(timeoutMsg), prep.startNanos(), ctx.emitter());
+                        ctx.runId(), call, err, prep.startNanos(), ctx.emitter());
             }
 
             @Override
             public ContentBlock.ToolResultBlock onRejected(RejectedExecutionException rejected) {
+                ToolResult err = ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage());
+                if (durableCtx != null) {
+                    toolRunner.persistDurableToolFinished(
+                            ctx.windowState(), call, prep.tool(), prep.parsedArgs(), null, err,
+                            ctx.activeProfileId(), durableCtx, dispatchState, ctx.toolCatalog());
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, err,
+                            AbortableTaskExecutor.elapsedMillis(prep.startNanos()), 0L, 0L, false, ctx.emitter());
+                }
                 return ctx.ledger().commitAndEmit(
-                        ctx.runId(), call,
-                        ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage()),
-                        prep.startNanos(), ctx.emitter());
+                        ctx.runId(), call, err, prep.startNanos(), ctx.emitter());
             }
         };
     }
@@ -689,9 +837,22 @@ final class ToolBatchExecutor {
             String steeringText,
             int skippedCount,
             PendingApprovalInfo suspendedApproval,
+            String suspendedApprovalEntryId,
             String handoffTargetProfileId,
-            int handoffCount
-    ) {}
+            int handoffCount,
+            UnknownEffectInfo suspendedUnknownEffect
+    ) {
+        ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results,
+                         Map<String, Object> metadata,
+                         String steeringText,
+                         int skippedCount,
+                         PendingApprovalInfo suspendedApproval,
+                         String handoffTargetProfileId,
+                         int handoffCount) {
+            this(results, metadata, steeringText, skippedCount, suspendedApproval, null,
+                    handoffTargetProfileId, handoffCount, null);
+        }
+    }
 
     private record BatchContext(
             String runId,
@@ -712,7 +873,8 @@ final class ToolBatchExecutor {
             Consumer<AgentEvent> emitter,
             long fencingToken,
             String activeProfileId,
-            int handoffCount
+            int handoffCount,
+            DurableToolContext durableCtx
     ) {
         Supplier<AgentSession.PolicyState> policyStateSupplier() {
             return runConfig.policyStateSupplier();

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
@@ -76,6 +77,11 @@ public final class HandoffTool implements AgentTool {
     @Override
     public boolean readOnly() {
         return false;
+    }
+
+    @Override
+    public ToolRecoveryPolicy recoveryPolicy() {
+        return ToolRecoveryPolicy.AUTO_RETRY;
     }
 
     @Override

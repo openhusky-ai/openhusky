@@ -66,6 +66,9 @@ final class OtelRunState {
     private static final AttributeKey<Boolean> OPENHUSKY_TOOL_EAGER = AttributeKey.booleanKey("openhusky.tool.eager");
     private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_URI = AttributeKey.stringKey("openhusky.trajectory.uri");
     private static final AttributeKey<String> OPENHUSKY_TRAJECTORY_ID = AttributeKey.stringKey("openhusky.trajectory.id");
+    private static final AttributeKey<String> OPENHUSKY_TURN_ID = OtelDurableTurnObserver.OPENHUSKY_TURN_ID;
+    private static final AttributeKey<Long> OPENHUSKY_TURN_ATTEMPT = OtelDurableTurnObserver.OPENHUSKY_TURN_ATTEMPT;
+    private static final AttributeKey<Boolean> OPENHUSKY_TURN_RECOVERED = OtelDurableTurnObserver.OPENHUSKY_TURN_RECOVERED;
 
     private record ActiveRun(
             Span span,
@@ -247,6 +250,27 @@ final class OtelRunState {
                 attrs.put("reason", truncateContent(ah.reason(), config.maxCapturedChars()).value());
             }
             recordLifecycleEvent(ah.runId(), "openhusky.agent.handoff", attrs.build());
+        } else if (event instanceof AgentEvent.TurnRecovered tr) {
+            if (tr.runId() != null) {
+                ActiveRun active = activeRuns.get(tr.runId());
+                if (active != null) {
+                    active.span().setAttribute(OPENHUSKY_TURN_ID, tr.runId());
+                    active.span().setAttribute(OPENHUSKY_TURN_ATTEMPT, (long) tr.recoveryAttempt() + 1L);
+                    active.span().setAttribute(OPENHUSKY_TURN_RECOVERED, true);
+                }
+            }
+            recordLifecycleEvent(tr.runId(), "openhusky.turn.recovered",
+                    Attributes.builder()
+                            .put("execution_generation", tr.executionGeneration())
+                            .put("recovery_attempt", (long) tr.recoveryAttempt())
+                            .put("continuation_phase", nonNull(tr.continuationPhase()))
+                            .build());
+        } else if (event instanceof AgentEvent.TurnSuspendedUnknownEffect ue) {
+            recordLifecycleEvent(ue.runId(), "openhusky.turn.suspended_unknown_effect",
+                    Attributes.builder()
+                            .put("tool_call_id", nonNull(ue.toolCallId()))
+                            .put("tool_name", nonNull(ue.toolName()))
+                            .build());
         } else {
             // Other intermediate markers require no run-span mutation.
         }

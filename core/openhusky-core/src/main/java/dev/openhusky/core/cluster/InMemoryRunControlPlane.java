@@ -4,6 +4,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
@@ -17,7 +19,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Zero-dependency, virtual-thread-safe in-memory {@link RunControlPlane}.
+ * Zero-dependency, virtual-thread-safe in-memory {@link RunControlPlane} supporting both
+ * single-phase inline drains and generation-bound two-phase durable consumption (RFC-028 §6.3).
  */
 public final class InMemoryRunControlPlane implements RunControlPlane {
 
@@ -25,14 +28,25 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
     private static final int MAX_SEEN_COMMAND_IDS = 100_000;
     private static final String CANCELLED_OWNER_PREFIX = "cancelled:";
 
+    private static final class TrackedCommand<C extends Command> {
+        final C command;
+        ClaimState state = ClaimState.PENDING;
+        Long claimedGeneration;
+
+        TrackedCommand(C command) {
+            this.command = command;
+        }
+    }
+
     private final Set<String> seenCommandIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<String> seenCommandOrder = new ConcurrentLinkedQueue<>();
     private final AtomicInteger seenCommandCount = new AtomicInteger();
-    private final ConcurrentHashMap<String, Queue<Command.Steer>> steerQueues = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<TrackedCommand<Command.Steer>>> steerLists = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ReentrantLock> steerLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Queue<Command.FollowUp>> followUpQueues = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<Command.Abort>> abortLists = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ReentrantLock> abortLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, List<Command.Inject>> injectLists = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<TrackedCommand<Command.Inject>>> injectLists = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ReentrantLock> injectLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> claimedApprovals = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<Runnable>> nudgeListeners = new ConcurrentHashMap<>();
@@ -50,7 +64,14 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         }
         String sessionId = command.sessionId();
         if (command instanceof Command.Steer steer) {
-            steerQueues.computeIfAbsent(sessionId, ignored -> new ConcurrentLinkedQueue<>()).offer(steer);
+            ReentrantLock lock = steerLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
+            lock.lock();
+            try {
+                steerLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>())
+                        .add(new TrackedCommand<>(steer));
+            } finally {
+                lock.unlock();
+            }
         } else if (command instanceof Command.FollowUp followUp) {
             followUpQueues.computeIfAbsent(sessionId, ignored -> new ConcurrentLinkedQueue<>()).offer(followUp);
         } else if (command instanceof Command.Abort abort) {
@@ -65,7 +86,8 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             ReentrantLock lock = injectLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
             lock.lock();
             try {
-                injectLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>()).add(inject);
+                injectLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>())
+                        .add(new TrackedCommand<>(inject));
             } finally {
                 lock.unlock();
             }
@@ -96,16 +118,30 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         if (sessionId == null) {
             return List.of();
         }
-        Queue<Command.Steer> queue = steerQueues.get(sessionId);
-        if (queue == null) {
+        ReentrantLock lock = steerLocks.get(sessionId);
+        if (lock == null) {
             return List.of();
         }
-        List<Command.Steer> drained = new ArrayList<>();
-        Command.Steer next;
-        while ((next = queue.poll()) != null) {
-            drained.add(next);
+        lock.lock();
+        try {
+            List<TrackedCommand<Command.Steer>> list = steerLists.get(sessionId);
+            if (list == null || list.isEmpty()) {
+                return List.of();
+            }
+            List<Command.Steer> drained = new ArrayList<>();
+            Iterator<TrackedCommand<Command.Steer>> it = list.iterator();
+            while (it.hasNext()) {
+                TrackedCommand<Command.Steer> tc = it.next();
+                if (tc.state == ClaimState.PENDING) {
+                    tc.state = ClaimState.COMMITTED;
+                    drained.add(tc.command);
+                    it.remove();
+                }
+            }
+            return drained.isEmpty() ? List.of() : List.copyOf(drained);
+        } finally {
+            lock.unlock();
         }
-        return drained.isEmpty() ? List.of() : List.copyOf(drained);
     }
 
     @Override
@@ -119,16 +155,238 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         }
         lock.lock();
         try {
-            List<Command.Inject> list = injectLists.get(sessionId);
+            List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
             if (list == null || list.isEmpty()) {
                 return List.of();
             }
-            List<Command.Inject> drained = List.copyOf(list);
-            list.clear();
-            return drained;
+            List<Command.Inject> drained = new ArrayList<>();
+            Iterator<TrackedCommand<Command.Inject>> it = list.iterator();
+            while (it.hasNext()) {
+                TrackedCommand<Command.Inject> tc = it.next();
+                if (tc.state == ClaimState.PENDING) {
+                    tc.state = ClaimState.COMMITTED;
+                    drained.add(tc.command);
+                    it.remove();
+                }
+            }
+            return drained.isEmpty() ? List.of() : List.copyOf(drained);
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, long generation) {
+        if (sessionId == null) {
+            return List.of();
+        }
+        ReentrantLock lock = steerLocks.get(sessionId);
+        if (lock == null) {
+            return List.of();
+        }
+        lock.lock();
+        try {
+            List<TrackedCommand<Command.Steer>> list = steerLists.get(sessionId);
+            if (list == null || list.isEmpty()) {
+                return List.of();
+            }
+            List<Command.Steer> claimed = new ArrayList<>();
+            for (TrackedCommand<Command.Steer> tc : list) {
+                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command.targetTurnId(), targetTurnId)) {
+                    tc.state = ClaimState.IN_FLIGHT;
+                    tc.claimedGeneration = generation;
+                    claimed.add(tc.command);
+                }
+            }
+            return claimed.isEmpty() ? List.of() : List.copyOf(claimed);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, long generation) {
+        if (sessionId == null) {
+            return List.of();
+        }
+        ReentrantLock lock = injectLocks.get(sessionId);
+        if (lock == null) {
+            return List.of();
+        }
+        lock.lock();
+        try {
+            List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
+            if (list == null || list.isEmpty()) {
+                return List.of();
+            }
+            List<Command.Inject> claimed = new ArrayList<>();
+            for (TrackedCommand<Command.Inject> tc : list) {
+                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command.targetTurnId(), targetTurnId)) {
+                    tc.state = ClaimState.IN_FLIGHT;
+                    tc.claimedGeneration = generation;
+                    claimed.add(tc.command);
+                }
+            }
+            return claimed.isEmpty() ? List.of() : List.copyOf(claimed);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int commitInFlightCommands(String sessionId, Collection<String> commandIds, long generation) {
+        if (sessionId == null || commandIds == null || commandIds.isEmpty()) {
+            return 0;
+        }
+        Set<String> targets = new HashSet<>(commandIds);
+        int committed = 0;
+        committed += commitInFlightList(steerLocks.get(sessionId), steerLists.get(sessionId), targets, generation);
+        committed += commitInFlightList(injectLocks.get(sessionId), injectLists.get(sessionId), targets, generation);
+        return committed;
+    }
+
+    private <C extends Command> int commitInFlightList(
+            ReentrantLock lock,
+            List<TrackedCommand<C>> list,
+            Set<String> targets,
+            long generation
+    ) {
+        if (lock == null || list == null) {
+            return 0;
+        }
+        lock.lock();
+        try {
+            int count = 0;
+            Iterator<TrackedCommand<C>> it = list.iterator();
+            while (it.hasNext()) {
+                TrackedCommand<C> tc = it.next();
+                if (tc.state == ClaimState.IN_FLIGHT
+                        && tc.claimedGeneration != null
+                        && tc.claimedGeneration == generation
+                        && targets.contains(tc.command.commandId())) {
+                    tc.state = ClaimState.COMMITTED;
+                    it.remove();
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int releaseInFlightForStaleGeneration(
+            String sessionId,
+            String targetTurnId,
+            long currentGeneration,
+            Collection<String> alreadyCommittedCommandIds
+    ) {
+        if (sessionId == null) {
+            return 0;
+        }
+        Set<String> committedIds = (alreadyCommittedCommandIds == null || alreadyCommittedCommandIds.isEmpty())
+                ? Set.of()
+                : new HashSet<>(alreadyCommittedCommandIds);
+        int released = 0;
+        released += releaseStaleInList(
+                steerLocks.get(sessionId), steerLists.get(sessionId), targetTurnId, currentGeneration, committedIds);
+        released += releaseStaleInList(
+                injectLocks.get(sessionId), injectLists.get(sessionId), targetTurnId, currentGeneration, committedIds);
+        return released;
+    }
+
+    private <C extends Command> int releaseStaleInList(
+            ReentrantLock lock,
+            List<TrackedCommand<C>> list,
+            String targetTurnId,
+            long currentGeneration,
+            Set<String> committedIds
+    ) {
+        if (lock == null || list == null) {
+            return 0;
+        }
+        lock.lock();
+        try {
+            int released = 0;
+            Iterator<TrackedCommand<C>> it = list.iterator();
+            while (it.hasNext()) {
+                TrackedCommand<C> tc = it.next();
+                if (tc.state != ClaimState.IN_FLIGHT || tc.claimedGeneration == null
+                        || tc.claimedGeneration >= currentGeneration) {
+                    continue;
+                }
+                String cmdTarget = extractTargetTurnId(tc.command);
+                if (targetTurnId != null && cmdTarget != null && !targetTurnId.equals(cmdTarget)) {
+                    continue;
+                }
+                if (committedIds.contains(tc.command.commandId())) {
+                    tc.state = ClaimState.COMMITTED;
+                    it.remove();
+                } else {
+                    tc.state = ClaimState.PENDING;
+                    tc.claimedGeneration = null;
+                    released++;
+                }
+            }
+            return released;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int cancelTargetedForTurn(String sessionId, String targetTurnId) {
+        if (sessionId == null || targetTurnId == null || targetTurnId.isBlank()) {
+            return 0;
+        }
+        int cancelled = 0;
+        ReentrantLock steerLock = steerLocks.get(sessionId);
+        if (steerLock != null) {
+            steerLock.lock();
+            try {
+                List<TrackedCommand<Command.Steer>> list = steerLists.get(sessionId);
+                if (list != null) {
+                    Iterator<TrackedCommand<Command.Steer>> it = list.iterator();
+                    while (it.hasNext()) {
+                        TrackedCommand<Command.Steer> tc = it.next();
+                        if (targetTurnId.equals(tc.command.targetTurnId())) {
+                            tc.state = ClaimState.COMMITTED;
+                            it.remove();
+                            cancelled++;
+                        }
+                    }
+                }
+            } finally {
+                steerLock.unlock();
+            }
+        }
+        ReentrantLock injectLock = injectLocks.get(sessionId);
+        if (injectLock != null) {
+            injectLock.lock();
+            try {
+                List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
+                if (list != null) {
+                    Iterator<TrackedCommand<Command.Inject>> it = list.iterator();
+                    while (it.hasNext()) {
+                        TrackedCommand<Command.Inject> tc = it.next();
+                        if (targetTurnId.equals(tc.command.targetTurnId())) {
+                            tc.state = ClaimState.COMMITTED;
+                            it.remove();
+                            cancelled++;
+                        } else if (tc.command.targetTurnId() == null && !tc.command.discardOnAbort()
+                                && tc.state == ClaimState.IN_FLIGHT) {
+                            // Preserve unconsumed session-scoped non-abortable notifications for the next turn
+                            tc.state = ClaimState.PENDING;
+                            tc.claimedGeneration = null;
+                        }
+                    }
+                }
+            } finally {
+                injectLock.unlock();
+            }
+        }
+        return cancelled;
     }
 
     @Override
@@ -142,11 +400,11 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         }
         lock.lock();
         try {
-            List<Command.Inject> list = injectLists.get(sessionId);
+            List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
             if (list == null || list.isEmpty()) {
                 return;
             }
-            list.removeIf(Command.Inject::discardOnAbort);
+            list.removeIf(tc -> tc.state == ClaimState.PENDING && tc.command.discardOnAbort());
         } finally {
             lock.unlock();
         }
@@ -162,9 +420,9 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             if (lock != null) {
                 lock.lock();
                 try {
-                    List<Command.Inject> list = injectLists.get(sessionId);
+                    List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
                     if (list != null) {
-                        list.removeIf(cmd -> commandId.equals(cmd.commandId()));
+                        list.removeIf(tc -> tc.state != ClaimState.PENDING && commandId.equals(tc.command.commandId()));
                     }
                 } finally {
                     lock.unlock();
@@ -181,10 +439,10 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         if (sessionId == null || injects == null || injects.isEmpty()) {
             return;
         }
-        List<Command.Inject> valid = new ArrayList<>(injects.size());
+        List<TrackedCommand<Command.Inject>> valid = new ArrayList<>(injects.size());
         for (Command.Inject cmd : injects) {
             if (cmd != null) {
-                valid.add(cmd);
+                valid.add(new TrackedCommand<>(cmd));
             }
         }
         if (valid.isEmpty()) {
@@ -193,7 +451,8 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         ReentrantLock lock = injectLocks.computeIfAbsent(sessionId, ignored -> new ReentrantLock());
         lock.lock();
         try {
-            List<Command.Inject> list = injectLists.computeIfAbsent(sessionId, ignored -> new ArrayList<>());
+            List<TrackedCommand<Command.Inject>> list = injectLists.computeIfAbsent(
+                    sessionId, ignored -> new ArrayList<>());
             list.addAll(0, valid);
         } finally {
             lock.unlock();
@@ -283,6 +542,23 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                 nudgeListeners.remove(sessionId, listeners);
             }
         };
+    }
+
+    private static boolean matchesTurnTarget(String cmdTargetTurnId, String activeTurnId) {
+        if (cmdTargetTurnId == null) {
+            return true;
+        }
+        return Objects.equals(cmdTargetTurnId, activeTurnId);
+    }
+
+    private static String extractTargetTurnId(Command command) {
+        if (command instanceof Command.Steer s) {
+            return s.targetTurnId();
+        }
+        if (command instanceof Command.Inject i) {
+            return i.targetTurnId();
+        }
+        return null;
     }
 
     private void fireNudges(String sessionId) {

@@ -6,6 +6,14 @@ import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
+import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.ReconciliationOutcome;
+import dev.openhusky.core.durable.ReconciliationResolution;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.durable.TurnView;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -77,6 +85,9 @@ public final class AgUiRunner implements AutoCloseable {
     private final boolean customSessionResolver;
     private final AgUiApprovalBroker approvalBroker;
     private final EventStreamLog eventStreamLog;
+    private final DurableTurnRuntime durableTurnRuntime;
+    private final DurableAgUiStreamBridge durableStreamBridge;
+    private final boolean ownsDurableStreamBridge;
     private final ConcurrentHashMap<String, ActiveRunEntry> activeRuns = new ConcurrentHashMap<>();
     private final Set<String> locallyTrackedRunIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, WakeupStreamState> wakeupStreams = new ConcurrentHashMap<>();
@@ -98,6 +109,18 @@ public final class AgUiRunner implements AutoCloseable {
         this.eventStreamLog = builder.eventStreamLog != null
                 ? builder.eventStreamLog
                 : new InMemoryEventStreamLog();
+        this.durableTurnRuntime = builder.durableTurnRuntime;
+        if (builder.durableStreamBridge != null) {
+            this.durableStreamBridge = builder.durableStreamBridge;
+            this.ownsDurableStreamBridge = false;
+        } else if (this.durableTurnRuntime != null) {
+            this.durableStreamBridge = DurableAgUiStreamBridge.attach(
+                    this.durableTurnRuntime, this.eventStreamLog, this.emitInitialStateSnapshot);
+            this.ownsDurableStreamBridge = true;
+        } else {
+            this.durableStreamBridge = null;
+            this.ownsDurableStreamBridge = false;
+        }
         this.streamTailer = new AgUiRunStreamTailer(this);
         this.runtimeEventSubscription = this.runtime.addEventListener(this::onRuntimeEvent);
     }
@@ -118,6 +141,14 @@ public final class AgUiRunner implements AutoCloseable {
         return eventStreamLog;
     }
 
+    public DurableTurnRuntime durableTurnRuntime() {
+        return durableTurnRuntime;
+    }
+
+    public DurableAgUiStreamBridge durableStreamBridge() {
+        return durableStreamBridge;
+    }
+
     /**
      * Unregisters this runner's runtime event bridge listener cleanly. Idempotent.
      */
@@ -129,8 +160,139 @@ public final class AgUiRunner implements AutoCloseable {
             } catch (Exception ex) {
                 log.warn("Failed to unregister AgUiRunner runtime event listener: {}", ex.getMessage(), ex);
             }
+            if (ownsDurableStreamBridge && durableStreamBridge != null) {
+                try {
+                    durableStreamBridge.close();
+                } catch (Exception ex) {
+                    log.warn("Failed to close DurableAgUiStreamBridge: {}", ex.getMessage(), ex);
+                }
+            }
             wakeupStreams.clear();
         }
+    }
+
+    // =========================================================================
+    // Durable Turn Facade (Opt-in when DurableTurnRuntime is wired — RFC-028 §7.2)
+    // =========================================================================
+
+    public TurnView submitTurn(Principal principal, TurnSubmission submission) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        return dtr.submit(effective, submission).toView();
+    }
+
+    public Optional<TurnView> getTurn(Principal principal, String turnId) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        return dtr.getTurnView(effective, turnId);
+    }
+
+    public List<TurnView> listTurns(Principal principal, String sessionId, int limit) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        return dtr.listTurns(effective, sessionId, limit).stream()
+                .map(TurnRecord::toView)
+                .toList();
+    }
+
+    public TurnView cancelTurn(Principal principal, String turnId, String reason) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        return dtr.cancelTurn(effective, turnId, reason).toView();
+    }
+
+    public ReconciliationOutcome reconcileTurn(Principal operator,
+                                               String turnId,
+                                               ToolInvocationId invocationId,
+                                               ReconciliationResolution resolution) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = operator != null ? operator : Principal.anonymous();
+        return dtr.reconcileUnknownEffect(effective, turnId, invocationId, resolution);
+    }
+
+    public TurnView resumeDurableApproval(Principal principal,
+                                          String turnId,
+                                          String approvalId,
+                                          ApprovalDecision decision) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        return dtr.resumeApproval(effective, turnId, approvalId, decision).toView();
+    }
+
+    public void streamTurn(String turnId,
+                           Principal principal,
+                           long afterSequenceId,
+                           AbortSignal signal,
+                           Consumer<EventStreamLog.SequencedEvent> sink) {
+        DurableTurnRuntime dtr = requireDurableTurnRuntime();
+        Principal effective = principal != null ? principal : Principal.anonymous();
+        TurnView view = dtr.getTurnView(effective, turnId)
+                .orElseThrow(() -> new dev.openhusky.core.durable.DurableException(
+                        "TURN_NOT_FOUND", "Turn not found: " + turnId));
+        streamTailer.streamRun(turnId, view.sessionId(), effective, afterSequenceId, signal, sink);
+    }
+
+    /**
+     * Resolves the durable {@code turnId} owning {@code approvalId} when {@link DurableTurnRuntime}
+     * is wired, enabling {@code POST /approve} to route durable approvals transparently.
+     */
+    public Optional<String> findDurableTurnIdForApproval(String threadId, String approvalId) {
+        if (durableTurnRuntime == null || approvalId == null || approvalId.isBlank()) {
+            return Optional.empty();
+        }
+        Optional<DurableApprovalRecord> existingDecision = durableTurnRuntime.approvalStore().getDecision(approvalId);
+        if (existingDecision.isPresent() && existingDecision.get().turnId() != null
+                && !existingDecision.get().turnId().isBlank()) {
+            return Optional.of(existingDecision.get().turnId());
+        }
+        String resolvedThreadId = (threadId != null && !threadId.isBlank())
+                ? threadId
+                : findThreadIdForApproval(approvalId).orElse(null);
+        if (resolvedThreadId != null) {
+            Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(resolvedThreadId);
+            if (headOpt.isPresent()) {
+                Optional<SessionEntry.PendingApprovalEntry> paOpt = headOpt.get().snapshot().activePendingApproval();
+                if (paOpt.isPresent() && approvalId.equals(paOpt.get().approvalId())) {
+                    String candidateTurnId = paOpt.get().runId();
+                    if (candidateTurnId != null && durableTurnRuntime.turnStore().getTurn(candidateTurnId).isPresent()) {
+                        return Optional.of(candidateTurnId);
+                    }
+                }
+            }
+            List<TurnRecord> recent = durableTurnRuntime.turnStore().listTurnsBySession(resolvedThreadId, 20);
+            for (int i = recent.size() - 1; i >= 0; i--) {
+                TurnRecord turn = recent.get(i);
+                if (approvalId.equals(turn.checkpoint().activeApprovalId())) {
+                    return Optional.of(turn.turnId());
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    boolean isDurableTurnLive(String runId) {
+        if (durableTurnRuntime == null || runId == null || runId.isBlank()) {
+            return false;
+        }
+        return durableTurnRuntime.turnStore().getTurn(runId)
+                .map(t -> !t.status().isTerminal())
+                .orElse(false);
+    }
+
+    boolean isDurableTurnTerminal(String runId) {
+        if (durableTurnRuntime == null || runId == null || runId.isBlank()) {
+            return false;
+        }
+        return durableTurnRuntime.turnStore().getTurn(runId)
+                .map(t -> t.status().isTerminal())
+                .orElse(false);
+    }
+
+    private DurableTurnRuntime requireDurableTurnRuntime() {
+        if (durableTurnRuntime == null) {
+            throw new IllegalStateException("DurableTurnRuntime is not configured on AgUiRunner");
+        }
+        return durableTurnRuntime;
     }
 
     /**
@@ -792,6 +954,9 @@ public final class AgUiRunner implements AutoCloseable {
             if (runId == null || runId.isBlank() || locallyTrackedRunIds.contains(runId)) {
                 return;
             }
+            if (isOwnedByDurableStreamBridge(runId)) {
+                return;
+            }
             String threadId = (rs.sessionId() != null && !rs.sessionId().isBlank())
                     ? rs.sessionId()
                     : (context != null ? context.sessionId() : null);
@@ -816,7 +981,7 @@ public final class AgUiRunner implements AutoCloseable {
         }
 
         String runId = extractRunId(event);
-        if (runId == null || runId.isBlank()) {
+        if (runId == null || runId.isBlank() || isOwnedByDurableStreamBridge(runId)) {
             return;
         }
         WakeupStreamState state = wakeupStreams.get(runId);
@@ -857,6 +1022,13 @@ public final class AgUiRunner implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private boolean isOwnedByDurableStreamBridge(String runId) {
+        if (durableStreamBridge != null && durableStreamBridge.ownsRunId(runId)) {
+            return true;
+        }
+        return durableTurnRuntime != null && durableTurnRuntime.turnStore().getTurn(runId).isPresent();
     }
 
     private static String extractRunId(AgentEvent event) {
@@ -912,6 +1084,12 @@ public final class AgUiRunner implements AutoCloseable {
             return e.runId();
         }
         if (event instanceof AgentEvent.QuotaExceeded e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.TurnRecovered e) {
+            return e.runId();
+        }
+        if (event instanceof AgentEvent.TurnSuspendedUnknownEffect e) {
             return e.runId();
         }
         if (event instanceof AgentEvent.ModelChanged e) {
@@ -987,6 +1165,8 @@ public final class AgUiRunner implements AutoCloseable {
         private BiFunction<AgUiRunInput, Principal, AgentSession> sessionResolver;
         private AgUiApprovalBroker approvalBroker;
         private EventStreamLog eventStreamLog;
+        private DurableTurnRuntime durableTurnRuntime;
+        private DurableAgUiStreamBridge durableStreamBridge;
 
         private Builder(AgentRuntime runtime) {
             this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -1014,6 +1194,25 @@ public final class AgUiRunner implements AutoCloseable {
 
         public Builder eventStreamLog(EventStreamLog eventStreamLog) {
             this.eventStreamLog = eventStreamLog;
+            return this;
+        }
+
+        /**
+         * Opt-in durable turn runtime backing native logical single-stream {@code /turns}
+         * endpoints and durable HITL approval routing (RFC-028 §7.2).
+         */
+        public Builder durableTurnRuntime(DurableTurnRuntime durableTurnRuntime) {
+            this.durableTurnRuntime = durableTurnRuntime;
+            return this;
+        }
+
+        /**
+         * Optional pre-configured {@link DurableAgUiStreamBridge}; when omitted and
+         * {@link #durableTurnRuntime(DurableTurnRuntime)} is set, a bridge is created and
+         * attached automatically.
+         */
+        public Builder durableStreamBridge(DurableAgUiStreamBridge durableStreamBridge) {
+            this.durableStreamBridge = durableStreamBridge;
             return this;
         }
 

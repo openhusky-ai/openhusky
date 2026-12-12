@@ -1,8 +1,10 @@
 package dev.openhusky.otel;
 
 import dev.openhusky.ai.provider.LlmInterceptor;
+import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.runtime.AgentRuntime;
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.trace.Tracer;
 
 import java.util.Objects;
@@ -63,5 +65,49 @@ public final class OpenHuskyOtel {
                 ? OtelMetrics.create(openTelemetry.getMeter(INSTRUMENTATION_NAME), effective)
                 : OtelMetrics.disabled();
         return new OtelLlmInterceptor(openTelemetry.getTracer(INSTRUMENTATION_NAME), metrics, effective);
+    }
+
+    /**
+     * Creates a low-cardinality {@link OtelDurableTurnObserver} with default configuration.
+     */
+    public static OtelDurableTurnObserver durableTurnObserver(OpenTelemetry openTelemetry) {
+        return durableTurnObserver(openTelemetry, OpenHuskyOtelConfig.defaults());
+    }
+
+    /**
+     * Creates a low-cardinality {@link OtelDurableTurnObserver} exposing durable turn spans
+     * and low-cardinality metrics (never placing {@code turnId} or {@code sessionId} on metric labels).
+     */
+    public static OtelDurableTurnObserver durableTurnObserver(
+            OpenTelemetry openTelemetry,
+            OpenHuskyOtelConfig config
+    ) {
+        Objects.requireNonNull(openTelemetry, "openTelemetry");
+        OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
+        Tracer tracer = openTelemetry.getTracer(INSTRUMENTATION_NAME);
+        Meter meter = effective.metricsEnabled() ? openTelemetry.getMeter(INSTRUMENTATION_NAME) : null;
+        return new OtelDurableTurnObserver(tracer, meter, effective);
+    }
+
+    /**
+     * Installs {@link OtelDurableTurnObserver} onto {@link DurableTurnRuntime.Builder} with default configuration.
+     */
+    public static DurableTurnRuntime.Builder install(
+            DurableTurnRuntime.Builder builder,
+            OpenTelemetry openTelemetry
+    ) {
+        return install(builder, openTelemetry, OpenHuskyOtelConfig.defaults());
+    }
+
+    /**
+     * Installs {@link OtelDurableTurnObserver} onto {@link DurableTurnRuntime.Builder}.
+     */
+    public static DurableTurnRuntime.Builder install(
+            DurableTurnRuntime.Builder builder,
+            OpenTelemetry openTelemetry,
+            OpenHuskyOtelConfig config
+    ) {
+        Objects.requireNonNull(builder, "builder");
+        return builder.observer(durableTurnObserver(openTelemetry, config));
     }
 }

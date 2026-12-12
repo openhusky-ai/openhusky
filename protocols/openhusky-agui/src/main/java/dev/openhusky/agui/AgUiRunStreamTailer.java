@@ -84,14 +84,21 @@ final class AgUiRunStreamTailer {
             long highWaterSeq = effectiveAfterSeq;
 
             if (!cursorValid) {
-                emitReconstructedSnapshots(effectiveThreadId, sink);
-                boolean hasLiveRun = !eventStreamLog.isTerminal(runId)
-                        && (!eventStreamLog.readAfter(runId, 0L, 1).isEmpty()
-                        || (effectiveThreadId != null && runner.isRunning(effectiveThreadId)));
-                if (!hasLiveRun) {
-                    return;
+                boolean durableLive = runner.isDurableTurnLive(runId);
+                if (durableLive && effectiveAfterSeq == 0L) {
+                    // Durable turn is queued/starting before its first event — wait cleanly without synthetic snapshot fallback.
+                    highWaterSeq = 0L;
+                } else {
+                    emitReconstructedSnapshots(effectiveThreadId, sink);
+                    boolean hasLiveRun = !eventStreamLog.isTerminal(runId)
+                            && (durableLive
+                            || !eventStreamLog.readAfter(runId, 0L, 1).isEmpty()
+                            || (effectiveThreadId != null && runner.isRunning(effectiveThreadId)));
+                    if (!hasLiveRun) {
+                        return;
+                    }
+                    highWaterSeq = 0L;
                 }
-                highWaterSeq = 0L;
             } else {
                 ReplayResult replay = replayBufferedEvents(eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
                 highWaterSeq = replay.highWaterSeq();
@@ -207,8 +214,11 @@ final class AgUiRunStreamTailer {
                 continue;
             }
             if (outcome.kind() == PollOutcome.Kind.TIMEOUT) {
-                if (eventStreamLog.isTerminal(runId)
-                        || (effectiveThreadId != null && !runner.isRunning(effectiveThreadId))) {
+                boolean durableLive = runner.isDurableTurnLive(runId);
+                boolean shouldExit = eventStreamLog.isTerminal(runId)
+                        || runner.isDurableTurnTerminal(runId)
+                        || (!durableLive && effectiveThreadId != null && !runner.isRunning(effectiveThreadId));
+                if (shouldExit) {
                     ReplayResult finalReplay = replayBufferedEvents(
                             eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
                     highWaterSeq = finalReplay.highWaterSeq();

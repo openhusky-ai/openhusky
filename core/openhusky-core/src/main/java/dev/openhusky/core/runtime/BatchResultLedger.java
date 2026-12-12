@@ -2,6 +2,7 @@ package dev.openhusky.core.runtime;
 
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.core.durable.JournalResultPayload;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.StateSnapshotFreezer;
@@ -96,6 +97,26 @@ final class BatchResultLedger {
         }
     }
 
+    void seedMemoizedResult(ContentBlock.ToolCallBlock call, JournalResultPayload payload) {
+        if (call == null || call.id() == null || payload == null) {
+            return;
+        }
+        stateLock.lock();
+        try {
+            ContentBlock.ToolResultBlock block = new ContentBlock.ToolResultBlock(
+                    call.id(), call.name(), payload.content(), payload.isError());
+            byCallId.put(call.id(), block);
+            if (!payload.details().isEmpty()) {
+                toolDetailsByCallId.put(call.id(), payload.details());
+            }
+            if (payload.approvalModification() != null && !payload.approvalModification().isBlank()) {
+                approvalModificationsByCallId.put(call.id(), payload.approvalModification());
+            }
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
     void closeWithoutPersisting() {
         stateLock.lock();
         try {
@@ -163,6 +184,37 @@ final class BatchResultLedger {
                                                long executionMs,
                                                boolean eagerlyExecuted,
                                                Consumer<AgentEvent> emitter) {
+        return commitInternal(runId, call, rawResult, durationMs, approvalWaitMs, executionMs,
+                eagerlyExecuted, true, emitter);
+    }
+
+    /**
+     * Records a tool result whose {@code StatePatchEntry} was already persisted atomically inside
+     * {@code ToolExecutionJournal.recordFinishedAtomic} (RFC-028 §6.2), updating in-memory
+     * {@code projectedState} and emitting {@code StateDelta} / {@code ToolCallFinished} strictly
+     * post-commit without double-appending to {@code SessionStore}.
+     */
+    ContentBlock.ToolResultBlock commitExternallyPersistedAndEmit(String runId,
+                                                                  ContentBlock.ToolCallBlock call,
+                                                                  ToolResult rawResult,
+                                                                  long durationMs,
+                                                                  long approvalWaitMs,
+                                                                  long executionMs,
+                                                                  boolean eagerlyExecuted,
+                                                                  Consumer<AgentEvent> emitter) {
+        return commitInternal(runId, call, rawResult, durationMs, approvalWaitMs, executionMs,
+                eagerlyExecuted, false, emitter);
+    }
+
+    private ContentBlock.ToolResultBlock commitInternal(String runId,
+                                                        ContentBlock.ToolCallBlock call,
+                                                        ToolResult rawResult,
+                                                        long durationMs,
+                                                        long approvalWaitMs,
+                                                        long executionMs,
+                                                        boolean eagerlyExecuted,
+                                                        boolean persistStatePatch,
+                                                        Consumer<AgentEvent> emitter) {
         ToolResult result = rawResult != null ? rawResult : ToolResult.ok("");
         long safeDurationMs = Math.max(0L, durationMs);
         long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
@@ -188,7 +240,9 @@ final class BatchResultLedger {
                     String ns = (result.stateNamespace() == null || result.stateNamespace().isBlank())
                             ? "default"
                             : result.stateNamespace();
-                    statePatchAppender.accept(ns, result.stateDelta());
+                    if (persistStatePatch) {
+                        statePatchAppender.accept(ns, result.stateDelta());
+                    }
                     projectedState = applyStatePatchCopyOnWrite(projectedState, ns, result.stateDelta());
                     stateDeltaEvent = new AgentEvent.StateDelta(
                             sessionId, runId, ns, result.stateDelta(), Instant.now());

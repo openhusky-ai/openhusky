@@ -86,6 +86,19 @@ final class RunWindowState {
 
     SessionEntry appendFenced(long fencingToken, Function<String, SessionEntry> factory) {
         SessionEntry persisted = store.appendToLeafFenced(sessionId, fencingToken, factory);
+        recordExternallyCommittedEntry(persisted);
+        return persisted;
+    }
+
+    /**
+     * Synchronizes this in-memory window strictly AFTER an entry has been durably committed in an
+     * external fenced transaction (e.g., {@code ToolExecutionJournal.recordFinishedAtomic} or
+     * {@code flushPendingReconciledStatePatches}, RFC-028 §6.2).
+     */
+    void recordExternallyCommittedEntry(SessionEntry persisted) {
+        if (persisted == null) {
+            return;
+        }
         lock.lock();
         try {
             mutationSeq++;
@@ -103,7 +116,6 @@ final class RunWindowState {
         } finally {
             lock.unlock();
         }
-        return persisted;
     }
 
     Snapshot snapshotBranchAndProjection() {

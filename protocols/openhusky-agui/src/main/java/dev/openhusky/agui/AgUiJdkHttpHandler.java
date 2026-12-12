@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.durable.ReconciliationOutcome;
+import dev.openhusky.core.durable.TurnView;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
@@ -116,6 +118,58 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 return;
             }
             handleThreadStatus(exchange, statusThreadId);
+            return;
+        }
+
+        // Durable turn routes (opt-in when DurableTurnRuntime is wired on AgUiRunner — RFC-028 §7.2)
+        if (runner.durableTurnRuntime() != null) {
+            String eventsTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/events");
+            if (eventsTurnId != null) {
+                if (!"GET".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
+                    return;
+                }
+                handleStreamTurn(exchange, eventsTurnId);
+                return;
+            }
+            String cancelTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/cancel");
+            if (cancelTurnId != null) {
+                if (!"POST".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "POST, OPTIONS");
+                    return;
+                }
+                handleCancelTurn(exchange, cancelTurnId);
+                return;
+            }
+            String reconcileTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/reconcile");
+            if (reconcileTurnId != null) {
+                if (!"POST".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "POST, OPTIONS");
+                    return;
+                }
+                handleReconcileTurn(exchange, reconcileTurnId);
+                return;
+            }
+            String getTurnId = AgUiJdkHttpSupport.matchSingleSegmentPrefix(relPath, "/turns/");
+            if (getTurnId != null) {
+                if (!"GET".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
+                    return;
+                }
+                handleGetTurn(exchange, getTurnId);
+                return;
+            }
+            if ("/turns".equals(relPath)) {
+                if (!"POST".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "POST, OPTIONS");
+                    return;
+                }
+                handleSubmitTurn(exchange);
+                return;
+            }
+        } else if ("/turns".equals(relPath) || relPath.startsWith("/turns/")) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            httpSupport.sendJson(exchange, 404, Map.of("error", "Not Found: " + relPath));
             return;
         }
 
@@ -324,7 +378,18 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
 
-        // 1. Active local blocking approval takes precedence when present.
+        // 1. Durable turn approval routing when DurableTurnRuntime is wired (RFC-028 §6.3, §7.2).
+        if (runner.durableTurnRuntime() != null) {
+            String durableTurnId = (req.turnId() != null && !req.turnId().isBlank())
+                    ? req.turnId()
+                    : runner.findDurableTurnIdForApproval(req.threadId(), req.approvalId()).orElse(null);
+            if (durableTurnId != null) {
+                handleDurableApprove(exchange, durableTurnId, req.approvalId(), req.decision(), auth.principal());
+                return;
+            }
+        }
+
+        // 2. Active local blocking approval takes precedence when present.
         if (runner.approvalBroker() != null && runner.approvalBroker().hasPending(req.approvalId())) {
             try {
                 boolean resolved = auth.principal() != null
@@ -480,6 +545,168 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 runner.streamRun(runId, resolvedThreadId, auth.principal(), afterSeq, controller.signal(), sink);
             } catch (Exception ex) {
                 log.debug("AG-UI stream tail failed for runId={}", runId, ex);
+                sse.emitRunErrorIfNeeded(controller, ex);
+            } finally {
+                sse.markCompleted();
+            }
+        } finally {
+            sse.close();
+        }
+    }
+
+    private void handleSubmitTurn(HttpExchange exchange) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        JsonNode node = httpSupport.parseJsonObject(exchange);
+        if (node == null) {
+            return;
+        }
+        final TurnView submitted;
+        try {
+            AgUiHttpProtocol.SubmitTurnRequest req = AgUiHttpProtocol.parseSubmitTurnRequest(node);
+            submitted = runner.submitTurn(auth.principal(), req.submission());
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+
+        if (AgUiHttpProtocol.wantsEventStream(exchange.getRequestHeaders().getFirst("Accept"))) {
+            streamTurnEventsSse(exchange, submitted.turnId(), submitted.sessionId(), auth.principal(), 0L);
+        } else {
+            httpSupport.sendJsonObject(exchange, 202, submitted);
+        }
+    }
+
+    private void handleGetTurn(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        try {
+            Optional<TurnView> view = runner.getTurn(auth.principal(), turnId);
+            if (view.isEmpty()) {
+                httpSupport.sendJson(exchange, 404, Map.of("error", "Turn not found: " + turnId));
+                return;
+            }
+            httpSupport.sendJsonObject(exchange, 200, view.get());
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+    }
+
+    private void handleStreamTurn(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        Map<String, String> query = AgUiJdkHttpSupport.parseQueryParams(exchange.getRequestURI().getRawQuery());
+        final long afterSeq;
+        final TurnView view;
+        try {
+            afterSeq = AgUiHttpProtocol.parseAfterSequenceId(
+                    exchange.getRequestHeaders().getFirst("Last-Event-ID"), query.get("afterSeq"));
+            Optional<TurnView> found = runner.getTurn(auth.principal(), turnId);
+            if (found.isEmpty()) {
+                httpSupport.sendJson(exchange, 404, Map.of("error", "Turn not found: " + turnId));
+                return;
+            }
+            view = found.get();
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+
+        streamTurnEventsSse(exchange, turnId, view.sessionId(), auth.principal(), afterSeq);
+    }
+
+    private void handleCancelTurn(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        String body = httpSupport.readRequestBodyUtf8(exchange);
+        if (body == null) {
+            return;
+        }
+        try {
+            AgUiHttpProtocol.CancelTurnRequest req = AgUiHttpProtocol.parseCancelTurnRequest(body);
+            TurnView cancelled = runner.cancelTurn(auth.principal(), turnId, req.reason());
+            httpSupport.sendJsonObject(exchange, 200, cancelled);
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+    }
+
+    private void handleReconcileTurn(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        JsonNode node = httpSupport.parseJsonObject(exchange);
+        if (node == null) {
+            return;
+        }
+        try {
+            AgUiHttpProtocol.ReconcileTurnRequest req = AgUiHttpProtocol.parseReconcileTurnRequest(turnId, node);
+            ReconciliationOutcome outcome = runner.reconcileTurn(
+                    auth.principal(), turnId, req.invocationId(), req.resolution());
+            httpSupport.sendJsonObject(exchange, 200, AgUiHttpProtocol.buildReconcilePayload(outcome));
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+    }
+
+    private void handleDurableApprove(HttpExchange exchange,
+                                      String turnId,
+                                      String approvalId,
+                                      ApprovalDecision decision,
+                                      Principal principal) throws IOException {
+        final TurnView resumed;
+        try {
+            resumed = runner.resumeDurableApproval(principal, turnId, approvalId, decision);
+        } catch (RuntimeException ex) {
+            if (sendMappedError(exchange, ex)) {
+                return;
+            }
+            throw ex;
+        }
+        if (AgUiHttpProtocol.wantsEventStream(exchange.getRequestHeaders().getFirst("Accept"))) {
+            streamTurnEventsSse(exchange, resumed.turnId(), resumed.sessionId(), principal, 0L);
+        } else {
+            httpSupport.sendJsonObject(exchange, 202, AgUiHttpProtocol.buildDurableApprovePayload(resumed));
+        }
+    }
+
+    private void streamTurnEventsSse(HttpExchange exchange,
+                                     String turnId,
+                                     String sessionId,
+                                     Principal principal,
+                                     long afterSeq) throws IOException {
+        AgUiJdkSseSession sse = newSseSession(
+                exchange, sessionId != null ? sessionId : turnId, DisconnectPolicy.ABORT);
+        try (AbortSignal.Controller controller = AbortSignal.create()) {
+            sse.commitHeadersNow();
+            sse.startHeartbeat(controller);
+            Consumer<EventStreamLog.SequencedEvent> sink = sse.sequencedSink(controller);
+            try {
+                runner.streamTurn(turnId, principal, afterSeq, controller.signal(), sink);
+            } catch (Exception ex) {
+                log.debug("AG-UI durable turn stream failed for turnId={}", turnId, ex);
                 sse.emitRunErrorIfNeeded(controller, ex);
             } finally {
                 sse.markCompleted();

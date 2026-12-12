@@ -1,0 +1,213 @@
+package dev.openhusky.core.durable;
+
+import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.tool.Principal;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Backend-agnostic SPI for durable turn queueing, atomic lease + turn claiming, checkpointing,
+ * crash reclamation, cooperative shutdown yield, and retention cleanup (RFC-028 §3.3, §4, §5).
+ *
+ * <p>When {@code nowOverride == null}, distributed implementations delegate time resolution to the
+ * authoritative backend clock (e.g., DB {@code CURRENT_TIMESTAMP}).</p>
+ */
+public interface TurnStore {
+
+    /**
+     * Serializes durable submission per session:
+     * <ol>
+     *   <li>On first durable adoption for {@code sessionId}, checks under session lease that no
+     *       inline run holds an active lease and no inline pending approval or unclosed inline
+     *       {@code AssistantMessage(tool_calls)} exists (throwing {@code SessionBusyException} or
+     *       {@link DurableSessionConflictException} otherwise).</li>
+     *   <li>Rejects quarantined sessions with {@link SessionQuarantinedException}.</li>
+     *   <li>Deduplicates {@code (sessionId, idempotencyKey)} BEFORE charging queue quotas, throwing
+     *       {@link TurnIdempotencyConflictException} on digest mismatch.</li>
+     *   <li>Enforces per-session and per-tenant {@link TurnQuotas}.</li>
+     *   <li>Allocates monotonic {@code seqNo} and inserts the {@link TurnStatus#QUEUED} turn atomically.</li>
+     * </ol>
+     */
+    TurnRecord submit(
+            Principal principal,
+            TurnSubmission submission,
+            TurnQuotas quotas,
+            Instant nowOverride
+    );
+
+    Optional<TurnRecord> getTurn(String turnId);
+
+    List<TurnRecord> listTurnsBySession(String sessionId, int limit);
+
+    /**
+     * Dual-case head discovery and atomic session-lease + turn claim (RFC-028 §4.2):
+     * <ul>
+     *   <li><b>Case 1 (Reserved Head)</b>: session with {@code active_turn_id != null} and not
+     *       quarantined, where that exact turn is {@code QUEUED} and {@code next_attempt_at <= now}.</li>
+     *   <li><b>Case 2 (Idle Session)</b>: session with {@code active_turn_id == null} and not
+     *       quarantined, where the absolute minimum-{@code seq_no} {@code QUEUED} turn satisfies
+     *       {@code next_attempt_at <= now} (a delayed head is NEVER overtaken by a later due turn).</li>
+     * </ul>
+     */
+    Optional<ClaimedTurn> claimNextRunnable(
+            String ownerInstanceId,
+            Duration leaseTtl,
+            Instant nowOverride
+    );
+
+    /**
+     * Atomically renews both the session lease and {@code lease_heartbeat_at} for an active owner.
+     */
+    boolean renewHeartbeat(
+            String turnId,
+            DurableOwnership ownership,
+            Duration leaseTtl,
+            Instant nowOverride
+    );
+
+    /**
+     * Persists an updated {@link ContinuationCheckpoint} strictly fenced by {@code ownership} and
+     * {@link TurnStatus#RUNNING}. Throws {@link StaleTurnOwnershipException} on mismatch.
+     */
+    TurnRecord updateCheckpoint(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            Instant nowOverride
+    );
+
+    /**
+     * Transitions a {@code RUNNING} turn to {@link TurnStatus#SUSPENDED_WAITING_APPROVAL} or
+     * {@link TurnStatus#SUSPENDED_UNKNOWN_EFFECT}, retains {@code active_turn_id}, and atomically
+     * releases the session lease advancing {@code fencing_token = fencing_token + 1}.
+     */
+    TurnRecord suspend(
+            String turnId,
+            DurableOwnership ownership,
+            TurnStatus suspendedStatus,
+            ContinuationCheckpoint checkpoint,
+            Instant nowOverride
+    );
+
+    /**
+     * Cooperatively yields a {@code RUNNING} turn during graceful shutdown back to {@code QUEUED},
+     * retaining {@code active_turn_id}, incrementing {@code yield_count} (or charging
+     * {@code recovery_attempts} with backoff when {@code yield_count >= max_yields}), and atomically
+     * advancing {@code fencing_token = fencing_token + 1}.
+     */
+    TurnRecord yieldForShutdown(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            Duration retryDelayIfYieldExhausted,
+            Instant nowOverride
+    );
+
+    /**
+     * Requeues a {@code RUNNING} turn for transient error retry: increments {@code recovery_attempts},
+     * schedules {@code next_attempt_at = now + backoffDelay} (or routes to
+     * {@link ContinuationPhase#FAILURE_CLEANUP_PENDING} if budget exhausted), retains
+     * {@code active_turn_id}, and releases the lease advancing {@code fencing_token = fencing_token + 1}.
+     */
+    TurnRecord requeueForRetry(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            Duration backoffDelay,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    );
+
+    /**
+     * Commits terminal status ({@code COMPLETED}, {@code FAILED}, or {@code CANCELLED}),
+     * {@link ContinuationPhase#TERMINAL}, clears {@code active_turn_id = NULL}, and releases the
+     * session lease advancing {@code fencing_token = fencing_token + 1} in one transaction.
+     */
+    TurnRecord markTerminal(
+            String turnId,
+            DurableOwnership ownership,
+            TurnStatus terminalStatus,
+            ContinuationCheckpoint checkpoint,
+            RunTerminationReason terminationReason,
+            String finalOutputText,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    );
+
+    /**
+     * Fail-closed session quarantine (e.g., {@code SESSION_BRANCH_DIVERGED}): marks the session
+     * queue {@code quarantined = TRUE}, fails the active turn, clears {@code active_turn_id = NULL},
+     * and advances {@code fencing_token = fencing_token + 1}.
+     */
+    TurnRecord quarantineSessionAndFailTurn(
+            String turnId,
+            DurableOwnership ownership,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    );
+
+    /**
+     * Reclaims {@code RUNNING} turns whose session lease has expired ({@code expires_at <= now}):
+     * atomically verifies lease expiry, advances {@code fencing_token = fencing_token + 1}, increments
+     * {@code recovery_attempts} (routing to {@link ContinuationPhase#FAILURE_CLEANUP_PENDING} if
+     * exhausted), and retains {@code active_turn_id}.
+     */
+    List<TurnRecord> reclaimStaleRunning(
+            int maxBatchSize,
+            Duration retryBackoff,
+            Instant nowOverride
+    );
+
+    /**
+     * Authoritative turn cancellation (RFC-028 §5.3):
+     * <ul>
+     *   <li>Genuinely unstarted {@code QUEUED} turn: transitions directly to {@code CANCELLED/TERMINAL}.</li>
+     *   <li>{@code RUNNING} turn: marks {@code cancel_requested = true}.</li>
+     *   <li>{@code SUSPENDED_*} or started {@code QUEUED} turn: routes to {@code QUEUED} with
+     *       {@link ContinuationPhase#CANCEL_CLEANUP_PENDING} (retaining {@code active_turn_id}) and
+     *       atomically cancels any undecided active approval.</li>
+     * </ul>
+     */
+    TurnRecord requestCancel(
+            String turnId,
+            String actorPrincipalId,
+            String reason,
+            Instant nowOverride
+    );
+
+    /**
+     * Atomically records a HITL {@link ApprovalDecision} in {@link ApprovalStore} and transitions
+     * the turn from {@link TurnStatus#SUSPENDED_WAITING_APPROVAL} to {@link TurnStatus#QUEUED}
+     * ({@link ContinuationPhase#APPROVAL_DECISION_READY}, retaining {@code active_turn_id}),
+     * serialized strictly against {@link #requestCancel} (RFC-028 §6.3).
+     */
+    TurnRecord recordApprovalAndResume(
+            String turnId,
+            String approvalId,
+            ApprovalDecision decision,
+            String actorPrincipalId,
+            String policyFingerprint,
+            Instant nowOverride
+    );
+
+    boolean isDurableMode(String sessionId);
+
+    boolean isQuarantined(String sessionId);
+
+    Optional<String> getQuarantineReason(String sessionId);
+
+    /**
+     * Safe retention cleanup: deletes ONLY terminal turns ({@code COMPLETED}, {@code FAILED},
+     * {@code CANCELLED}) with {@code completed_at < cutoff} on non-quarantined sessions, cascading
+     * journal, approval, and reconciliation audit rows.
+     */
+    int purgeTerminalBefore(Instant cutoff, int maxBatchSize);
+}

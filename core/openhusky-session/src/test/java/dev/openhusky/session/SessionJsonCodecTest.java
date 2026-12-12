@@ -238,4 +238,55 @@ class SessionJsonCodecTest {
         SessionEntry.PendingApprovalEntry leg2 = (SessionEntry.PendingApprovalEntry) SessionJsonCodec.decodeEntry(legacyTurn2Json);
         assertEquals(1, leg2.stepInTurn());
     }
+
+    @Test
+    void roundTripsStatePatchEntryWithProvenanceNullDeletionsAndLegacyFallback() {
+        Instant t0 = Instant.parse("2026-12-12T10:00:00Z");
+        Map<String, Object> patch = new LinkedHashMap<>();
+        patch.put("balance", 42);
+        patch.put("expiredCoupon", null);
+        patch.put("currency", "USD");
+
+        SessionEntry.StatePatchEntry withProvenance = new SessionEntry.StatePatchEntry(
+                "sp-prov-1", "e-prev", t0, "billing", patch, "turn-123", "turn-123:asst-1:call_0");
+
+        String encoded = SessionJsonCodec.encodeEntry(withProvenance);
+        assertTrue(encoded.contains("\"turnId\":\"turn-123\""));
+        assertTrue(encoded.contains("\"invocationId\":\"turn-123:asst-1:call_0\""));
+        assertTrue(encoded.contains("\"expiredCoupon\":null"));
+
+        SessionEntry.StatePatchEntry decoded = (SessionEntry.StatePatchEntry) SessionJsonCodec.decodeEntry(encoded);
+        assertEquals(withProvenance, decoded);
+        assertEquals("turn-123", decoded.turnId());
+        assertEquals("turn-123:asst-1:call_0", decoded.invocationId());
+        assertTrue(decoded.patch().containsKey("expiredCoupon"));
+        assertNull(decoded.patch().get("expiredCoupon"));
+        assertEquals(42, decoded.patch().get("balance"));
+        assertEquals("USD", decoded.patch().get("currency"));
+
+        // 5-arg delegating constructor produces null provenance and preserves null deletions
+        SessionEntry.StatePatchEntry fiveArg = new SessionEntry.StatePatchEntry(
+                "sp-5arg", "e-prev", t0, "billing", patch);
+        assertNull(fiveArg.turnId());
+        assertNull(fiveArg.invocationId());
+        assertTrue(fiveArg.patch().containsKey("expiredCoupon"));
+        assertNull(fiveArg.patch().get("expiredCoupon"));
+
+        // Blank provenance normalizes to null
+        SessionEntry.StatePatchEntry blankProv = new SessionEntry.StatePatchEntry(
+                "sp-blank", "e-prev", t0, "billing", patch, "   ", "");
+        assertNull(blankProv.turnId());
+        assertNull(blankProv.invocationId());
+
+        // Legacy JSON without turnId / invocationId deserializes cleanly
+        String legacyJson = "{\"entryType\":\"state_patch\",\"id\":\"sp-leg\",\"parentId\":\"e0\","
+                + "\"timestamp\":\"2026-12-12T10:00:00Z\",\"namespace\":\"cart\","
+                + "\"patch\":{\"count\":1,\"removed\":null}}";
+        SessionEntry.StatePatchEntry decodedLegacy = (SessionEntry.StatePatchEntry) SessionJsonCodec.decodeEntry(legacyJson);
+        assertNull(decodedLegacy.turnId());
+        assertNull(decodedLegacy.invocationId());
+        assertEquals(1, decodedLegacy.patch().get("count"));
+        assertTrue(decodedLegacy.patch().containsKey("removed"));
+        assertNull(decodedLegacy.patch().get("removed"));
+    }
 }

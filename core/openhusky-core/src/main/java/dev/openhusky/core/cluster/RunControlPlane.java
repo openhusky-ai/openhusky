@@ -1,6 +1,7 @@
 package dev.openhusky.core.cluster;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,9 +13,18 @@ import java.util.UUID;
 /**
  * Durable control-plane SPI with optional low-latency nudges for cross-pod
  * {@code /abort}, {@code /steer}, {@code /follow-up}, non-destructive {@code inject},
- * and exactly-once approval claims.
+ * generation-bound two-phase consumption (RFC-028 §6.3), and exactly-once approval claims.
  */
 public interface RunControlPlane {
+
+    /**
+     * Two-phase command consumption state for {@link Command.Steer} and {@link Command.Inject} (RFC-028 §6.3).
+     */
+    enum ClaimState {
+        PENDING,
+        IN_FLIGHT,
+        COMMITTED
+    }
 
     sealed interface Command permits Command.Abort, Command.Steer, Command.FollowUp, Command.Inject {
         String commandId();
@@ -45,13 +55,25 @@ public interface RunControlPlane {
                 String sessionId,
                 String text,
                 String actorId,
-                Instant createdAt
+                Instant createdAt,
+                String targetTurnId
         ) implements Command {
             public Steer {
                 commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
                 sessionId = Objects.requireNonNull(sessionId, "sessionId");
                 text = Objects.requireNonNull(text, "text");
                 createdAt = createdAt == null ? Instant.now() : createdAt;
+                targetTurnId = (targetTurnId == null || targetTurnId.isBlank()) ? null : targetTurnId.trim();
+            }
+
+            public Steer(
+                    String commandId,
+                    String sessionId,
+                    String text,
+                    String actorId,
+                    Instant createdAt
+            ) {
+                this(commandId, sessionId, text, actorId, createdAt, null);
             }
         }
 
@@ -71,7 +93,7 @@ public interface RunControlPlane {
         }
 
         /**
-         * Non-destructive step-boundary context injection (RFC-018): delivered after the active
+         * Non-destructive step-boundary context injection (RFC-018 / RFC-028): delivered after the active
          * tool batch commits without interrupting or skipping any in-flight or queued tools,
          * or used to wake an idle session.
          */
@@ -83,7 +105,8 @@ public interface RunControlPlane {
                 Map<String, Object> metadata,
                 boolean discardOnAbort,
                 String actorId,
-                Instant createdAt
+                Instant createdAt,
+                String targetTurnId
         ) implements Command {
             public Inject {
                 commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
@@ -94,6 +117,20 @@ public interface RunControlPlane {
                         ? Map.of()
                         : Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
                 createdAt = createdAt == null ? Instant.now() : createdAt;
+                targetTurnId = (targetTurnId == null || targetTurnId.isBlank()) ? null : targetTurnId.trim();
+            }
+
+            public Inject(
+                    String commandId,
+                    String sessionId,
+                    String text,
+                    String source,
+                    Map<String, Object> metadata,
+                    boolean discardOnAbort,
+                    String actorId,
+                    Instant createdAt
+            ) {
+                this(commandId, sessionId, text, source, metadata, discardOnAbort, actorId, createdAt, null);
             }
         }
     }
@@ -149,6 +186,66 @@ public interface RunControlPlane {
      * pending inject queue (preserving FIFO order) when an idle wakeup fails before step 1.
      */
     default void unclaimInjects(String sessionId, List<Command.Inject> injects) {}
+
+    /**
+     * Two-phase claim (RFC-028 §6.3): atomically marks matching {@code PENDING} {@link Command.Steer}
+     * commands (targeting {@code targetTurnId} or session-scoped {@code targetTurnId == null}) as
+     * {@link ClaimState#IN_FLIGHT} bound to {@code generation}.
+     */
+    default List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, long generation) {
+        return drainSteer(sessionId);
+    }
+
+    /**
+     * Two-phase claim (RFC-028 §6.3): atomically marks matching {@code PENDING} {@link Command.Inject}
+     * commands (targeting {@code targetTurnId} or session-scoped {@code targetTurnId == null}) as
+     * {@link ClaimState#IN_FLIGHT} bound to {@code generation}.
+     */
+    default List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, long generation) {
+        return drainInject(sessionId);
+    }
+
+    /**
+     * Two-phase commit (RFC-028 §6.3): marks {@link ClaimState#IN_FLIGHT} commands owned by
+     * {@code generation} as {@link ClaimState#COMMITTED} after the resulting {@code MessageEntry}
+     * commits to {@code SessionStore}.
+     */
+    default int commitInFlightCommands(String sessionId, Collection<String> commandIds, long generation) {
+        return 0;
+    }
+
+    /**
+     * Crash-recovery release (RFC-028 §6.3): inspects {@link ClaimState#IN_FLIGHT} commands from
+     * older generations ({@code claimed_generation < currentGeneration}) for {@code sessionId}
+     * (and optional {@code targetTurnId}):
+     * <ul>
+     *   <li>Any command whose {@code commandId} appears in {@code alreadyCommittedCommandIds} is
+     *       finalized to {@link ClaimState#COMMITTED}.</li>
+     *   <li>All other stale {@code IN_FLIGHT} commands are released back to {@link ClaimState#PENDING}
+     *       preserving original FIFO order.</li>
+     * </ul>
+     *
+     * @return number of stale commands released back to {@link ClaimState#PENDING}
+     */
+    default int releaseInFlightForStaleGeneration(
+            String sessionId,
+            String targetTurnId,
+            long currentGeneration,
+            Collection<String> alreadyCommittedCommandIds
+    ) {
+        return 0;
+    }
+
+    /**
+     * Turn terminalization cleanup (RFC-028 §6.3): closes unconsumed commands specifically targeting
+     * {@code targetTurnId} while strictly preserving session-scoped ({@code targetTurnId == null})
+     * notifications with {@code discardOnAbort == false} for the next turn.
+     *
+     * @return number of turn-targeted commands closed
+     */
+    default int cancelTargetedForTurn(String sessionId, String targetTurnId) {
+        return 0;
+    }
 
     /**
      * Atomically claims and removes the oldest pending {@link Command.FollowUp} command for {@code sessionId}.

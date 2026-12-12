@@ -2,17 +2,24 @@ package dev.openhusky.spring;
 
 import dev.openhusky.a2a.server.A2aTaskStore;
 import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.cluster.jdbc.JdbcApprovalStore;
 import dev.openhusky.cluster.jdbc.JdbcBackgroundTaskStore;
 import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
 import dev.openhusky.cluster.jdbc.JdbcScheduleStore;
 import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
+import dev.openhusky.cluster.jdbc.JdbcToolExecutionJournal;
+import dev.openhusky.cluster.jdbc.JdbcTurnStore;
 import dev.openhusky.cluster.jdbc.a2a.JdbcA2aTaskStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
+import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.ToolExecutionJournal;
+import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.session.jdbc.JdbcFencingGuard;
+import dev.openhusky.session.jdbc.JdbcSessionStore;
 import dev.openhusky.session.jdbc.SqlDialect;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -105,7 +112,8 @@ public class OpenHuskyClusterAutoConfiguration {
         public JdbcRunControlPlane openHuskyJdbcRunControlPlane(
                 DataSource dataSource,
                 OpenHuskyProperties properties,
-                ObjectProvider<SqlDialect> sqlDialectProvider
+                ObjectProvider<SqlDialect> sqlDialectProvider,
+                ObjectProvider<JdbcApprovalStore> approvalStoreProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcRunControlPlane.Builder builder = JdbcRunControlPlane.builder(dataSource)
@@ -115,6 +123,91 @@ public class OpenHuskyClusterAutoConfiguration {
             }
             if (cluster.getControlPollInterval() != null) {
                 builder.pollInterval(cluster.getControlPollInterval());
+            }
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
+            if (dialect != null) {
+                builder.dialect(dialect);
+            }
+            JdbcApprovalStore approvalStore = approvalStoreProvider.getIfUnique();
+            if (approvalStore != null) {
+                builder.approvalStore(approvalStore);
+            }
+            return builder.build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({JdbcApprovalStore.class, JdbcTurnStore.class, JdbcToolExecutionJournal.class, JdbcSessionStore.class})
+    @ConditionalOnProperty(prefix = "openhusky.durable", name = "enabled", havingValue = "true")
+    static class JdbcDurableStoreConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(ApprovalStore.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcApprovalStore openHuskyJdbcApprovalStore(
+                DataSource dataSource,
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcApprovalStore.Builder builder = JdbcApprovalStore.builder(dataSource)
+                    .schemaAutoInit(cluster.isSchemaAutoInit());
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
+            if (dialect != null) {
+                builder.dialect(dialect);
+            }
+            return builder.build();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(TurnStore.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcTurnStore openHuskyJdbcTurnStore(
+                DataSource dataSource,
+                JdbcSessionLeaseManager leaseManager,
+                JdbcApprovalStore approvalStore,
+                JdbcSessionStore sessionStore,
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
+                    .schemaAutoInit(cluster.isSchemaAutoInit())
+                    .leaseManager(leaseManager)
+                    .approvalStore(approvalStore)
+                    .sessionStore(sessionStore);
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
+            }
+            SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
+                    sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
+            if (dialect != null) {
+                builder.dialect(dialect);
+            }
+            return builder.build();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ToolExecutionJournal.class)
+        @ConditionalOnSingleCandidate(DataSource.class)
+        public JdbcToolExecutionJournal openHuskyJdbcToolExecutionJournal(
+                DataSource dataSource,
+                JdbcTurnStore turnStore,
+                JdbcSessionStore sessionStore,
+                OpenHuskyProperties properties,
+                ObjectProvider<SqlDialect> sqlDialectProvider
+        ) {
+            OpenHuskyProperties.Cluster cluster = properties.getCluster();
+            JdbcToolExecutionJournal.Builder builder = JdbcToolExecutionJournal.builder(dataSource, turnStore)
+                    .schemaAutoInit(cluster.isSchemaAutoInit())
+                    .sessionStore(sessionStore);
+            if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
+                builder.tablePrefix(cluster.getTablePrefix());
             }
             SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
                     sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);

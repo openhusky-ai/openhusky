@@ -75,6 +75,198 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
     }
 
     @Override
+    public WriterClaimResult claimWriterGeneration(String runId, String threadId, long writerGeneration) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        maybeSweepExpired();
+
+        Instant now = clock.instant();
+        RunBuffer buffer = buffers.computeIfAbsent(validRunId, ignored -> new RunBuffer(now));
+        buffer.lock.lock();
+        try {
+            if (isExpiredLocked(buffer, now)) {
+                buffer.resetLocked(now);
+            }
+            if (writerGeneration < buffer.writerGeneration) {
+                throw new StaleStreamWriteException(validRunId, writerGeneration, buffer.writerGeneration);
+            }
+            buffer.writerGeneration = writerGeneration;
+            buffer.lastUpdatedAt = now;
+            if (threadId != null && !threadId.isBlank()) {
+                runToThread.put(validRunId, threadId);
+                if (!buffer.terminal) {
+                    activeRunByThread.put(threadId, validRunId);
+                }
+            }
+            return new WriterClaimResult(
+                    buffer.writerGeneration,
+                    buffer.nextSeq - 1L,
+                    buffer.openSpans,
+                    buffer.terminal
+            );
+        } finally {
+            buffer.lock.unlock();
+        }
+    }
+
+    @Override
+    public long appendFenced(String runId,
+                             long writerGeneration,
+                             AgUiEvent event,
+                             OpenSpansSnapshot openSpans) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        Objects.requireNonNull(event, "event");
+        maybeSweepExpired();
+
+        Instant now = clock.instant();
+        RunBuffer buffer = buffers.computeIfAbsent(validRunId, ignored -> new RunBuffer(now));
+        SequencedEvent sequenced;
+        buffer.lock.lock();
+        try {
+            if (isExpiredLocked(buffer, now)) {
+                buffer.resetLocked(now);
+            }
+            if (writerGeneration < buffer.writerGeneration) {
+                throw new StaleStreamWriteException(validRunId, writerGeneration, buffer.writerGeneration);
+            }
+            buffer.writerGeneration = writerGeneration;
+            long seq = buffer.nextSeq++;
+            sequenced = new SequencedEvent(seq, event);
+            buffer.events.addLast(sequenced);
+            while (buffer.events.size() > maxEventsPerRun) {
+                SequencedEvent evicted = buffer.events.pollFirst();
+                if (evicted != null) {
+                    buffer.trimmedThroughSeq = evicted.sequenceId();
+                }
+            }
+            if (openSpans != null) {
+                buffer.openSpans = openSpans;
+            }
+            buffer.lastUpdatedAt = now;
+        } finally {
+            buffer.lock.unlock();
+        }
+
+        dispatchEventListeners(validRunId, sequenced);
+        return sequenced.sequenceId();
+    }
+
+    @Override
+    public void updateOpenSpans(String runId, long writerGeneration, OpenSpansSnapshot openSpans) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        Instant now = clock.instant();
+        RunBuffer buffer = buffers.computeIfAbsent(validRunId, ignored -> new RunBuffer(now));
+        buffer.lock.lock();
+        try {
+            if (isExpiredLocked(buffer, now)) {
+                buffer.resetLocked(now);
+            }
+            if (writerGeneration < buffer.writerGeneration) {
+                throw new StaleStreamWriteException(validRunId, writerGeneration, buffer.writerGeneration);
+            }
+            buffer.writerGeneration = writerGeneration;
+            buffer.openSpans = openSpans != null ? openSpans : OpenSpansSnapshot.EMPTY;
+            buffer.lastUpdatedAt = now;
+        } finally {
+            buffer.lock.unlock();
+        }
+    }
+
+    @Override
+    public OpenSpansSnapshot loadOpenSpans(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return OpenSpansSnapshot.EMPTY;
+        }
+        RunBuffer buffer = buffers.get(runId);
+        if (buffer == null) {
+            return OpenSpansSnapshot.EMPTY;
+        }
+        Instant now = clock.instant();
+        buffer.lock.lock();
+        try {
+            if (isExpiredLocked(buffer, now)) {
+                buffers.remove(runId, buffer);
+                return OpenSpansSnapshot.EMPTY;
+            }
+            return buffer.openSpans;
+        } finally {
+            buffer.lock.unlock();
+        }
+    }
+
+    @Override
+    public long writerGeneration(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return 0L;
+        }
+        RunBuffer buffer = buffers.get(runId);
+        if (buffer == null) {
+            return 0L;
+        }
+        Instant now = clock.instant();
+        buffer.lock.lock();
+        try {
+            if (isExpiredLocked(buffer, now)) {
+                buffers.remove(runId, buffer);
+                return 0L;
+            }
+            return buffer.writerGeneration;
+        } finally {
+            buffer.lock.unlock();
+        }
+    }
+
+    @Override
+    public void markTerminalFenced(String runId, long writerGeneration) {
+        String validRunId = requireNonBlank(runId, "runId");
+        requirePositiveGeneration(writerGeneration);
+        Instant now = clock.instant();
+        RunBuffer buffer = buffers.computeIfAbsent(validRunId, ignored -> new RunBuffer(now));
+        buffer.lock.lock();
+        try {
+            if (writerGeneration < buffer.writerGeneration) {
+                throw new StaleStreamWriteException(validRunId, writerGeneration, buffer.writerGeneration);
+            }
+            buffer.writerGeneration = writerGeneration;
+            buffer.openSpans = OpenSpansSnapshot.EMPTY;
+            buffer.terminal = true;
+            buffer.terminalAt = now;
+            buffer.lastUpdatedAt = now;
+        } finally {
+            buffer.lock.unlock();
+        }
+        notifyTerminalCleanupAndListeners(validRunId);
+    }
+
+    @Override
+    public int purgeStaleUnterminated(Instant updatedBefore) {
+        Objects.requireNonNull(updatedBefore, "updatedBefore");
+        int purged = 0;
+        Iterator<Map.Entry<String, RunBuffer>> it = buffers.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, RunBuffer> entry = it.next();
+            String runId = entry.getKey();
+            RunBuffer buf = entry.getValue();
+            buf.lock.lock();
+            try {
+                if (!buf.terminal && buf.lastUpdatedAt != null && buf.lastUpdatedAt.isBefore(updatedBefore)) {
+                    it.remove();
+                    purged++;
+                    String threadId = runToThread.remove(runId);
+                    if (threadId != null) {
+                        activeRunByThread.remove(threadId, runId);
+                    }
+                }
+            } finally {
+                buf.lock.unlock();
+            }
+        }
+        return purged;
+    }
+
+    @Override
     public long append(String runId, AgUiEvent event) {
         String validRunId = requireNonBlank(runId, "runId");
         Objects.requireNonNull(event, "event");
@@ -102,6 +294,11 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
             buffer.lock.unlock();
         }
 
+        dispatchEventListeners(validRunId, sequenced);
+        return sequenced.sequenceId();
+    }
+
+    private void dispatchEventListeners(String validRunId, SequencedEvent sequenced) {
         CopyOnWriteArrayList<Consumer<SequencedEvent>> listeners = eventListeners.get(validRunId);
         if (listeners != null && !listeners.isEmpty()) {
             for (Consumer<SequencedEvent> listener : listeners) {
@@ -113,7 +310,6 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
                 }
             }
         }
-        return sequenced.sequenceId();
     }
 
     @Override
@@ -159,13 +355,17 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
         RunBuffer buffer = buffers.computeIfAbsent(runId, ignored -> new RunBuffer(now));
         buffer.lock.lock();
         try {
+            buffer.openSpans = OpenSpansSnapshot.EMPTY;
             buffer.terminal = true;
             buffer.terminalAt = now;
             buffer.lastUpdatedAt = now;
         } finally {
             buffer.lock.unlock();
         }
+        notifyTerminalCleanupAndListeners(runId);
+    }
 
+    private void notifyTerminalCleanupAndListeners(String runId) {
         String threadId = runToThread.get(runId);
         if (threadId != null) {
             activeRunByThread.remove(threadId, runId);
@@ -353,11 +553,19 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
         return value;
     }
 
+    private static void requirePositiveGeneration(long writerGeneration) {
+        if (writerGeneration <= 0L) {
+            throw new IllegalArgumentException("writerGeneration must be positive: " + writerGeneration);
+        }
+    }
+
     private static final class RunBuffer {
         final ReentrantLock lock = new ReentrantLock();
         final ArrayDeque<SequencedEvent> events = new ArrayDeque<>();
         long nextSeq = 1L;
         long trimmedThroughSeq = 0L;
+        long writerGeneration = 0L;
+        OpenSpansSnapshot openSpans = OpenSpansSnapshot.EMPTY;
         boolean terminal = false;
         Instant terminalAt;
         Instant lastUpdatedAt;
@@ -370,6 +578,8 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
             events.clear();
             nextSeq = 1L;
             trimmedThroughSeq = 0L;
+            writerGeneration = 0L;
+            openSpans = OpenSpansSnapshot.EMPTY;
             terminal = false;
             terminalAt = null;
             lastUpdatedAt = now;

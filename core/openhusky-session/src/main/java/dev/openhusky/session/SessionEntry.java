@@ -101,19 +101,36 @@ public sealed interface SessionEntry permits
     /**
      * Durable shared domain/UI state patch (aligned with AG-UI STATE_DELTA, e.g. shopping cart updates).
      * A {@code null} value for a key deletes that key during state folding.
+     *
+     * <p>Optional execution provenance ({@code turnId}, {@code invocationId}) tags state patches
+     * committed by a durable turn tool execution for unambiguous recovery and audit (RFC-028).</p>
      */
     record StatePatchEntry(
             String id,
             String parentId,
             Instant timestamp,
             String namespace,
-            Map<String, Object> patch
+            Map<String, Object> patch,
+            String turnId,
+            String invocationId
     ) implements SessionEntry {
         public StatePatchEntry {
             id = Objects.requireNonNull(id, "id");
             timestamp = timestamp == null ? Instant.now() : timestamp;
             namespace = (namespace == null || namespace.isBlank()) ? "default" : namespace;
             patch = unmodifiableMap(patch);
+            turnId = (turnId == null || turnId.isBlank()) ? null : turnId.trim();
+            invocationId = (invocationId == null || invocationId.isBlank()) ? null : invocationId.trim();
+        }
+
+        public StatePatchEntry(
+                String id,
+                String parentId,
+                Instant timestamp,
+                String namespace,
+                Map<String, Object> patch
+        ) {
+            this(id, parentId, timestamp, namespace, patch, null, null);
         }
     }
 

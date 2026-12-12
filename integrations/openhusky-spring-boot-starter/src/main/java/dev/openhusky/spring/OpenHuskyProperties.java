@@ -3,6 +3,8 @@ package dev.openhusky.spring;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
 import dev.openhusky.core.runtime.PendingApprovalPolicy;
@@ -51,6 +53,7 @@ public class OpenHuskyProperties {
     private final Agui agui = new Agui();
     private final A2a a2a = new A2a();
     private final Cluster cluster = new Cluster();
+    private final Durable durable = new Durable();
     private final Wakeup wakeup = new Wakeup();
     private final Artifact artifact = new Artifact();
     private final Memory memory = new Memory();
@@ -151,6 +154,10 @@ public class OpenHuskyProperties {
 
     public Cluster getCluster() {
         return cluster;
+    }
+
+    public Durable getDurable() {
+        return durable;
     }
 
     public Wakeup getWakeup() {
@@ -2731,6 +2738,207 @@ public class OpenHuskyProperties {
 
         public void setMaxRequestBodyBytes(int maxRequestBodyBytes) {
             this.maxRequestBodyBytes = maxRequestBodyBytes;
+        }
+    }
+
+    /**
+     * Durable Turn Runtime properties ({@code openhusky.durable.*} — RFC-028 §7.2).
+     */
+    public static class Durable {
+
+        /**
+         * Opt-in switch to enable {@link DurableTurnRuntime} auto-configuration. Disabled by default.
+         */
+        private boolean enabled = false;
+
+        /**
+         * Whether this pod runs background durable turn workers. Set {@code false} on API-only ingress pods.
+         */
+        private boolean workerEnabled = true;
+
+        /**
+         * Maximum concurrent durable turns executed simultaneously on this worker pod.
+         */
+        private int maxConcurrentTurns = DurableTurnRuntime.DEFAULT_MAX_CONCURRENT_TURNS;
+
+        /**
+         * Worker polling interval for runnable turns.
+         */
+        private Duration pollInterval = DurableTurnRuntime.DEFAULT_POLL_INTERVAL;
+
+        /**
+         * Unified lease+turn heartbeat renewal interval. Defaults to {@code leaseTtl / 3} when unset.
+         */
+        private Duration heartbeatInterval;
+
+        /**
+         * Default maximum crash/transient recovery attempts per turn.
+         */
+        private int defaultMaxAttempts = TurnSubmission.DEFAULT_MAX_ATTEMPTS;
+
+        /**
+         * Default maximum cooperative graceful-shutdown yields per turn before charging recovery budget.
+         */
+        private int maxYields = TurnSubmission.DEFAULT_MAX_YIELDS;
+
+        /**
+         * Base backoff delay for transient retries and crash reclamation.
+         */
+        private Duration baseRetryBackoff = DurableTurnRuntime.DEFAULT_BASE_RETRY_BACKOFF;
+
+        /**
+         * Maximum exponential retry backoff ceiling.
+         */
+        private Duration maxRetryBackoff = DurableTurnRuntime.DEFAULT_MAX_RETRY_BACKOFF;
+
+        /**
+         * Maximum queued/active turns per session ({@code <= 0} means unlimited).
+         */
+        private int maxQueuedPerSession = 0;
+
+        /**
+         * Maximum queued/active turns per tenant ({@code <= 0} means unlimited).
+         */
+        private int maxQueuedPerTenant = 0;
+
+        /**
+         * Retention period for terminal turns ({@code COMPLETED}, {@code FAILED}, {@code CANCELLED}).
+         */
+        private Duration turnRetention = DurableTurnRuntime.DEFAULT_TURN_RETENTION;
+
+        /**
+         * Stale-running crash reaper interval.
+         */
+        private Duration reaperInterval = DurableTurnRuntime.DEFAULT_REAPER_INTERVAL;
+
+        /**
+         * Terminal-turn retention cleanup interval.
+         */
+        private Duration cleanupInterval = DurableTurnRuntime.DEFAULT_CLEANUP_INTERVAL;
+
+        /**
+         * Cooperative graceful-shutdown drain timeout on Spring context shutdown.
+         */
+        private Duration gracefulShutdownTimeout = Duration.ofSeconds(15);
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isWorkerEnabled() {
+            return workerEnabled;
+        }
+
+        public void setWorkerEnabled(boolean workerEnabled) {
+            this.workerEnabled = workerEnabled;
+        }
+
+        public int getMaxConcurrentTurns() {
+            return maxConcurrentTurns;
+        }
+
+        public void setMaxConcurrentTurns(int maxConcurrentTurns) {
+            this.maxConcurrentTurns = maxConcurrentTurns;
+        }
+
+        public Duration getPollInterval() {
+            return pollInterval;
+        }
+
+        public void setPollInterval(Duration pollInterval) {
+            this.pollInterval = pollInterval;
+        }
+
+        public Duration getHeartbeatInterval() {
+            return heartbeatInterval;
+        }
+
+        public void setHeartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+        }
+
+        public int getDefaultMaxAttempts() {
+            return defaultMaxAttempts;
+        }
+
+        public void setDefaultMaxAttempts(int defaultMaxAttempts) {
+            this.defaultMaxAttempts = defaultMaxAttempts;
+        }
+
+        public int getMaxYields() {
+            return maxYields;
+        }
+
+        public void setMaxYields(int maxYields) {
+            this.maxYields = maxYields;
+        }
+
+        public Duration getBaseRetryBackoff() {
+            return baseRetryBackoff;
+        }
+
+        public void setBaseRetryBackoff(Duration baseRetryBackoff) {
+            this.baseRetryBackoff = baseRetryBackoff;
+        }
+
+        public Duration getMaxRetryBackoff() {
+            return maxRetryBackoff;
+        }
+
+        public void setMaxRetryBackoff(Duration maxRetryBackoff) {
+            this.maxRetryBackoff = maxRetryBackoff;
+        }
+
+        public int getMaxQueuedPerSession() {
+            return maxQueuedPerSession;
+        }
+
+        public void setMaxQueuedPerSession(int maxQueuedPerSession) {
+            this.maxQueuedPerSession = maxQueuedPerSession;
+        }
+
+        public int getMaxQueuedPerTenant() {
+            return maxQueuedPerTenant;
+        }
+
+        public void setMaxQueuedPerTenant(int maxQueuedPerTenant) {
+            this.maxQueuedPerTenant = maxQueuedPerTenant;
+        }
+
+        public Duration getTurnRetention() {
+            return turnRetention;
+        }
+
+        public void setTurnRetention(Duration turnRetention) {
+            this.turnRetention = turnRetention;
+        }
+
+        public Duration getReaperInterval() {
+            return reaperInterval;
+        }
+
+        public void setReaperInterval(Duration reaperInterval) {
+            this.reaperInterval = reaperInterval;
+        }
+
+        public Duration getCleanupInterval() {
+            return cleanupInterval;
+        }
+
+        public void setCleanupInterval(Duration cleanupInterval) {
+            this.cleanupInterval = cleanupInterval;
+        }
+
+        public Duration getGracefulShutdownTimeout() {
+            return gracefulShutdownTimeout;
+        }
+
+        public void setGracefulShutdownTimeout(Duration gracefulShutdownTimeout) {
+            this.gracefulShutdownTimeout = gracefulShutdownTimeout;
         }
     }
 }

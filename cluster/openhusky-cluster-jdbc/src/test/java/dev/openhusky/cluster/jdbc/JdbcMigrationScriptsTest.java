@@ -15,6 +15,18 @@ import dev.openhusky.core.artifact.ArtifactPutRequest;
 import dev.openhusky.core.artifact.ArtifactScope;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
+import dev.openhusky.core.durable.ClaimedTurn;
+import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.JournalEntryStatus;
+import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
+import dev.openhusky.core.durable.TurnQuotas;
+import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnStatus;
+import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.memory.MemoryPutRequest;
 import dev.openhusky.core.memory.MemoryScope;
 import dev.openhusky.core.schedule.OverlapPolicy;
@@ -83,7 +95,8 @@ class JdbcMigrationScriptsTest {
             "V1__openhusky_session.sql",
             "V2__openhusky_cluster.sql",
             "V3__openhusky_scheduling.sql",
-            "V4__openhusky_artifacts_and_memory.sql"
+            "V4__openhusky_artifacts_and_memory.sql",
+            "V5__openhusky_durable_turns.sql"
     );
 
     private static final List<String> OBSOLETE_SCRIPTS = List.of(
@@ -133,8 +146,8 @@ class JdbcMigrationScriptsTest {
                         + ": " + previous + " collides with " + fileName);
             }
 
-            assertEquals(List.of(1, 2, 3, 4), new ArrayList<>(byVersion.keySet()),
-                    "Expected contiguous Flyway versions V1..V4 in " + dir);
+            assertEquals(List.of(1, 2, 3, 4, 5), new ArrayList<>(byVersion.keySet()),
+                    "Expected contiguous Flyway versions V1..V5 in " + dir);
             assertEquals(EXPECTED_UNIFIED_SCRIPTS, new ArrayList<>(byVersion.values()),
                     "Unexpected Flyway script set in " + dir);
             assertEquals(EXPECTED_UNIFIED_SCRIPTS.size(), discovered.size(),
@@ -234,7 +247,7 @@ class JdbcMigrationScriptsTest {
         List<String> createTables = executedDdl.stream()
                 .filter(sql -> sql.toUpperCase().startsWith("CREATE TABLE"))
                 .toList();
-        assertTrue(createTables.size() >= 11, "Expected all cluster CREATE TABLE statements, got " + createTables.size());
+        assertTrue(createTables.size() >= 15, "Expected all cluster CREATE TABLE statements, got " + createTables.size());
         for (String ddl : createTables) {
             assertTrue(ddl.contains("COLLATE=utf8mb4_bin"), "Expected COLLATE=utf8mb4_bin in DDL: " + ddl);
             assertFalse(ddl.contains("utf8mb4_unicode_ci"), "Must not emit utf8mb4_unicode_ci: " + ddl);
@@ -509,6 +522,52 @@ class JdbcMigrationScriptsTest {
         MemoryScope memScope = MemoryScope.forPrincipal(Principal.of("u1", "t1"));
         memoryStore.upsert(memScope, MemoryPutRequest.builder("k", "v4 memory").tag("v4").build());
         assertEquals(1, memoryStore.list(memScope, 10).size());
+
+        // V5 Durable Turn Runtime stores (with schemaAutoInit=false against V1..V5 Flyway SQL)
+        JdbcApprovalStore approvalStore = JdbcApprovalStore.builder(ds)
+                .schemaAutoInit(false)
+                .clock(fixedClock)
+                .build();
+        assertEquals(expectedDialect, approvalStore.dialect());
+        approvalStore.recordDecision(DurableApprovalRecord.fromDecision(
+                "v5-apr-1", "s-v5", "v5-turn-1", ApprovalDecision.approveOnce(), "u1", "fp-1", now));
+        assertTrue(approvalStore.getDecision("v5-apr-1").isPresent());
+
+        JdbcTurnStore turnStore = JdbcTurnStore.builder(ds)
+                .schemaAutoInit(false)
+                .leaseManager(leaseManager)
+                .approvalStore(approvalStore)
+                .sessionStore(sessionStore)
+                .clock(fixedClock)
+                .build();
+        assertEquals(expectedDialect, turnStore.dialect());
+        TurnRecord submitted = turnStore.submit(
+                Principal.of("u1", "t1"),
+                TurnSubmission.builder("s-v5", "hello v5").turnId("v5-turn-1").idempotencyKey("v5-k1").build(),
+                TurnQuotas.unlimited(),
+                now);
+        assertEquals(TurnStatus.QUEUED, submitted.status());
+        ClaimedTurn claimedTurn = turnStore.claimNextRunnable("pod-1", Duration.ofSeconds(30), now).orElseThrow();
+        assertEquals("v5-turn-1", claimedTurn.turn().turnId());
+
+        JdbcToolExecutionJournal journal = JdbcToolExecutionJournal.builder(ds, turnStore)
+                .schemaAutoInit(false)
+                .sessionStore(sessionStore)
+                .clock(fixedClock)
+                .build();
+        assertEquals(expectedDialect, journal.dialect());
+        ToolInvocationId invId = new ToolInvocationId("v5-turn-1", "asst-v5-1", "call_0");
+        journal.recordDispatched("s-v5", claimedTurn.ownership(), invId, 1, "write_tool", null, "{}",
+                ToolInvocationId.sha256LowerHex("{}"), ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION, now);
+        journal.recordFinishedAtomic("s-v5", claimedTurn.ownership(), invId, 1, "write_tool", null, "{}",
+                ToolInvocationId.sha256LowerHex("{}"), ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
+                JournalEntryStatus.COMPLETED, JournalResultPayload.okText("ok"), null, now);
+        assertEquals(JournalEntryStatus.COMPLETED, journal.get(invId).orElseThrow().status());
+
+        TurnRecord completed = turnStore.markTerminal(
+                "v5-turn-1", claimedTurn.ownership(), TurnStatus.COMPLETED,
+                claimedTurn.turn().checkpoint(), RunTerminationReason.COMPLETED, "done", null, null, now);
+        assertEquals(TurnStatus.COMPLETED, completed.status());
     }
 
     private static String readSqlResource(String resourcePath) throws Exception {

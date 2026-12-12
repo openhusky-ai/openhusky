@@ -1,5 +1,7 @@
 package dev.openhusky.core.tool;
 
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
+
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -32,6 +34,13 @@ public @interface Tool {
      * Defaults to {@code false} (fail-closed).
      */
     boolean readOnly() default false;
+
+    /**
+     * Optional explicit durable recovery policy override (RFC-028 §6.1). When omitted (empty),
+     * defaults to {@link ToolRecoveryPolicy#AUTO_RETRY} if {@link #readOnly()} is {@code true}
+     * and {@link ToolRecoveryPolicy#SUSPEND_FOR_RECONCILIATION} otherwise.
+     */
+    ToolRecoveryPolicy[] recoveryPolicy() default {};
 
     /**
      * Whether a clean, successful execution of this tool allows closing the current turn without

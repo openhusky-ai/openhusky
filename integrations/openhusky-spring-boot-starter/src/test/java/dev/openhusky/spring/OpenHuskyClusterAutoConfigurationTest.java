@@ -281,21 +281,21 @@ class OpenHuskyClusterAutoConfigurationTest {
                     assertThat(leaseManager.tablePrefix()).isEqualTo("cl_pref_");
                     assertThat(leaseManager.sessionTablePrefix()).isEqualTo("sess_pref_");
 
-                    // Acquire lease 1 (no write), release, acquire lease 2 (no write) -> stale token 1 rejected via wired JdbcFencingGuard!
+                    // Acquire lease 1 (no write), release (RFC-028 advances fencing token -> 2), acquire lease 2 (token -> 3) -> stale token 1 rejected via wired JdbcFencingGuard!
                     String sid = "spring-fenced-s1";
                     SessionLease lease1 = leaseManager.tryAcquire(sid, "pod-1", "prompt", Duration.ofSeconds(30)).orElseThrow();
                     assertThat(lease1.fencingToken()).isEqualTo(1L);
                     lease1.close();
 
                     SessionLease lease2 = leaseManager.tryAcquire(sid, "pod-2", "prompt", Duration.ofSeconds(30)).orElseThrow();
-                    assertThat(lease2.fencingToken()).isEqualTo(2L);
+                    assertThat(lease2.fencingToken()).isEqualTo(3L);
 
                     assertThatThrownBy(() -> store.appendToLeafFenced(sid, 1L, parent ->
                             new SessionEntry.MessageEntry("e-stale", parent, Instant.now(), Message.UserMessage.of("stale"))))
                             .isInstanceOf(StaleSessionWriteException.class);
                     assertThat(store.getHeader(sid)).isEmpty();
 
-                    store.appendToLeafFenced(sid, 2L, parent ->
+                    store.appendToLeafFenced(sid, lease2.fencingToken(), parent ->
                             new SessionEntry.MessageEntry("e-ok", parent, Instant.now(), Message.UserMessage.of("valid")));
                     assertThat(store.currentLeafId(sid)).contains("e-ok");
                     lease2.close();

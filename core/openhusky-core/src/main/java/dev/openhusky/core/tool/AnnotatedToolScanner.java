@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.schema.JsonSchemaGenerator;
 
 import java.lang.reflect.Array;
@@ -160,6 +161,15 @@ public final class AnnotatedToolScanner {
         ToolExecutionMode mode = annotation.mode();
         boolean readOnly = annotation.readOnly();
         boolean endsTurnOnSuccess = annotation.endsTurnOnSuccess();
+        ToolRecoveryPolicy[] explicitPolicies = annotation.recoveryPolicy();
+        if (explicitPolicies.length > 1) {
+            throw new IllegalArgumentException(
+                    "At most one recoveryPolicy may be specified on @Tool method '"
+                            + method.getDeclaringClass().getSimpleName() + "." + method.getName() + "'");
+        }
+        ToolRecoveryPolicy recoveryPolicy = explicitPolicies.length == 1
+                ? explicitPolicies[0]
+                : (readOnly ? ToolRecoveryPolicy.AUTO_RETRY : ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION);
 
         return new AgentTool() {
             @Override
@@ -175,6 +185,11 @@ public final class AnnotatedToolScanner {
             @Override
             public boolean readOnly() {
                 return readOnly;
+            }
+
+            @Override
+            public ToolRecoveryPolicy recoveryPolicy() {
+                return recoveryPolicy;
             }
 
             @Override

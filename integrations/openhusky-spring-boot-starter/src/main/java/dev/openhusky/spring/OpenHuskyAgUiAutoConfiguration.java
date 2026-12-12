@@ -2,7 +2,9 @@ package dev.openhusky.spring;
 
 import dev.openhusky.agui.AgUiApprovalBroker;
 import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.agui.DurableAgUiStreamBridge;
 import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.runtime.AgentRuntime;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -25,7 +27,7 @@ import java.util.Map;
  * {@link AgUiRunner}, {@link OpenHuskyAgUiRunnerRegistry}, and graceful shutdown cancellation
  * when {@code openhusky-agui} is on the classpath.
  */
-@AutoConfiguration(after = OpenHuskyAutoConfiguration.class)
+@AutoConfiguration(after = {OpenHuskyAutoConfiguration.class, OpenHuskyDurableAutoConfiguration.class})
 @ConditionalOnClass(AgUiRunner.class)
 @Conditional(OpenHuskyAgUiAutoConfiguration.AgUiEnabledCondition.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
@@ -45,9 +47,18 @@ public class OpenHuskyAgUiAutoConfiguration {
             AgentRuntime runtime,
             ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
             ObjectProvider<EventStreamLog> eventStreamLogProvider,
+            ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
+            ObjectProvider<DurableAgUiStreamBridge> durableStreamBridgeProvider,
             OpenHuskyProperties properties
     ) {
-        return buildRunner(runtime, approvalBrokerProvider, eventStreamLogProvider, properties);
+        return buildRunner(
+                runtime,
+                approvalBrokerProvider,
+                eventStreamLogProvider,
+                durableTurnRuntimeProvider,
+                durableStreamBridgeProvider,
+                properties
+        );
     }
 
     @Bean
@@ -65,13 +76,21 @@ public class OpenHuskyAgUiAutoConfiguration {
             OpenHuskyAgentRegistry agentRegistry,
             ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
             ObjectProvider<EventStreamLog> eventStreamLogProvider,
+            ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
+            ObjectProvider<DurableAgUiStreamBridge> durableStreamBridgeProvider,
             OpenHuskyProperties properties
     ) {
         Map<String, AgUiRunner> runners = new LinkedHashMap<>();
         try {
             for (Map.Entry<String, AgentRuntime> entry : agentRegistry.all().entrySet()) {
                 runners.put(entry.getKey(), buildRunner(
-                        entry.getValue(), approvalBrokerProvider, eventStreamLogProvider, properties));
+                        entry.getValue(),
+                        approvalBrokerProvider,
+                        eventStreamLogProvider,
+                        durableTurnRuntimeProvider,
+                        durableStreamBridgeProvider,
+                        properties
+                ));
             }
             return new OpenHuskyAgUiRunnerRegistry(
                     runners, agentRegistry.defaultAgentName(), true, true);
@@ -119,6 +138,8 @@ public class OpenHuskyAgUiAutoConfiguration {
             AgentRuntime runtime,
             ObjectProvider<AgUiApprovalBroker> approvalBrokerProvider,
             ObjectProvider<EventStreamLog> eventStreamLogProvider,
+            ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
+            ObjectProvider<DurableAgUiStreamBridge> durableStreamBridgeProvider,
             OpenHuskyProperties properties
     ) {
         AgUiRunner.Builder builder = AgUiRunner.builder(runtime)
@@ -129,6 +150,18 @@ public class OpenHuskyAgUiAutoConfiguration {
                 "Mark the intended EventStreamLog bean @Primary or remove the duplicate bean.");
         if (eventStreamLog != null) {
             builder.eventStreamLog(eventStreamLog);
+        }
+        DurableTurnRuntime durableTurnRuntime = SpringBeanResolution.resolveOptionalUnique(
+                durableTurnRuntimeProvider, DurableTurnRuntime.class,
+                "Mark the intended DurableTurnRuntime bean @Primary or remove the duplicate bean.");
+        if (durableTurnRuntime != null && durableTurnRuntime.agentRuntime() == runtime) {
+            builder.durableTurnRuntime(durableTurnRuntime);
+            DurableAgUiStreamBridge durableStreamBridge = SpringBeanResolution.resolveOptionalUnique(
+                    durableStreamBridgeProvider, DurableAgUiStreamBridge.class,
+                    "Mark the intended DurableAgUiStreamBridge bean @Primary or remove the duplicate bean.");
+            if (durableStreamBridge != null) {
+                builder.durableStreamBridge(durableStreamBridge);
+            }
         }
         return builder.build();
     }

@@ -1,10 +1,16 @@
 package dev.openhusky.core.schedule;
 
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.durable.DurableSessionConflictException;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.SessionQuarantinedException;
+import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.runtime.WakeupOutcome;
 import dev.openhusky.core.subagent.BackgroundTaskRecord;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
@@ -58,6 +64,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
             Pattern.compile("</scheduled-wakeup>", Pattern.CASE_INSENSITIVE);
 
     private final AgentRuntime runtime;
+    private final DurableTurnRuntime durableTurnRuntime;
     private final ScheduleStore scheduleStore;
     private final BackgroundTaskStore backgroundTaskStore;
     private final ScheduleQuotas quotas;
@@ -84,6 +91,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
     private ScheduleDispatcher(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
+        this.durableTurnRuntime = builder.durableTurnRuntime;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         this.explicitClock = builder.explicitClock;
         this.scheduleStore = builder.scheduleStore != null
@@ -191,6 +199,10 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
     public ScheduleStore scheduleStore() {
         return scheduleStore;
+    }
+
+    public DurableTurnRuntime durableTurnRuntime() {
+        return durableTurnRuntime;
     }
 
     public Clock clock() {
@@ -695,6 +707,10 @@ public final class ScheduleDispatcher implements AutoCloseable {
                     }
                 }
             }
+            boolean wakeOnIdle = record.deliveryMode() == ScheduleDeliveryMode.WAKEUP;
+            if (durableTurnRuntime != null && wakeOnIdle) {
+                return fireAsDurableTurn(record, principal, newFireCount, now, wakeupText, injectMeta);
+            }
             RunControlPlane.Command.Inject inject = new RunControlPlane.Command.Inject(
                     deterministicCommandId,
                     record.sessionId(),
@@ -705,7 +721,6 @@ public final class ScheduleDispatcher implements AutoCloseable {
                     principal.id(),
                     now
             );
-            boolean wakeOnIdle = record.deliveryMode() == ScheduleDeliveryMode.WAKEUP;
             CompletableFuture<WakeupOutcome> deliveryFuture =
                     runtime.deliverInjectAsync(record.sessionId(), principal, inject, wakeOnIdle);
             return deliveryFuture.handle((outcome, throwable) -> {
@@ -730,6 +745,34 @@ public final class ScheduleDispatcher implements AutoCloseable {
             recordDeliveryFailure(record, false, errorMessageOf(ex), now);
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    private CompletableFuture<Void> fireAsDurableTurn(ScheduleRecord record,
+                                                      Principal principal,
+                                                      int newFireCount,
+                                                      Instant fireTime,
+                                                      String wakeupText,
+                                                      Map<String, Object> injectMeta) {
+        String idempotencyKey = "sched:" + record.scheduleId() + ":" + newFireCount;
+        TurnSubmission submission = TurnSubmission.builder(record.sessionId(), wakeupText)
+                .idempotencyKey(idempotencyKey)
+                .source(SOURCE_SCHEDULE)
+                .metadata(injectMeta)
+                .build();
+        try {
+            durableTurnRuntime.submit(principal, submission);
+            handleWakeupOutcome(record, principal, newFireCount, fireTime, WakeupOutcome.wokenAndCompleted(false));
+        } catch (SessionQuarantinedException | SessionAccessDeniedException perm) {
+            handleWakeupOutcome(record, principal, newFireCount, fireTime,
+                    WakeupOutcome.failedPermanent(errorMessageOf(perm)));
+        } catch (DurableSessionConflictException conflict) {
+            handleWakeupOutcome(record, principal, newFireCount, fireTime,
+                    WakeupOutcome.failedTransient(errorMessageOf(conflict)));
+        } catch (RuntimeException ex) {
+            handleWakeupOutcome(record, principal, newFireCount, fireTime,
+                    WakeupOutcome.failedTransient(errorMessageOf(ex)));
+        }
+        return CompletableFuture.completedFuture(null);
     }
 
     private void handleWakeupOutcome(ScheduleRecord record,
@@ -816,6 +859,14 @@ public final class ScheduleDispatcher implements AutoCloseable {
     private boolean isSessionBusyOrSuspended(String sessionId) {
         if (runtime.leaseManager().isLeased(sessionId)) {
             return true;
+        }
+        if (durableTurnRuntime != null) {
+            List<TurnRecord> recent = durableTurnRuntime.turnStore().listTurnsBySession(sessionId, 5);
+            for (TurnRecord turn : recent) {
+                if (!turn.status().isTerminal()) {
+                    return true;
+                }
+            }
         }
         Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(sessionId);
         return headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent();
@@ -1145,6 +1196,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
     public static final class Builder {
         private final AgentRuntime runtime;
+        private DurableTurnRuntime durableTurnRuntime;
         private ScheduleStore scheduleStore;
         private BackgroundTaskStore backgroundTaskStore;
         private ScheduleQuotas quotas = ScheduleQuotas.defaults();
@@ -1165,6 +1217,16 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
         private Builder(AgentRuntime runtime) {
             this.runtime = Objects.requireNonNull(runtime, "runtime");
+        }
+
+        /**
+         * Configures a {@link DurableTurnRuntime} so fired schedules submit idempotent durable
+         * turns ({@code idempotencyKey = "sched:" + scheduleId + ":" + fireCount}) instead of
+         * ephemeral single-attempt wakeups (RFC-028 §3.2).
+         */
+        public Builder durableTurnRuntime(DurableTurnRuntime durableTurnRuntime) {
+            this.durableTurnRuntime = durableTurnRuntime;
+            return this;
         }
 
         public Builder scheduleStore(ScheduleStore scheduleStore) {

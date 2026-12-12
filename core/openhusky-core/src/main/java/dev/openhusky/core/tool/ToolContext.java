@@ -1,6 +1,7 @@
 package dev.openhusky.core.tool;
 
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.session.StateSnapshotFreezer;
 
 import java.util.Collections;
@@ -23,7 +24,8 @@ public record ToolContext(
         AbortSignal abortSignal,
         Consumer<String> progressEmitter,
         Map<String, Object> attributes,
-        Map<String, Map<String, Object>> state
+        Map<String, Map<String, Object>> state,
+        String assistantMessageEntryId
 ) {
     /** Runtime-populated attribute key storing approval wait duration in milliseconds ({@link Long}). */
     public static final String ATTR_APPROVAL_WAIT_MS = "openhusky.tool.approval_wait_ms";
@@ -83,9 +85,25 @@ public record ToolContext(
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(attributes));
         state = StateSnapshotFreezer.freezeState(state);
+        assistantMessageEntryId = (assistantMessageEntryId == null || assistantMessageEntryId.isBlank())
+                ? null : assistantMessageEntryId.trim();
     }
 
-    /** Backward-compatible 7-arg constructor delegating to the 8-arg canonical constructor with {@code Map.of()}. */
+    /** Backward-compatible 8-arg constructor delegating to the 9-arg canonical constructor with {@code null} assistantMessageEntryId. */
+    public ToolContext(
+            String sessionId,
+            String runId,
+            String toolCallId,
+            Principal principal,
+            AbortSignal abortSignal,
+            Consumer<String> progressEmitter,
+            Map<String, Object> attributes,
+            Map<String, Map<String, Object>> state
+    ) {
+        this(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes, state, null);
+    }
+
+    /** Backward-compatible 7-arg constructor delegating to the canonical constructor with {@code Map.of()} and {@code null} assistantMessageEntryId. */
     public ToolContext(
             String sessionId,
             String runId,
@@ -95,14 +113,22 @@ public record ToolContext(
             Consumer<String> progressEmitter,
             Map<String, Object> attributes
     ) {
-        this(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes, Map.of());
+        this(sessionId, runId, toolCallId, principal, abortSignal, progressEmitter, attributes, Map.of(), null);
     }
 
     /**
-     * Deterministic idempotency key for downstream side-effecting APIs ({@code sessionId:runId:toolCallId}).
+     * Canonical bounded 69-character UTF-8 idempotency key for downstream side-effecting APIs
+     * ({@code "ohv1:" + lowerHex(SHA-256(utf8(sessionId + "\0" + runId + "\0" + assistantMessageEntryId + "\0" + toolCallId)))},
+     * RFC-028 §1, §3.1, §6.1). Step-scoped via {@link #assistantMessageEntryId()} so repeated
+     * provider call IDs (e.g., {@code call_0} across multiple steps) never collide.
      */
     public String idempotencyKey() {
-        return sessionId + ":" + runId + ":" + toolCallId;
+        return ToolInvocationId.computeIdempotencyKey(
+                sessionId,
+                runId,
+                assistantMessageEntryId != null ? assistantMessageEntryId : "",
+                toolCallId
+        );
     }
 
     public boolean hasProgressEmitter() {

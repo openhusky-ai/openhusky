@@ -15,6 +15,10 @@ import dev.openhusky.core.artifact.LocalFileArtifactStore;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextStrategy;
+import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.ToolExecutionJournal;
+import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
@@ -34,6 +38,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ModelBindingResolver;
+import dev.openhusky.core.runtime.RunOptionsResolver;
 import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.runtime.WakeupRunOptionsResolver;
 import dev.openhusky.core.schedule.InMemoryScheduleStore;
@@ -345,7 +350,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<SessionLeaseManager> leaseManagerProvider,
             ObjectProvider<RunControlPlane> controlPlaneProvider,
             ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<RunOptionsResolver> runOptionsResolverProvider,
             ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<TurnStore> turnStoreProvider,
+            ObjectProvider<ToolExecutionJournal> toolExecutionJournalProvider,
+            ObjectProvider<ApprovalStore> approvalStoreProvider,
             ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
             ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
@@ -380,7 +389,11 @@ public class OpenHuskyAutoConfiguration {
                 leaseManagerProvider,
                 controlPlaneProvider,
                 modelBindingResolverProvider,
+                runOptionsResolverProvider,
                 wakeupRunOptionsResolverProvider,
+                turnStoreProvider,
+                toolExecutionJournalProvider,
+                approvalStoreProvider,
                 scheduleDispatcherProvider,
                 backgroundSubagentManagerProvider,
                 stepInterceptors,
@@ -423,7 +436,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<SessionLeaseManager> leaseManagerProvider,
             ObjectProvider<RunControlPlane> controlPlaneProvider,
             ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<RunOptionsResolver> runOptionsResolverProvider,
             ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<TurnStore> turnStoreProvider,
+            ObjectProvider<ToolExecutionJournal> toolExecutionJournalProvider,
+            ObjectProvider<ApprovalStore> approvalStoreProvider,
             ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
             ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
@@ -481,7 +498,11 @@ public class OpenHuskyAutoConfiguration {
                         leaseManagerProvider,
                         controlPlaneProvider,
                         modelBindingResolverProvider,
+                        runOptionsResolverProvider,
                         wakeupRunOptionsResolverProvider,
+                        turnStoreProvider,
+                        toolExecutionJournalProvider,
+                        approvalStoreProvider,
                         scheduleDispatcherProvider,
                         backgroundSubagentManagerProvider,
                         stepInterceptors,
@@ -539,7 +560,11 @@ public class OpenHuskyAutoConfiguration {
             ObjectProvider<SessionLeaseManager> leaseManagerProvider,
             ObjectProvider<RunControlPlane> controlPlaneProvider,
             ObjectProvider<ModelBindingResolver> modelBindingResolverProvider,
+            ObjectProvider<RunOptionsResolver> runOptionsResolverProvider,
             ObjectProvider<WakeupRunOptionsResolver> wakeupRunOptionsResolverProvider,
+            ObjectProvider<TurnStore> turnStoreProvider,
+            ObjectProvider<ToolExecutionJournal> toolExecutionJournalProvider,
+            ObjectProvider<ApprovalStore> approvalStoreProvider,
             ObjectProvider<ScheduleDispatcher> scheduleDispatcherProvider,
             ObjectProvider<BackgroundSubagentManager> backgroundSubagentManagerProvider,
             ObjectProvider<StepInterceptor> stepInterceptors,
@@ -694,6 +719,30 @@ public class OpenHuskyAutoConfiguration {
                 "Mark the intended WakeupRunOptionsResolver bean @Primary or remove the duplicate bean.");
         if (wakeupRunOptionsResolver != null) {
             builder.wakeupRunOptionsResolver(wakeupRunOptionsResolver);
+        }
+        RunOptionsResolver runOptionsResolver = SpringBeanResolution.resolveOptionalUnique(
+                runOptionsResolverProvider, RunOptionsResolver.class,
+                "Mark the intended RunOptionsResolver bean @Primary or remove the duplicate bean.");
+        if (runOptionsResolver != null) {
+            builder.runOptionsResolver(runOptionsResolver);
+        }
+        TurnStore turnStore = SpringBeanResolution.resolveOptionalUnique(
+                turnStoreProvider, TurnStore.class,
+                "Mark the intended TurnStore bean @Primary or remove the duplicate bean.");
+        if (turnStore != null) {
+            builder.turnStore(turnStore);
+        }
+        ToolExecutionJournal toolExecutionJournal = SpringBeanResolution.resolveOptionalUnique(
+                toolExecutionJournalProvider, ToolExecutionJournal.class,
+                "Mark the intended ToolExecutionJournal bean @Primary or remove the duplicate bean.");
+        if (toolExecutionJournal != null) {
+            builder.toolExecutionJournal(toolExecutionJournal);
+        }
+        ApprovalStore approvalStore = SpringBeanResolution.resolveOptionalUnique(
+                approvalStoreProvider, ApprovalStore.class,
+                "Mark the intended ApprovalStore bean @Primary or remove the duplicate bean.");
+        if (approvalStore != null) {
+            builder.approvalStore(approvalStore);
         }
         ContextStrategy contextStrategy = SpringBeanResolution.resolveOptionalUnique(
                 contextStrategyProvider, ContextStrategy.class,
@@ -933,6 +982,7 @@ public class OpenHuskyAutoConfiguration {
             AgentRuntime agentRuntime,
             BackgroundTaskStore backgroundTaskStore,
             ObjectProvider<ScheduleStore> scheduleStoreProvider,
+            ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
             OpenHuskyProperties properties
     ) {
         OpenHuskyProperties.Wakeup w = properties.getWakeup();
@@ -954,6 +1004,12 @@ public class OpenHuskyAutoConfiguration {
         if (scheduleStore != null) {
             builder.scheduleStore(scheduleStore);
         }
+        DurableTurnRuntime durableTurnRuntime = SpringBeanResolution.resolveOptionalUnique(
+                durableTurnRuntimeProvider, DurableTurnRuntime.class,
+                "Mark the intended DurableTurnRuntime bean @Primary or remove the duplicate bean.");
+        if (durableTurnRuntime != null) {
+            builder.durableTurnRuntime(durableTurnRuntime);
+        }
         return builder.build();
     }
 
@@ -965,6 +1021,7 @@ public class OpenHuskyAutoConfiguration {
             AgentRuntime agentRuntime,
             ScheduleStore scheduleStore,
             ObjectProvider<BackgroundTaskStore> backgroundTaskStoreProvider,
+            ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
             OpenHuskyProperties properties
     ) {
         OpenHuskyProperties.Wakeup w = properties.getWakeup();
@@ -992,6 +1049,12 @@ public class OpenHuskyAutoConfiguration {
                 "Mark the intended BackgroundTaskStore bean @Primary or remove the duplicate bean.");
         if (backgroundTaskStore != null) {
             builder.backgroundTaskStore(backgroundTaskStore);
+        }
+        DurableTurnRuntime durableTurnRuntime = SpringBeanResolution.resolveOptionalUnique(
+                durableTurnRuntimeProvider, DurableTurnRuntime.class,
+                "Mark the intended DurableTurnRuntime bean @Primary or remove the duplicate bean.");
+        if (durableTurnRuntime != null) {
+            builder.durableTurnRuntime(durableTurnRuntime);
         }
         return builder.build();
     }

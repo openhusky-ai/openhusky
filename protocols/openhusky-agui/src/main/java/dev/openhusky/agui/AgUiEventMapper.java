@@ -22,24 +22,159 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class AgUiEventMapper {
 
+    private record StepScopedCallKey(int stepIndex, String toolCallId) {}
+
     private final String threadId;
     private String runId;
+    private final boolean durableMode;
 
     private final ReentrantLock lock = new ReentrantLock();
+    private boolean runStartedEmitted;
+    private int currentStepIndex;
+    private Integer openStepIndex;
     private String openStepName;
     private String openReasoningId;
     private String openTextMessageId;
     private String lastAssistantMessageId;
     private final Set<String> openToolCalls = new LinkedHashSet<>();
-    private final Set<String> streamedToolCalls = new HashSet<>();
-    private final Set<String> closedToolCalls = new HashSet<>();
+    private final Set<StepScopedCallKey> streamedToolCalls = new HashSet<>();
+    private final Set<StepScopedCallKey> closedToolCalls = new HashSet<>();
     private TokenUsage openStepUsage;
     private int lastStepContextTokens;
     private AgentEvent.ApprovalRequested lastApprovalRequested;
 
     public AgUiEventMapper(String threadId, String runId) {
+        this(threadId, runId, false, false);
+    }
+
+    private AgUiEventMapper(String threadId, String runId, boolean durableMode, boolean runAlreadyStarted) {
         this.threadId = Objects.requireNonNull(threadId, "threadId");
         this.runId = (runId == null || runId.isBlank()) ? null : runId;
+        this.durableMode = durableMode;
+        this.runStartedEmitted = runAlreadyStarted;
+    }
+
+    /**
+     * Creates a logical-stream mapper for a durable turn (RFC-028 §7.2):
+     * <ul>
+     *   <li>Emits at most one logical {@code RUN_STARTED} across recovery attempts (suppressed when
+     *       {@code runAlreadyStarted == true});</li>
+     *   <li>Suppresses attempt-level {@code RUN_FINISHED} / {@code RUN_ERROR} on suspension, yield,
+     *       retry, or unverified exit — callers invoke {@link #finishTerminal} strictly after
+     *       {@code TurnStatus.isTerminal()} commits.</li>
+     * </ul>
+     */
+    public static AgUiEventMapper forDurableTurn(String threadId, String turnId, boolean runAlreadyStarted) {
+        return new AgUiEventMapper(threadId, turnId, true, runAlreadyStarted);
+    }
+
+    /**
+     * Captures the currently open bracketing spans for persistence in {@code open_spans_json}.
+     */
+    public EventStreamLog.OpenSpansSnapshot openSpansSnapshot() {
+        lock.lock();
+        try {
+            if (openTextMessageId == null
+                    && openReasoningId == null
+                    && openToolCalls.isEmpty()
+                    && openStepIndex == null) {
+                return EventStreamLog.OpenSpansSnapshot.EMPTY;
+            }
+            return new EventStreamLog.OpenSpansSnapshot(
+                    openTextMessageId,
+                    openReasoningId,
+                    List.copyOf(openToolCalls),
+                    openStepIndex
+            );
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Synthesizes exact AG-UI v1.0 closing frames for spans left open by a crashed previous worker
+     * attempt, reconstructed from persisted {@code open_spans_json} (RFC-028 §7.2).
+     */
+    public List<AgUiEvent> closeAbandonedSpans(EventStreamLog.OpenSpansSnapshot snapshot, long timestamp) {
+        if (snapshot == null || !snapshot.hasOpenSpans()) {
+            return List.of();
+        }
+        long ts = timestamp > 0L ? timestamp : System.currentTimeMillis();
+        List<AgUiEvent> out = new ArrayList<>(4);
+        if (snapshot.openReasoningId() != null) {
+            out.add(new AgUiEvent.ReasoningMessageEnd(snapshot.openReasoningId(), ts, Map.of()));
+            out.add(new AgUiEvent.ReasoningEnd(snapshot.openReasoningId(), ts, Map.of()));
+        }
+        if (snapshot.openTextMessageId() != null) {
+            out.add(new AgUiEvent.TextMessageEnd(snapshot.openTextMessageId(), ts, Map.of()));
+        }
+        for (String callId : snapshot.openToolCallIds()) {
+            if (callId != null && !callId.isBlank()) {
+                out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
+            }
+        }
+        if (snapshot.openStepIndex() != null) {
+            out.add(new AgUiEvent.StepFinished("step-" + snapshot.openStepIndex(), ts, Map.of()));
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * Closes any spans currently open in this mapper (used on durable suspension, yield, or retry
+     * without emitting {@code RUN_FINISHED}).
+     */
+    public List<AgUiEvent> closeOpenSpans(long timestamp) {
+        long ts = timestamp > 0L ? timestamp : System.currentTimeMillis();
+        lock.lock();
+        try {
+            List<AgUiEvent> out = new ArrayList<>(4);
+            closeAllOpen(out, ts);
+            return out.isEmpty() ? List.of() : List.copyOf(out);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Closes any remaining open spans and emits the single logical terminal {@code RUN_ERROR}
+     * (when failed) and {@code RUN_FINISHED} strictly after a durable turn commits terminal status.
+     */
+    public List<AgUiEvent> finishTerminal(StopReason stopReason,
+                                          RunTerminationReason terminationReason,
+                                          TokenUsage totalUsage,
+                                          long durationMs,
+                                          String errorMessage,
+                                          String errorCode,
+                                          long timestamp) {
+        long ts = timestamp > 0L ? timestamp : System.currentTimeMillis();
+        lock.lock();
+        try {
+            List<AgUiEvent> out = new ArrayList<>(6);
+            closeAllOpen(out, ts);
+            String effRunId = resolveRunId(this.runId);
+            if (stopReason == StopReason.ERROR || (errorCode != null && !errorCode.isBlank())) {
+                String msg = (errorMessage != null && !errorMessage.isBlank())
+                        ? errorMessage
+                        : "Durable turn failed";
+                out.add(new AgUiEvent.RunError(msg, errorCode, ts, Map.of()));
+            }
+            String outcome = mapOutcome(stopReason);
+            Map<String, Object> usageMap = mapUsage(totalUsage);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            if (terminationReason != null) {
+                meta.put("terminationReason", terminationReason.name());
+            }
+            if (lastStepContextTokens > 0) {
+                meta.put("contextTokens", lastStepContextTokens);
+            }
+            if (durationMs > 0L) {
+                meta.put("durationMs", durationMs);
+            }
+            out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
+            return List.copyOf(out);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -54,7 +189,10 @@ public final class AgUiEventMapper {
             List<AgUiEvent> out = new ArrayList<>(4);
             if (event instanceof AgentEvent.RunStarted rs) {
                 String effRunId = resolveRunId(rs.runId());
-                out.add(new AgUiEvent.RunStarted(threadId, effRunId, ts, Map.of()));
+                if (!durableMode || !runStartedEmitted) {
+                    runStartedEmitted = true;
+                    out.add(new AgUiEvent.RunStarted(threadId, effRunId, ts, Map.of()));
+                }
             } else if (event instanceof AgentEvent.StepStarted ss) {
                 closeReasoning(out, ts);
                 closeText(out, ts);
@@ -62,6 +200,8 @@ public final class AgUiEventMapper {
                 closeStep(out, ts);
                 lastAssistantMessageId = null;
                 lastApprovalRequested = null;
+                currentStepIndex = ss.stepIndex();
+                openStepIndex = ss.stepIndex();
                 openStepName = "step-" + ss.stepIndex();
                 out.add(new AgUiEvent.StepStarted(openStepName, ts, Map.of()));
             } else if (event instanceof AgentEvent.StepFinished sf) {
@@ -98,9 +238,10 @@ public final class AgUiEventMapper {
                 closeReasoning(out, ts);
                 closeText(out, ts);
                 String callId = tcd.toolCallId();
-                if (!openToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
+                StepScopedCallKey key = new StepScopedCallKey(currentStepIndex, callId);
+                if (!openToolCalls.contains(callId) && !closedToolCalls.contains(key)) {
                     openToolCalls.add(callId);
-                    streamedToolCalls.add(callId);
+                    streamedToolCalls.add(key);
                     out.add(new AgUiEvent.ToolCallStart(callId, tcd.toolName(), lastAssistantMessageId, ts, Map.of()));
                 }
                 if (tcd.argumentsDelta() != null && !tcd.argumentsDelta().isEmpty()) {
@@ -110,20 +251,22 @@ public final class AgUiEventMapper {
                 closeReasoning(out, ts);
                 closeText(out, ts);
                 String callId = tcs.toolCallId();
-                if (!streamedToolCalls.contains(callId) && !closedToolCalls.contains(callId)) {
+                StepScopedCallKey key = new StepScopedCallKey(currentStepIndex, callId);
+                if (!streamedToolCalls.contains(key) && !closedToolCalls.contains(key)) {
                     out.add(new AgUiEvent.ToolCallStart(callId, tcs.toolName(), lastAssistantMessageId, ts, Map.of()));
                     if (tcs.argumentsJson() != null && !tcs.argumentsJson().isEmpty()) {
                         out.add(new AgUiEvent.ToolCallArgs(callId, tcs.argumentsJson(), ts, Map.of()));
                     }
                 }
-                if (closedToolCalls.add(callId)) {
+                if (closedToolCalls.add(key)) {
                     openToolCalls.remove(callId);
                     out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
                 }
             } else if (event instanceof AgentEvent.ToolCallFinished tcf) {
                 String callId = tcf.toolCallId();
-                if (closedToolCalls.add(callId)) {
-                    if (!openToolCalls.remove(callId) && !streamedToolCalls.contains(callId)) {
+                StepScopedCallKey key = new StepScopedCallKey(currentStepIndex, callId);
+                if (closedToolCalls.add(key)) {
+                    if (!openToolCalls.remove(callId) && !streamedToolCalls.contains(key)) {
                         out.add(new AgUiEvent.ToolCallStart(callId, tcf.toolName(), lastAssistantMessageId, ts, Map.of()));
                     }
                     out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
@@ -161,34 +304,38 @@ public final class AgUiEventMapper {
                 out.add(new AgUiEvent.StateDelta(ops, ts, Map.of()));
             } else if (event instanceof AgentEvent.RunError re) {
                 closeAllOpen(out, ts);
-                String code = re.cause() != null ? re.cause().getClass().getName() : null;
-                out.add(new AgUiEvent.RunError(re.message(), code, ts, Map.of()));
+                if (!durableMode) {
+                    String code = re.cause() != null ? re.cause().getClass().getName() : null;
+                    out.add(new AgUiEvent.RunError(re.message(), code, ts, Map.of()));
+                }
             } else if (event instanceof AgentEvent.RunFinished rf) {
                 closeAllOpen(out, ts);
-                String effRunId = resolveRunId(rf.runId());
-                String outcome = mapOutcome(rf.stopReason());
-                Map<String, Object> usageMap = mapUsage(rf.totalUsage());
-                Map<String, Object> meta = new LinkedHashMap<>();
-                if (rf.terminationReason() != null) {
-                    meta.put("terminationReason", rf.terminationReason().name());
-                }
-                if (rf.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL
-                        && lastApprovalRequested != null) {
-                    meta.put("approvalId", lastApprovalRequested.approvalId());
-                    if (lastApprovalRequested.toolCallId() != null) {
-                        meta.put("toolCallId", lastApprovalRequested.toolCallId());
+                if (!durableMode) {
+                    String effRunId = resolveRunId(rf.runId());
+                    String outcome = mapOutcome(rf.stopReason());
+                    Map<String, Object> usageMap = mapUsage(rf.totalUsage());
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    if (rf.terminationReason() != null) {
+                        meta.put("terminationReason", rf.terminationReason().name());
                     }
-                    if (lastApprovalRequested.toolName() != null) {
-                        meta.put("toolName", lastApprovalRequested.toolName());
+                    if (rf.terminationReason() == RunTerminationReason.SUSPENDED_WAITING_APPROVAL
+                            && lastApprovalRequested != null) {
+                        meta.put("approvalId", lastApprovalRequested.approvalId());
+                        if (lastApprovalRequested.toolCallId() != null) {
+                            meta.put("toolCallId", lastApprovalRequested.toolCallId());
+                        }
+                        if (lastApprovalRequested.toolName() != null) {
+                            meta.put("toolName", lastApprovalRequested.toolName());
+                        }
                     }
+                    if (lastStepContextTokens > 0) {
+                        meta.put("contextTokens", lastStepContextTokens);
+                    }
+                    if (rf.durationMs() > 0L) {
+                        meta.put("durationMs", rf.durationMs());
+                    }
+                    out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
                 }
-                if (lastStepContextTokens > 0) {
-                    meta.put("contextTokens", lastStepContextTokens);
-                }
-                if (rf.durationMs() > 0L) {
-                    meta.put("durationMs", rf.durationMs());
-                }
-                out.add(new AgUiEvent.RunFinished(threadId, effRunId, outcome, null, usageMap, ts, meta));
             } else if (event instanceof AgentEvent.ApprovalRequested ar) {
                 lastApprovalRequested = ar;
                 Map<String, Object> v = new LinkedHashMap<>();
@@ -311,6 +458,27 @@ public final class AgUiEventMapper {
                     v.put("retryAfterMs", qe.retryAfter().toMillis());
                 }
                 out.add(new AgUiEvent.Custom("openhusky:quota_exceeded", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.TurnRecovered tr) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("executionGeneration", tr.executionGeneration());
+                v.put("recoveryAttempt", tr.recoveryAttempt());
+                v.put("continuationPhase", tr.continuationPhase());
+                out.add(new AgUiEvent.Custom("openhusky:turn_recovered", v, ts, Map.of()));
+            } else if (event instanceof AgentEvent.TurnSuspendedUnknownEffect ue) {
+                Map<String, Object> v = new LinkedHashMap<>();
+                if (ue.assistantMessageEntryId() != null) {
+                    v.put("assistantMessageEntryId", ue.assistantMessageEntryId());
+                }
+                if (ue.toolCallId() != null) {
+                    v.put("toolCallId", ue.toolCallId());
+                }
+                if (ue.toolName() != null) {
+                    v.put("toolName", ue.toolName());
+                }
+                if (ue.durableIdempotencyKey() != null) {
+                    v.put("durableIdempotencyKey", ue.durableIdempotencyKey());
+                }
+                out.add(new AgUiEvent.Custom("openhusky:turn_suspended_unknown_effect", v, ts, Map.of()));
             } else if (event instanceof AgentEvent.TurnStarted || event instanceof AgentEvent.TurnFinished) {
                 // Already bracketed by RUN_* / STEP_* / TEXT_MESSAGE_*.
             } else {
@@ -352,7 +520,7 @@ public final class AgUiEventMapper {
     private void closeOpenToolCalls(List<AgUiEvent> out, long ts) {
         if (!openToolCalls.isEmpty()) {
             for (String callId : openToolCalls) {
-                if (closedToolCalls.add(callId)) {
+                if (closedToolCalls.add(new StepScopedCallKey(currentStepIndex, callId))) {
                     out.add(new AgUiEvent.ToolCallEnd(callId, ts, Map.of()));
                 }
             }
@@ -371,6 +539,7 @@ public final class AgUiEventMapper {
             }
             out.add(new AgUiEvent.StepFinished(openStepName, ts, meta));
             openStepName = null;
+            openStepIndex = null;
             openStepUsage = null;
         }
     }
