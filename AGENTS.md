@@ -79,3 +79,16 @@ Requires **JDK 17 LTS or newer** (JDK 21+ automatically enables native Virtual T
 - All default unit/wire tests MUST run offline without external network access or external CLI binaries (use JDK built-in `com.sun.net.httpserver.HttpServer` for HTTP/SSE tests and pure-Java child processes for stdio tests).
 - Any test hitting a real external endpoint MUST be annotated with `@Tag("live")` and guarded with `Assumptions.assumeTrue(...)`.
 - Do not add third-party dependencies to `pom.xml` without an explicit RFC decision.
+
+## 5. Pragmatic Engineering & Complexity Budgeting
+
+No non-trivial distributed or concurrent system is completely free of edge cases. Agents MUST distinguish real production risks from contrived corner cases whose mitigation adds disproportionate complexity:
+
+- **Always fix (non-negotiable)**:
+  - Security, tenant isolation, credential leakage, or authorization bypasses.
+  - Data corruption, silent data loss, duplicate non-idempotent side effects, or broken public API/persistence contracts on normal or common failure paths (e.g., process crash / `kill -9`, network timeout, DB failover, common DB/timezone configurations).
+  - Unbounded loops, deadlocks, resource/connection leaks, or regressions in existing documented behavior.
+- **Evaluate cost vs. real-world probability before fixing (prefer explicit boundaries over heroic machinery)**:
+  - If an edge case requires an adversarial, artificially stacked, or near-impossible sequence of conditions AND fixing it in code would introduce substantial state-machine branching, extra protocol/schema layers, shared-resource side effects, or high maintenance burden, **do NOT over-engineer it by default**.
+  - Instead: (1) check whether a minimal, zero-side-effect safeguard exists; if not, (2) document the explicit operational precondition or known boundary in the relevant RFC or module `README.md`, and (3) surface the tradeoff concisely to the user before committing to a complex fix.
+- **Review convergence**: During code review or hardening loops, weigh each finding by **real-world likelihood × blast radius × complexity cost**. Avoid open-ended polish cycles chasing theoretical micro-races with negligible production probability; converge and ship once core invariants are solid and remaining boundaries are clearly documented.
