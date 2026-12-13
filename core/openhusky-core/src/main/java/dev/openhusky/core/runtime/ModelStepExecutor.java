@@ -1099,6 +1099,7 @@ final class ModelStepExecutor {
         if (prepared.compactionMetadata() != null && !prepared.compactionMetadata().isEmpty()) {
             metadata.putAll(prepared.compactionMetadata());
         }
+        ControlPlaneBridge.foldCommittedSchedules(branch, metadata);
         metadata.put("messagesBefore", prepared.messagesBefore());
         metadata.put("messagesAfter", prepared.messagesAfter());
         return new CompactionPayload(

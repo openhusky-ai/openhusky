@@ -7,6 +7,7 @@ import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
+import dev.openhusky.core.cluster.RunControlPlane.Command.Inject;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.HeuristicTokenEstimator;
 import dev.openhusky.core.durable.*;
@@ -94,6 +95,7 @@ class DirectVsDurableParityTest {
 
     private static final class Fixture {
         final boolean durable;
+        final InMemoryRunControlPlane commands = new InMemoryRunControlPlane();
         final InMemorySessionStore store = new InMemorySessionStore();
         final AgentRuntime.Builder builder = AgentRuntime.builder().model(MODEL).sessionStore(store)
                 .sessionAccessPolicy(SessionAccessPolicy.PRINCIPAL_ISOLATED)
@@ -150,7 +152,7 @@ class DirectVsDurableParityTest {
             var leases = new InMemorySessionLeaseManager(clock);
             var approvals = new InMemoryApprovalStore(clock);
             var turns = new InMemoryTurnStore(leases, store, approvals, clock);
-            builder.leaseManager(leases).controlPlane(new InMemoryRunControlPlane())
+            builder.leaseManager(leases).controlPlane(commands)
                     .turnStore(turns).approvalStore(approvals)
                     .toolExecutionJournal(new InMemoryToolExecutionJournal(turns, store, clock));
         }
@@ -480,6 +482,30 @@ class DirectVsDurableParityTest {
             var expected = new ArrayList<>(List.of("start", "previous", "redirect"));
             if (!replacement.isEmpty()) expected.add(replacement);
             assertEquals(expected, f.messages().stream().map(Message::plainText).toList());
+        });
+    }
+
+    @Test
+    void midRunScheduleAndRetryUseHeldWindow() {
+        both(f -> {
+            var reads = new AtomicInteger();
+            f.builder.sessionStore(ScheduleInjectionTest.countingStore(f.store, reads))
+                    .inputGuardrail(ctx -> InputGuardrail.Result.modify(Message.UserMessage.of(ctx.plainText()), "edit", ""))
+                    .controlPlane(f.commands).eventListener((ctx, event) -> {
+                        if (event instanceof AgentEvent.StepFinished step && step.stepIndex() <= 2) {
+                            f.commands.publish(new Inject(
+                                    "sched:daily:1:a" + (step.stepIndex() - 1), SESSION, "extra", "SCHEDULE",
+                                    Map.of("scheduleId", "daily", "fireCount", 1), false, OWNER.id(), Instant.now(),
+                                    f.durable ? f.turn.turnId() : null, f.durable ? f.turn.executionIncarnation() : null));
+                        }
+                    });
+            f.run(answer("previous"), answer("done"));
+            f.expect(2, COMPLETED, "done");
+            assertEquals(List.of("start", "previous", "extra", "done"),
+                    f.messages().stream().map(Message::plainText).toList());
+            assertEquals(List.of("sched:daily:1:a0"),
+                    f.messages().get(2).metadata().get(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS));
+            assertEquals(0, reads.get());
         });
     }
 

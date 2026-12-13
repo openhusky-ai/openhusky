@@ -633,7 +633,7 @@ final class AgentLoop {
         }
 
         private TurnInput drainInjection() {
-            var batch = controlPlane.drainInjectMerged();
+            var batch = controlPlane.drainInjectMerged(frame.window);
             return batch == null ? null : new TurnInput(batch.toUserMessage(), InputGuardrail.Source.CONTEXT_INJECT);
         }
 

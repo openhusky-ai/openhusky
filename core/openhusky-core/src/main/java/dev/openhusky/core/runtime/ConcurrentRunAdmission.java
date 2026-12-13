@@ -16,7 +16,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -123,12 +122,9 @@ final class ConcurrentRunAdmission {
                     long leaseEpoch = Math.max(1L, reacquired.get().fencingToken());
                     List<RunControlPlane.Command.Inject> claimed =
                             runtime.controlPlane().claimInjectInFlight(sessionId, null, leaseEpoch);
-                    Set<String> committedSchedules = ControlPlaneBridge.containsScheduleInject(claimed)
-                            ? ControlPlaneBridge.collectCommittedScheduleOccurrences(
-                                    runtime.sessionStore().getActiveBranch(sessionId))
-                            : Set.of();
-                    ControlPlaneBridge.InjectedBatch lateInject =
-                            ControlPlaneBridge.mergeInjects(claimed, committedSchedules);
+                    var lateInject = ControlPlaneBridge.mergeInjects(claimed, runtime, sessionId,
+                            () -> runtime.sessionStore().loadActiveWindow(sessionId)
+                                    .map(w -> w.entries()).orElse(List.of()));
                     if (lateInject != null) {
                         handoffMessage = lateInject.toUserMessage();
                         handoffTriggerSource = "INJECT_WAKEUP";

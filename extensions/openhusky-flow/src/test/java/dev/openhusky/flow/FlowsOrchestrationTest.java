@@ -22,6 +22,8 @@ import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionEntry;
+import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +39,39 @@ class FlowsOrchestrationTest {
 
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final ModelSpec MODEL = ModelSpec.custom("flow-model", 64_000, 4_096);
+
+    @Test
+    void isolatedChildrenBelongToExecutingAgentWithOrWithoutParentHistory() {
+        var store = new InMemorySessionStore();
+        var principal = Principal.of("alice", "tenant");
+        LlmProvider provider = (req, sig, sink) -> new ChatResponse(Message.AssistantMessage.text("ok"),
+                StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        try (var parent = AgentRuntime.builder().agentId("support").sessionStore(store).provider(provider).model(MODEL).build();
+             var child = AgentRuntime.builder().agentId("billing").sessionStore(store).provider(provider).model(MODEL).build()) {
+            parent.openSession("parent", principal).prompt("history");
+            for (boolean inherit : List.of(false, true)) {
+                var node = Flows.agent("child" + inherit, child).sessionIsolation(SessionIsolation.ISOLATED)
+                        .inheritParentHistory(inherit).build();
+                assertTrue(Flows.run(node, FlowContext.builder("parent").principal(principal).input("child").build()).isCompleted());
+            }
+            var parents = store.list(SessionQuery.builder().agentId("support").build());
+            assertEquals(1, parents.size());
+            assertEquals("parent", parents.get(0).id());
+            var children = store.list(SessionQuery.builder().agentId("billing").build());
+            assertEquals(2, children.size());
+            assertEquals(1, children.stream().filter(c -> "parent".equals(c.parentSessionId())).count());
+            for (var summary : children) {
+                var header = store.getHeader(summary.id()).orElseThrow();
+                assertEquals("billing", header.agentId());
+                assertEquals("tenant", header.tenantId());
+                assertEquals("alice", header.principalId());
+                var history = store.getActiveBranch(summary.id()).stream().map(SessionEntry.MessageEntry.class::cast)
+                        .map(entry -> entry.message().plainText()).toList();
+                assertEquals(header.parentSessionId() == null ? List.of("child", "ok")
+                        : List.of("history", "ok", "child", "ok"), history);
+            }
+        }
+    }
 
     @Test
     void sequentialMixesStepsAndAgentsWithTemplateInterpolationOutputsAndTokenUsage() {

@@ -91,6 +91,7 @@ public final class AgentFlowNode implements FlowNode, DeclaredOutputKey {
                 SessionStore store = runtime.sessionStore();
                 if (store.getHeader(effectiveSessionId).isEmpty() && store.getHeader(parentSessionId).isPresent()) {
                     SessionHeader childHeader = SessionHeader.builder(effectiveSessionId)
+                            .agentId(runtime.agentId())
                             .tenantId(context.principal().tenantId())
                             .principalId(context.principal().id())
                             .parentSessionId(parentSessionId)

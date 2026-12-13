@@ -141,9 +141,8 @@ final class WakeupDispatcher {
                 return WakeupOutcome.deferredSuspendedHitl();
             }
             // 先用已提交记录恢复旧租约遗留的命令，避免重新消费已落盘的输入。
-            Set<String> committedCmdIds = runtime.sessionStore().loadActiveWindow(sessionId)
-                    .map(w -> ControlPlaneBridge.collectCommittedCommandIds(w.entries()))
-                    .orElse(Set.of());
+            var window = runtime.sessionStore().loadActiveWindow(sessionId).map(w -> w.entries()).orElse(List.of());
+            var committedCmdIds = ControlPlaneBridge.collectCommittedCommandIds(window);
             controlPlane.releaseInFlightForStaleGeneration(sessionId, null, leaseEpoch, committedCmdIds);
 
             List<RunControlPlane.Command.Inject> drainedInjects =
@@ -167,11 +166,8 @@ final class WakeupDispatcher {
                 piggybackedInjects = others;
                 claimedInjectIds = List.copyOf(ids);
             }
-            Set<String> committedSchedules = ControlPlaneBridge.containsScheduleInject(drainedInjects)
-                    ? ControlPlaneBridge.collectCommittedScheduleOccurrences(
-                            runtime.sessionStore().getActiveBranch(sessionId))
-                    : Set.of();
-            ControlPlaneBridge.InjectedBatch batch = ControlPlaneBridge.mergeInjects(drainedInjects, committedSchedules);
+            var batch = ControlPlaneBridge.mergeInjects(drainedInjects, runtime, sessionId,
+                    () -> window);
             if (batch == null) {
                 if (!claimedInjectIds.isEmpty()) {
                     controlPlane.commitInFlightCommands(sessionId, claimedInjectIds, leaseEpoch);

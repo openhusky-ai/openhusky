@@ -16,6 +16,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Package-private bridge between {@link AgentLoop} and {@link RunControlPlane} that owns the
@@ -28,6 +29,10 @@ final class ControlPlaneBridge {
     static final String META_INJECT_SOURCE = "openhusky.injectSource";
     static final String META_INJECT_COUNT = "openhusky.injectCount";
     static final String META_CONSUMED_COMMAND_IDS = TurnMessageMetadata.META_CONSUMED_COMMAND_IDS;
+
+    private static final String COMMITTED_SCHEDULES = "openhusky.committedSchedules";
+    private static final String TRUNCATED = "openhusky.committedSchedulesTruncated";
+    private static final int MAX_SCHEDULES = 512;
 
     private static final int PREVIEW_MAX_CHARS = 240;
 
@@ -84,53 +89,70 @@ final class ControlPlaneBridge {
         return ids;
     }
 
-    static Set<String> collectCommittedScheduleOccurrences(List<SessionEntry> branch) {
-        if (branch == null || branch.isEmpty()) {
-            return Set.of();
+    private record Occurrence(String scheduleId, long fireCount) {}
+
+    static void foldCommittedSchedules(List<SessionEntry> branch, Map<String, Object> metadata) {
+        metadata.remove(COMMITTED_SCHEDULES);
+        metadata.remove(TRUNCATED);
+        Map<String, Long> maxima = new LinkedHashMap<>();
+        if (!scanSchedules(branch, new LinkedHashSet<>(), maxima)) {
+            return;
         }
-        Set<String> occurrences = new LinkedHashSet<>();
+        // 逆序扫描，保留最近出现的调度。截断后仍可证明命中，但不能据此排除旧记录。
+        if (maxima.size() > MAX_SCHEDULES) {
+            metadata.put(TRUNCATED, true);
+            var ids = maxima.keySet().iterator();
+            for (int i = 0; ids.hasNext(); i++) {
+                ids.next();
+                if (i >= MAX_SCHEDULES) ids.remove();
+            }
+        }
+        metadata.put(COMMITTED_SCHEDULES, Collections.unmodifiableMap(maxima));
+    }
+
+    private static boolean scanSchedules(List<SessionEntry> branch, Set<Occurrence> unresolved,
+                                         Map<String, Long> maxima) {
+        if (branch == null || branch.isEmpty()) {
+            return true;
+        }
+        boolean complete = branch.get(0).parentId() == null;
         boolean answeredByAssistant = false;
         for (int i = branch.size() - 1; i >= 0; i--) {
             SessionEntry entry = branch.get(i);
-            if (entry instanceof SessionEntry.MessageEntry me) {
-                if (me.message() instanceof Message.AssistantMessage am) {
-                    if (!Boolean.TRUE.equals(am.metadata().get("guardrailBlocked"))) {
-                        answeredByAssistant = true;
-                    }
-                } else if (me.message() instanceof Message.UserMessage um) {
-                    if (answeredByAssistant) {
-                        addCommittedScheduleOccurrences(um.metadata(), occurrences);
-                    }
-                    answeredByAssistant = false;
+            if (entry instanceof SessionEntry.CompactionEntry compact
+                    && compact.metadata().get(COMMITTED_SCHEDULES) instanceof Map<?, ?> marks) {
+                complete |= !Boolean.TRUE.equals(compact.metadata().get(TRUNCATED));
+                unresolved.removeIf(key -> marks.get(key.scheduleId()) instanceof Number high
+                        && key.fireCount() <= high.longValue());
+                if (maxima != null) {
+                    marks.forEach((id, high) -> {
+                        if (id instanceof String s && high instanceof Number n) {
+                            maxima.merge(s, n.longValue(), Math::max);
+                        }
+                    });
+                }
+                continue;
+            }
+            if (!(entry instanceof SessionEntry.MessageEntry me)) continue;
+            if (me.message() instanceof Message.AssistantMessage am) {
+                answeredByAssistant |= !Boolean.TRUE.equals(am.metadata().get("guardrailBlocked"));
+            } else if (me.message() instanceof Message.UserMessage um) {
+                if (!answeredByAssistant) continue;
+                answeredByAssistant = false;
+                Object raw = um.metadata().get(META_CONSUMED_COMMAND_IDS);
+                if (!(raw instanceof Collection<?> ids)) continue;
+                for (Object id : ids) {
+                    Occurrence key = parseScheduleOccurrenceFromCommandId(String.valueOf(id));
+                    if (key == null) continue;
+                    unresolved.remove(key);
+                    if (maxima != null) maxima.merge(key.scheduleId(), key.fireCount(), Math::max);
                 }
             }
         }
-        return occurrences;
+        return complete;
     }
 
-    private static void addCommittedScheduleOccurrences(Map<String, Object> meta, Set<String> target) {
-        if (meta == null || meta.isEmpty()) {
-            return;
-        }
-        Object scheduleId = meta.get("scheduleId");
-        Object fireCount = meta.get("fireCount");
-        if (scheduleId != null && fireCount != null) {
-            target.add(scheduleId + "\u0000" + fireCount);
-        }
-        Object rawIds = meta.get(META_CONSUMED_COMMAND_IDS);
-        if (rawIds instanceof Collection<?> col) {
-            for (Object item : col) {
-                if (item != null) {
-                    String parsed = parseScheduleOccurrenceFromCommandId(String.valueOf(item));
-                    if (parsed != null) {
-                        target.add(parsed);
-                    }
-                }
-            }
-        }
-    }
-
-    private static String parseScheduleOccurrenceFromCommandId(String commandId) {
+    private static Occurrence parseScheduleOccurrenceFromCommandId(String commandId) {
         if (commandId == null || !commandId.startsWith("sched:")) {
             return null;
         }
@@ -149,8 +171,11 @@ final class ControlPlaneBridge {
             return null;
         }
         String scheduleId = commandId.substring("sched:".length(), fireSep);
-        String fireCount = commandId.substring(fireSep + 1, attemptSep);
-        return scheduleId + "\u0000" + fireCount;
+        try {
+            return new Occurrence(scheduleId, Long.parseLong(commandId, fireSep + 1, attemptSep, 10));
+        } catch (NumberFormatException overflow) {
+            return null;
+        }
     }
 
     private static boolean isAsciiDigits(String text, int start, int end) {
@@ -258,15 +283,13 @@ final class ControlPlaneBridge {
                 : Message.UserMessage.of(text);
     }
 
-    InjectedBatch drainInjectMerged() {
+    InjectedBatch drainInjectMerged(RunWindowState window) {
         long gen = activeGeneration;
         List<RunControlPlane.Command.Inject> claimed = gen > 0L
                 ? runtime.controlPlane().claimInjectInFlight(sessionId, null, gen)
                 : runtime.controlPlane().drainInject(sessionId);
-        Set<String> committedSchedules = containsScheduleInject(claimed)
-                ? collectCommittedScheduleOccurrences(runtime.sessionStore().getActiveBranch(sessionId))
-                : Set.of();
-        InjectedBatch batch = mergeInjects(claimed, committedSchedules);
+        InjectedBatch batch = mergeInjects(claimed, runtime, sessionId,
+                () -> window.snapshotBranchAndProjection().branch());
         if (batch == null && gen > 0L && claimed != null && !claimed.isEmpty()) {
             List<String> blankIds = new ArrayList<>(claimed.size());
             for (RunControlPlane.Command.Inject cmd : claimed) {
@@ -279,29 +302,35 @@ final class ControlPlaneBridge {
         return batch;
     }
 
-    static InjectedBatch mergeInjects(List<RunControlPlane.Command.Inject> drained) {
-        return mergeInjects(drained, Set.of());
-    }
-
-    static InjectedBatch mergeInjects(List<RunControlPlane.Command.Inject> drained,
-                                      Set<String> committedScheduleOccurrences) {
+    static InjectedBatch mergeInjects(List<RunControlPlane.Command.Inject> drained, AgentRuntime runtime,
+                                      String sessionId, Supplier<List<SessionEntry>> window) {
         if (drained == null || drained.isEmpty()) {
             return null;
         }
+        Map<Occurrence, Integer> pending = new LinkedHashMap<>();
         List<String> allCommandIds = new ArrayList<>(drained.size());
-        for (RunControlPlane.Command.Inject cmd : drained) {
-            if (cmd != null && cmd.commandId() != null) {
-                allCommandIds.add(cmd.commandId());
+        for (int i = 0; i < drained.size(); i++) {
+            var cmd = drained.get(i);
+            if (cmd == null) continue;
+            allCommandIds.add(cmd.commandId());
+            Occurrence key = scheduleOccurrenceKey(cmd);
+            if (key != null) pending.put(key, i);
+        }
+        boolean hasSchedules = !pending.isEmpty();
+        if (hasSchedules) {
+            boolean complete = scanSchedules(window.get(), pending.keySet(), null);
+            if (!complete && !pending.isEmpty()) {
+                scanSchedules(runtime.sessionStore().getActiveBranch(sessionId), pending.keySet(), null);
             }
         }
-        List<RunControlPlane.Command.Inject> uncommitted = filterCommittedScheduleRetries(
-                drained, committedScheduleOccurrences);
-        List<RunControlPlane.Command.Inject> effective = deduplicateScheduleRetries(uncommitted);
-        List<String> texts = new ArrayList<>(effective.size());
+        List<String> texts = new ArrayList<>(drained.size());
         String primarySource = null;
         Map<String, Object> mergedMeta = new LinkedHashMap<>();
         int count = 0;
-        for (RunControlPlane.Command.Inject cmd : effective) {
+        for (int i = 0; i < drained.size(); i++) {
+            var cmd = drained.get(i);
+            Occurrence key = scheduleOccurrenceKey(cmd);
+            if (key != null && pending.getOrDefault(key, -1) != i) continue;
             if (cmd == null || cmd.text() == null || cmd.text().isBlank()) {
                 continue;
             }
@@ -336,84 +365,9 @@ final class ControlPlaneBridge {
         );
     }
 
-    static boolean containsScheduleInject(List<RunControlPlane.Command.Inject> drained) {
-        if (drained == null || drained.isEmpty()) {
-            return false;
-        }
-        for (RunControlPlane.Command.Inject cmd : drained) {
-            if (scheduleOccurrenceKey(cmd) != null) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static List<RunControlPlane.Command.Inject> filterCommittedScheduleRetries(
-            List<RunControlPlane.Command.Inject> drained,
-            Set<String> committedScheduleOccurrences) {
-        if (committedScheduleOccurrences == null || committedScheduleOccurrences.isEmpty()) {
-            return drained;
-        }
-        List<RunControlPlane.Command.Inject> filtered = null;
-        for (int i = 0; i < drained.size(); i++) {
-            RunControlPlane.Command.Inject cmd = drained.get(i);
-            String key = scheduleOccurrenceKey(cmd);
-            if (key != null && committedScheduleOccurrences.contains(key)) {
-                if (filtered == null) {
-                    filtered = new ArrayList<>(drained.size() - 1);
-                    for (int j = 0; j < i; j++) {
-                        filtered.add(drained.get(j));
-                    }
-                }
-            } else if (filtered != null) {
-                filtered.add(cmd);
-            }
-        }
-        return filtered != null ? filtered : drained;
-    }
-
-    private static List<RunControlPlane.Command.Inject> deduplicateScheduleRetries(
-            List<RunControlPlane.Command.Inject> drained) {
-        if (drained.size() <= 1) {
-            return drained;
-        }
-        Map<String, Integer> lastOccurrenceIndex = null;
-        boolean hasDuplicate = false;
-        for (int i = 0; i < drained.size(); i++) {
-            String key = scheduleOccurrenceKey(drained.get(i));
-            if (key != null) {
-                if (lastOccurrenceIndex == null) {
-                    lastOccurrenceIndex = new LinkedHashMap<>();
-                }
-                if (lastOccurrenceIndex.put(key, i) != null) {
-                    hasDuplicate = true;
-                }
-            }
-        }
-        if (!hasDuplicate) {
-            return drained;
-        }
-        List<RunControlPlane.Command.Inject> deduplicated = new ArrayList<>(drained.size());
-        for (int i = 0; i < drained.size(); i++) {
-            RunControlPlane.Command.Inject cmd = drained.get(i);
-            String key = scheduleOccurrenceKey(cmd);
-            if (key == null || lastOccurrenceIndex.get(key) == i) {
-                deduplicated.add(cmd);
-            }
-        }
-        return deduplicated;
-    }
-
-    private static String scheduleOccurrenceKey(RunControlPlane.Command.Inject cmd) {
-        if (cmd == null || !"SCHEDULE".equalsIgnoreCase(cmd.source()) || cmd.metadata() == null) {
-            return null;
-        }
-        Object scheduleId = cmd.metadata().get("scheduleId");
-        Object fireCount = cmd.metadata().get("fireCount");
-        if (scheduleId == null || fireCount == null) {
-            return null;
-        }
-        return scheduleId + "\u0000" + fireCount;
+    private static Occurrence scheduleOccurrenceKey(RunControlPlane.Command.Inject cmd) {
+        return cmd != null && "SCHEDULE".equalsIgnoreCase(cmd.source())
+                ? parseScheduleOccurrenceFromCommandId(cmd.commandId()) : null;
     }
 
     static String textPreview(String text) {

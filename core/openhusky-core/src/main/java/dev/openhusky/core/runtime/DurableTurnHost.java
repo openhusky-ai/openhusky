@@ -429,11 +429,8 @@ final class DurableTurnHost implements TurnExecutionHost {
         var commands = runtime.controlPlane().claimInjectInFlight(
                 sessionId, turnId, incarnation, ownership.executionGeneration());
         if (commands == null || commands.isEmpty()) return null;
-        Set<String> committedSchedules = ControlPlaneBridge.containsScheduleInject(commands)
-                ? ControlPlaneBridge.collectCommittedScheduleOccurrences(
-                        runtime.sessionStore().getActiveBranch(sessionId))
-                : Set.of();
-        var batch = ControlPlaneBridge.mergeInjects(commands, committedSchedules);
+        var batch = ControlPlaneBridge.mergeInjects(commands, runtime, sessionId,
+                () -> windowState.snapshotBranchAndProjection().branch());
         if (batch == null) {
             acknowledge(commands.stream().filter(Objects::nonNull).map(RunControlPlane.Command.Inject::commandId)
                     .filter(Objects::nonNull).toList());

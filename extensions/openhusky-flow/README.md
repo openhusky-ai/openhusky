@@ -16,7 +16,7 @@ Pure JDK 17+ (native JDK 21+ Virtual Threads via `HuskyExecutors`) lightweight d
 
 ## Primitives
 
-- **`Flows.agent(name, runtime)` (`AgentFlowNode`)**: Wraps any `AgentRuntime` with `{{var}}` prompt templating (`.inputTemplate(...)` / `.inputMapper(...)`), `.outputKey(...)` blackboard capture, per-node `.runOptions(...)` / `.runOptionsProvider(...)`, and `.sessionIsolation(SessionIsolation.SHARED | ISOLATED)` + `.inheritParentHistory(true)`.
+- **`Flows.agent(name, runtime)` (`AgentFlowNode`)**: Wraps any `AgentRuntime` with `{{var}}` prompt templating (`.inputTemplate(...)` / `.inputMapper(...)`), `.outputKey(...)` blackboard capture, per-node `.runOptions(...)` / `.runOptionsProvider(...)`, and `.sessionIsolation(SessionIsolation.SHARED | ISOLATED)` + `.inheritParentHistory(true)`. Newly isolated sessions use the executing runtime’s `agentId`, including forks that inherit another agent’s history. Existing session headers stay unchanged.
 - **`Flows.step(name[, outputKey], fn)` (`StepFlowNode`)**: Pure-Java deterministic transformation, validation, or API step consuming zero LLM tokens.
 - **`Flows.sequential(name, nodes...)` (`SequentialFlowNode`)**: Ordered pipeline that halts immediately on `FlowStatus.SUSPENDED_WAITING_APPROVAL`, `ABORTED`, or `FAILED`.
 - **`Flows.parallel(name[, failurePolicy], branches...)` (`ParallelFlowNode`)**: Virtual-thread fan-out/join with **mandatory isolated child sessions** (`<parentSessionId>-flow-<shortRunId>-<branch>-<idx>`) and branch-local blackboard deltas so sibling branches never contend on parent `SessionStore` or `FlowContext`. Supports `FailurePolicy.FAIL_FAST` and `FailurePolicy.COLLECT_ALL`, plus custom joiners via `Flows.parallelBuilder(name)`.
