@@ -35,7 +35,6 @@ import dev.openhusky.mcp.server.McpServerResourceTemplate;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -208,7 +207,7 @@ public final class McpBidirectionalExample {
                             )
                             .build();
 
-                    List<AgentEvent> agentEvents = new ArrayList<>();
+                    List<AgentEvent> agentEvents = new CopyOnWriteArrayList<>();
                     try (AgentRuntime clientRuntime = AgentRuntime.builder()
                             .provider(new ScriptedClientAgentProvider(model))
                             .model(model)
