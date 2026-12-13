@@ -10,6 +10,7 @@ import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableJsonCodec;
 import dev.openhusky.core.durable.DurableOwnership;
+import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.durable.DurableSessionAdoptionGuard;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.GuardrailDecision;
@@ -332,15 +333,20 @@ public final class JdbcTurnStore implements TurnStore {
 
     @Override
     public TurnStoreMetrics queryMetrics(Instant now) {
-        String sql = "SELECT COUNT(CASE WHEN status = 'SUSPENDED_UNKNOWN_EFFECT' THEN 1 END), "
-                + "COUNT(CASE WHEN status = 'SUSPENDED_WAITING_APPROVAL' THEN 1 END), "
-                + "COUNT(CASE WHEN continuation_phase IN ('CANCEL_CLEANUP_PENDING','FAILURE_CLEANUP_PENDING') THEN 1 END), "
-                + "MIN(CASE WHEN status IN ('SUSPENDED_UNKNOWN_EFFECT','SUSPENDED_WAITING_APPROVAL') THEN next_attempt_at END), "
-                + dialect.currentTimestampSql() + " FROM " + turnsTable + " WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            try (ResultSet rs = ps.executeQuery()) {
+        try (Connection conn = dataSource.getConnection()) {
+            boolean useUtcDecode = JdbcDurableSupport.usesMysqlUtcTimestamp(conn, dialect);
+            String sql = "SELECT COUNT(CASE WHEN status = 'SUSPENDED_UNKNOWN_EFFECT' THEN 1 END), "
+                    + "COUNT(CASE WHEN status = 'SUSPENDED_WAITING_APPROVAL' THEN 1 END), "
+                    + "COUNT(CASE WHEN continuation_phase IN ('CANCEL_CLEANUP_PENDING','FAILURE_CLEANUP_PENDING') THEN 1 END), "
+                    + "MIN(CASE WHEN status IN ('SUSPENDED_UNKNOWN_EFFECT','SUSPENDED_WAITING_APPROVAL') THEN next_attempt_at END), "
+                    + (useUtcDecode ? "UTC_TIMESTAMP(6)" : dialect.currentTimestampSql())
+                    + " FROM " + turnsTable + " WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')";
+            try (PreparedStatement ps = conn.prepareStatement(sql);
+                 ResultSet rs = ps.executeQuery()) {
                 rs.next();
-                Instant current = now != null ? now : clock != null ? clock.instant() : rs.getTimestamp(5).toInstant();
+                Instant current = now != null
+                        ? now
+                        : clock != null ? clock.instant() : JdbcDurableSupport.readDbCurrentTimestamp(rs, 5, useUtcDecode);
                 return TurnStoreMetrics.of(rs.getLong(1), rs.getLong(2), rs.getLong(3),
                         JdbcSupport.getInstantUtc(rs, 4), current);
             }
@@ -949,6 +955,19 @@ public final class JdbcTurnStore implements TurnStore {
             String errorMessage,
             Instant nowOverride
     ) {
+        return quarantineSessionAndFailTurn(turnId, ownership, null, quarantineReason, errorCode, errorMessage, nowOverride);
+    }
+
+    @Override
+    public TurnRecord quarantineSessionAndFailTurn(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    ) {
         Objects.requireNonNull(turnId, "turnId");
         Objects.requireNonNull(ownership, "ownership");
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
@@ -960,47 +979,62 @@ public final class JdbcTurnStore implements TurnStore {
                 throw new StaleTurnOwnershipException(turnId, ownership,
                         "Lease ownership lost while quarantining session for turn " + turnId);
             }
-
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE " + queuesTable
-                            + " SET quarantined = " + dialect.booleanTrueLiteral()
-                            + ", quarantine_reason = ?, updated_at = ?"
-                            + " WHERE session_id = ?")) {
-                ps.setString(1, quarantineReason);
-                JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
-                ps.setString(3, current.sessionId());
-                ps.executeUpdate();
-            }
-
-            ContinuationCheckpoint terminalCp = current.checkpoint().toBuilder()
-                    .phase(ContinuationPhase.TERMINAL)
-                    .activeStepInProgress(false)
-                    .build();
-            String sql = "UPDATE " + turnsTable + " SET "
-                    + "status = ?, continuation_phase = ?, checkpoint_json = ?, turn_index = ?, total_steps = ?, "
-                    + "step_in_turn = ?, active_step_in_progress = ?, handoff_count = ?, active_profile_id = ?, "
-                    + "last_committed_entry_id = ?, active_assistant_entry_id = ?, active_approval_id = ?, "
-                    + "unknown_tool_call_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, "
-                    + "total_cost_usd = ?, deadline_at = ?, termination_reason = ?, error_code = ?, "
-                    + "error_message = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
-                    + "lease_heartbeat_at = NULL, updated_at = ?, completed_at = ? "
-                    + RUNNING_OWNERSHIP_WHERE;
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, TurnStatus.FAILED.name());
-                int idx = bindCheckpointColumns(ps, 2, terminalCp);
-                ps.setString(idx++, RunTerminationReason.ERROR.name());
-                ps.setString(idx++, errorCode != null ? errorCode : "SESSION_BRANCH_DIVERGED");
-                ps.setString(idx++, errorMessage != null ? errorMessage : quarantineReason);
-                JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
-                JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
-                bindOwnershipWhere(ps, idx, turnId, ownership);
-                if (ps.executeUpdate() != 1) {
-                    throw new StaleTurnOwnershipException(turnId, ownership,
-                            "Ownership predicate failed quarantining turn " + turnId);
-                }
-            }
-            return readTurnInTransaction(conn, turnId).orElseThrow();
+            ContinuationCheckpoint sourceCp = checkpoint != null ? checkpoint : current.checkpoint();
+            return applyQuarantineInTransaction(
+                    conn, current, ownership, sourceCp, quarantineReason, errorCode, errorMessage, now);
         }, "Failed to quarantine session for turn " + turnId);
+    }
+
+    private TurnRecord applyQuarantineInTransaction(
+            Connection conn,
+            TurnRecord current,
+            DurableOwnership ownership,
+            ContinuationCheckpoint sourceCp,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant now
+    ) throws SQLException {
+        String turnId = current.turnId();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE " + queuesTable
+                        + " SET quarantined = " + dialect.booleanTrueLiteral()
+                        + ", quarantine_reason = ?, updated_at = ?"
+                        + " WHERE session_id = ?")) {
+            ps.setString(1, quarantineReason);
+            JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
+            ps.setString(3, current.sessionId());
+            ps.executeUpdate();
+        }
+
+        ContinuationCheckpoint terminalCp = sourceCp.toBuilder()
+                .phase(ContinuationPhase.TERMINAL)
+                .activeStepInProgress(false)
+                .build();
+        String sql = "UPDATE " + turnsTable + " SET "
+                + "status = ?, continuation_phase = ?, checkpoint_json = ?, turn_index = ?, total_steps = ?, "
+                + "step_in_turn = ?, active_step_in_progress = ?, handoff_count = ?, active_profile_id = ?, "
+                + "last_committed_entry_id = ?, active_assistant_entry_id = ?, active_approval_id = ?, "
+                + "unknown_tool_call_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, "
+                + "total_cost_usd = ?, deadline_at = ?, termination_reason = ?, error_code = ?, "
+                + "error_message = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
+                + "lease_heartbeat_at = NULL, updated_at = ?, completed_at = ? "
+                + RUNNING_OWNERSHIP_WHERE;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, TurnStatus.FAILED.name());
+            int idx = bindCheckpointColumns(ps, 2, terminalCp);
+            ps.setString(idx++, RunTerminationReason.ERROR.name());
+            ps.setString(idx++, errorCode != null ? errorCode : "SESSION_BRANCH_DIVERGED");
+            ps.setString(idx++, errorMessage != null ? errorMessage : quarantineReason);
+            JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
+            JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
+            bindOwnershipWhere(ps, idx, turnId, ownership);
+            if (ps.executeUpdate() != 1) {
+                throw new StaleTurnOwnershipException(turnId, ownership,
+                        "Ownership predicate failed quarantining turn " + turnId);
+            }
+        }
+        return readTurnInTransaction(conn, turnId).orElseThrow();
     }
 
     @Override
@@ -1009,12 +1043,23 @@ public final class JdbcTurnStore implements TurnStore {
             Duration retryBackoff,
             Instant nowOverride
     ) {
+        return reclaimStaleRunning(maxBatchSize, retryBackoff, DurableTurnRuntime.DEFAULT_MAX_CLEANUP_ATTEMPTS, nowOverride);
+    }
+
+    @Override
+    public List<TurnRecord> reclaimStaleRunning(
+            int maxBatchSize,
+            Duration retryBackoff,
+            int maxCleanupAttempts,
+            Instant nowOverride
+    ) {
         int limit = maxBatchSize <= 0 ? 50 : maxBatchSize;
+        int effectiveMaxCleanup = Math.max(1, maxCleanupAttempts);
         Duration delay = retryBackoff != null ? retryBackoff : Duration.ZERO;
         List<StaleCandidate> candidates = findStaleRunningCandidates(limit, nowOverride);
         List<TurnRecord> reclaimed = new ArrayList<>();
         for (StaleCandidate candidate : candidates) {
-            Optional<TurnRecord> rec = reclaimSingleStale(candidate, delay, nowOverride);
+            Optional<TurnRecord> rec = reclaimSingleStale(candidate, delay, effectiveMaxCleanup, nowOverride);
             rec.ifPresent(reclaimed::add);
         }
         return List.copyOf(reclaimed);
@@ -1050,6 +1095,7 @@ public final class JdbcTurnStore implements TurnStore {
     private Optional<TurnRecord> reclaimSingleStale(
             StaleCandidate candidate,
             Duration retryBackoff,
+            int maxCleanupAttempts,
             Instant nowOverride
     ) {
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
@@ -1073,16 +1119,70 @@ public final class JdbcTurnStore implements TurnStore {
                 return Optional.empty();
             }
             leaseManager.revokeRunningWriter(conn, turn.sessionId(), turn.leaseFencingToken(), now);
+
+            ContinuationCheckpoint currentCp = turn.checkpoint();
+            boolean alreadyInCleanup = currentCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || currentCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+            if (alreadyInCleanup) {
+                int nextCleanupAttempts = currentCp.cleanupAttempts() + 1;
+                ContinuationPhase cleanupPhase = turn.cancelRequested()
+                        ? ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        : currentCp.phase();
+                if (nextCleanupAttempts >= maxCleanupAttempts) {
+                    String qReason = "Durable turn '" + turn.turnId() + "' failed cleanup ("
+                            + cleanupPhase + ") after " + nextCleanupAttempts
+                            + " attempt(s): LEASE_EXPIRED_DURING_CLEANUP";
+                    ContinuationCheckpoint exhaustedCp = currentCp.toBuilder()
+                            .phase(cleanupPhase)
+                            .cleanupAttempts(nextCleanupAttempts)
+                            .build();
+                    String errMsg = currentCp.pendingErrorMessage() != null && !currentCp.pendingErrorMessage().isBlank()
+                            ? currentCp.pendingErrorMessage()
+                            : qReason;
+                    DurableOwnership expiredOwnership = turn.ownership().orElseThrow();
+                    return Optional.of(applyQuarantineInTransaction(
+                            conn, turn, expiredOwnership, exhaustedCp, qReason,
+                            "CLEANUP_FAILED_QUARANTINED", errMsg, now));
+                }
+                ContinuationCheckpoint nextCp = currentCp.toBuilder()
+                        .phase(cleanupPhase)
+                        .cleanupAttempts(nextCleanupAttempts)
+                        .build();
+                boolean switchingToCancelCleanup = currentCp.phase() != ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        && cleanupPhase == ContinuationPhase.CANCEL_CLEANUP_PENDING;
+                Instant nextAttemptAt = switchingToCancelCleanup
+                        ? now
+                        : JdbcDurableSupport.truncateMicros(now.plus(retryBackoff));
+                String sql = "UPDATE " + turnsTable + " SET "
+                        + "status = ?, continuation_phase = ?, checkpoint_json = ?, "
+                        + "next_attempt_at = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
+                        + "lease_heartbeat_at = NULL, updated_at = ? "
+                        + "WHERE turn_id = ? AND status = ? AND lease_fencing_token = ?";
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setString(1, TurnStatus.QUEUED.name());
+                    ps.setString(2, nextCp.phase().name());
+                    ps.setString(3, DurableJsonCodec.encodeCheckpointExtra(nextCp));
+                    JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(nextAttemptAt));
+                    JdbcSupport.setTimestampUtc(ps, 5, Timestamp.from(now));
+                    ps.setString(6, turn.turnId());
+                    ps.setString(7, TurnStatus.RUNNING.name());
+                    ps.setLong(8, candidate.fencingToken());
+                    if (ps.executeUpdate() != 1) {
+                        conn.rollback();
+                        return Optional.empty();
+                    }
+                }
+                return readTurnInTransaction(conn, turn.turnId());
+            }
+
             if (turn.cancelRequested()) {
-                return Optional.of(parkTurn(conn, turn, TurnStatus.QUEUED, turn.checkpoint(), now));
+                return Optional.of(parkTurn(conn, turn, TurnStatus.QUEUED, currentCp, now));
             }
 
             int nextRecovery = turn.recoveryAttempts() + 1;
-            ContinuationCheckpoint nextCp = turn.checkpoint();
+            ContinuationCheckpoint nextCp = currentCp;
             Instant nextAttemptAt = JdbcDurableSupport.truncateMicros(now.plus(retryBackoff));
-            boolean alreadyInCleanup = nextCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
-                    || nextCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
-            if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
+            if (nextRecovery >= turn.maxAttempts()) {
                 nextCp = nextCp.toBuilder()
                         .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                         .pendingErrorCode("RECOVERY_ATTEMPTS_EXHAUSTED")

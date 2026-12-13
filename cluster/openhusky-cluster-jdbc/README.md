@@ -75,6 +75,11 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
 ```
 
 > **Advanced per-store tuning:** Individual store builders (`JdbcSessionLeaseManager.builder(...)`, `JdbcSessionStore.builder(...)`, `JdbcArtifactStore.builder(...)`, etc.) remain available when you need per-store overrides such as custom `maxObjectBytes`; when assembling `JdbcSessionStore` manually alongside `JdbcSessionLeaseManager`, always wire `.fencingGuard(leaseManager.fencingGuard())`.
+>
+> **MySQL / MariaDB timezone & upgrade guidance:**
+> - **No shared-pool mutation:** OpenHusky never executes `SET SESSION time_zone` on borrowed connections, keeping shared connection pools untouched. On real MySQL / MariaDB servers, DB-clock queries (`clock == null`) use `UTC_TIMESTAMP(6)` directly.
+> - **Consistent session timezone:** All pods sharing a MySQL database must use the same session timezone; UTC (`connectionTimeZone=%2B00:00&forceConnectionTimeZoneToSession=true` or server `--default-time-zone=+00:00`) is strongly recommended to prevent DST gaps and cross-pod drift.
+> - **Rolling-upgrade prerequisite:** Zero-downtime mixed-version rolling upgrades from earlier OpenHusky releases are safe **only** when you have verified that legacy pods' JDBC `ResultSet.getTimestamp` decoding timezone agrees with the MySQL session timezone (i.e., legacy pods' `SELECT CURRENT_TIMESTAMP` decoded to real UTC `Instant.now()`, such as UTC JVM + UTC MySQL session, or Connector/J `connectionTimeZone=%2B00:00&forceConnectionTimeZoneToSession=true&preserveInstants=true`). Whenever that agreement is absent or unverified — including UTC MySQL sessions queried from a non-UTC JVM under Connector/J's default `connectionTimeZone=LOCAL`, or non-UTC MySQL sessions queried from a UTC JVM — **do not run old and new pods concurrently** (old and new clocks can diverge by hours and cause premature lease reclamation). Instead, perform a coordinated cutover: stop all old pods first, clear stale leases and reconcile any skewed `next_run_at`/`next_attempt_at`/`deadline_at` rows (converting existing `TIMESTAMP(6)` columns if migrating session timezone to UTC), and then start the upgraded pods together.
 
 ## Testing
 

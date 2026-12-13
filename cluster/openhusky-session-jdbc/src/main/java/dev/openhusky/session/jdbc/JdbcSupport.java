@@ -2,6 +2,7 @@ package dev.openhusky.session.jdbc;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -9,6 +10,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Calendar;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.TimeZone;
 import java.util.function.Function;
@@ -117,6 +119,21 @@ public final class JdbcSupport {
     public static Instant getInstantUtc(ResultSet rs, int index) throws SQLException {
         Timestamp ts = rs.getTimestamp(index, Calendar.getInstance(UTC));
         return ts == null ? null : ts.toInstant();
+    }
+
+    /**
+     * Returns {@code true} when {@code conn} is connected to a real MySQL or MariaDB server
+     * (and NOT an H2 compatibility-mode database).
+     */
+    public static boolean isMysqlOrMariaDbServer(Connection conn) throws SQLException {
+        Objects.requireNonNull(conn, "conn");
+        DatabaseMetaData meta = conn.getMetaData();
+        String product = meta != null ? meta.getDatabaseProductName() : null;
+        if (product == null) {
+            return false;
+        }
+        String lower = product.toLowerCase(Locale.ROOT);
+        return (lower.contains("mysql") || lower.contains("mariadb")) && !lower.contains("h2");
     }
 
     public static void rollbackQuietly(Connection conn) {

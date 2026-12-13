@@ -934,26 +934,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
     }
 
     private Instant resolveNow(Connection conn, Instant nowOverride) throws SQLException {
-        if (nowOverride != null) {
-            return truncateMicros(nowOverride);
-        }
-        if (clock != null) {
-            return truncateMicros(clock.instant());
-        }
-        return queryDbCurrentTimestamp(conn);
-    }
-
-    private Instant queryDbCurrentTimestamp(Connection conn) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(dialect.currentTimestampQuerySql());
-             ResultSet rs = ps.executeQuery()) {
-            if (rs.next()) {
-                Timestamp ts = rs.getTimestamp(1);
-                if (ts != null) {
-                    return truncateMicros(ts.toInstant());
-                }
-            }
-        }
-        return truncateMicros(Instant.now());
+        return JdbcDurableSupport.resolveNow(conn, dialect, clock, nowOverride);
     }
 
     private void validateMysqlTimestamp(String fieldName, Instant value) {

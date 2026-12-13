@@ -715,6 +715,19 @@ public final class InMemoryTurnStore implements TurnStore {
             String errorMessage,
             Instant nowOverride
     ) {
+        return quarantineSessionAndFailTurn(turnId, ownership, null, quarantineReason, errorCode, errorMessage, nowOverride);
+    }
+
+    @Override
+    public TurnRecord quarantineSessionAndFailTurn(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    ) {
         Objects.requireNonNull(turnId, "turnId");
         Objects.requireNonNull(ownership, "ownership");
         Instant now = resolveNow(nowOverride);
@@ -723,32 +736,43 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = requireRunningOwned(turnId, ownership);
             advanceLeaseOnRelease(turn.sessionId(), ownership, now);
-
-            SessionQueueState queue = queues.get(turn.sessionId());
-            if (queue != null) {
-                queue.quarantined = true;
-                queue.quarantineReason = quarantineReason;
-                queue.updatedAt = now;
-            }
-
-            ContinuationCheckpoint terminalCp = turn.checkpoint().toBuilder()
-                    .phase(ContinuationPhase.TERMINAL)
-                    .activeStepInProgress(false)
-                    .build();
-
-            TurnRecord updated = copyTurn(turn, TurnStatus.FAILED, terminalCp,
-                    turn.recoveryAttempts(), turn.yieldCount(),
-                    null, 0L, null,
-                    turn.nextAttemptAt(), turn.cancelRequested(), turn.cancelReason(),
-                    RunTerminationReason.ERROR, null,
-                    errorCode != null ? errorCode : "SESSION_BRANCH_DIVERGED",
-                    errorMessage != null ? errorMessage : quarantineReason,
-                    now, now);
-            turnsById.put(turnId, updated);
-            return updated;
+            return applyQuarantineLocked(turn, checkpoint != null ? checkpoint : turn.checkpoint(),
+                    quarantineReason, errorCode, errorMessage, now);
         } finally {
             lock.unlock();
         }
+    }
+
+    private TurnRecord applyQuarantineLocked(
+            TurnRecord turn,
+            ContinuationCheckpoint sourceCp,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant now
+    ) {
+        SessionQueueState queue = queues.get(turn.sessionId());
+        if (queue != null) {
+            queue.quarantined = true;
+            queue.quarantineReason = quarantineReason;
+            queue.updatedAt = now;
+        }
+
+        ContinuationCheckpoint terminalCp = sourceCp.toBuilder()
+                .phase(ContinuationPhase.TERMINAL)
+                .activeStepInProgress(false)
+                .build();
+
+        TurnRecord updated = copyTurn(turn, TurnStatus.FAILED, terminalCp,
+                turn.recoveryAttempts(), turn.yieldCount(),
+                null, 0L, null,
+                turn.nextAttemptAt(), turn.cancelRequested(), turn.cancelReason(),
+                RunTerminationReason.ERROR, null,
+                errorCode != null ? errorCode : "SESSION_BRANCH_DIVERGED",
+                errorMessage != null ? errorMessage : quarantineReason,
+                now, now);
+        turnsById.put(turn.turnId(), updated);
+        return updated;
     }
 
     @Override
@@ -757,7 +781,18 @@ public final class InMemoryTurnStore implements TurnStore {
             Duration retryBackoff,
             Instant nowOverride
     ) {
+        return reclaimStaleRunning(maxBatchSize, retryBackoff, DurableTurnRuntime.DEFAULT_MAX_CLEANUP_ATTEMPTS, nowOverride);
+    }
+
+    @Override
+    public List<TurnRecord> reclaimStaleRunning(
+            int maxBatchSize,
+            Duration retryBackoff,
+            int maxCleanupAttempts,
+            Instant nowOverride
+    ) {
         int limit = maxBatchSize <= 0 ? 50 : maxBatchSize;
+        int effectiveMaxCleanup = Math.max(1, maxCleanupAttempts);
         Duration delay = retryBackoff != null ? retryBackoff : Duration.ZERO;
         Instant now = resolveNow(nowOverride);
 
@@ -789,16 +824,55 @@ public final class InMemoryTurnStore implements TurnStore {
                     continue;
                 }
 
+                ContinuationCheckpoint currentCp = turn.checkpoint();
+                boolean alreadyInCleanup = currentCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        || currentCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+                if (alreadyInCleanup) {
+                    int nextCleanupAttempts = currentCp.cleanupAttempts() + 1;
+                    ContinuationPhase cleanupPhase = turn.cancelRequested()
+                            ? ContinuationPhase.CANCEL_CLEANUP_PENDING
+                            : currentCp.phase();
+                    if (nextCleanupAttempts >= effectiveMaxCleanup) {
+                        String qReason = "Durable turn '" + turn.turnId() + "' failed cleanup ("
+                                + cleanupPhase + ") after " + nextCleanupAttempts
+                                + " attempt(s): LEASE_EXPIRED_DURING_CLEANUP";
+                        ContinuationCheckpoint exhaustedCp = currentCp.toBuilder()
+                                .phase(cleanupPhase)
+                                .cleanupAttempts(nextCleanupAttempts)
+                                .build();
+                        String errMsg = currentCp.pendingErrorMessage() != null && !currentCp.pendingErrorMessage().isBlank()
+                                ? currentCp.pendingErrorMessage()
+                                : qReason;
+                        reclaimed.add(applyQuarantineLocked(turn, exhaustedCp, qReason,
+                                "CLEANUP_FAILED_QUARANTINED", errMsg, now));
+                        continue;
+                    }
+                    ContinuationCheckpoint nextCp = currentCp.toBuilder()
+                            .phase(cleanupPhase)
+                            .cleanupAttempts(nextCleanupAttempts)
+                            .build();
+                    boolean switchingToCancelCleanup = currentCp.phase() != ContinuationPhase.CANCEL_CLEANUP_PENDING
+                            && cleanupPhase == ContinuationPhase.CANCEL_CLEANUP_PENDING;
+                    Instant nextAttemptAt = switchingToCancelCleanup ? now : now.plus(delay);
+                    TurnRecord updated = copyTurn(turn, TurnStatus.QUEUED, nextCp,
+                            turn.recoveryAttempts(), turn.yieldCount(),
+                            null, 0L, null,
+                            nextAttemptAt, turn.cancelRequested(), turn.cancelReason(),
+                            turn.terminationReason(), turn.finalOutputText(),
+                            turn.errorCode(), turn.errorMessage(), now, null);
+                    turnsById.put(turn.turnId(), updated);
+                    reclaimed.add(updated);
+                    continue;
+                }
+
                 if (turn.cancelRequested()) {
-                    reclaimed.add(queueCancellation(turn, turn.checkpoint(), now));
+                    reclaimed.add(queueCancellation(turn, currentCp, now));
                     continue;
                 }
                 int nextRecovery = turn.recoveryAttempts() + 1;
-                ContinuationCheckpoint nextCp = turn.checkpoint();
+                ContinuationCheckpoint nextCp = currentCp;
                 Instant nextAttemptAt = now.plus(delay);
-                boolean alreadyInCleanup = nextCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
-                        || nextCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
-                if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
+                if (nextRecovery >= turn.maxAttempts()) {
                     nextCp = nextCp.toBuilder()
                             .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                             .pendingErrorCode("RECOVERY_ATTEMPTS_EXHAUSTED")

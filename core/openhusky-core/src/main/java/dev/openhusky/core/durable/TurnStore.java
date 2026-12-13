@@ -207,6 +207,23 @@ public interface TurnStore {
     );
 
     /**
+     * Variant of {@link #quarantineSessionAndFailTurn(String, DurableOwnership, String, String, String, Instant)}
+     * that persists an updated {@link ContinuationCheckpoint} (such as incremented {@code cleanupAttempts})
+     * atomically alongside the terminal quarantine transition.
+     */
+    default TurnRecord quarantineSessionAndFailTurn(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            String quarantineReason,
+            String errorCode,
+            String errorMessage,
+            Instant nowOverride
+    ) {
+        return quarantineSessionAndFailTurn(turnId, ownership, quarantineReason, errorCode, errorMessage, nowOverride);
+    }
+
+    /**
      * Reclaims {@code RUNNING} turns whose session lease has expired ({@code expires_at <= now}):
      * atomically verifies lease expiry, advances {@code fencing_token = fencing_token + 1}, increments
      * {@code recovery_attempts} (routing to {@link ContinuationPhase#FAILURE_CLEANUP_PENDING} if
@@ -217,6 +234,26 @@ public interface TurnStore {
             Duration retryBackoff,
             Instant nowOverride
     );
+
+    /**
+     * Reclaims expired {@code RUNNING} turns while enforcing {@code maxCleanupAttempts} for turns
+     * already in {@link ContinuationPhase#CANCEL_CLEANUP_PENDING} or
+     * {@link ContinuationPhase#FAILURE_CLEANUP_PENDING}. When a cleanup attempt reaches
+     * {@code maxCleanupAttempts}, the store atomically quarantines the session (preserving
+     * {@code active_turn_id}) and marks the turn {@link TurnStatus#FAILED} with error code
+     * {@code CLEANUP_FAILED_QUARANTINED}.
+     *
+     * <p>External {@code TurnStore} implementations should override this method to gain bounded
+     * cleanup-phase crash reclamation; the default delegates to the 3-argument overload.</p>
+     */
+    default List<TurnRecord> reclaimStaleRunning(
+            int maxBatchSize,
+            Duration retryBackoff,
+            int maxCleanupAttempts,
+            Instant nowOverride
+    ) {
+        return reclaimStaleRunning(maxBatchSize, retryBackoff, nowOverride);
+    }
 
     /**
      * Authoritative turn cancellation (RFC-028 §5.3):

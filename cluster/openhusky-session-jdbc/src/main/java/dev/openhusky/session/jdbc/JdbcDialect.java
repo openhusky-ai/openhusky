@@ -168,6 +168,14 @@ public enum JdbcDialect implements SqlDialect {
     }
 
     /**
+     * Returns the dialect-appropriate current-timestamp SQL expression preserving sub-second precision.
+     */
+    @Override
+    public String currentTimestampSql() {
+        return this == MYSQL ? "CURRENT_TIMESTAMP(6)" : "CURRENT_TIMESTAMP";
+    }
+
+    /**
      * Returns {@code true} when the dialect supports {@code CREATE INDEX IF NOT EXISTS}.
      */
     @Override

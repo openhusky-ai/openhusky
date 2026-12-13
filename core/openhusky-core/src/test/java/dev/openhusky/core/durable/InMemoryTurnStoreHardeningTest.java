@@ -88,4 +88,120 @@ class InMemoryTurnStoreHardeningTest {
                 RunTerminationReason.ABORTED, null, null, null, now.plusSeconds(3));
         assertEquals(new TurnStoreMetrics(1, 0, 0, 0), store.queryMetrics(now));
     }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3})
+    void reclaimStaleRunningBoundsCleanupPhaseCrashesAndPreservesHead(int maxCleanup) {
+        var clock = Clock.fixed(now, ZoneOffset.UTC);
+        var sessions = new InMemorySessionStore();
+        var leases = new InMemorySessionLeaseManager(clock, sessions);
+        var turns = new InMemoryTurnStore(leases, sessions, new InMemoryApprovalStore(clock), clock);
+        turns.submit(Principal.anonymous(), TurnSubmission.builder("s", "hello").turnId("s").build(), null, now);
+        turns.submit(Principal.anonymous(), TurnSubmission.builder("s", "successor").turnId("t2").build(), null, now);
+        var c = turns.claimNextRunnable("pod", Duration.ofSeconds(60), now).orElseThrow();
+        // Enter FAILURE_CLEANUP_PENDING
+        var failCp = c.turn().checkpoint().toBuilder()
+                .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                .pendingErrorCode("BOOM")
+                .pendingErrorMessage("boom")
+                .build();
+        turns.updateCheckpoint("s", c.ownership(), failCp, now);
+
+        Instant t = now;
+        for (int attempt = 1; attempt <= maxCleanup; attempt++) {
+            t = t.plusSeconds(61);
+            var reclaimed = turns.reclaimStaleRunning(10, Duration.ZERO, maxCleanup, t);
+            assertEquals(1, reclaimed.size());
+            var rec = reclaimed.get(0);
+            assertEquals(attempt, rec.checkpoint().cleanupAttempts());
+            if (attempt < maxCleanup) {
+                assertEquals(TurnStatus.QUEUED, rec.status());
+                assertEquals(attempt == 1 ? ContinuationPhase.FAILURE_CLEANUP_PENDING : ContinuationPhase.CANCEL_CLEANUP_PENDING,
+                        rec.continuationPhase());
+                // Cancel arriving mid-failure-cleanup must preserve consumed cleanup budget
+                if (attempt == 1) {
+                    turns.requestCancel("s", "alice", "stop", t);
+                }
+                c = turns.claimNextRunnable("w-" + attempt, Duration.ofSeconds(60), t).orElseThrow();
+                if (attempt == 1) {
+                    assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, c.turn().continuationPhase());
+                    assertEquals(1, c.turn().checkpoint().cleanupAttempts());
+                }
+            } else {
+                assertEquals(TurnStatus.FAILED, rec.status());
+                assertEquals(ContinuationPhase.TERMINAL, rec.continuationPhase());
+                assertEquals("CLEANUP_FAILED_QUARANTINED", rec.errorCode());
+                assertTrue(turns.isQuarantined("s"));
+                // Successor turn must remain blocked under quarantined session
+                assertTrue(turns.claimNextRunnable("w-after", Duration.ofSeconds(60), t).isEmpty());
+                // Stale owner must be rejected
+                final var staleOwner = c.ownership();
+                final var staleTime = t;
+                assertThrows(StaleTurnOwnershipException.class, () -> turns.markTerminal(
+                        "s", staleOwner, TurnStatus.COMPLETED, failCp,
+                        RunTerminationReason.COMPLETED, "late", null, null, staleTime));
+            }
+        }
+    }
+
+    @Test
+    void synchronousQuarantinePersistsUpdatedCleanupAttemptsCheckpoint() {
+        var c = start("s");
+        var exhaustedCp = c.turn().checkpoint().toBuilder()
+                .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                .cleanupAttempts(3)
+                .build();
+        var failed = store.quarantineSessionAndFailTurn(
+                "s", c.ownership(), exhaustedCp, "cleanup failed", "CLEANUP_FAILED_QUARANTINED", "err", now);
+        assertEquals(TurnStatus.FAILED, failed.status());
+        assertEquals(ContinuationPhase.TERMINAL, failed.continuationPhase());
+        assertEquals(3, failed.checkpoint().cleanupAttempts());
+        assertTrue(store.isQuarantined("s"));
+    }
+
+    @Test
+    void reclaimFailureCleanupWithCancelRequestedSwitchesImmediatelyAndBackoffsSubsequentCancelCrash() {
+        var sessions = new InMemorySessionStore();
+        var clock = Clock.fixed(now, ZoneOffset.UTC);
+        var leases = new InMemorySessionLeaseManager(clock, sessions);
+        var turns = new InMemoryTurnStore(leases, sessions, new InMemoryApprovalStore(clock), clock);
+
+        turns.submit(Principal.anonymous(), TurnSubmission.builder("s", "hello").turnId("s").build(), null, now);
+        var c = turns.claimNextRunnable("pod", Duration.ofSeconds(60), now).orElseThrow();
+        var failCp = c.turn().checkpoint().toBuilder()
+                .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                .pendingErrorCode("BOOM")
+                .pendingErrorMessage("boom")
+                .build();
+        turns.updateCheckpoint("s", c.ownership(), failCp, now);
+        // Cancel arrives while worker is in FAILURE_CLEANUP_PENDING (still RUNNING)
+        turns.requestCancel("s", "alice", "cancel now", now.plusSeconds(1));
+
+        Duration backoff = Duration.ofMinutes(5);
+        Instant t1 = now.plusSeconds(65);
+        var r1 = turns.reclaimStaleRunning(10, backoff, 3, t1);
+        assertEquals(1, r1.size());
+        var rec1 = r1.get(0);
+        assertEquals(TurnStatus.QUEUED, rec1.status());
+        assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, rec1.continuationPhase());
+        assertEquals(1, rec1.checkpoint().cleanupAttempts());
+        assertEquals(t1, rec1.nextAttemptAt(),
+                "First transition from FAILURE_CLEANUP_PENDING to CANCEL_CLEANUP_PENDING must be immediately claimable");
+
+        // Immediately claimable at t1 (not delayed by 5-minute backoff)
+        var c2 = turns.claimNextRunnable("w-cancel", Duration.ofSeconds(60), t1).orElseThrow();
+        assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, c2.turn().continuationPhase());
+
+        // Subsequent crash already IN CANCEL_CLEANUP_PENDING must apply backoff
+        Instant t2 = t1.plusSeconds(65);
+        var r2 = turns.reclaimStaleRunning(10, backoff, 3, t2);
+        assertEquals(1, r2.size());
+        var rec2 = r2.get(0);
+        assertEquals(TurnStatus.QUEUED, rec2.status());
+        assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, rec2.continuationPhase());
+        assertEquals(2, rec2.checkpoint().cleanupAttempts());
+        assertEquals(t2.plus(backoff), rec2.nextAttemptAt(),
+                "Repeated crash already in CANCEL_CLEANUP_PENDING must apply retry backoff");
+        assertTrue(turns.claimNextRunnable("w-early", Duration.ofSeconds(60), t2).isEmpty());
+    }
 }

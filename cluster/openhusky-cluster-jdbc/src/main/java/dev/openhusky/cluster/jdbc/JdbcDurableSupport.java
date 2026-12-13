@@ -4,6 +4,7 @@ import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.session.SessionException;
+import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
 import dev.openhusky.session.jdbc.SqlDialect;
 
@@ -40,17 +41,39 @@ final class JdbcDurableSupport {
         return queryDbCurrentTimestamp(conn, dialect);
     }
 
+    static boolean usesMysqlUtcTimestamp(Connection conn, SqlDialect dialect) throws SQLException {
+        return dialect == JdbcDialect.MYSQL && JdbcSupport.isMysqlOrMariaDbServer(conn);
+    }
+
+    static String currentTimestampExprSql(Connection conn, SqlDialect dialect) throws SQLException {
+        return usesMysqlUtcTimestamp(conn, dialect) ? "UTC_TIMESTAMP(6)" : dialect.currentTimestampSql();
+    }
+
+    static String currentTimestampQuerySql(Connection conn, SqlDialect dialect) throws SQLException {
+        return usesMysqlUtcTimestamp(conn, dialect) ? "SELECT UTC_TIMESTAMP(6)" : dialect.currentTimestampQuerySql();
+    }
+
+    static Instant readDbCurrentTimestamp(ResultSet rs, int index, boolean useUtcDecode) throws SQLException {
+        if (useUtcDecode) {
+            return JdbcSupport.getInstantUtc(rs, index);
+        }
+        Timestamp ts = rs.getTimestamp(index);
+        return ts == null ? null : ts.toInstant();
+    }
+
     static Instant queryDbCurrentTimestamp(Connection conn, SqlDialect dialect) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(dialect.currentTimestampQuerySql());
+        boolean useUtcDecode = usesMysqlUtcTimestamp(conn, dialect);
+        String sql = useUtcDecode ? "SELECT UTC_TIMESTAMP(6)" : dialect.currentTimestampQuerySql();
+        try (PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             if (rs.next()) {
-                Timestamp ts = rs.getTimestamp(1);
-                if (ts != null) {
-                    return truncateMicros(ts.toInstant());
+                Instant dbNow = readDbCurrentTimestamp(rs, 1, useUtcDecode);
+                if (dbNow != null) {
+                    return truncateMicros(dbNow);
                 }
             }
         }
-        return truncateMicros(Instant.now());
+        throw new SQLException("Database current timestamp query returned no value: " + sql);
     }
 
     static Instant truncateMicros(Instant instant) {

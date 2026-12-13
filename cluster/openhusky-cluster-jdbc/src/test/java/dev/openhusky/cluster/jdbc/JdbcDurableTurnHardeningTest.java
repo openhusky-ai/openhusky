@@ -1,6 +1,7 @@
 package dev.openhusky.cluster.jdbc;
 
 import dev.openhusky.agui.AgUiEvent;
+import dev.openhusky.agui.DurableAgUiStreamBridge;
 import dev.openhusky.agui.EventStreamLog;
 import dev.openhusky.agui.StaleStreamWriteException;
 import dev.openhusky.ai.model.Message;
@@ -30,12 +31,20 @@ import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
 import dev.openhusky.core.runtime.SessionAccessPolicy;
+import dev.openhusky.core.schedule.OverlapPolicy;
+import dev.openhusky.core.schedule.ScheduleDeliveryMode;
+import dev.openhusky.core.schedule.ScheduleKind;
+import dev.openhusky.core.schedule.ScheduleQuotas;
+import dev.openhusky.core.schedule.ScheduleRecord;
+import dev.openhusky.core.schedule.ScheduleStatus;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.StaleSessionWriteException;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
+import dev.openhusky.session.jdbc.JdbcSupport;
+import dev.openhusky.session.jdbc.SqlDialect;
 import org.h2.jdbcx.JdbcConnectionPool;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -44,11 +53,19 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.sql.DataSource;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -589,6 +606,295 @@ class JdbcDurableTurnHardeningTest {
             assertEquals(1, log.purgeStaleUnterminated(NOW.plusSeconds(1)));
             assertEquals(snapshot, log.loadOpenSpans("t1"));
             assertEquals(1, log.readAfter("t1", 0, 10).size());
+        }
+    }
+
+    @Test
+    void mysqlDialectUsesMicrosecondCurrentTimestampSql() {
+        assertEquals("CURRENT_TIMESTAMP(6)", JdbcDialect.MYSQL.currentTimestampSql());
+        assertEquals("SELECT CURRENT_TIMESTAMP(6)", JdbcDialect.MYSQL.currentTimestampQuerySql());
+        assertEquals("CURRENT_TIMESTAMP", JdbcDialect.POSTGRESQL.currentTimestampSql());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3})
+    void jdbcReclaimStaleRunningBoundsCleanupCrashesQuarantinesAndClosesAgUiStream(int maxCleanup) throws Exception {
+        try (var cluster = cluster();
+             var log = JdbcEventStreamLog.builder(ds).schemaAutoInit(true).clock(CLOCK).build();
+             var bridge = DurableAgUiStreamBridge.create(log, cluster.turnStore(), false)) {
+            var store = cluster.turnStore();
+            var c = start(store);
+            bridge.onTurnSubmitted(c.turn());
+            bridge.onTurnAttemptStarted(c.turn(), c.ownership());
+            var failCp = c.turn().checkpoint().toBuilder()
+                    .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                    .pendingErrorCode("BOOM")
+                    .pendingErrorMessage("boom")
+                    .build();
+            store.updateCheckpoint("t1", c.ownership(), failCp, NOW);
+
+            Instant t = NOW;
+            for (int attempt = 1; attempt <= maxCleanup; attempt++) {
+                t = t.plusSeconds(61);
+                var reclaimed = store.reclaimStaleRunning(10, Duration.ZERO, maxCleanup, t);
+                assertEquals(1, reclaimed.size());
+                var rec = reclaimed.get(0);
+                assertEquals(attempt, rec.checkpoint().cleanupAttempts());
+                if (attempt < maxCleanup) {
+                    assertEquals(TurnStatus.QUEUED, rec.status());
+                    if (attempt == 1) {
+                        store.requestCancel("t1", rec.executionIncarnation(), "alice", "stop", t);
+                    }
+                    c = store.claimNextRunnable("w-" + attempt, Duration.ofSeconds(60), t).orElseThrow();
+                    if (attempt == 1) {
+                        assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, c.turn().continuationPhase());
+                        assertEquals(1, c.turn().checkpoint().cleanupAttempts());
+                    }
+                } else {
+                    assertEquals(TurnStatus.FAILED, rec.status());
+                    assertEquals(ContinuationPhase.TERMINAL, rec.continuationPhase());
+                    assertEquals("CLEANUP_FAILED_QUARANTINED", rec.errorCode());
+                    assertTrue(store.isQuarantined("s"));
+                    // Reserved head active_turn_id preserved for inspection; successor blocked
+                    assertTrue(store.claimNextRunnable("w-after", Duration.ofSeconds(60), t).isEmpty());
+                    // Terminal observer notification closes already-revoked AG-UI stream cleanly
+                    bridge.onTurnFailed(rec, null, rec.errorCode());
+                    assertTrue(log.isTerminal("t1"));
+                    // Stale writer rejected
+                    final var staleOwner = c.ownership();
+                    final var staleTime = t;
+                    assertThrows(StaleTurnOwnershipException.class, () -> store.markTerminal(
+                            "t1", staleOwner, TurnStatus.COMPLETED, failCp,
+                            RunTerminationReason.COMPLETED, "late", null, null, staleTime));
+                }
+            }
+        }
+    }
+
+    @Test
+    void jdbcReclaimFailureCleanupWithCancelRequestedSchedulesImmediateCancelCleanupAndPreservesBudget() {
+        try (var cluster = cluster()) {
+            var store = cluster.turnStore();
+            var c = start(store);
+            var failCp = c.turn().checkpoint().toBuilder()
+                    .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                    .pendingErrorCode("BOOM")
+                    .pendingErrorMessage("boom")
+                    .build();
+            store.updateCheckpoint("t1", c.ownership(), failCp, NOW);
+            store.requestCancel("t1", c.turn().executionIncarnation(), "alice", "cancel now", NOW.plusSeconds(1));
+
+            Duration backoff = Duration.ofMinutes(5);
+            Instant t1 = NOW.plusSeconds(65);
+            var r1 = store.reclaimStaleRunning(10, backoff, 3, t1);
+            assertEquals(1, r1.size());
+            var rec1 = r1.get(0);
+            assertEquals(TurnStatus.QUEUED, rec1.status());
+            assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, rec1.continuationPhase());
+            assertEquals(1, rec1.checkpoint().cleanupAttempts());
+            assertEquals(t1, rec1.nextAttemptAt(),
+                    "First switch from FAILURE_CLEANUP_PENDING to CANCEL_CLEANUP_PENDING must be immediately claimable");
+
+            var c2 = store.claimNextRunnable("w-cancel", Duration.ofSeconds(60), t1).orElseThrow();
+            assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, c2.turn().continuationPhase());
+
+            Instant t2 = t1.plusSeconds(65);
+            var r2 = store.reclaimStaleRunning(10, backoff, 3, t2);
+            assertEquals(1, r2.size());
+            var rec2 = r2.get(0);
+            assertEquals(TurnStatus.QUEUED, rec2.status());
+            assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, rec2.continuationPhase());
+            assertEquals(2, rec2.checkpoint().cleanupAttempts());
+            assertEquals(t2.plus(backoff), rec2.nextAttemptAt(),
+                    "Repeated crash already in CANCEL_CLEANUP_PENDING must apply retry backoff");
+            assertTrue(store.claimNextRunnable("w-early", Duration.ofSeconds(60), t2).isEmpty());
+        }
+    }
+
+    @Test
+    void mysqlUsesUtcTimestampWithoutMutatingSessionTimezoneOnSharedConnections() throws Exception {
+        List<String> executedSessionStatements = new ArrayList<>();
+        List<String> preparedSql = new ArrayList<>();
+        Instant expectedUtc = Instant.parse("2026-12-13T03:30:00.123456Z");
+
+        for (String product : List.of("MySQL", "MariaDB")) {
+            executedSessionStatements.clear();
+            preparedSql.clear();
+            DatabaseMetaData mysqlMeta = (DatabaseMetaData) Proxy.newProxyInstance(
+                    DatabaseMetaData.class.getClassLoader(),
+                    new Class<?>[]{DatabaseMetaData.class},
+                    (p, m, a) -> switch (m.getName()) {
+                        case "getDatabaseProductName" -> product;
+                        case "getURL" -> "jdbc:mysql://127.0.0.1:3306/openhusky";
+                        default -> null;
+                    });
+            Statement fakeStmt = (Statement) Proxy.newProxyInstance(
+                    Statement.class.getClassLoader(),
+                    new Class<?>[]{Statement.class},
+                    (p, m, a) -> {
+                        if ("execute".equals(m.getName())) {
+                            executedSessionStatements.add((String) a[0]);
+                            return false;
+                        }
+                        return null;
+                    });
+            ResultSet fakeRs = (ResultSet) Proxy.newProxyInstance(
+                    ResultSet.class.getClassLoader(),
+                    new Class<?>[]{ResultSet.class},
+                    (p, m, a) -> switch (m.getName()) {
+                        case "next" -> true;
+                        case "getTimestamp" -> {
+                            assertEquals(1, a[0]);
+                            assertInstanceOf(Calendar.class, a[1]);
+                            assertEquals(0, ((Calendar) a[1]).getTimeZone().getRawOffset());
+                            yield Timestamp.from(expectedUtc);
+                        }
+                        default -> null;
+                    });
+            PreparedStatement fakePs = (PreparedStatement) Proxy.newProxyInstance(
+                    PreparedStatement.class.getClassLoader(),
+                    new Class<?>[]{PreparedStatement.class},
+                    (p, m, a) -> "executeQuery".equals(m.getName()) ? fakeRs : null);
+            Connection fakeMysqlConn = (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class},
+                    (p, m, a) -> switch (m.getName()) {
+                        case "getMetaData" -> mysqlMeta;
+                        case "createStatement" -> fakeStmt;
+                        case "prepareStatement" -> {
+                            preparedSql.add((String) a[0]);
+                            yield fakePs;
+                        }
+                        default -> null;
+                    });
+
+            assertTrue(JdbcSupport.isMysqlOrMariaDbServer(fakeMysqlConn));
+            assertEquals("UTC_TIMESTAMP(6)", JdbcDurableSupport.currentTimestampExprSql(fakeMysqlConn, JdbcDialect.MYSQL));
+            assertEquals("SELECT UTC_TIMESTAMP(6)", JdbcDurableSupport.currentTimestampQuerySql(fakeMysqlConn, JdbcDialect.MYSQL));
+            assertEquals(expectedUtc, JdbcDurableSupport.queryDbCurrentTimestamp(fakeMysqlConn, JdbcDialect.MYSQL));
+            assertEquals(List.of("SELECT UTC_TIMESTAMP(6)"), preparedSql);
+            assertTrue(executedSessionStatements.isEmpty(),
+                    "Must never mutate @@session.time_zone on shared pool connections");
+        }
+
+        // H2 in MODE=MySQL is NOT a real MySQL server -> preserves CURRENT_TIMESTAMP(6)
+        try (Connection h2Conn = ds.getConnection()) {
+            assertFalse(JdbcSupport.isMysqlOrMariaDbServer(h2Conn));
+            assertEquals("CURRENT_TIMESTAMP(6)", JdbcDurableSupport.currentTimestampExprSql(h2Conn, JdbcDialect.MYSQL));
+            assertEquals("SELECT CURRENT_TIMESTAMP(6)", JdbcDurableSupport.currentTimestampQuerySql(h2Conn, JdbcDialect.MYSQL));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PostgreSQL", "MySQL"})
+    void dbCurrentTimestampMatchesRealInstantAndFutureWorkIsNotClaimedEarly(String h2Mode) throws Exception {
+        JdbcDataSource modeDs = new JdbcDataSource();
+        modeDs.setURL("jdbc:h2:mem:dbclock_" + h2Mode + "_" + System.nanoTime()
+                + ";MODE=" + h2Mode + ";DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
+        modeDs.setUser("sa");
+        modeDs.setPassword("");
+
+        // Build cluster WITHOUT test clock (production DB-server clock path)
+        try (var liveClockCluster = JdbcCluster.builder(modeDs).schemaAutoInit(true).build()) {
+            try (Connection c = modeDs.getConnection()) {
+                Instant before = Instant.now();
+                Instant dbNow = JdbcDurableSupport.queryDbCurrentTimestamp(c, liveClockCluster.dialect());
+                Instant after = Instant.now();
+                assertFalse(dbNow.isBefore(before.minusSeconds(5)),
+                        "DB current timestamp too far behind real UTC: dbNow=" + dbNow + ", before=" + before);
+                assertFalse(dbNow.isAfter(after.plusSeconds(5)),
+                        "DB current timestamp too far ahead of real UTC: dbNow=" + dbNow + ", after=" + after);
+            }
+
+            // Caller-managed external transaction lease acquisition + normal lease inspection
+            var leaseMgr = liveClockCluster.leaseManager();
+            try (Connection extConn = modeDs.getConnection()) {
+                extConn.setAutoCommit(false);
+                var acquired = leaseMgr.tryAcquireInTransaction(
+                        extConn, "s-ext-lease", "pod-ext", "test", Duration.ofSeconds(30), null);
+                extConn.commit();
+                assertTrue(acquired.isPresent());
+                assertTrue(leaseMgr.isLeased("s-ext-lease"));
+            }
+
+            // Future scheduled task (+60s) must NOT be claimed early; due task (-2s) MUST be claimed
+            var scheduleStore = liveClockCluster.scheduleStore();
+            Instant now = Instant.now();
+            ScheduleRecord futureSched = new ScheduleRecord(
+                    "sched-future", "s-sched", "default", "alice", ScheduleKind.ONCE_AT,
+                    null, null, "UTC", "future prompt",
+                    ScheduleDeliveryMode.WAKEUP, OverlapPolicy.INJECT_AT_STEP,
+                    false, true, null, null, ScheduleStatus.ACTIVE,
+                    now.plusSeconds(60), null, 0, 1, null, 0L, 0, 3,
+                    null, null, null, null, Map.of(), now, now);
+            scheduleStore.create(futureSched, ScheduleQuotas.unlimited());
+            assertTrue(scheduleStore.claimDue(null, "pod-a", Duration.ofSeconds(30), 10).isEmpty(),
+                    "Future schedule must not be claimed prematurely under DB clock");
+
+            ScheduleRecord dueSched = new ScheduleRecord(
+                    "sched-due", "s-sched", "default", "alice", ScheduleKind.ONCE_AT,
+                    null, null, "UTC", "due prompt",
+                    ScheduleDeliveryMode.WAKEUP, OverlapPolicy.INJECT_AT_STEP,
+                    false, true, null, null, ScheduleStatus.ACTIVE,
+                    now.minusSeconds(2), null, 0, 1, null, 0L, 0, 3,
+                    null, null, null, null, Map.of(), now.minusSeconds(5), now.minusSeconds(5));
+            scheduleStore.create(dueSched, ScheduleQuotas.unlimited());
+            List<ScheduleRecord> claimedSchedules = scheduleStore.claimDue(null, "pod-a", Duration.ofSeconds(30), 10);
+            assertEquals(1, claimedSchedules.size());
+            assertEquals("sched-due", claimedSchedules.get(0).scheduleId());
+
+            // Future-backed-off durable turn (+60s) must NOT be claimed early under DB clock
+            var turnStore = liveClockCluster.turnStore();
+            turnStore.submit(Principal.of("alice", "default"),
+                    TurnSubmission.builder("s-future-turn", "later").turnId("t-future").build(), null, null);
+            var claimedTurn = turnStore.claimNextRunnable("pod-a", Duration.ofSeconds(30), null).orElseThrow();
+            turnStore.requeueForRetry("t-future", claimedTurn.ownership(), claimedTurn.turn().checkpoint(),
+                    Duration.ofSeconds(60), "TRANSIENT", "wait 60s", null);
+            assertTrue(turnStore.claimNextRunnable("pod-b", Duration.ofSeconds(30), null).isEmpty(),
+                    "Backed-off future turn must not be claimed prematurely under DB clock");
+        }
+    }
+
+    @Test
+    void customSqlDialectLocalTimestampPreservesDefaultDecodingForClockAndMetrics() throws Exception {
+        JdbcDataSource customDs = new JdbcDataSource();
+        customDs.setURL("jdbc:h2:mem:custom_localts_" + System.nanoTime() + ";DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
+        customDs.setUser("sa");
+        customDs.setPassword("");
+
+        SqlDialect baseDialect = new TestClusterSpiSqlDialect();
+        SqlDialect customDialect = (SqlDialect) Proxy.newProxyInstance(
+                SqlDialect.class.getClassLoader(),
+                new Class<?>[]{SqlDialect.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "currentTimestampSql" -> "LOCALTIMESTAMP";
+                    case "currentTimestampQuerySql" -> "SELECT LOCALTIMESTAMP";
+                    case "equals" -> p == a[0];
+                    case "hashCode" -> System.identityHashCode(p);
+                    default -> m.invoke(baseDialect, a);
+                });
+
+        try (var customCluster = JdbcCluster.builder(customDs).dialect(customDialect).schemaAutoInit(true).build()) {
+            try (Connection c = customDs.getConnection()) {
+                Instant before = Instant.now();
+                Instant dbNow = JdbcDurableSupport.queryDbCurrentTimestamp(c, customDialect);
+                Instant after = Instant.now();
+                assertFalse(dbNow.isBefore(before.minusSeconds(5)),
+                        "Custom SPI LOCALTIMESTAMP skewed behind real Instant: dbNow=" + dbNow + ", before=" + before);
+                assertFalse(dbNow.isAfter(after.plusSeconds(5)),
+                        "Custom SPI LOCALTIMESTAMP skewed ahead of real Instant: dbNow=" + dbNow + ", after=" + after);
+            }
+
+            var turnStore = customCluster.turnStore();
+            turnStore.submit(Principal.of("alice", "default"),
+                    TurnSubmission.builder("s-custom-metrics", "approve").turnId("t-custom-susp").build(), null, null);
+            var claimed = turnStore.claimNextRunnable("pod-a", Duration.ofSeconds(30), null).orElseThrow();
+            turnStore.suspend("t-custom-susp", claimed.ownership(), TurnStatus.SUSPENDED_WAITING_APPROVAL,
+                    claimed.turn().checkpoint().toBuilder().phase(ContinuationPhase.APPROVAL_PENDING).build(), null);
+            TurnStoreMetrics metrics = turnStore.queryMetrics(null);
+            assertEquals(1, metrics.suspendedApprovalCount());
+            assertTrue(metrics.oldestSuspensionAgeMillis() < 15_000L,
+                    "Custom SPI LOCALTIMESTAMP metrics age skewed: " + metrics);
         }
     }
 }

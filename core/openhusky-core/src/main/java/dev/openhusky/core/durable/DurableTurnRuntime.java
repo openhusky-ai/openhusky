@@ -541,10 +541,13 @@ public final class DurableTurnRuntime implements AutoCloseable {
      * Runs one stale-running crash-reclamation pass immediately.
      */
     public List<TurnRecord> reclaimStaleOnce() {
-        List<TurnRecord> reclaimed = turnStore.reclaimStaleRunning(50, baseRetryBackoff, nowOverride());
+        List<TurnRecord> reclaimed = turnStore.reclaimStaleRunning(50, baseRetryBackoff, maxCleanupAttempts, nowOverride());
         if (!reclaimed.isEmpty()) {
             for (TurnRecord rec : reclaimed) {
                 notifyObservers(o -> o.onTurnRecovered(rec));
+                if (rec.status() == TurnStatus.FAILED) {
+                    notifyObservers(o -> o.onTurnFailed(rec, null, rec.errorCode()));
+                }
             }
             signalWorkAvailable();
             signalTurnStateChanged();
@@ -779,8 +782,11 @@ public final class DurableTurnRuntime implements AutoCloseable {
         ActiveWorkerHandle handle = new ActiveWorkerHandle(turn, ownership, abortController);
         activeWorkers.add(handle);
 
+        AtomicReference<ContinuationCheckpoint> latestCheckpoint = new AtomicReference<>(turn.checkpoint());
+        AtomicReference<TurnRecord> latestTurnRecord = new AtomicReference<>(turn);
         AtomicBoolean heartbeatStopped = new AtomicBoolean(false);
-        ScheduledFuture<?> heartbeatFuture = startUnifiedHeartbeat(turnId, ownership, handle, heartbeatStopped);
+        ScheduledFuture<?> heartbeatFuture = startUnifiedHeartbeat(
+                turnId, ownership, handle, latestCheckpoint, heartbeatStopped);
         AutoCloseable nudgeSub = runtime.controlPlane().subscribeNudge(sessionId, () -> {
             if (heartbeatStopped.get() || abortController.signal().isAborted()) {
                 return;
@@ -815,9 +821,6 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         notifyObservers(o -> o.onTurnEvent(turn, ownership, event));
                     }
                 };
-        AtomicReference<ContinuationCheckpoint> latestCheckpoint = new AtomicReference<>(turn.checkpoint());
-        AtomicReference<TurnRecord> latestTurnRecord = new AtomicReference<>(turn);
-
         try {
             Principal turnPrincipal = Principal.of(turn.principalId(), turn.tenantId());
             ContinuationPhase entryPhase = turn.checkpoint().phase();
@@ -931,6 +934,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, outcome.errorCode()));
             } else if (kind == DurableExecutionBridge.OutcomeKind.SESSION_QUARANTINED) {
                 TurnRecord committed = turnStore.quarantineSessionAndFailTurn(turnId, ownership,
+                        outcome.checkpoint(),
                         DurableErrorSanitizer.sanitizeMessage(outcome.quarantineReason()),
                         outcome.errorCode(),
                         DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
@@ -963,8 +967,11 @@ public final class DurableTurnRuntime implements AutoCloseable {
                             String qReason = "Durable turn '" + turnId + "' failed cleanup ("
                                     + authoritativeCp.phase() + ") after " + nextCleanupAttempt
                                     + " attempt(s): " + sanitized.errorCode();
+                            ContinuationCheckpoint exhaustedCp = authoritativeCp.toBuilder()
+                                    .cleanupAttempts(nextCleanupAttempt)
+                                    .build();
                             TurnRecord committed = turnStore.quarantineSessionAndFailTurn(
-                                    turnId, ownership, qReason, "CLEANUP_FAILED_QUARANTINED",
+                                    turnId, ownership, exhaustedCp, qReason, "CLEANUP_FAILED_QUARANTINED",
                                     sanitized.errorMessage(), nowOverride());
                             ownershipHandedOffToStore = true;
                             notifyObservers(o -> o.onTurnFailed(committed, ownership, "CLEANUP_FAILED_QUARANTINED"));
@@ -1018,14 +1025,35 @@ public final class DurableTurnRuntime implements AutoCloseable {
         }
     }
 
+    private boolean shouldStopHeartbeat(
+            ActiveWorkerHandle handle,
+            AtomicReference<ContinuationCheckpoint> latestCheckpoint,
+            AtomicBoolean stopped) {
+        if (stopped.get() || closed.get()) {
+            return true;
+        }
+        AbortCause cause = handle.abortCause.get();
+        if (cause == AbortCause.LEASE_LOST || cause == AbortCause.FORCED_SHUTDOWN) {
+            return true;
+        }
+        if (handle.abortController.signal().isAborted()) {
+            ContinuationCheckpoint cp = latestCheckpoint.get();
+            ContinuationPhase phase = cp != null ? cp.phase() : null;
+            return phase != ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    && phase != ContinuationPhase.FAILURE_CLEANUP_PENDING;
+        }
+        return false;
+    }
+
     private ScheduledFuture<?> startUnifiedHeartbeat(String turnId,
                                                      DurableOwnership ownership,
                                                      ActiveWorkerHandle handle,
+                                                     AtomicReference<ContinuationCheckpoint> latestCheckpoint,
                                                      AtomicBoolean stopped) {
         long periodMs = Math.max(20L, heartbeatInterval.toMillis());
         AtomicBoolean inFlight = new AtomicBoolean(false);
         return scheduler.scheduleAtFixedRate(() -> {
-            if (stopped.get() || handle.abortController.signal().isAborted() || closed.get()) {
+            if (shouldStopHeartbeat(handle, latestCheckpoint, stopped)) {
                 return;
             }
             if (!inFlight.compareAndSet(false, true)) {
@@ -1034,7 +1062,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
             try {
                 maintenanceExecutor.execute(() -> {
                     try {
-                        if (stopped.get() || handle.abortController.signal().isAborted() || closed.get()) {
+                        if (shouldStopHeartbeat(handle, latestCheckpoint, stopped)) {
                             return;
                         }
                         boolean renewed = turnStore.renewHeartbeat(turnId, ownership, leaseTtl, nowOverride());

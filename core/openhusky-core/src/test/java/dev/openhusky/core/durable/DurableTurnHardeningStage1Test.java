@@ -1816,6 +1816,191 @@ class DurableTurnHardeningStage1Test {
                 StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
     }
 
+    @Test
+    void cancellationCleanupExceedingLeaseTtlKeepsRenewingHeartbeatAndCompletesCancelled() throws Exception {
+        CountDownLatch inTool = new CountDownLatch(1);
+        CountDownLatch inCleanupAppend = new CountDownLatch(1);
+        AtomicInteger heartbeatsDuringCancelCleanup = new AtomicInteger();
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        AgentTool slowTool = new AgentTool() {
+            @Override public ToolSpec spec() { return new ToolSpec("slow_op", "slow op", emptySchema()); }
+            @Override public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
+                inTool.countDown();
+                try {
+                    Thread.sleep(5_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return ToolResult.ok("done");
+            }
+        };
+
+        LlmProvider provider = scriptedProvider(List.of(
+                toolCallResponse("tc-slow", "slow_op", "{}"),
+                textResponse("unreachable")
+        ));
+
+        var baseSessions = new InMemorySessionStore();
+        var slowCleanupSessions = new DelegatingSessionStore(baseSessions) {
+            @Override
+            public SessionEntry appendToLeafFenced(String sid, long token, Function<String, SessionEntry> f) {
+                if (cancelled.get()) {
+                    inCleanupAppend.countDown();
+                    // Hold inside CANCEL_CLEANUP_PENDING for > 1.5x leaseTtl (400ms > 250ms)
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.appendToLeafFenced(sid, token, f);
+            }
+        };
+        var realLeases = new InMemorySessionLeaseManager(Clock.systemUTC(), baseSessions);
+        var realStore = new InMemoryTurnStore(realLeases, baseSessions, new InMemoryApprovalStore(Clock.systemUTC()), Clock.systemUTC());
+        var realControl = new InMemoryRunControlPlane();
+        var realJournal = new InMemoryToolExecutionJournal(realStore, baseSessions, Clock.systemUTC());
+        var wrappedStore = new DelegatingTurnStore(realStore) {
+            @Override
+            public boolean renewHeartbeat(String turnId, DurableOwnership o, Duration ttl, Instant n) {
+                if (cancelled.get()) {
+                    heartbeatsDuringCancelCleanup.incrementAndGet();
+                }
+                return super.renewHeartbeat(turnId, o, ttl, n);
+            }
+        };
+
+        try (AgentRuntime rt = AgentRuntime.builder()
+                .instanceId("pod-cancel-hb")
+                .llmClient(LlmClient.of(provider))
+                .model(MODEL)
+                .sessionStore(slowCleanupSessions)
+                .leaseManager(realLeases)
+                .controlPlane(realControl)
+                .turnStore(wrappedStore)
+                .toolExecutionJournal(realJournal)
+                .approvalStore(new InMemoryApprovalStore(Clock.systemUTC()))
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .tool(slowTool)
+                .build();
+             DurableTurnRuntime dtr = DurableTurnRuntime.builder(rt)
+                     .instanceId("pod-cancel-hb")
+                     .turnStore(wrappedStore)
+                     .toolExecutionJournal(realJournal)
+                     .leaseTtl(Duration.ofMillis(250))
+                     .heartbeatInterval(Duration.ofMillis(60))
+                     .pollInterval(Duration.ofMillis(25))
+                     .autoStart(true)
+                     .build()) {
+            TurnRecord sub = dtr.submit(ALICE, TurnSubmission.text("s-cancel-hb", "run slow op"));
+            assertTrue(inTool.await(5, TimeUnit.SECONDS));
+            cancelled.set(true);
+            dtr.cancelTurn(ALICE, sub.turnId(), "user requested cancel");
+            assertTrue(inCleanupAppend.await(5, TimeUnit.SECONDS), "Worker must enter cleanup append");
+            TurnRecord done = dtr.awaitCompletion(ALICE, sub.turnId(), Duration.ofSeconds(5));
+            assertEquals(TurnStatus.CANCELLED, done.status());
+            assertTrue(heartbeatsDuringCancelCleanup.get() >= 2,
+                    "Heartbeat must keep renewing during USER_CANCEL cleanup, got " + heartbeatsDuringCancelCleanup.get());
+        }
+    }
+
+    @Test
+    void reclaimStaleOnceNotifiesOnTurnFailedWhenCleanupExhaustsAndQuarantines() {
+        TestHarness h = new TestHarness();
+        AtomicReference<String> failedErrorCode = new AtomicReference<>();
+        AtomicReference<DurableOwnership> failedOwnership = new AtomicReference<>(
+                new DurableOwnership("sentinel", 1, 1, "inc"));
+        DurableTurnObserver obs = new DurableTurnObserver() {
+            @Override
+            public void onTurnFailed(TurnRecord turn, DurableOwnership ownership, String errorCode) {
+                failedErrorCode.set(errorCode);
+                failedOwnership.set(ownership);
+            }
+        };
+
+        try (AgentRuntime rt = h.runtimeBuilder("pod-reclaim-obs", scriptedProvider(List.of()), List.of()).build();
+             DurableTurnRuntime dtr = DurableTurnRuntime.builder(rt)
+                     .autoStart(false)
+                     .clock(h.clock)
+                     .maxCleanupAttempts(1)
+                     .observer(obs)
+                     .build()) {
+            TurnRecord sub = dtr.submit(ALICE, TurnSubmission.text("s-reclaim-obs", "fail me"));
+            ClaimedTurn claimed = h.turnStore.claimNextRunnable("crashed-pod", Duration.ofSeconds(30), h.clock.instant()).orElseThrow();
+            h.turnStore.updateCheckpoint(sub.turnId(), claimed.ownership(),
+                    claimed.turn().checkpoint().toBuilder()
+                            .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                            .pendingErrorCode("BOOM")
+                            .pendingErrorMessage("boom")
+                            .build(),
+                    h.clock.instant());
+
+            h.clock.advance(Duration.ofSeconds(35));
+            List<TurnRecord> reclaimed = dtr.reclaimStaleOnce();
+            assertEquals(1, reclaimed.size());
+            assertEquals(TurnStatus.FAILED, reclaimed.get(0).status());
+            assertEquals("CLEANUP_FAILED_QUARANTINED", failedErrorCode.get());
+            assertNull(failedOwnership.get(), "Reclaimed terminal quarantine has no live owner");
+            assertTrue(h.turnStore.isQuarantined("s-reclaim-obs"));
+        }
+    }
+
+    @Test
+    void stuckResolverStopsHeartbeatAfterUserCancelSoReaperCanTakeOverAndCancel() throws Exception {
+        CountDownLatch inResolver = new CountDownLatch(1);
+        CountDownLatch releaseResolver = new CountDownLatch(1);
+
+        var baseSessions = new InMemorySessionStore();
+        var realLeases = new InMemorySessionLeaseManager(Clock.systemUTC(), baseSessions);
+        var realStore = new InMemoryTurnStore(realLeases, baseSessions, new InMemoryApprovalStore(Clock.systemUTC()), Clock.systemUTC());
+        var realControl = new InMemoryRunControlPlane();
+        var realJournal = new InMemoryToolExecutionJournal(realStore, baseSessions, Clock.systemUTC());
+
+        try (AgentRuntime rt = AgentRuntime.builder()
+                .instanceId("pod-stuck-resolver")
+                .llmClient(LlmClient.of(scriptedProvider(List.of(textResponse("never")))))
+                .model(MODEL)
+                .sessionStore(baseSessions)
+                .leaseManager(realLeases)
+                .controlPlane(realControl)
+                .turnStore(realStore)
+                .toolExecutionJournal(realJournal)
+                .approvalStore(new InMemoryApprovalStore(Clock.systemUTC()))
+                .permissionPolicy(PermissionPolicy.allowAll())
+                .build();
+             DurableTurnRuntime dtr = DurableTurnRuntime.builder(rt)
+                     .instanceId("pod-stuck-resolver")
+                     .maxConcurrentTurns(2)
+                     .leaseTtl(Duration.ofMillis(200))
+                     .heartbeatInterval(Duration.ofMillis(40))
+                     .pollInterval(Duration.ofMillis(25))
+                     .reaperInterval(Duration.ofMillis(50))
+                     .runOptionsResolver(ctx -> {
+                         inResolver.countDown();
+                         try {
+                             releaseResolver.await(10, TimeUnit.SECONDS);
+                         } catch (InterruptedException e) {
+                             Thread.currentThread().interrupt();
+                         }
+                         return RunOptions.empty();
+                     })
+                     .autoStart(true)
+                     .build()) {
+            TurnRecord sub = dtr.submit(ALICE, TurnSubmission.text("s-stuck-resolver", "hello"));
+            assertTrue(inResolver.await(5, TimeUnit.SECONDS), "Worker must enter RunOptionsResolver");
+            // Cancel while stuck inside RunOptionsResolver (pre-cleanup phase):
+            // heartbeat MUST stop so lease expires and reaper takes over without waiting for resolver!
+            dtr.cancelTurn(ALICE, sub.turnId(), "cancel wedged resolver");
+            TurnRecord done = dtr.awaitCompletion(ALICE, sub.turnId(), Duration.ofSeconds(5));
+            assertEquals(TurnStatus.CANCELLED, done.status());
+            assertTrue(done.executionGeneration() >= 2L,
+                    "Reaper must reclaim stuck worker and hand off to a new generation, got gen=" + done.executionGeneration());
+        } finally {
+            releaseResolver.countDown();
+        }
+    }
+
     private static ObjectNode emptySchema() {
         ObjectNode node = MAPPER.createObjectNode();
         node.put("type", "object");
@@ -1860,7 +2045,9 @@ class DurableTurnHardeningStage1Test {
         @Override public TurnRecord requeueForRetry(String turnId, DurableOwnership o, ContinuationCheckpoint cp, Duration delay, String ec, String em, Instant n) { return d.requeueForRetry(turnId, o, cp, delay, ec, em, n); }
         @Override public TurnRecord markTerminal(String turnId, DurableOwnership o, TurnStatus s, ContinuationCheckpoint cp, RunTerminationReason r, String fo, String ec, String em, Instant n) { return d.markTerminal(turnId, o, s, cp, r, fo, ec, em, n); }
         @Override public TurnRecord quarantineSessionAndFailTurn(String turnId, DurableOwnership o, String qr, String ec, String em, Instant n) { return d.quarantineSessionAndFailTurn(turnId, o, qr, ec, em, n); }
+        @Override public TurnRecord quarantineSessionAndFailTurn(String turnId, DurableOwnership o, ContinuationCheckpoint cp, String qr, String ec, String em, Instant n) { return d.quarantineSessionAndFailTurn(turnId, o, cp, qr, ec, em, n); }
         @Override public List<TurnRecord> reclaimStaleRunning(int maxBatch, Duration backoff, Instant n) { return d.reclaimStaleRunning(maxBatch, backoff, n); }
+        @Override public List<TurnRecord> reclaimStaleRunning(int maxBatch, Duration backoff, int maxCleanup, Instant n) { return d.reclaimStaleRunning(maxBatch, backoff, maxCleanup, n); }
         @Override public TurnRecord requestCancel(String turnId, String incarnation, String actor, String reason, Instant n) { return d.requestCancel(turnId, incarnation, actor, reason, n); }
         @Override public TurnRecord recordApprovalAndResume(String turnId, String incarnation, String apprId, ApprovalDecision dec, String actor, String fp, Instant n) { return d.recordApprovalAndResume(turnId, incarnation, apprId, dec, actor, fp, n); }
         @Override public boolean isDurableMode(String sessionId) { return d.isDurableMode(sessionId); }
