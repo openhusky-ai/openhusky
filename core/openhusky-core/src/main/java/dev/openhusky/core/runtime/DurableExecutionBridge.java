@@ -44,8 +44,7 @@ public final class DurableExecutionBridge {
      */
     public ExecutionOutcome executeTurn(ExecutionRequest request) {
         Objects.requireNonNull(request, "request");
-        DurableTurnExecutor executor = new DurableTurnExecutor(runtime);
-        return executor.execute(request);
+        return new DurableTurnHost(runtime).execute(request);
     }
 
     /**

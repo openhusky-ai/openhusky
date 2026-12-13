@@ -27,7 +27,7 @@ final class ControlPlaneBridge {
     static final String META_INJECTED = "openhusky.injected";
     static final String META_INJECT_SOURCE = "openhusky.injectSource";
     static final String META_INJECT_COUNT = "openhusky.injectCount";
-    static final String META_CONSUMED_COMMAND_IDS = DurableTurnExecutor.META_CONSUMED_COMMAND_IDS;
+    static final String META_CONSUMED_COMMAND_IDS = TurnMessageMetadata.META_CONSUMED_COMMAND_IDS;
 
     private static final int PREVIEW_MAX_CHARS = 240;
 
@@ -93,7 +93,7 @@ final class ControlPlaneBridge {
         return List.of();
     }
 
-    private static void addConsumedCommandIds(Map<String, Object> meta, Set<String> target) {
+    static void addConsumedCommandIds(Map<String, Object> meta, Set<String> target) {
         if (meta == null || meta.isEmpty()) {
             return;
         }

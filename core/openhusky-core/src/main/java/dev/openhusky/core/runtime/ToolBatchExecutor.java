@@ -553,9 +553,9 @@ final class ToolBatchExecutor {
             pendingMeta.put("handoffCount", ctx.handoffCount());
         }
         if (ctx.durableCtx() != null) {
-            pendingMeta.put(DurableTurnExecutor.META_TURN_ID, ctx.durableCtx().turnId());
+            pendingMeta.put(TurnMessageMetadata.META_TURN_ID, ctx.durableCtx().turnId());
             if (ctx.durableCtx().executionIncarnation() != null) {
-                pendingMeta.put(DurableTurnExecutor.META_EXECUTION_INCARNATION,
+                pendingMeta.put(TurnMessageMetadata.META_EXECUTION_INCARNATION,
                         ctx.durableCtx().executionIncarnation());
             }
         }

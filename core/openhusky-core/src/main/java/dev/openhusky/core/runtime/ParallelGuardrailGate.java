@@ -33,7 +33,7 @@ final class ParallelGuardrailGate implements AutoCloseable {
         PASSED,
         BLOCKED,
         FAILED,
-        CANCELLED_BY_OUTPUT_BLOCK
+        CANCELLED
     }
 
     record BlockOutcome(
@@ -227,7 +227,7 @@ final class ParallelGuardrailGate implements AutoCloseable {
             Consumer<AgentEvent> emitter;
             lock.lock();
             try {
-                if (state == State.BLOCKED || state == State.FAILED || state == State.CANCELLED_BY_OUTPUT_BLOCK) {
+                if (state == State.BLOCKED || state == State.FAILED || state == State.CANCELLED) {
                     return;
                 }
                 if (isClientDelta) {
@@ -251,7 +251,7 @@ final class ParallelGuardrailGate implements AutoCloseable {
                     bufferedEvents.add(event);
                     return;
                 }
-                if (state == State.BLOCKED || state == State.FAILED || state == State.CANCELLED_BY_OUTPUT_BLOCK) {
+                if (state == State.BLOCKED || state == State.FAILED || state == State.CANCELLED) {
                     return;
                 }
                 // state == PASSED
@@ -300,7 +300,7 @@ final class ParallelGuardrailGate implements AutoCloseable {
             if (state == State.PASSED) {
                 dispatcher = attachedEagerDispatcher;
             }
-            // BLOCKED / FAILED / CANCELLED_BY_OUTPUT_BLOCK -> discard
+            // BLOCKED / FAILED / CANCELLED -> discard
         } finally {
             lock.unlock();
         }
@@ -314,18 +314,22 @@ final class ParallelGuardrailGate implements AutoCloseable {
      * Prevents unverified staged input from ever being committed.
      */
     void cancelBecauseOutputBlocked() {
+        cancelPending();
+        tripwireAbortCtrl.abort("Output guardrail blocked before parallel input guardrails settled");
+    }
+
+    private boolean cancelPending() {
         lock.lock();
         try {
-            if (state == State.PENDING) {
-                state = State.CANCELLED_BY_OUTPUT_BLOCK;
-                bufferedEvents.clear();
-                heldToolCalls.clear();
-                settled.signalAll();
-            }
+            if (state != State.PENDING) return false;
+            state = State.CANCELLED;
+            bufferedEvents.clear();
+            heldToolCalls.clear();
+            settled.signalAll();
+            return true;
         } finally {
             lock.unlock();
         }
-        tripwireAbortCtrl.abort("Output guardrail blocked before parallel input guardrails settled");
     }
 
     /**
@@ -367,8 +371,8 @@ final class ParallelGuardrailGate implements AutoCloseable {
                 if (state == State.FAILED) {
                     return new Settlement(State.FAILED, null, failureCause);
                 }
-                if (state == State.CANCELLED_BY_OUTPUT_BLOCK) {
-                    return new Settlement(State.CANCELLED_BY_OUTPUT_BLOCK, null, null);
+                if (state == State.CANCELLED) {
+                    return new Settlement(State.CANCELLED, null, null);
                 }
             } finally {
                 lock.unlock();
@@ -431,7 +435,13 @@ final class ParallelGuardrailGate implements AutoCloseable {
 
     @Override
     public void close() {
-        tripwireAbortCtrl.close();
+        try {
+            if (cancelPending()) {
+                tripwireAbortCtrl.abort("Turn exited before parallel input guardrails settled");
+            }
+        } finally {
+            tripwireAbortCtrl.close();
+        }
     }
 
     private void runSingleGuardrail(InputGuardrail guardrail, InputGuardrail.Context ctx) {

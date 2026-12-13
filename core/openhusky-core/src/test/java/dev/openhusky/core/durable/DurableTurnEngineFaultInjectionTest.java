@@ -29,6 +29,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.DurableExecutionBridge;
 import dev.openhusky.core.runtime.RunOptions;
 import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.RunTerminationReason;
@@ -45,12 +46,17 @@ import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -821,6 +827,379 @@ class DurableTurnEngineFaultInjectionTest {
             assertEquals(0, skippedToolExecs.get(), "Remaining tool after HandoffTool must NEVER execute");
             assertEquals("SYS:BILLING", step2SystemPrompt.get());
             assertEquals("billing", done.checkpoint().activeProfileId());
+        }
+    }
+
+    @Test
+    void externalBridgeRetriesPremarkedLastStepAfterLostAckAndReplaysTerminalWithoutAnotherLease() {
+        DurableHarness h = new DurableHarness();
+        Instant now = h.clock.instant();
+        String id = h.turnStore.submit(ALICE, TurnSubmission.text("external", "hello"), TurnQuotas.DEFAULT, now).turnId();
+        List<TurnRecord> notifications = new ArrayList<>();
+        List<AgentEvent> events = new ArrayList<>();
+        List<String> prompts = new ArrayList<>();
+        LlmProvider provider = (request, signal, sink) -> {
+            prompts.add(request.messages().get(0).plainText());
+            return new ChatResponse(Message.AssistantMessage.text("answer"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        TurnStore lostAck = new InterceptingTurnStore(h.turnStore) {
+            @Override
+            public TurnRecord updateCheckpoint(String key, DurableOwnership owner, ContinuationCheckpoint cp, Instant time) {
+                super.updateCheckpoint(key, owner, cp, time);
+                throw new DurableInfrastructureException("lost acknowledgement");
+            }
+        };
+        try (var runtime = h.newRuntime("external", provider, List.of(), PermissionPolicy.allowAll(),
+                     ApprovalMode.SUSPEND, b -> b.maxStepsPerTurn(1));
+             var claim = h.turnStore.claimNextRunnable("caller", Duration.ofMinutes(1), now).orElseThrow()) {
+            var bridge = DurableExecutionBridge.forRuntime(runtime);
+            var retry = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(claim.turn(), claim.ownership(),
+                    ALICE, null, lostAck, h.journal, h.approvalStore, null, null, null, h.clock::instant,
+                    events::add, notifications::add));
+            assertEquals(DurableExecutionBridge.OutcomeKind.FAILED_TRANSIENT, retry.kind());
+            assertEquals(h.turnStore.getTurn(id).orElseThrow().checkpoint(), retry.checkpoint());
+            assertEquals(ContinuationPhase.MODEL_STEP_PENDING, retry.checkpoint().phase());
+            assertEquals(0, retry.checkpoint().stepInTurn());
+            assertEquals(h.sessionStore.getActiveBranch("external").get(0).id(), retry.checkpoint().lastCommittedEntryId());
+            assertTrue(notifications.isEmpty());
+            assertTrue(prompts.isEmpty());
+
+            var marked = h.turnStore.updateCheckpoint(id, claim.ownership(),
+                    retry.checkpoint().toBuilder().activeStepInProgress(true).build(), now);
+            h.controlPlane.publish(new RunControlPlane.Command.Steer("stale", "external", "wrong turn", ALICE.id(),
+                    now, id, "previous-incarnation"));
+            var result = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(marked, claim.ownership(),
+                    ALICE, null, h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant,
+                    events::add, notifications::add));
+            assertEquals(DurableExecutionBridge.OutcomeKind.COMPLETED, result.kind());
+            assertEquals(RunTerminationReason.COMPLETED, result.terminationReason());
+            assertEquals("answer", result.finalOutputText());
+            assertEquals(1, result.checkpoint().stepInTurn());
+            assertEquals(1, result.checkpoint().totalSteps());
+            assertFalse(result.checkpoint().activeStepInProgress());
+            assertEquals(List.of(h.turnStore.getTurn(id).orElseThrow()), notifications);
+            assertEquals(ContinuationPhase.FINALIZATION_PENDING, notifications.get(0).continuationPhase());
+            assertEquals(TurnStatus.RUNNING, notifications.get(0).status());
+            assertEquals(claim.ownership().leaseFencingToken(), notifications.get(0).leaseFencingToken());
+            assertEquals(1, h.controlPlane.claimSteerInFlight("external", id, "previous-incarnation", 1).size());
+
+            var terminal = h.turnStore.markTerminal(id, claim.ownership(), TurnStatus.COMPLETED, result.checkpoint(),
+                    result.terminationReason(), result.finalOutputText(), null, null, now);
+            var replay = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(terminal, claim.ownership(),
+                    ALICE, null, h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant,
+                    events::add, notifications::add));
+            assertEquals(result, replay);
+            assertEquals(1, events.stream().filter(AgentEvent.RunFinished.class::isInstance).count());
+            assertEquals(1, notifications.size());
+            assertEquals(List.of("hello"), prompts);
+            assertEquals(2, h.sessionStore.getActiveBranch("external").size());
+            assertTrue(h.turnStore.findActiveTurn("external").isEmpty());
+        }
+    }
+
+    @Test
+    void approvalFromAnotherTurnCannotAuthorizePendingToolOnBridgeRecovery() {
+        DurableHarness h = new DurableHarness();
+        Instant now = h.clock.instant();
+        String id = h.turnStore.submit(ALICE, TurnSubmission.text("approve", "edit"), TurnQuotas.DEFAULT, now).turnId();
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool edit = tool("edit", ToolExecutionMode.SEQUENTIAL, false, ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
+                (ctx, args) -> ToolResult.ok("edit " + calls.incrementAndGet()));
+        LlmProvider provider = (req, signal, sink) -> {
+            var message = new Message.AssistantMessage(List.of(new ContentBlock.ToolCallBlock("c", "edit", "{}")),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
+            return new ChatResponse(message, StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var runtime = h.newRuntime("bridge", provider, List.of(edit),
+                     PermissionPolicy.failClosed().requireApproval("edit").build(), ApprovalMode.SUSPEND,
+                     b -> b.maxStepsPerTurn(1));
+             var claim = h.turnStore.claimNextRunnable("caller", Duration.ofMinutes(1), now).orElseThrow()) {
+            var bridge = DurableExecutionBridge.forRuntime(runtime);
+            Function<TurnRecord, DurableExecutionBridge.ExecutionOutcome> execute = turn -> bridge.executeTurn(
+                    new DurableExecutionBridge.ExecutionRequest(turn, claim.ownership(), ALICE, null, h.turnStore,
+                            h.journal, h.approvalStore, null, null, null, h.clock::instant, null, null));
+            var paused = execute.apply(claim.turn());
+            assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_APPROVAL, paused.kind());
+            String approvalId = paused.pendingApproval().approvalId();
+            var pending = h.turnStore.updateCheckpoint(id, claim.ownership(), paused.checkpoint(), now);
+            h.approvalStore.recordDecision(DurableApprovalRecord.fromDecision(approvalId, "approve", "other-turn",
+                    ApprovalDecision.approveOnce(), ALICE.id(), null, now));
+            var recovered = execute.apply(pending);
+            assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_APPROVAL, recovered.kind());
+            assertEquals(paused.checkpoint(), recovered.checkpoint());
+            assertEquals(0, calls.get());
+            assertTrue(h.journal.listByTurn(id).isEmpty());
+            assertEquals(3, h.sessionStore.getActiveBranch("approve").size());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ContinuationPhase.class)
+    void bridgeResumesEachSavedPhaseWithoutRepeatingCommittedWork(ContinuationPhase phase) {
+        DurableHarness h = new DurableHarness();
+        Instant now = h.clock.instant();
+        String session = "resume";
+        String id = h.turnStore.submit(ALICE, TurnSubmission.text(session, "run"), TurnQuotas.DEFAULT, now).turnId();
+        AtomicInteger models = new AtomicInteger();
+        AtomicInteger tools = new AtomicInteger();
+        boolean approval = phase == ContinuationPhase.APPROVAL_PENDING || phase == ContinuationPhase.APPROVAL_DECISION_READY;
+        boolean cleanup = phase == ContinuationPhase.CANCEL_CLEANUP_PENDING || phase == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+        PermissionPolicy policy = approval ? PermissionPolicy.failClosed().requireApproval("edit").build()
+                : PermissionPolicy.allowAll();
+        AgentTool edit = tool("edit", ToolExecutionMode.SEQUENTIAL, false, ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
+                (ctx, args) -> {
+                    tools.incrementAndGet();
+                    if (phase == ContinuationPhase.UNKNOWN_EFFECT_PENDING) {
+                        throw new DurableInfrastructureException("lost after dispatch");
+                    }
+                    return ToolResult.ok("done");
+                });
+        LlmProvider provider = (request, signal, events) -> {
+            if (models.incrementAndGet() == 1) {
+                var call = new ContentBlock.ToolCallBlock("call", "edit", "{}");
+                var msg = new Message.AssistantMessage(List.of(call), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
+                return new ChatResponse(msg, StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("answer"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var runtime = h.newRuntime("bridge", provider, List.of(edit), policy, ApprovalMode.SUSPEND, null);
+             var claim = h.turnStore.claimNextRunnable("caller", Duration.ofMinutes(1), now).orElseThrow()) {
+            var bridge = DurableExecutionBridge.forRuntime(runtime);
+            var owner = claim.ownership();
+            var stopAt = cleanup ? ContinuationPhase.TOOL_BATCH_PENDING : phase;
+            TurnRecord saved = claim.turn();
+            if (phase != ContinuationPhase.INITIAL_INPUT_PENDING) {
+                var first = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(saved, owner, ALICE, null,
+                        h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, record -> {
+                            if (record.continuationPhase() == stopAt) {
+                                throw new DurableInfrastructureException("interrupted after checkpoint");
+                            }
+                        }));
+                if (approval) {
+                    assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_APPROVAL, first.kind());
+                    String approvalId = first.pendingApproval().approvalId();
+                    h.approvalStore.recordDecision(DurableApprovalRecord.fromDecision(approvalId, session, id,
+                            ApprovalDecision.approveOnce(), ALICE.id(), null, now));
+                    saved = h.turnStore.updateCheckpoint(id, owner, first.checkpoint().toBuilder().phase(phase).build(), now);
+                } else if (phase == ContinuationPhase.TERMINAL) {
+                    assertEquals(DurableExecutionBridge.OutcomeKind.COMPLETED, first.kind());
+                    saved = h.turnStore.markTerminal(id, owner, TurnStatus.COMPLETED, first.checkpoint(),
+                            first.terminationReason(), first.finalOutputText(), null, null, now);
+                } else {
+                    assertEquals(DurableExecutionBridge.OutcomeKind.FAILED_TRANSIENT, first.kind());
+                    saved = h.turnStore.getTurn(id).orElseThrow();
+                    assertEquals(saved.checkpoint(), first.checkpoint());
+                    if (cleanup) {
+                        saved = h.turnStore.updateCheckpoint(id, owner, first.checkpoint().toBuilder().phase(phase).build(), now);
+                    } else if (phase == ContinuationPhase.UNKNOWN_EFFECT_PENDING) {
+                        var pause = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(saved, owner, ALICE,
+                                null, h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, null));
+                        assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT, pause.kind());
+                        saved = h.turnStore.updateCheckpoint(id, owner, pause.checkpoint(), now);
+                    }
+                }
+            }
+            assertEquals(phase, saved.continuationPhase());
+            var resumed = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(saved, owner, ALICE, null,
+                    h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, null));
+            var history = h.sessionStore.getActiveBranch(session);
+            var rows = h.journal.listByTurn(id);
+            assertEquals(cleanup ? 0 : 1, tools.get());
+            assertEquals(cleanup ? 0 : 1, rows.size());
+            if (phase == ContinuationPhase.UNKNOWN_EFFECT_PENDING) {
+                assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT, resumed.kind());
+                assertEquals(saved.checkpoint(), resumed.checkpoint());
+                assertEquals(JournalEntryStatus.UNKNOWN, rows.get(0).status());
+                assertEquals(1, models.get());
+                assertEquals(2, history.size());
+                assertEquals(owner, h.turnStore.getTurn(id).orElseThrow().ownership().orElseThrow());
+                return;
+            }
+            assertEquals(ContinuationPhase.TERMINAL, resumed.checkpoint().phase());
+            assertEquals(cleanup ? 1 : 2, models.get());
+            assertEquals(models.get(), resumed.checkpoint().totalSteps());
+            assertEquals(history.get(history.size() - 1).id(), resumed.checkpoint().lastCommittedEntryId());
+            assertEquals(1, history.stream().filter(e -> e instanceof SessionEntry.MessageEntry m
+                    && m.message() instanceof Message.ToolMessage).count());
+            if (cleanup) {
+                assertEquals(phase == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        ? DurableExecutionBridge.OutcomeKind.CANCELLED : DurableExecutionBridge.OutcomeKind.FAILED_PERMANENT,
+                        resumed.kind());
+                assertEquals("CLEANUP_TOOL_BATCH", ((SessionEntry.MessageEntry) history.get(2)).message()
+                        .metadata().get("openhusky.durable.kind"));
+            } else {
+                assertEquals(DurableExecutionBridge.OutcomeKind.COMPLETED, resumed.kind());
+                assertEquals("answer", resumed.finalOutputText());
+                assertEquals(JournalEntryStatus.COMPLETED, rows.get(0).status());
+            }
+        }
+    }
+
+    @Test
+    void committedCheckpointsCoverEveryPhaseAndPreserveWriteOrder() {
+        DurableHarness h = new DurableHarness();
+        List<ContinuationCheckpoint> saved = new ArrayList<>();
+        List<String> order = new CopyOnWriteArrayList<>();
+        TurnStore recording = new InterceptingTurnStore(h.turnStore) {
+            @Override
+            public TurnRecord updateCheckpoint(String id, DurableOwnership owner, ContinuationCheckpoint cp, Instant now) {
+                TurnRecord committed = super.updateCheckpoint(id, owner, cp, now);
+                saved.add(committed.checkpoint());
+                order.add(committed.continuationPhase().name());
+                return committed;
+            }
+        };
+        AgentTool edit = tool("edit", ToolExecutionMode.SEQUENTIAL, false,
+                ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION, (ctx, args) -> {
+                    var row = h.journal.listByTurn(ctx.runId()).get(0);
+                    order.add(row.status().name());
+                    return ToolResult.okWithState("edited", "app", Collections.singletonMap("old", null));
+                });
+        AgentTool uncertain = tool("uncertain", ToolExecutionMode.SEQUENTIAL, false,
+                ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION, (ctx, args) -> {
+                    throw new DurableInfrastructureException("lost after dispatch");
+                });
+        LlmProvider provider = (req, signal, events) -> {
+            if (req.messages().size() > 1) {
+                return new ChatResponse(Message.AssistantMessage.text("done"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            }
+            String name = req.messages().get(0).plainText();
+            if (name.equals("failure")) throw new IllegalArgumentException("permanent failure");
+            var calls = List.<ContentBlock>of(new ContentBlock.ToolCallBlock("id", name, "{}"));
+            return new ChatResponse(new Message.AssistantMessage(calls, StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+        };
+        var policy = PermissionPolicy.failClosed().requireApproval("edit").allow("uncertain").build();
+        try (var runtime = h.newRuntime("snapshots", provider, List.of(edit, uncertain), policy, ApprovalMode.SUSPEND,
+                b -> b.turnStore(recording));
+             var worker = DurableTurnRuntime.builder(runtime).clock(h.clock).autoStart(false)
+                     .baseRetryBackoff(Duration.ZERO).build()) {
+            TurnRecord initial = worker.submit(ALICE, TurnSubmission.text("edit", "edit"));
+            saved.add(initial.checkpoint());
+            assertTrue(worker.processNextTurnOnce());
+            var pending = h.turnStore.getTurn(initial.turnId()).orElseThrow().checkpoint();
+            saved.add(pending);
+            assertEquals(ContinuationPhase.APPROVAL_PENDING, pending.phase());
+            var ready = worker.resumeApproval(ALICE, initial.turnId(), pending.activeApprovalId(),
+                    ApprovalDecision.approveOnceWithModifiedArgs(Map.of("value", 1)));
+            saved.add(ready.checkpoint());
+            assertEquals(ContinuationPhase.APPROVAL_DECISION_READY, ready.continuationPhase());
+            assertTrue(worker.processNextTurnOnce());
+            var completed = h.turnStore.getTurn(initial.turnId()).orElseThrow();
+            saved.add(completed.checkpoint());
+            assertEquals(TurnStatus.COMPLETED, completed.status());
+            assertEquals(List.of("MODEL_STEP_PENDING", "TOOL_BATCH_PENDING", "DISPATCHED", "TOOL_BATCH_PENDING",
+                    "POST_BATCH_PENDING", "MODEL_STEP_PENDING", "FINALIZATION_PENDING"), order);
+            var decision = h.approvalStore.getDecision("edit", pending.activeApprovalId()).orElseThrow();
+            assertEquals("{\"value\":1}", decision.modifiedArgumentsJson());
+            assertNotNull(decision.appliedEntryId());
+            var row = h.journal.listByTurn(initial.turnId()).get(0);
+            assertEquals(JournalEntryStatus.COMPLETED, row.status());
+            var payload = DurableJsonCodec.decodeJournalResult(DurableJsonCodec.encodeJournalResult(row.resultPayload()));
+            assertEquals(Collections.singletonMap("old", null), payload.stateDelta());
+            var branch = h.sessionStore.getActiveBranch("edit");
+            var post = saved.stream().filter(cp -> cp.phase() == ContinuationPhase.POST_BATCH_PENDING).findFirst().orElseThrow();
+            var batch = branch.stream().filter(e -> e.id().equals(post.lastCommittedEntryId())).findFirst().orElseThrow();
+            assertEquals("TOOL_BATCH", assertInstanceOf(SessionEntry.MessageEntry.class, batch).message()
+                    .metadata().get("openhusky.durable.kind"));
+
+            String lost = worker.submit(ALICE, TurnSubmission.text("lost", "uncertain")).turnId();
+            assertTrue(worker.processNextTurnOnce());
+            assertTrue(worker.processNextTurnOnce());
+            saved.add(h.turnStore.getTurn(lost).orElseThrow().checkpoint());
+            assertEquals(JournalEntryStatus.UNKNOWN, h.journal.listByTurn(lost).get(0).status());
+            saved.add(worker.cancelTurn(ALICE, lost, "cancel").checkpoint());
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(TurnStatus.CANCELLED, h.turnStore.getTurn(lost).orElseThrow().status());
+
+            String failed = worker.submit(ALICE, TurnSubmission.text("failed", "failure")).turnId();
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(TurnStatus.FAILED, h.turnStore.getTurn(failed).orElseThrow().status());
+            assertEquals(EnumSet.allOf(ContinuationPhase.class),
+                    EnumSet.copyOf(saved.stream().map(ContinuationCheckpoint::phase).toList()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void crashAfterHandoffToolBatchAppendRecoversProfileBeforePostBatchCheckpoint(boolean stripToolDetails) {
+        DurableHarness h = new DurableHarness();
+        List<ContinuationCheckpoint> postBatch = new ArrayList<>();
+        TurnStore store = new InterceptingTurnStore(h.turnStore) {
+            @Override
+            public TurnRecord updateCheckpoint(String id, DurableOwnership owner, ContinuationCheckpoint cp, Instant now) {
+                if (cp.phase() == ContinuationPhase.POST_BATCH_PENDING) {
+                    postBatch.add(cp);
+                    if (postBatch.size() == 1) {
+                        throw new DurableInfrastructureException("W4 after handoff TOOL_BATCH append");
+                    }
+                }
+                return super.updateCheckpoint(id, owner, cp, now);
+            }
+        };
+        List<String> prompts = new ArrayList<>();
+        LlmProvider provider = (request, signal, events) -> {
+            prompts.add(request.systemPrompt());
+            if (prompts.size() == 1) {
+                var call = new ContentBlock.ToolCallBlock("h", "transfer_to_billing", "{}");
+                var message = new Message.AssistantMessage(List.of(call), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
+                return new ChatResponse(message, StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("done"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        try (AgentRuntime runtime = h.newRuntime("pod-w4", provider, List.of(), PermissionPolicy.allowAll(),
+                ApprovalMode.SUSPEND, b -> {
+                    b.turnStore(store)
+                            .profile(AgentProfile.builder("triage").description("agent").systemPrompt("TRIAGE").handoffTarget("billing").build())
+                            .profile(AgentProfile.builder("billing").description("agent").systemPrompt("BILLING").build())
+                            .defaultProfileId("triage");
+                    if (stripToolDetails) {
+                        b.toolInterceptor((invocation, chain) -> {
+                            ToolResult res = chain.proceed(invocation);
+                            return new ToolResult(res.content(), res.isError(), res.stateNamespace(), res.stateDelta(), Map.of());
+                        });
+                    }
+                    return b;
+                });
+             DurableTurnRuntime durable = DurableTurnRuntime.builder(runtime)
+                     .autoStart(false).clock(h.clock).baseRetryBackoff(Duration.ZERO).build()) {
+            String id = durable.submit(ALICE, TurnSubmission.text("s-w4", "invoice")).turnId();
+            assertTrue(durable.processNextTurnOnce());
+            TurnRecord retry = durable.getTurn(ALICE, id).orElseThrow();
+            assertEquals(TurnStatus.QUEUED, retry.status());
+            assertEquals(ContinuationPhase.TOOL_BATCH_PENDING, retry.checkpoint().phase());
+            assertEquals(1, retry.checkpoint().totalSteps());
+            assertEquals(0, retry.checkpoint().handoffCount());
+            assertEquals(retry.checkpoint().activeAssistantEntryId(), retry.checkpoint().lastCommittedEntryId());
+            List<SessionEntry> before = h.sessionStore.getActiveBranch("s-w4");
+            var batch = assertInstanceOf(SessionEntry.MessageEntry.class, before.get(before.size() - 1));
+            assertEquals("TOOL_BATCH", assertInstanceOf(Message.ToolMessage.class, batch.message()).metadata()
+                    .get("openhusky.durable.kind"));
+            assertEquals(1, before.stream().filter(SessionEntry.ProfileChangeEntry.class::isInstance).count());
+            var rows = h.journal.listByTurn(id);
+            assertEquals(1, rows.size());
+            assertEquals(JournalEntryStatus.COMPLETED, rows.get(0).status());
+
+            assertTrue(durable.processNextTurnOnce());
+            TurnRecord done = durable.getTurn(ALICE, id).orElseThrow();
+            assertEquals(2, postBatch.size());
+            assertEquals(batch.id(), postBatch.get(1).lastCommittedEntryId());
+            assertEquals("billing", postBatch.get(1).activeHandoffTargetProfileId());
+            assertEquals("billing", postBatch.get(1).activeProfileId());
+            assertEquals(1, postBatch.get(1).handoffCount());
+            assertEquals(List.of("TRIAGE", "BILLING"), prompts);
+            assertEquals(TurnStatus.COMPLETED, done.status());
+            assertEquals(ContinuationPhase.TERMINAL, done.checkpoint().phase());
+            assertEquals(2, done.checkpoint().totalSteps());
+            assertEquals(1, done.checkpoint().handoffCount());
+            assertEquals("billing", done.checkpoint().activeProfileId());
+            assertEquals(rows, h.journal.listByTurn(id));
+            List<SessionEntry> after = h.sessionStore.getActiveBranch("s-w4");
+            assertEquals(before.size() + 1, after.size());
+            assertEquals(before, after.subList(0, before.size()));
+            assertTrue(done.executionGeneration() > retry.executionGeneration());
+            assertNull(done.ownerInstanceId());
+            assertTrue(h.turnStore.findActiveTurn("s-w4").isEmpty());
         }
     }
 
