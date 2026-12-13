@@ -1325,6 +1325,20 @@ class DurableIncarnationIsolationTest {
                 while (!repair.isDone()) {
                     try (var rs = query.executeQuery()) {
                         if (rs.next()) return;
+                    } catch (SQLException e) {
+                        // H2 2.3.232 has an unsynchronized read of SessionLocal.transaction when
+                        // polling INFORMATION_SCHEMA.SESSIONS concurrently with another session
+                        // opening/committing a transaction (SQL error 50000 wrapping NPE).
+                        if (e.getErrorCode() != 50000
+                                || (e.getMessage() == null || !e.getMessage().contains("NullPointerException"))) {
+                            throw e;
+                        }
+                    }
+                    try {
+                        Thread.sleep(2);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
                     }
                 }
             }
