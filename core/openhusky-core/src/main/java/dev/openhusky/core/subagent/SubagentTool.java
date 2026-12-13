@@ -202,6 +202,7 @@ public final class SubagentTool implements AgentTool {
         } else {
             childSessionId = context.sessionId() + "-sub-" + UUID.randomUUID().toString().substring(0, 8);
             SessionHeader childHeader = SessionHeader.builder(childSessionId)
+                    .agentId(childRuntime.agentId())
                     .tenantId(context.principal().tenantId())
                     .principalId(context.principal().id())
                     .parentSessionId(context.sessionId())

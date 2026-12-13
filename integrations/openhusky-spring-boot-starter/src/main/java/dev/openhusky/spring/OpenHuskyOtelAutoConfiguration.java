@@ -31,7 +31,7 @@ public class OpenHuskyOtelAutoConfiguration {
     ) {
         return (agentName, builder) -> {
             OpenHuskyProperties.Otel otel = properties.getOtel();
-            String effectiveAgentName = resolveOtelAgentName(agentName, properties);
+            String effectiveAgentName = resolveOtelAgentName(agentName, builder.agentId(), properties);
             OpenHuskyOtelConfig.ContentCaptureMode mode = resolveContentCaptureMode(otel);
             OpenHuskyOtelConfig config = OpenHuskyOtelConfig.builder()
                     .agentName(effectiveAgentName)
@@ -45,13 +45,15 @@ public class OpenHuskyOtelAutoConfiguration {
         };
     }
 
-    private static String resolveOtelAgentName(String agentName, OpenHuskyProperties properties) {
+    static String resolveOtelAgentName(String agentName, String agentId, OpenHuskyProperties properties) {
         if (agentName != null && !properties.getAgents().isEmpty()) {
             OpenHuskyProperties.AgentProperties agentProps = properties.getAgents().get(agentName);
             if (agentProps != null && agentProps.getOtelAgentName() != null && !agentProps.getOtelAgentName().isBlank()) {
                 return agentProps.getOtelAgentName().trim();
             }
-            return agentName;
+            if (agentId != null) {
+                return agentId;
+            }
         }
         return properties.getOtel().getAgentName();
     }

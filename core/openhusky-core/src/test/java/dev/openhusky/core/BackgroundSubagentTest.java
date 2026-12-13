@@ -35,6 +35,8 @@ import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionHeader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -127,8 +129,9 @@ class BackgroundSubagentTest {
         }
     }
 
-    @Test
-    void waitSecondsPositiveFastCompletionReturnsDirectSyncResultWithoutDuplicateInject() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waitSecondsPositiveFastCompletionReturnsDirectSyncResultWithoutDuplicateInject(boolean inheritHistory) throws Exception {
         InMemoryRunControlPlane parentCp = new InMemoryRunControlPlane();
         LlmProvider fastChild = (req, sig, onEvent) ->
                 new ChatResponse(Message.AssistantMessage.text("Fast sync answer"),
@@ -141,6 +144,7 @@ class BackgroundSubagentTest {
                 .controlPlane(parentCp)
                 .build();
              AgentRuntime childRuntime = AgentRuntime.builder()
+                     .agentId("specialist")
                      .provider(fastChild)
                      .model(TEST_MODEL)
                      .build();
@@ -150,15 +154,19 @@ class BackgroundSubagentTest {
 
             SubagentTool tool = SubagentTool.builder("fast_worker", "Fast worker", childRuntime)
                     .backgroundManager(manager)
+                    .inheritHistory(inheritHistory)
                     .defaultWaitSeconds(5)
                     .build();
 
             ToolContext ctx = toolContext("p-fast-sync", Principal.of("u1"), AbortSignal.none());
+            ensureSession(childRuntime, ctx.sessionId(), ctx.principal());
             ToolResult res = tool.execute(ctx, Map.of("task", "Quick check", "wait_seconds", 5));
 
             assertFalse(res.isError());
             assertEquals("COMPLETED", res.details().get("status"));
             assertEquals(false, res.details().get("transitionedToBackground"));
+            String childId = (String) res.details().get("childSessionId");
+            assertEquals(childRuntime.agentId(), childRuntime.sessionStore().getHeader(childId).orElseThrow().agentId());
             assertTrue(res.plainText().contains("Fast sync answer"));
 
             // Ensure NO redundant Command.Inject was published!

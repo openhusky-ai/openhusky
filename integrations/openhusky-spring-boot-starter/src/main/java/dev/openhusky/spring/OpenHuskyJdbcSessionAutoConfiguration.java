@@ -16,6 +16,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandi
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Import;
 
 import javax.sql.DataSource;
 
@@ -32,6 +33,7 @@ import javax.sql.DataSource;
 )
 @ConditionalOnClass({DataSource.class, JdbcSessionStore.class})
 @Conditional(OpenHuskyJdbcSessionAutoConfiguration.JdbcSessionEnabledCondition.class)
+@Import(OpenHuskyInfrastructureConfiguration.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyJdbcSessionAutoConfiguration {
 

@@ -30,12 +30,7 @@ import dev.openhusky.core.durable.ReconciliationAuditEntry;
 import dev.openhusky.core.durable.ReconciliationOutcome;
 import dev.openhusky.core.durable.ReconciliationResolution;
 import dev.openhusky.core.durable.StaleTurnOwnershipException;
-import dev.openhusky.core.durable.InMemoryApprovalStore;
-import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
-import dev.openhusky.core.durable.InMemoryTurnStore;
 import dev.openhusky.core.cluster.RunControlPlane;
-import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
-import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.ToolRecoveryPolicy;
@@ -45,11 +40,14 @@ import dev.openhusky.core.durable.TurnStatus;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentDefinition;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.DurableInfrastructure;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
@@ -94,6 +92,164 @@ class JdbcDurableTurnRuntimeIntegrationTest {
     private static final Principal USER = Principal.of("alice", "tenant-1");
     private static final Principal OPS = Principal.of("ops-1", "tenant-1");
 
+    @Test
+    void handoffSurvivesRestartAtSpecialistApproval() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "handoff");
+        var definition = AgentDefinition.builder("support").model(MODEL)
+                .profile(AgentProfile.builder("sales").description("Sales").systemPrompt("Sales")
+                        .handoffTarget("billing").build())
+                .profile(AgentProfile.builder("billing").description("Billing").systemPrompt("Billing")
+                        .tool(writeTool("refund")).build())
+                .defaultProfileId("sales")
+                .permissionPolicy(PermissionPolicy.failClosed().allow("transfer_to_billing").requireApproval("write").build())
+                .build();
+        var prompts = new CopyOnWriteArrayList<String>();
+        LlmProvider provider = (request, signal, sink) -> {
+            prompts.add(request.systemPrompt());
+            String name = prompts.size() == 1 ? "transfer_to_billing" : "write";
+            return new ChatResponse(new Message.AssistantMessage(
+                    List.of(new ContentBlock.ToolCallBlock("call-" + prompts.size(), name, "{}")),
+                    StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+             var runtime = AgentRuntime.builder(definition).provider(provider).approvalMode(ApprovalMode.SUSPEND)
+                     .infrastructure(cluster.durableInfrastructure()).build();
+             var worker = DurableTurnRuntime.builder(runtime).autoStart(false).build()) {
+            worker.submit(USER, TurnSubmission.builder("s", "refund").turnId("t").build());
+            assertTrue(worker.processNextTurnOnce());
+            var pending = worker.getTurn(USER, "t").orElseThrow();
+            assertEquals(TurnStatus.SUSPENDED_WAITING_APPROVAL, pending.status());
+            assertEquals("billing", pending.checkpoint().activeProfileId());
+            assertEquals(1, pending.checkpoint().handoffCount());
+            assertEquals(List.of("Sales", "Billing"), prompts);
+            assertThrows(DurableSessionConflictException.class, () -> runtime.openSession("s", USER).prompt("inline"));
+        }
+        try (var cluster = JdbcCluster.builder(ds).build();
+             var runtime = AgentRuntime.builder(definition).provider((request, signal, sink) -> {
+                 prompts.add(request.systemPrompt());
+                 return new ChatResponse(Message.AssistantMessage.text("refunded"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+             }).approvalMode(ApprovalMode.SUSPEND).infrastructure(cluster.durableInfrastructure()).build();
+             var worker = DurableTurnRuntime.builder(runtime).autoStart(false).build()) {
+            var checkpoint = worker.getTurn(USER, "t").orElseThrow().checkpoint();
+            worker.resumeApproval(USER, "t", checkpoint.activeApprovalId(), ApprovalDecision.approveOnce());
+            assertTrue(worker.processNextTurnOnce());
+            var completed = worker.getTurn(USER, "t").orElseThrow();
+            assertEquals(TurnStatus.COMPLETED, completed.status());
+            assertEquals("refunded", completed.finalOutputText());
+            assertEquals(List.of("Sales", "Billing", "Billing"), prompts);
+            assertEquals(1, cluster.sessionStore().getAllEntries("s").stream()
+                    .filter(SessionEntry.ProfileChangeEntry.class::isInstance).count());
+            assertEquals(1, cluster.toolExecutionJournal().listByTurn("t").stream()
+                    .filter(entry -> "write".equals(entry.toolName())).count());
+        }
+    }
+
+    @Test
+    void sharedQueueDoesNotRouteRunnableTurnsByAgentId() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "shared_queue");
+        try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+             var orders = businessAgent("orders", cluster);
+             var invoices = businessAgent("invoices", cluster);
+             var submitter = DurableTurnRuntime.builder(orders).autoStart(false).build();
+             var worker = DurableTurnRuntime.builder(invoices).autoStart(false).build()) {
+            cluster.sessionStore().create(SessionHeader.builder("s").agentId(orders.agentId())
+                    .principalId(USER.id()).tenantId(USER.tenantId()).build());
+            submitter.submit(USER, TurnSubmission.builder("s", "write").turnId("t").build());
+            assertTrue(worker.processNextTurnOnce());
+            var turn = cluster.turnStore().getTurn("t").orElseThrow();
+            assertEquals(TurnStatus.SUSPENDED_WAITING_APPROVAL, turn.status());
+            worker.resumeApproval(USER, "t", turn.checkpoint().activeApprovalId(), ApprovalDecision.approveOnce());
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals("orders", cluster.sessionStore().getHeader("s").orElseThrow().agentId());
+            assertEquals(List.of(new ContentBlock.TextBlock("invoices")),
+                    cluster.toolExecutionJournal().listByTurn("t").get(0).resultPayload().content());
+        }
+    }
+
+    @Test
+    void independentAgentsCanReuseSessionTurnAndRequestIdsInSeparateNamespaces() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "namespaces");
+        var request = TurnSubmission.builder("s", "write").turnId("t").idempotencyKey("same-request").build();
+        try (var orders = JdbcCluster.builder(ds).tablePrefix("orders_").sessionTablePrefix("os_").schemaAutoInit(true).build();
+             var orderAgent = businessAgent("orders", orders);
+             var orderWorker = DurableTurnRuntime.builder(orderAgent).autoStart(false).build()) {
+            orderWorker.submit(USER, request);
+            try (var invoices = JdbcCluster.builder(ds).tablePrefix("invoices_").sessionTablePrefix("is_").schemaAutoInit(true).build();
+                 var invoiceAgent = businessAgent("invoices", invoices);
+                 var invoiceWorker = DurableTurnRuntime.builder(invoiceAgent).autoStart(false).build()) {
+                assertFalse(invoiceWorker.processNextTurnOnce());
+                assertTrue(invoices.turnStore().getTurn("t").isEmpty());
+                invoiceWorker.submit(USER, request);
+                assertTrue(invoiceWorker.processNextTurnOnce());
+                assertEquals(TurnStatus.QUEUED, orders.turnStore().getTurn("t").orElseThrow().status());
+                assertTrue(orders.sessionStore().getHeader("s").isEmpty());
+                assertTrue(orderWorker.processNextTurnOnce());
+                var approval = invoices.turnStore().getTurn("t").orElseThrow().checkpoint().activeApprovalId();
+                invoiceWorker.resumeApproval(USER, "t", approval, ApprovalDecision.approveOnce());
+                assertTrue(invoiceWorker.processNextTurnOnce());
+                assertBusinessResult(invoices, "invoices");
+                assertTrue(orders.approvalStore().listByTurn("t").isEmpty());
+                assertTrue(orders.toolExecutionJournal().listByTurn("t").isEmpty());
+            }
+            var pending = orderWorker.getTurn(USER, "t").orElseThrow();
+            assertEquals(TurnStatus.SUSPENDED_WAITING_APPROVAL, pending.status());
+            orderWorker.resumeApproval(USER, "t", pending.checkpoint().activeApprovalId(), ApprovalDecision.approveOnce());
+            assertTrue(orderWorker.processNextTurnOnce());
+            assertBusinessResult(orders, "orders");
+        }
+    }
+
+    private static AgentRuntime businessAgent(String id, JdbcCluster cluster) {
+        var definition = AgentDefinition.builder(id).model(MODEL).tool(writeTool(id))
+                .permissionPolicy(PermissionPolicy.failClosed().requireApproval("write").build()).build();
+        return AgentRuntime.builder(definition).provider(writeProvider()).approvalMode(ApprovalMode.SUSPEND)
+                .infrastructure(cluster.durableInfrastructure()).build();
+    }
+
+    private static AgentTool writeTool(String result) {
+        return new AgentTool() {
+            @Override public ToolSpec spec() { return new ToolSpec("write", "write", emptySchema()); }
+            @Override public ToolResult execute(ToolContext ctx, Map<String, Object> args) { return ToolResult.ok(result); }
+        };
+    }
+
+    private static void assertBusinessResult(JdbcCluster cluster, String id) {
+        assertEquals(id, cluster.sessionStore().getHeader("s").orElseThrow().agentId());
+        assertEquals(TurnStatus.COMPLETED, cluster.turnStore().getTurn("t").orElseThrow().status());
+        var approvals = cluster.approvalStore().listByTurn("t");
+        assertEquals(1, approvals.size());
+        var journal = cluster.toolExecutionJournal().listByTurn("t");
+        assertEquals(1, journal.size());
+        assertEquals(approvals.get(0).approvalId(), journal.get(0).approvalId());
+        assertEquals(List.of(new ContentBlock.TextBlock(id)), journal.get(0).resultPayload().content());
+    }
+
+    @Test
+    void failedRuntimeBuildLeavesClusterUsableAndAccessorsRejectClosedCluster() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "failed_build");
+        var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+        try (cluster) {
+            var infra = cluster.durableInfrastructure();
+            var definition = AgentDefinition.builder("bad").model(MODEL)
+                    .profile(AgentProfile.builder("unbound").description("Unbound")
+                            .model(new ModelSpec("other", "vendor", ModelSpec.Protocol.OPENAI_RESPONSES,
+                                    4096, 512, null, null)).build()).build();
+            var builder = AgentRuntime.builder(definition).infrastructure(infra);
+            assertTrue(assertThrows(IllegalStateException.class, builder::build).getMessage().contains("unbound"));
+            assertSame(cluster.controlPlane(), infra.runtime().controlPlane());
+            assertSame(cluster.approvalStore(), infra.runtime().approvalStore());
+            assertSame(cluster.turnStore(), infra.turnStore());
+            assertSame(cluster.toolExecutionJournal(), infra.toolExecutionJournal());
+            try (var runtime = AgentRuntime.builder().infrastructure(cluster.infrastructure()).build()) {
+                assertSame(cluster.sessionStore(), runtime.sessionStore());
+                assertSame(cluster.leaseManager(), runtime.leaseManager());
+                assertNull(runtime.turnStore());
+            }
+        }
+        assertThrows(IllegalStateException.class, cluster::infrastructure);
+        assertThrows(IllegalStateException.class, cluster::durableInfrastructure);
+    }
+
     private static final class MutableClock extends Clock {
         private final AtomicReference<Instant> current;
 
@@ -114,17 +270,12 @@ class JdbcDurableTurnRuntimeIntegrationTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void purgedCommandsCannotReachReplacement(boolean jdbc) {
         var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "purge_commands");
-        var sessions = new InMemorySessionStore();
-        var leases = new InMemorySessionLeaseManager();
-        var approvals = new InMemoryApprovalStore();
-        var store = new InMemoryTurnStore(leases, sessions, approvals, Clock.systemUTC());
         LlmProvider provider = (req, signal, sink) -> new ChatResponse(Message.AssistantMessage.text("done"),
                 StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
         try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
              var rt = jdbc ? buildRuntime("pod", cluster, provider, List.of(), PermissionPolicy.allowAll())
-                     : AgentRuntime.builder().provider(provider).model(MODEL).sessionStore(sessions)
-                     .leaseManager(leases).turnStore(store).approvalStore(approvals)
-                     .toolExecutionJournal(new InMemoryToolExecutionJournal(store, sessions)).build();
+                     : AgentRuntime.builder().provider(provider).model(MODEL)
+                     .infrastructure(DurableInfrastructure.inMemory()).build();
              var worker = DurableTurnRuntime.builder(rt).autoStart(false).build()) {
             var submission = TurnSubmission.builder("s", "first").turnId("t").build();
             var first = worker.submit(USER, submission);
@@ -548,10 +699,9 @@ class JdbcDurableTurnRuntimeIntegrationTest {
             }
         };
         var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "delayed");
-        try (var cluster = jdbc ? JdbcCluster.builder(ds).schemaAutoInit(true).build() : null;
-             var rt = jdbc ? buildRuntime("pod", cluster, writeProvider(), List.of(tool), PermissionPolicy.allowAll())
-                     : memoryRuntime(tool)) {
-            var journal = rt.toolExecutionJournal();
+        try (var cluster = jdbc ? JdbcCluster.builder(ds).schemaAutoInit(true).build() : null) {
+            var infra = jdbc ? cluster.durableInfrastructure() : DurableInfrastructure.inMemory();
+            var journal = infra.toolExecutionJournal();
             var delayed = (ToolExecutionJournal) java.lang.reflect.Proxy.newProxyInstance(
                     getClass().getClassLoader(), new Class<?>[]{ToolExecutionJournal.class}, (proxy, method, args) -> {
                         boolean dispatch = method.getName().equals("recordDispatched");
@@ -574,8 +724,11 @@ class JdbcDurableTurnRuntimeIntegrationTest {
                             if (dispatch) finished.countDown();
                         }
                     });
-            try (var worker = DurableTurnRuntime.builder(rt).autoStart(false).toolExecutionJournal(delayed)
-                    .reconciliationPolicy((op, t, u, r) -> OPS.equals(op)).build()) {
+            var intercepted = new DurableInfrastructure(infra.runtime(), infra.turnStore(), delayed);
+            try (var rt = AgentRuntime.builder().provider(writeProvider()).model(MODEL).tool(tool)
+                         .permissionPolicy(PermissionPolicy.allowAll()).infrastructure(intercepted).build();
+                 var worker = DurableTurnRuntime.builder(rt).autoStart(false)
+                         .reconciliationPolicy((op, t, u, r) -> OPS.equals(op)).build()) {
                 var turn = worker.submit(USER, TurnSubmission.text("s", "write"));
                 assertTrue(worker.processNextTurnOnce());
                 assertEquals(0, entered.getCount());
@@ -606,17 +759,6 @@ class JdbcDurableTurnRuntimeIntegrationTest {
                 release.countDown();
             }
         }
-    }
-
-    private static AgentRuntime memoryRuntime(AgentTool tool) {
-        var sessions = new InMemorySessionStore();
-        var leases = new InMemorySessionLeaseManager();
-        var approvals = new InMemoryApprovalStore();
-        var store = new InMemoryTurnStore(leases, sessions, approvals, Clock.systemUTC());
-        return AgentRuntime.builder().provider(writeProvider()).model(MODEL).sessionStore(sessions)
-                .leaseManager(leases).turnStore(store).approvalStore(approvals)
-                .toolExecutionJournal(new InMemoryToolExecutionJournal(store, sessions))
-                .permissionPolicy(PermissionPolicy.allowAll()).tool(tool).build();
     }
 
     private static LlmProvider writeProvider() {

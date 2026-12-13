@@ -1,7 +1,9 @@
 package dev.openhusky.core.durable;
 
+import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.core.cluster.InMemoryRunControlPlane;
@@ -10,6 +12,8 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.core.runtime.DurableInfrastructure;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.InMemorySessionStore;
@@ -48,6 +52,27 @@ class InMemoryDurableStoresParityTest {
         @Override public ZoneId getZone() { return ZoneOffset.UTC; }
         @Override public Clock withZone(ZoneId zone) { return this; }
         @Override public Instant instant() { return now.get(); }
+    }
+
+    @Test
+    void retentionUsesTheBundledClockUnlessOverridden() {
+        var clock = new MutableClock(Instant.parse("2020-01-01T00:00:00Z"));
+        var infra = DurableInfrastructure.inMemory(clock);
+        try (var runtime = AgentRuntime.builder().infrastructure(infra).model(ModelSpec.custom("local", 4096, 512))
+                     .provider((request, signal, sink) -> new ChatResponse(Message.AssistantMessage.text("done"),
+                             StopReason.END_TURN, TokenUsage.ZERO, "local")).build();
+             var worker = DurableTurnRuntime.builder(runtime).autoStart(false).turnRetention(Duration.ofDays(30)).build();
+             var earlier = DurableTurnRuntime.builder(runtime).autoStart(false).turnRetention(Duration.ofDays(30))
+                     .clock(Clock.fixed(clock.instant(), ZoneOffset.UTC)).build()) {
+            var turn = worker.submit(CALLER, TurnSubmission.text("s", "go"));
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(TurnStatus.COMPLETED, worker.getTurn(CALLER, turn.turnId()).orElseThrow().status());
+            assertEquals(0, worker.purgeExpiredOnce());
+            clock.advance(Duration.ofDays(31));
+            assertEquals(0, earlier.purgeExpiredOnce());
+            assertEquals(1, worker.purgeExpiredOnce());
+            assertTrue(worker.getTurn(CALLER, turn.turnId()).isEmpty());
+        }
     }
 
     @Test

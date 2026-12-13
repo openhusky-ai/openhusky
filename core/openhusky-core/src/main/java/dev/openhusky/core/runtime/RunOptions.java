@@ -139,6 +139,8 @@ public final class RunOptions {
     public String systemPrompt() { return systemPrompt; }
     public Function<AgentRuntime.SessionContext, String> systemPromptSupplier() { return systemPromptSupplier; }
     public ContextStrategy contextStrategy() { return contextStrategy; }
+
+    /** Returns the pipeline override or {@code null} for custom strategies. Prefer {@link #contextStrategy()}. */
     public ContextPipeline contextPipeline() {
         return contextStrategy instanceof ContextPipeline cp ? cp : null;
     }
@@ -235,6 +237,7 @@ public final class RunOptions {
             return this;
         }
 
+        /** Legacy pipeline setter. Prefer {@link #contextStrategy(ContextStrategy)}. */
         public Builder contextPipeline(ContextPipeline contextPipeline) {
             return contextStrategy(contextPipeline);
         }

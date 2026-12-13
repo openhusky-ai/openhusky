@@ -13,6 +13,12 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.InMemoryApprovalStore;
+import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
+import dev.openhusky.core.durable.InMemoryTurnStore;
+import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.interceptor.DoomLoopGuardInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -42,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +76,39 @@ class OpenHuskyOtelTest {
     @BeforeEach
     void clearSpans() {
         OTEL.clearSpans();
+    }
+
+    @Test
+    void durableInstallationInheritsTheRuntimeAgentId() {
+        var sessions = new InMemorySessionStore();
+        var leases = new InMemorySessionLeaseManager();
+        var approvals = new InMemoryApprovalStore();
+        var turns = new InMemoryTurnStore(leases, sessions, approvals, Clock.systemUTC());
+        try (var runtime = AgentRuntime.builder().agentId("orders").model(MODEL)
+                .provider((req, signal, events) -> new ChatResponse(Message.AssistantMessage.text("ok"),
+                        StopReason.END_TURN, TokenUsage.ZERO, MODEL.id()))
+                .sessionStore(sessions).leaseManager(leases).turnStore(turns).approvalStore(approvals)
+                .toolExecutionJournal(new InMemoryToolExecutionJournal(turns, sessions)).build();
+             var worker = OpenHuskyOtel.install(DurableTurnRuntime.builder(runtime), OTEL.getOpenTelemetry())
+                     .autoStart(false).build()) {
+            worker.submit(Principal.of("alice"), TurnSubmission.text("orders-session", "hello"));
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals("orders", attr(findSingle(OTEL.getSpans(), "durable_turn"), "gen_ai.agent.name"));
+        }
+    }
+
+    @Test
+    void usesLogicalAgentIdUnlessAnExplicitNameIsConfigured() {
+        for (String name : List.of("support", "explicit")) {
+            var builder = AgentRuntime.builder().agentId("support").model(MODEL)
+                    .provider((req, signal, events) -> new ChatResponse(Message.AssistantMessage.text("ok"),
+                            StopReason.END_TURN, TokenUsage.ZERO, MODEL.id()));
+            var config = OpenHuskyOtelConfig.builder().agentName(name.equals("support") ? null : name).build();
+            try (var runtime = OpenHuskyOtel.install(builder, OTEL.getOpenTelemetry(), config).build()) {
+                runtime.openSession().prompt("hello");
+                assertEquals(name, attr(findSingle(OTEL.getSpans(), "invoke_agent " + name), "gen_ai.agent.name"));
+            }
+        }
     }
 
     @Test

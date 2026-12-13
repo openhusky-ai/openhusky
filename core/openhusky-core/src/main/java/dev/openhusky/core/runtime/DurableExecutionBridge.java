@@ -34,6 +34,10 @@ public final class DurableExecutionBridge {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
     }
 
+    /**
+     * Legacy factory. Prefer {@link AgentRuntime#durableExecutionBridge()} for new integrations.
+     * Both methods create a new bridge for the supplied runtime.
+     */
     public static DurableExecutionBridge forRuntime(AgentRuntime runtime) {
         return new DurableExecutionBridge(runtime);
     }

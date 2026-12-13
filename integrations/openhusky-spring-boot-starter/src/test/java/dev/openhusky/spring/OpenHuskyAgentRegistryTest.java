@@ -8,6 +8,8 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.cluster.SessionLease;
+import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.tool.AgentTool;
@@ -35,11 +37,13 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.EnableAspectJAutoProxy;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +58,54 @@ class OpenHuskyAgentRegistryTest {
                     OpenHuskyOtelAutoConfiguration.class,
                     OpenHuskyAutoConfiguration.class
             ));
+
+    @Test
+    void filtersAfterBothCustomizersWithoutClosingAnIntermediateRuntime() {
+        List<String> order = new ArrayList<>();
+        List<String> released = new CopyOnWriteArrayList<>();
+        AtomicInteger resolutions = new AtomicInteger();
+        SessionLeaseManager leases = new SessionLeaseManager() {
+            @Override public Optional<SessionLease> tryAcquire(String session, String owner, String op, Duration ttl) {
+                throw new AssertionError("Unexpected lease acquisition");
+            }
+            @Override public boolean isLeased(String session) { return false; }
+            @Override public void releaseAllForOwner(String owner) { released.add(owner); }
+        };
+        AgentTool original = MultiAgentToolsConfig.simpleTool("keep_shared", "original");
+        AgentTool replacement = MultiAgentToolsConfig.simpleTool("keep_shared", "replacement");
+        AgentTool hidden = MultiAgentToolsConfig.simpleTool("hidden", "hidden");
+        AgentTool visible = MultiAgentToolsConfig.simpleTool("keep_dynamic", "visible");
+        contextRunner
+                .withBean("stubProv", LlmProvider.class, () -> (req, sig, events) -> {
+                    throw new AssertionError("Unexpected model call");
+                })
+                .withPropertyValues("openhusky.models.m1.provider=stubProv", "openhusky.models.m1.model=m1",
+                        "openhusky.agents.shop.model=m1", "openhusky.agents.shop.tools=keep_*")
+                .withBean(AgentRuntimeCustomizer.class, () -> builder -> {
+                    order.add("global");
+                    builder.leaseManager(leases).instanceId("shop-node").tools(original, hidden);
+                })
+                .withBean(NamedAgentRuntimeCustomizer.class, () -> (name, builder) -> {
+                    order.add(name);
+                    builder.agentId("custom-shop").tool(replacement).toolProvider(ctx -> {
+                        resolutions.incrementAndGet();
+                        return List.of(hidden, visible);
+                    });
+                })
+                .run(context -> {
+                    AgentRuntime runtime = context.getBean(OpenHuskyAgentRegistry.class).require("shop");
+                    assertThat(order).containsExactly("global", "shop");
+                    assertThat(released).isEmpty();
+                    assertThat(runtime.agentId()).isEqualTo("custom-shop");
+                    assertThat(runtime.instanceId()).isEqualTo("shop-node");
+                    assertThat(runtime.tools().values()).containsExactly(replacement);
+                    assertThat(resolutions.get()).isZero();
+                    assertThat(runtime.toolProviders()).hasSize(1);
+                    assertThat(runtime.toolProviders().get(0).resolve(null)).containsExactly(visible);
+                    assertThat(resolutions.get()).isOne();
+                });
+        assertThat(released).contains("shop-node");
+    }
 
     @Test
     void multiAgentIsolatesModelsPromptsToolsWildcardsAndAopBeans() {
@@ -112,6 +164,8 @@ class OpenHuskyAgentRegistryTest {
                         AgentRuntime shop = registry.require("shop");
                         AgentRuntime support = registry.require("support");
                         assertThat(primary).isSameAs(shop);
+                        assertThat(shop.agentId()).isEqualTo("shop");
+                        assertThat(support.agentId()).isEqualTo("support");
 
                         RunResult shopRes = shop.openSession("s-shop", Principal.of("u1")).prompt("hi");
                         assertThat(shopRes.finalText()).isEqualTo("fast:fast-v1");

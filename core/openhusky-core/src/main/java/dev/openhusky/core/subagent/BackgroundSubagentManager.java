@@ -244,6 +244,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         } else {
             childSessionId = parentSessionId + "-sub-" + UUID.randomUUID().toString().substring(0, 8);
             SessionHeader childHeader = SessionHeader.builder(childSessionId)
+                    .agentId(childRuntime.agentId())
                     .tenantId(principal.tenantId())
                     .principalId(principal.id())
                     .parentSessionId(parentSessionId)

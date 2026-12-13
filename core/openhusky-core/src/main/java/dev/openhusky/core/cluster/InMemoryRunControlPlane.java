@@ -38,7 +38,8 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         }
     }
 
-    private final Set<String> seenCommandIds = ConcurrentHashMap.newKeySet();
+    // 保留 Inject 所属会话，确保释放去重记录时与 JDBC 的会话和命令类型条件一致。
+    private final ConcurrentHashMap<String, String> seenCommandIds = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<String> seenCommandOrder = new ConcurrentLinkedQueue<>();
     private final AtomicInteger seenCommandCount = new AtomicInteger();
     private final ConcurrentHashMap<String, List<TrackedCommand<Command.Steer>>> steerLists = new ConcurrentHashMap<>();
@@ -59,7 +60,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
     @Override
     public boolean publishIdempotent(Command command) {
         Objects.requireNonNull(command, "command");
-        if (!recordCommandIdIfAbsent(command.commandId())) {
+        if (!recordCommandIdIfAbsent(command)) {
             return false;
         }
         String sessionId = command.sessionId();
@@ -98,8 +99,10 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         return true;
     }
 
-    private boolean recordCommandIdIfAbsent(String commandId) {
-        if (!seenCommandIds.add(commandId)) {
+    private boolean recordCommandIdIfAbsent(Command command) {
+        String commandId = command.commandId();
+        String injectSession = command instanceof Command.Inject ? command.sessionId() : "";
+        if (seenCommandIds.putIfAbsent(commandId, injectSession) != null) {
             return false;
         }
         seenCommandOrder.offer(commandId);
@@ -461,25 +464,34 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     @Override
     public void releaseConsumedInject(String sessionId, String commandId) {
-        if (commandId == null || commandId.isBlank()) {
+        if (sessionId == null || sessionId.isBlank() || commandId == null || commandId.isBlank()) {
             return;
         }
-        if (sessionId != null) {
-            ReentrantLock lock = injectLocks.get(sessionId);
-            if (lock != null) {
-                lock.lock();
-                try {
-                    List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
-                    if (list != null) {
-                        list.removeIf(tc -> tc.state != ClaimState.PENDING && commandId.equals(tc.command.commandId()));
+        ReentrantLock lock = injectLocks.get(sessionId);
+        if (lock == null) {
+            return;
+        }
+        lock.lock();
+        try {
+            List<TrackedCommand<Command.Inject>> list = injectLists.get(sessionId);
+            if (list != null) {
+                for (var it = list.iterator(); it.hasNext();) {
+                    var tracked = it.next();
+                    if (!commandId.equals(tracked.command.commandId())) {
+                        continue;
                     }
-                } finally {
-                    lock.unlock();
+                    if (tracked.state == ClaimState.PENDING) {
+                        return;
+                    }
+                    it.remove();
+                    break;
                 }
             }
-        }
-        if (seenCommandIds.remove(commandId)) {
-            seenCommandCount.updateAndGet(c -> Math.max(0, c - 1));
+            if (seenCommandIds.remove(commandId, sessionId)) {
+                seenCommandCount.decrementAndGet();
+            }
+        } finally {
+            lock.unlock();
         }
     }
 

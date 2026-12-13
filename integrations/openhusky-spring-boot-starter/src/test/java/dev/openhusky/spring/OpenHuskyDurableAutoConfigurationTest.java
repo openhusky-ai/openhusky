@@ -15,9 +15,13 @@ import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.cluster.jdbc.JdbcApprovalStore;
+import dev.openhusky.cluster.jdbc.JdbcCluster;
+import dev.openhusky.cluster.jdbc.JdbcRunControlPlane;
+import dev.openhusky.cluster.jdbc.JdbcSessionLeaseManager;
 import dev.openhusky.cluster.jdbc.JdbcToolExecutionJournal;
 import dev.openhusky.cluster.jdbc.JdbcTurnStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.durable.AdmissionInputSanitizer;
 import dev.openhusky.core.durable.ApprovalStore;
 import dev.openhusky.core.durable.DurableException;
@@ -28,8 +32,14 @@ import dev.openhusky.core.durable.InMemoryTurnStore;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.core.runtime.DurableInfrastructure;
+import dev.openhusky.core.runtime.RuntimeInfrastructure;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.otel.OtelDurableTurnObserver;
+import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.jdbc.JdbcSessionStore;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
@@ -52,6 +62,8 @@ import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -93,6 +105,163 @@ class OpenHuskyDurableAutoConfigurationTest {
                 StopReason.END_TURN,
                 new TokenUsage(5, 3, 0, 0),
                 "gpt-4.1");
+    }
+
+    @Test
+    void customRuntimeMustBindTheWholeDurableBundle() {
+        var infra = DurableInfrastructure.inMemory();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(DurableInfrastructure.class, () -> infra)
+                .withBean(AgentRuntime.class, () -> AgentRuntime.builder().infrastructure(infra.runtime()).build())
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                .run(context -> assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class)
+                        .hasStackTraceContaining("turnStore"));
+    }
+
+    @Test
+    void customRuntimeMustMatchDirectBundleEvenWithoutWorkers() {
+        var base = RuntimeInfrastructure.inMemory();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(RuntimeInfrastructure.class, () -> base)
+                .withBean(AgentRuntime.class, () -> AgentRuntime.builder().sessionStore(base.sessionStore()).build())
+                .run(context -> assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class)
+                        .hasStackTraceContaining("leaseManager"));
+    }
+
+    @Test
+    void customRuntimeCannotBypassConflictingIndividualBeansWithDirectBundle() {
+        var base = RuntimeInfrastructure.inMemory();
+        var otherSessions = new InMemorySessionStore();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(RuntimeInfrastructure.class, () -> base)
+                .withBean(SessionStore.class, () -> otherSessions)
+                .withBean(AgentRuntime.class, () -> AgentRuntime.builder().infrastructure(base).build())
+                .run(context -> assertThat(context.getStartupFailure()).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("sessionStore"));
+    }
+
+    @Test
+    void customRuntimeCannotBypassConflictingIndividualBeansWithDurableBundle() {
+        var infra = DurableInfrastructure.inMemory();
+        var other = DurableInfrastructure.inMemory();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(DurableInfrastructure.class, () -> infra)
+                .withBean(SessionStore.class, () -> other.runtime().sessionStore())
+                .withBean(AgentRuntime.class, () -> AgentRuntime.builder().infrastructure(infra).build())
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                .run(context -> assertThat(context.getStartupFailure()).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("sessionStore"));
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(DurableInfrastructure.class, () -> infra)
+                .withBean(TurnStore.class, other::turnStore)
+                .withBean(AgentRuntime.class, () -> AgentRuntime.builder().infrastructure(infra).build())
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                .run(context -> assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class)
+                        .hasStackTraceContaining("turnStore"));
+    }
+
+    @Test
+    void directBundleSuppliesCoordinationWithoutStartingDurable() {
+        var base = RuntimeInfrastructure.inMemory();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(RuntimeInfrastructure.class, () -> base)
+                .run(context -> {
+                    var runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.sessionStore()).isSameAs(base.sessionStore());
+                    assertThat(runtime.leaseManager()).isSameAs(base.leaseManager());
+                    assertThat(runtime.controlPlane()).isSameAs(base.controlPlane());
+                    assertThat(runtime.approvalStore()).isSameAs(base.approvalStore());
+                    assertThat(runtime.turnStore()).isNull();
+                    assertThat(context).doesNotHaveBean(DurableTurnRuntime.class);
+                });
+    }
+
+    @Test
+    void durableDefaultsExtendRuntimeBundleAndReuseIndividualBeans() {
+        var base = RuntimeInfrastructure.inMemory();
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(RuntimeInfrastructure.class, () -> base)
+                .withBean(SessionStore.class, base::sessionStore)
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                .run(context -> {
+                    var worker = context.getBean(DurableTurnRuntime.class);
+                    var turns = context.getBean(InMemoryTurnStore.class);
+                    assertThat(worker.turnStore()).isSameAs(turns);
+                    assertThat(worker.agentRuntime().turnStore()).isSameAs(turns);
+                    assertThat(worker.toolExecutionJournal()).isSameAs(worker.agentRuntime().toolExecutionJournal());
+                    assertThat(turns.sessionStore()).isSameAs(base.sessionStore());
+                    assertThat(turns.approvalStore()).isSameAs(base.approvalStore());
+                    assertThat(turns.leaseManager()).isSameAs(base.leaseManager());
+                });
+    }
+
+    @Test
+    void durableBundleSharesJdbcStoresAndRemainsExternallyOwnedAfterContextClose() throws Exception {
+        var ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (var cluster = JdbcCluster.builder(ds).tablePrefix("app_").schemaAutoInit(true).build()) {
+            var infra = cluster.durableInfrastructure();
+            contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                    .withBean(DataSource.class, () -> ds)
+                    .withBean(DurableInfrastructure.class, () -> infra)
+                    .withPropertyValues("openhusky.cluster.mode=jdbc", "openhusky.cluster.schema-auto-init=true",
+                            "openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                    .run(context -> {
+                        var worker = context.getBean(DurableTurnRuntime.class);
+                        var runtime = context.getBean(AgentRuntime.class);
+                        assertThat(context).hasSingleBean(SessionStore.class).hasSingleBean(TurnStore.class);
+                        assertThat(runtime.sessionStore()).isSameAs(cluster.sessionStore());
+                        assertThat(runtime.leaseManager()).isSameAs(cluster.leaseManager());
+                        assertThat(runtime.controlPlane()).isSameAs(cluster.controlPlane());
+                        assertThat(runtime.approvalStore()).isSameAs(cluster.approvalStore());
+                        assertThat(runtime.turnStore()).isSameAs(cluster.turnStore());
+                        assertThat(runtime.toolExecutionJournal()).isSameAs(cluster.toolExecutionJournal());
+                        assertThat(worker.turnStore()).isSameAs(runtime.turnStore());
+                        assertThat(worker.toolExecutionJournal()).isSameAs(runtime.toolExecutionJournal());
+                        assertThat(worker.approvalStore()).isSameAs(runtime.approvalStore());
+                        worker.submit(Principal.anonymous(), TurnSubmission.builder("s", "hello").turnId("t").build());
+                        assertThat(worker.processNextTurnOnce()).isTrue();
+                    });
+            assertThat(cluster.turnStore().getTurn("t").orElseThrow().finalOutputText()).isEqualTo("durable-spring-ok");
+            var nudged = new CountDownLatch(1);
+            try (var subscription = cluster.controlPlane().subscribeNudge("s", nudged::countDown);
+                 var publisher = JdbcRunControlPlane.builder(ds).tablePrefix("app_").build()) {
+                publisher.publish(new RunControlPlane.Command.Abort("wake", "s", null, "wake up", "u", Instant.now()));
+                assertThat(nudged.await(3, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void jdbcBacksOffForIndividualSessionOverrideAndForMemoryBundle() {
+        var ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        var runner = contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(DataSource.class, () -> ds)
+                .withPropertyValues("openhusky.cluster.mode=jdbc", "openhusky.cluster.schema-auto-init=true");
+        var sessions = new InMemorySessionStore();
+        runner.withBean(SessionStore.class, () -> sessions).run(context -> {
+            assertThat(context).doesNotHaveBean(JdbcSessionStore.class);
+            assertThat(context.getBean(AgentRuntime.class).sessionStore()).isSameAs(sessions);
+        });
+        var infra = DurableInfrastructure.inMemory();
+        runner.withBean(DurableInfrastructure.class, () -> infra)
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false")
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(JdbcSessionStore.class).doesNotHaveBean(JdbcSessionLeaseManager.class)
+                            .doesNotHaveBean(JdbcRunControlPlane.class).doesNotHaveBean(JdbcApprovalStore.class)
+                            .doesNotHaveBean(JdbcTurnStore.class).doesNotHaveBean(JdbcToolExecutionJournal.class);
+                    assertThat(context.getBean(DurableTurnRuntime.class).turnStore()).isSameAs(infra.turnStore());
+                });
+    }
+
+    @Test
+    void conflictingExplicitSessionBeanFailsAtRuntimeBuild() {
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(RuntimeInfrastructure.class, RuntimeInfrastructure::inMemory)
+                .withBean(SessionStore.class, InMemorySessionStore::new)
+                .run(context -> assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class)
+                        .hasStackTraceContaining("sessionStore"));
     }
 
     @Test

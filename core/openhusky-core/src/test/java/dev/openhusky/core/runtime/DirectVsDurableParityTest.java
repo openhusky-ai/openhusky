@@ -272,6 +272,20 @@ class DirectVsDurableParityTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void agentIdIsOnlyWrittenOnSessionCreation(boolean legacy) {
+        both(f -> {
+            if (legacy) {
+                f.store.create(SessionHeader.builder(SESSION).tenantId(OWNER.tenantId()).principalId(OWNER.id()).build());
+            }
+            f.builder.agentId("support").instanceId("worker");
+            f.run(answer("ok"));
+            f.expect(1, COMPLETED, "ok");
+            assertEquals(legacy ? null : "support", f.store.getHeader(SESSION).orElseThrow().agentId());
+        });
+    }
+
+    @ParameterizedTest
     @EnumSource(value = StopReason.class, names = {"END_TURN", "MAX_TOKENS"})
     void plainTextAndModelTruncation(StopReason stop) {
         both(f -> {

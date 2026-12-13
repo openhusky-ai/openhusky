@@ -166,6 +166,26 @@ NamedAgentRuntimeCustomizer supportCustomizer(KnowledgeRetriever retriever) {
 
 Add `openhusky-session-jdbc` and `openhusky-cluster-jdbc` alongside your Spring Boot `DataSource` (PostgreSQL or MySQL). `OpenHuskyClusterAutoConfiguration` and `OpenHuskyJdbcArtifactMemoryAutoConfiguration` auto-wire `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcBackgroundTaskStore`, `JdbcScheduleStore`, `JdbcArtifactStore`, and `JdbcMemoryStore`, while Spring's `SmartLifecycle` drains active runs cleanly on `SIGTERM`.
 
+### 6. Runtime infrastructure and durable execution (0.7.2-SNAPSHOT)
+
+Existing per-SPI beans keep their conditional defaults. To supply a complete namespace, declare a `RuntimeInfrastructure` bean for Direct or a `DurableInfrastructure` bean for Durable. Enable the default agent's worker with `openhusky.durable.enabled=true`. The following beans use a migrated JDBC schema.
+
+```java
+@Bean(destroyMethod = "close")
+JdbcCluster billingCluster(DataSource dataSource) {
+    return JdbcCluster.builder(dataSource).build();
+}
+
+@Bean
+DurableInfrastructure billingInfrastructure(JdbcCluster billingCluster) {
+    return billingCluster.durableInfrastructure();
+}
+```
+
+The starter exposes the supplied components as borrowed SPI beans. Explicit beans and customizers that bind the same component must use the same instance. A custom `AgentRuntime` bean must bind every component from the bundle, including the turn store and journal for Durable. Startup fails with the component name if a reference is missing or different. Spring stops the durable worker before the runtime. The cluster owns the control plane and Spring closes the cluster above. For an externally managed cluster, its owner must keep it open until the context shuts down.
+
+Use explicit Java assembly or separate deployments for [independent durable agents](../../cluster/openhusky-cluster-jdbc/README.md#durable-execution-and-multiple-agents-072-snapshot). The starter configures a single default durable agent. Its chat, agent and durable turn spans share the named agent's `otel-agent-name` or logical agent ID. Single-agent mode keeps `openhusky.otel.agent-name` (default `openhusky-agent`).
+
 ## Key Properties
 
 | Prefix | Highlights |

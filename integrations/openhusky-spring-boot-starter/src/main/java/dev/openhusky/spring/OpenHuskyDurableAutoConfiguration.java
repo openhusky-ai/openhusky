@@ -192,12 +192,17 @@ public class OpenHuskyDurableAutoConfiguration {
         @ConditionalOnMissingBean(OtelDurableTurnObserver.class)
         public OtelDurableTurnObserver openHuskyOtelDurableTurnObserver(
                 OpenTelemetry openTelemetry,
+                ObjectProvider<AgentRuntime> runtimes,
                 TurnStore turnStore,
                 OpenHuskyProperties properties
         ) {
             OpenHuskyProperties.Otel otel = properties.getOtel();
+            AgentRuntime runtime = runtimes.getIfUnique();
+            String agentName = OpenHuskyOtelAutoConfiguration.resolveOtelAgentName(
+                    OpenHuskyAgentRegistry.resolveDefaultAgentName(properties),
+                    runtime != null ? runtime.agentId() : null, properties);
             OpenHuskyOtelConfig config = OpenHuskyOtelConfig.builder()
-                    .agentName(otel.getAgentName())
+                    .agentName(agentName)
                     .metricsEnabled(otel.isMetricsEnabled())
                     .build();
             return OpenHuskyOtel.durableTurnObserver(openTelemetry, config, turnStore);

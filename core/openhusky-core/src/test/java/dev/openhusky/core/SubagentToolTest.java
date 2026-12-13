@@ -50,7 +50,7 @@ class SubagentToolTest {
                     StopReason.END_TURN, new TokenUsage(20, 10, 0, 0), MODEL.id());
         };
 
-        AgentRuntime childRuntime = AgentRuntime.builder()
+        AgentRuntime childRuntime = AgentRuntime.builder().agentId("specialist")
                 .provider(childProvider)
                 .model(MODEL)
                 .sessionStore(store)
@@ -121,6 +121,7 @@ class SubagentToolTest {
             String childId = (String) fin.details().get("childSessionId");
             assertNotNull(childId);
             SessionHeader childHeader = store.getHeader(childId).orElseThrow();
+            assertEquals(childRuntime.agentId(), childHeader.agentId());
             assertEquals("parent-1", childHeader.parentSessionId());
             assertEquals(20, fin.details().get("inputTokens"));
             assertEquals(10, fin.details().get("outputTokens"));

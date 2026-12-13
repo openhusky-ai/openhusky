@@ -127,15 +127,12 @@ public final class DurableTurnRuntime implements AutoCloseable {
     private DurableTurnRuntime(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
         this.bridge = this.runtime.durableExecutionBridge();
-        this.turnStore = builder.turnStore != null ? builder.turnStore : this.runtime.turnStore();
-        this.journal = builder.journal != null ? builder.journal : this.runtime.toolExecutionJournal();
-        this.approvalStore = builder.approvalStore != null ? builder.approvalStore : this.runtime.approvalStore();
-        if (this.turnStore instanceof InMemoryTurnStore memory && runtime.controlPlane() instanceof InMemoryRunControlPlane plane) {
+        this.turnStore = resolveComponent("turnStore", runtime.turnStore(), builder.turnStore);
+        this.journal = resolveComponent("toolExecutionJournal", runtime.toolExecutionJournal(), builder.journal);
+        this.approvalStore = resolveComponent("approvalStore", runtime.approvalStore(), builder.approvalStore);
+        if (turnStore instanceof InMemoryTurnStore memory && runtime.controlPlane() instanceof InMemoryRunControlPlane plane) {
             memory.attachControlPlane(plane);
         }
-        Objects.requireNonNull(this.turnStore, "turnStore must be configured on DurableTurnRuntime or AgentRuntime");
-        Objects.requireNonNull(this.journal, "toolExecutionJournal must be configured on DurableTurnRuntime or AgentRuntime");
-        Objects.requireNonNull(this.approvalStore, "approvalStore must be configured on DurableTurnRuntime or AgentRuntime");
 
         this.instanceId = (builder.instanceId != null && !builder.instanceId.isBlank())
                 ? builder.instanceId.trim()
@@ -167,7 +164,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
         this.runOptionsResolver = builder.runOptionsResolver != null
                 ? builder.runOptionsResolver
                 : this.runtime.runOptionsResolver();
-        this.clock = builder.clock;
+        this.clock = builder.clock == null && turnStore instanceof InMemoryTurnStore memory
+                ? memory.clock() : builder.clock;
         this.eventListener = builder.eventListener;
         this.observers.addAll(builder.observers);
 
@@ -184,6 +182,14 @@ public final class DurableTurnRuntime implements AutoCloseable {
         if (builder.autoStart && this.workerEnabled) {
             start();
         }
+    }
+
+    private static <T> T resolveComponent(String name, T bound, T supplied) {
+        if (bound != null && supplied != null && bound != supplied) {
+            throw new IllegalStateException("Conflicting infrastructure component: " + name);
+        }
+        return Objects.requireNonNull(supplied != null ? supplied : bound,
+                name + " must be configured on DurableTurnRuntime or AgentRuntime");
     }
 
     public static Builder builder(AgentRuntime runtime) {
@@ -1360,6 +1366,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
         private Builder(AgentRuntime runtime) {
             this.runtime = Objects.requireNonNull(runtime, "runtime");
         }
+
+        /** Returns the bound runtime’s logical agent ID for instrumentation during assembly. */
+        public String agentId() { return runtime.agentId(); }
 
         public Builder turnStore(TurnStore turnStore) {
             this.turnStore = turnStore;

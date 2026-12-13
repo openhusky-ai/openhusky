@@ -139,7 +139,8 @@ class DurableIncarnationIsolationTest {
                         bob.turn().checkpoint().toBuilder().phase(ContinuationPhase.APPROVAL_PENDING)
                                 .activeApprovalId("approval").build(), null);
             });
-            try (var worker = DurableTurnRuntime.builder(rt).autoStart(false).turnStore(intercepted).build()) {
+            try (var interceptedRuntime = rt.toBuilder().turnStore(intercepted).build();
+                 var worker = DurableTurnRuntime.builder(interceptedRuntime).autoStart(false).build()) {
                 var error = assertThrows(DurableException.class,
                         () -> worker.resumeApproval(ALICE, "t", "approval", ApprovalDecision.approveOnce()));
                 assertEquals("TURN_NOT_FOUND", error.errorCode());
@@ -172,8 +173,9 @@ class DurableIncarnationIsolationTest {
                                 .activeAssistantEntryId("a").unknownToolCallId("call").build(), null);
             };
             var intercepted = intercept(ToolExecutionJournal.class, journal, operation, 1, replace);
-            try (var worker = DurableTurnRuntime.builder(rt).autoStart(false).toolExecutionJournal(intercepted)
-                    .reconciliationPolicy(TurnReconciliationPolicy.allowAll()).build()) {
+            try (var interceptedRuntime = rt.toBuilder().toolExecutionJournal(intercepted).build();
+                 var worker = DurableTurnRuntime.builder(interceptedRuntime).autoStart(false)
+                         .reconciliationPolicy(TurnReconciliationPolicy.allowAll()).build()) {
                 var error = assertThrows(DurableException.class, () -> {
                     if (operation.equals("listByTurn")) {
                         worker.listUnknownEffects(ALICE, "t");
@@ -259,7 +261,8 @@ class DurableIncarnationIsolationTest {
                 worker.submit(crossSession ? BOB : ALICE, crossSession ? REPLACEMENT : FIRST);
                 assertTrue(worker.processNextTurnOnce());
             });
-            try (var waiter = DurableTurnRuntime.builder(rt).turnStore(store).autoStart(false).build()) {
+            try (var waitingRuntime = rt.toBuilder().turnStore(store).build();
+                 var waiter = DurableTurnRuntime.builder(waitingRuntime).autoStart(false).build()) {
                 var error = assertThrows(DurableException.class, () -> waiter.awaitCompletion(ALICE, "t", TTL));
                 assertEquals("TURN_NOT_FOUND", error.errorCode());
                 assertEquals("response-2", worker.getTurn(crossSession ? BOB : ALICE, "t").orElseThrow().finalOutputText());

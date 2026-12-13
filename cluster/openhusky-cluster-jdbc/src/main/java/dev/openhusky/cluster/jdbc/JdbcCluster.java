@@ -1,5 +1,7 @@
 package dev.openhusky.cluster.jdbc;
 
+import dev.openhusky.core.runtime.DurableInfrastructure;
+import dev.openhusky.core.runtime.RuntimeInfrastructure;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 import dev.openhusky.session.jdbc.SqlDialect;
@@ -115,6 +117,27 @@ public final class JdbcCluster implements AutoCloseable {
 
     public Clock clock() {
         return clock;
+    }
+
+    /**
+     * Returns non-owning references for direct execution. Keep this cluster open
+     * until all runtimes using its stores have closed.
+     *
+     * @throws IllegalStateException if this cluster has been closed
+     */
+    public RuntimeInfrastructure infrastructure() {
+        ensureOpen();
+        return new RuntimeInfrastructure(sessionStore(), leaseManager(), controlPlane(), approvalStore());
+    }
+
+    /**
+     * Includes the turn queue and journal for the same storage namespace.
+     * Independent agents sharing a data source must use separate table and session prefixes.
+     *
+     * @throws IllegalStateException if this cluster has been closed
+     */
+    public DurableInfrastructure durableInfrastructure() {
+        return new DurableInfrastructure(infrastructure(), turnStore(), toolExecutionJournal());
     }
 
     /**

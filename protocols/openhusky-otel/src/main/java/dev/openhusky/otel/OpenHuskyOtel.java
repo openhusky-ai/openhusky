@@ -13,6 +13,8 @@ import java.util.Objects;
 /**
  * Entry point for installing OpenTelemetry GenAI instrumentation on {@link AgentRuntime}
  * and {@link dev.openhusky.ai.provider.LlmClient}.
+ *
+ * <p>Set the logical agent ID before installation. It supplies the default name when no explicit name is set.</p>
  */
 public final class OpenHuskyOtel {
 
@@ -37,7 +39,7 @@ public final class OpenHuskyOtel {
     ) {
         Objects.requireNonNull(builder, "builder");
         Objects.requireNonNull(openTelemetry, "openTelemetry");
-        OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
+        OpenHuskyOtelConfig effective = withAgentDefault(config, builder.agentId());
         Tracer tracer = openTelemetry.getTracer(INSTRUMENTATION_NAME);
         OtelMetrics metrics = effective.metricsEnabled()
                 ? OtelMetrics.create(openTelemetry.getMeter(INSTRUMENTATION_NAME), effective)
@@ -116,6 +118,16 @@ public final class OpenHuskyOtel {
             OpenHuskyOtelConfig config
     ) {
         Objects.requireNonNull(builder, "builder");
-        return builder.observer(durableTurnObserver(openTelemetry, config));
+        return builder.observer(durableTurnObserver(openTelemetry, withAgentDefault(config, builder.agentId())));
+    }
+
+    private static OpenHuskyOtelConfig withAgentDefault(OpenHuskyOtelConfig config, String agentId) {
+        OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
+        if (effective.agentName() != null || agentId == null) {
+            return effective;
+        }
+        return new OpenHuskyOtelConfig(agentId, effective.captureContent(), effective.recordLifecycleSpanEvents(),
+                effective.emitLegacyGenAiSystem(), effective.contentCaptureMode(), effective.maxCapturedChars(),
+                effective.trajectoryUriResolver(), effective.metricsEnabled());
     }
 }

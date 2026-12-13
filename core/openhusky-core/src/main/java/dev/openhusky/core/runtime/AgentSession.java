@@ -1351,6 +1351,7 @@ public final class AgentSession {
         }
         SessionStore store = runtime.sessionStore();
         SessionHeader header = SessionHeader.builder(sessionId)
+                .agentId(runtime.agentId())
                 .tenantId(principal.tenantId())
                 .principalId(principal.id())
                 .build();

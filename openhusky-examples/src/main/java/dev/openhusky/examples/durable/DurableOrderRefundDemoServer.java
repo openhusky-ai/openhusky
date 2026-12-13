@@ -25,13 +25,8 @@ import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.ai.transport.Providers;
 import dev.openhusky.ai.util.HuskyExecutors;
-import dev.openhusky.core.cluster.InMemoryRunControlPlane;
-import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableTurnRuntime;
-import dev.openhusky.core.durable.InMemoryApprovalStore;
-import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
-import dev.openhusky.core.durable.InMemoryTurnStore;
 import dev.openhusky.core.durable.JournalResultPayload;
 import dev.openhusky.core.durable.ReconciliationDeniedException;
 import dev.openhusky.core.durable.ReconciliationOutcome;
@@ -40,20 +35,20 @@ import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentDefinition;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.ApprovalMode;
+import dev.openhusky.core.runtime.DurableInfrastructure;
 import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolResult;
-import dev.openhusky.session.InMemorySessionStore;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -100,13 +95,6 @@ public final class DurableOrderRefundDemoServer implements AutoCloseable {
         this.liveModel = liveModel;
         this.modelId = model.id();
 
-        Clock clock = Clock.systemUTC();
-        InMemorySessionStore sessionStore = new InMemorySessionStore();
-        InMemorySessionLeaseManager leaseManager = new InMemorySessionLeaseManager(clock, sessionStore);
-        InMemoryRunControlPlane controlPlane = new InMemoryRunControlPlane();
-        InMemoryApprovalStore approvalStore = new InMemoryApprovalStore(clock);
-        InMemoryTurnStore turnStore = new InMemoryTurnStore(leaseManager, sessionStore, approvalStore, clock);
-        InMemoryToolExecutionJournal journal = new InMemoryToolExecutionJournal(turnStore, sessionStore, clock);
         InMemoryEventStreamLog streamLog = new InMemoryEventStreamLog();
 
         AgentTool lookupOrder = new AgentTool() {
@@ -157,24 +145,20 @@ public final class DurableOrderRefundDemoServer implements AutoCloseable {
                 .requireApproval("refund_order")
                 .build();
 
-        this.agentRuntime = AgentRuntime.builder()
-                .instanceId("durable-demo-pod")
-                .llmClient(llmClient)
+        AgentDefinition billing = AgentDefinition.builder("billing")
                 .model(model)
                 .temperature(0.0)
                 .systemPrompt("You are a concise order & billing assistant. Always call the requested tool directly without preamble, then state all IDs/amounts/references clearly.")
-                .sessionStore(sessionStore)
-                .leaseManager(leaseManager)
-                .controlPlane(controlPlane)
-                .turnStore(turnStore)
-                .toolExecutionJournal(journal)
-                .approvalStore(approvalStore)
-                .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
                 .permissionPolicy(policy)
+                .tools(lookupOrder, refundOrder, chargeCard)
+                .build();
+
+        this.agentRuntime = AgentRuntime.builder(billing)
+                .instanceId("durable-demo-pod")
+                .llmClient(llmClient)
+                .infrastructure(DurableInfrastructure.inMemory())
+                .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
                 .approvalMode(ApprovalMode.SUSPEND)
-                .tool(lookupOrder)
-                .tool(refundOrder)
-                .tool(chargeCard)
                 .build();
 
         this.durableRuntime = DurableTurnRuntime.builder(agentRuntime)

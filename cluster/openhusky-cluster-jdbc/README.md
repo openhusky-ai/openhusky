@@ -26,19 +26,20 @@ Pure-JDBC distributed runtime coordination, resumable event streaming, wakeup sc
 
 ## Versioned SQL Migrations
 
-Production deployments should apply the unified `V1`–`V4` dialect-specific migrations (spanning `openhusky-session-jdbc` and `openhusky-cluster-jdbc` with zero version collisions) via Flyway or Liquibase and keep `schemaAutoInit(false)`. Configure **one** flat sibling dialect subdirectory (never the parent `META-INF/openhusky/sql/` root):
+Production deployments should apply the unified `V1`–`V5` dialect-specific migrations (spanning `openhusky-session-jdbc` and `openhusky-cluster-jdbc` with zero version collisions) via Flyway or Liquibase and keep `schemaAutoInit(false)`. Configure **one** flat sibling dialect subdirectory (never the parent `META-INF/openhusky/sql/` root):
 
 - **PostgreSQL** (`classpath:META-INF/openhusky/sql/postgresql`):
   - `V1__openhusky_session.sql` (from `openhusky-session-jdbc`: session headers & append-only entry tree)
   - `V2__openhusky_cluster.sql` (leases, control plane, approval claims, AG-UI event stream, A2A tasks)
   - `V3__openhusky_scheduling.sql` (background tasks, scheduled wakeups, autonomous wakeup counters, schedule quota serialization locks)
   - `V4__openhusky_artifacts_and_memory.sql` (artifacts & long-term memory)
-- **MySQL** (`classpath:META-INF/openhusky/sql/mysql`): matching unified `V1`–`V4` scripts
-- **Portable Generic** (`classpath:META-INF/openhusky/sql/generic`): matching unified `V1`–`V4` scripts for standard SQL / H2 (or `JdbcClusterSchema.initAll(dataSource)` for local dev/tests)
+  - `V5__openhusky_durable_turns.sql` (turn queues, checkpoints, tool journal and unified approvals)
+- **MySQL** (`classpath:META-INF/openhusky/sql/mysql`): matching unified `V1`–`V5` scripts
+- **Portable Generic** (`classpath:META-INF/openhusky/sql/generic`): matching unified `V1`–`V5` scripts for standard SQL / H2 (or `JdbcClusterSchema.initAll(dataSource)` for local dev/tests)
 
 ## Quickstart
 
-Use `JdbcCluster` (recommended) so every store shares the same dialect, table prefixes, and transactional fencing guard automatically:
+Use `JdbcCluster` to share the dialect, prefixes and fencing guard. The bundle methods below require 0.7.2-SNAPSHOT. On 0.7.1, use the individual session, lease and control plane setters.
 
 ```java
 import dev.openhusky.cluster.jdbc.JdbcCluster;
@@ -61,9 +62,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
      AgentRuntime runtime = AgentRuntime.builder()
              .llmClient(llmClient)
              .model(modelSpec)
-             .sessionStore(cluster.sessionStore())
-             .leaseManager(cluster.leaseManager())
-             .controlPlane(cluster.controlPlane())
+             .infrastructure(cluster.infrastructure())
              .approvalMode(ApprovalMode.SUSPEND)
              .concurrentRunPolicy(ConcurrentRunPolicy.FOLLOW_UP)
              .tools(ArtifactToolkit.tools(cluster.artifactStore()))
@@ -73,6 +72,24 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
     // Serve requests with runtime and eventLog...
 }
 ```
+
+### Durable execution and multiple agents (0.7.2-SNAPSHOT)
+
+Keep the same `AgentDefinition` and client as in the [local refund example](../../openhusky-examples/src/main/java/dev/openhusky/examples/durable/DurableOrderRefundDemoServer.java). Replace `DurableInfrastructure.inMemory()` with `cluster.durableInfrastructure()` for JDBC.
+
+```java
+try (var cluster = JdbcCluster.builder(dataSource).tablePrefix("billing_")
+             .sessionTablePrefix("billing_sessions_").build();
+     var runtime = AgentRuntime.builder(billing).llmClient(llmClient)
+             .infrastructure(cluster.durableInfrastructure()).approvalMode(ApprovalMode.SUSPEND).build();
+     var worker = DurableTurnRuntime.builder(runtime).autoStart(true).build()) {
+    // Serve requests and submit turns while the worker is running.
+}
+```
+
+Both bundles borrow the cluster's stores. Close workers before their runtimes and close the cluster last. The data source remains caller-owned. The durable bundle also binds the turn store to the agent so inline writes to adopted sessions fail.
+
+Use profiles and handoff for specialists within one business agent. Workers for independent agents must have separate queues, approvals, journals and session tables. On one data source, give each agent a unique `tablePrefix` and a unique `sessionTablePrefix` (defaults to its table prefix). The bundled SQL uses the default prefix. Provision matching table and index names for each namespace before deployment. Changing prefixes selects a new namespace and does not migrate data. Workers claim turns without filtering by `agentId`.
 
 > **Advanced per-store tuning:** Individual store builders (`JdbcSessionLeaseManager.builder(...)`, `JdbcSessionStore.builder(...)`, `JdbcArtifactStore.builder(...)`, etc.) remain available when you need per-store overrides such as custom `maxObjectBytes`; when assembling `JdbcSessionStore` manually alongside `JdbcSessionLeaseManager`, always wire `.fencingGuard(leaseManager.fencingGuard())`.
 >

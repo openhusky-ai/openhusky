@@ -8,12 +8,11 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Functional SPI resolving per-wakeup {@link RunOptions} (such as BYOK {@code LlmClient},
- * {@code ModelSpec}, or tenant-specific budgets/policies) whenever an idle session is
- * automatically woken by a background subagent completion or durable scheduled wakeup.
+ * Legacy wakeup SPI. For new integrations, configure a {@link RunOptionsResolver} through
+ * {@link AgentRuntime.Builder#runOptionsResolver(RunOptionsResolver)}.
  *
- * <p>Mirrors RFC-014's zero-secret guarantee: neither {@code BackgroundTaskStore} nor
- * {@code ScheduleStore} ever persists API keys or {@code LlmClient} instances.</p>
+ * <p>Restores model bindings and tenant policies in {@link RunOptions} for idle sessions woken
+ * by background tasks or schedules. Neither store persists credentials or client instances.</p>
  */
 @FunctionalInterface
 public interface WakeupRunOptionsResolver {

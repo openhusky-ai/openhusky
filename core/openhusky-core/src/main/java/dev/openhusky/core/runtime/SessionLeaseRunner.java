@@ -181,13 +181,13 @@ final class SessionLeaseRunner {
                             AtomicBoolean nudgedSinceLastFollowUpPoll,
                             LeasedLoopInvocation<R> invocation) {
         AbortSignal.Controller controller = null;
-        AgentRuntime.ActiveRunHandle runHandle = null;
+        RunRegistry.ActiveRunHandle runHandle = null;
         LeaseHeartbeat heartbeat = null;
         AutoCloseable nudgeSubscription = null;
         AtomicBoolean runEnded = new AtomicBoolean(false);
         try {
             controller = AbortSignal.createLinked(parentSignal);
-            runHandle = runtime.registerActiveRun(sessionId, controller);
+            runHandle = runtime.runRegistry().register(controller);
             activeAbort.set(controller);
 
             final AbortSignal.Controller activeCtrl = controller;
@@ -207,9 +207,7 @@ final class SessionLeaseRunner {
 
             Consumer<AgentEvent> broadcast = createRunBroadcaster(runConfig, perRunListener);
 
-            final AgentRuntime.ActiveRunHandle handleRef = runHandle;
-            BooleanSupplier drainRequested = () -> handleRef.stopAtNextStepBoundary.get() || runtime.isShuttingDown();
-            return invocation.run(activeCtrl, activeRunId, nudgedSinceLastFollowUpPoll, drainRequested,
+            return invocation.run(activeCtrl, activeRunId, nudgedSinceLastFollowUpPoll, runHandle::drainRequested,
                     lease.fencingToken(), broadcast);
         } finally {
             runEnded.set(true);
@@ -232,7 +230,7 @@ final class SessionLeaseRunner {
                 if (controller != null) {
                     controller.close();
                 }
-                runtime.unregisterActiveRun(runHandle);
+                runtime.runRegistry().unregister(runHandle);
             }
         }
     }

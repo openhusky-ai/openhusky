@@ -71,6 +71,7 @@ class OpenHuskyAutoConfigurationTest {
                     assertThat(context).hasSingleBean(SessionStore.class);
                     assertThat(context).hasSingleBean(PermissionPolicy.class);
                     assertThat(context).hasSingleBean(AgentRuntime.class);
+                    assertThat(context.getBean(AgentRuntime.class).agentId()).isEqualTo("default");
 
                     assertThat(context.getBean(ModelSpec.class).id()).isEqualTo("gpt-4.1");
                     assertThat(context.getBean(SessionStore.class)).isInstanceOf(InMemorySessionStore.class);

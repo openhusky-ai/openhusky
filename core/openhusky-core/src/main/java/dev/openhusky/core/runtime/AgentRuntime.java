@@ -1,24 +1,17 @@
 package dev.openhusky.core.runtime;
 
-import dev.openhusky.ai.error.AuthException;
-import dev.openhusky.ai.error.LlmException;
-import dev.openhusky.ai.error.RateLimitException;
-import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.CacheRetention;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ServerTool;
-import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.provider.LlmClient;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
-import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.durable.ApprovalStore;
-import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
@@ -31,37 +24,24 @@ import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
-import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.quota.QuotaPolicy;
-import dev.openhusky.core.schedule.ScheduleDispatcher;
 import dev.openhusky.core.tool.AgentTool;
-import dev.openhusky.core.tool.AnnotatedToolScanner;
 import dev.openhusky.core.tool.Principal;
-import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.session.InMemorySessionStore;
-import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.SessionQuery;
 import dev.openhusky.session.SessionStore;
 import dev.openhusky.session.SessionSummary;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -70,6 +50,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Immutable, thread-safe Agent Runtime configuration with managed tool-executor lifecycle.
@@ -78,32 +60,15 @@ import java.util.function.Function;
  */
 public final class AgentRuntime implements AutoCloseable {
 
-    private static final Logger LOG = LoggerFactory.getLogger(AgentRuntime.class);
-
     private static final ScheduledThreadPoolExecutor HEARTBEAT_SCHEDULER = createHeartbeatScheduler();
     private static final ExecutorService HEARTBEAT_EXECUTOR =
             HuskyExecutors.newVirtualOrCachedExecutor("openhusky-lease-hb-");
 
     private static ScheduledThreadPoolExecutor createHeartbeatScheduler() {
-        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(r, "openhusky-lease-timer");
-            t.setDaemon(true);
-            return t;
-        });
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(
+                1, HuskyExecutors.newThreadFactory("openhusky-lease-timer-", 0));
         exec.setRemoveOnCancelPolicy(true);
         return exec;
-    }
-
-    static final class ActiveRunHandle {
-        final String sessionId;
-        final AbortSignal.Controller abortController;
-        final AtomicBoolean stopAtNextStepBoundary = new AtomicBoolean(false);
-        final CountDownLatch finishedLatch = new CountDownLatch(1);
-
-        ActiveRunHandle(String sessionId, AbortSignal.Controller abortController) {
-            this.sessionId = sessionId;
-            this.abortController = abortController;
-        }
     }
 
     public record SessionContext(
@@ -113,33 +78,16 @@ public final class AgentRuntime implements AutoCloseable {
             Map<String, Map<String, Object>> state
     ) {}
 
+    private final DefinitionDraft definition;
     private final String instanceId;
     private final LlmClient llmClient;
-    private final ModelSpec modelSpec;
-    private final String systemPrompt;
-    private final Function<SessionContext, String> systemPromptSupplier;
-    private final Double temperature;
-    private final Integer maxOutputTokens;
-    private final int maxStepsPerTurn;
-    private final ReasoningEffort reasoningEffort;
-    private final CacheRetention cacheRetention;
-    private final String cacheKey;
-    private final Duration toolTimeout;
     private final Duration approvalTimeout;
-    private final int maxTotalTokensPerRun;
-    private final Duration maxRunDuration;
-    private final Map<String, AgentTool> tools;
-    private final List<ToolProvider> toolProviders;
-    private final List<ServerTool> serverTools;
     private final ResolvedToolCatalog staticToolCatalog;
-    private final PermissionPolicy permissionPolicy;
     private final ApprovalDecision.Handler approvalHandler;
     private final SessionStore sessionStore;
     private final SessionAccessPolicy sessionAccessPolicy;
-    private final ContextStrategy contextStrategy;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
-    private final List<BiConsumer<EventContext, AgentEvent>> eventListeners;
     private final ExecutorService toolExecutor;
     private final boolean ownsToolExecutor;
     private final SessionLeaseManager leaseManager;
@@ -154,78 +102,46 @@ public final class AgentRuntime implements AutoCloseable {
     private final ModelBindingResolver modelBindingResolver;
     private final WakeupRunOptionsResolver wakeupRunOptionsResolver;
     private final RunOptionsResolver runOptionsResolver;
+    private final boolean bundledRuntimeInfra;
+    private final boolean bundledDurableInfra;
     private final TurnStore turnStore;
     private final ToolExecutionJournal toolExecutionJournal;
     private final ApprovalStore approvalStore;
     private final boolean eagerToolExecution;
-    private final List<InputGuardrail> inputGuardrails;
-    private final List<OutputStreamGuardrail> outputStreamGuardrails;
-    private final boolean bufferOutputUntilParallelGuardrailsPass;
     private final QuotaPolicy quotaPolicy;
-    private final Map<String, AgentProfile> profiles;
-    private final String defaultProfileId;
-    private final int maxHandoffsPerRun;
-    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
-    private final Set<ActiveRunHandle> activeRuns = ConcurrentHashMap.newKeySet();
-    private final CopyOnWriteArrayList<BiConsumer<EventContext, AgentEvent>> dynamicEventListeners =
-            new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Consumer<RunControlPlane.Command.Inject>> injectListeners =
-            new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Consumer<String>> humanTurnListeners =
-            new CopyOnWriteArrayList<>();
+    private final RuntimeEvents events;
+    private final RunRegistry runs;
+    private final WakeupDispatcher wakeups;
 
-    private AgentRuntime(Builder builder) {
+    AgentRuntime(Builder builder, Supplier<ExecutorService> defaultToolExecutor) {
+        this.definition = builder.draft.snapshot();
+        validateProfileBindings(builder.modelBindingResolver);
+        this.staticToolCatalog = ResolvedToolCatalog.staticOnly(definition.tools);
         this.instanceId = (builder.instanceId != null && !builder.instanceId.isBlank())
                 ? builder.instanceId
                 : UUID.randomUUID().toString();
         this.llmClient = builder.llmClient;
-        this.modelSpec = builder.modelSpec;
-        this.systemPrompt = builder.systemPrompt == null ? "" : builder.systemPrompt;
-        this.systemPromptSupplier = builder.systemPromptSupplier;
-        this.temperature = builder.temperature;
-        this.maxOutputTokens = builder.maxOutputTokens;
-        this.maxStepsPerTurn = builder.maxStepsPerTurn;
-        this.reasoningEffort = builder.reasoningEffort != null ? builder.reasoningEffort : ReasoningEffort.NONE;
-        this.cacheRetention = builder.cacheRetention != null ? builder.cacheRetention : CacheRetention.SHORT;
-        this.cacheKey = builder.cacheKey;
-        this.toolTimeout = builder.toolTimeout;
         this.approvalTimeout = builder.approvalTimeout;
-        this.maxTotalTokensPerRun = builder.maxTotalTokensPerRun;
-        this.maxRunDuration = builder.maxRunDuration;
-        this.tools = builder.tools.isEmpty()
-                ? Map.of()
-                : Collections.unmodifiableMap(new LinkedHashMap<>(builder.tools));
-        this.toolProviders = List.copyOf(builder.toolProviders);
-        this.serverTools = List.copyOf(builder.serverTools);
-        this.staticToolCatalog = ResolvedToolCatalog.staticOnly(this.tools);
-        this.permissionPolicy = builder.permissionPolicy != null ? builder.permissionPolicy : PermissionPolicy.failClosed().build();
         this.approvalHandler = builder.approvalHandler;
-        this.sessionStore = builder.sessionStore != null ? builder.sessionStore : new InMemorySessionStore();
+        SessionStore sessions = builder.sessionStore.get("sessionStore");
+        this.sessionStore = sessions != null ? sessions : new InMemorySessionStore();
         this.sessionAccessPolicy = builder.sessionAccessPolicy != null
                 ? builder.sessionAccessPolicy
                 : SessionAccessPolicy.TENANT_ISOLATED;
-        this.contextStrategy = builder.contextStrategy != null
-                ? builder.contextStrategy
-                : ContextPipeline.withDefaultCompactor();
         this.stepInterceptors = List.copyOf(builder.stepInterceptors);
         this.toolInterceptors = List.copyOf(builder.toolInterceptors);
-        this.eventListeners = List.copyOf(builder.eventListeners);
-        if (builder.toolExecutor != null) {
-            this.toolExecutor = builder.toolExecutor;
-            this.ownsToolExecutor = false;
-        } else {
-            this.toolExecutor = HuskyExecutors.newVirtualOrCachedExecutor();
-            this.ownsToolExecutor = true;
-        }
-        if (builder.leaseManager != null) {
-            this.leaseManager = builder.leaseManager;
+        this.events = new RuntimeEvents(builder.eventListeners, definition.modelSpec);
+        SessionLeaseManager configuredLeases = builder.leaseManager.get("leaseManager");
+        if (configuredLeases != null) {
+            this.leaseManager = configuredLeases;
             this.explicitLeaseManager = true;
         } else {
             this.leaseManager = SessionExecutionCoordinator.defaultLeaseManager(this.sessionStore);
             this.explicitLeaseManager = false;
         }
-        if (builder.controlPlane != null) {
-            this.controlPlane = builder.controlPlane;
+        RunControlPlane configuredControl = builder.controlPlane.get("controlPlane");
+        if (configuredControl != null) {
+            this.controlPlane = configuredControl;
             this.explicitControlPlane = true;
         } else {
             this.controlPlane = SessionExecutionCoordinator.defaultControlPlane(this.sessionStore);
@@ -245,66 +161,22 @@ public final class AgentRuntime implements AutoCloseable {
         this.modelBindingResolver = builder.modelBindingResolver;
         this.wakeupRunOptionsResolver = builder.wakeupRunOptionsResolver;
         this.runOptionsResolver = builder.runOptionsResolver;
-        this.turnStore = builder.turnStore;
-        this.toolExecutionJournal = builder.toolExecutionJournal;
-        this.approvalStore = builder.approvalStore;
+        this.bundledRuntimeInfra = builder.sessionStore.bundleSet;
+        this.bundledDurableInfra = builder.turnStore.bundleSet;
+        this.turnStore = builder.turnStore.get("turnStore");
+        this.toolExecutionJournal = builder.toolExecutionJournal.get("toolExecutionJournal");
+        this.approvalStore = builder.approvalStore.get("approvalStore");
         this.eagerToolExecution = builder.eagerToolExecution;
-        this.inputGuardrails = List.copyOf(builder.inputGuardrails);
-        this.outputStreamGuardrails = List.copyOf(builder.outputStreamGuardrails);
-        this.bufferOutputUntilParallelGuardrailsPass = builder.bufferOutputUntilParallelGuardrailsPass;
         this.quotaPolicy = builder.quotaPolicy;
-        this.profiles = builder.profiles.isEmpty()
-                ? Map.of()
-                : Collections.unmodifiableMap(new LinkedHashMap<>(builder.profiles));
-        this.defaultProfileId = builder.defaultProfileId;
-        this.maxHandoffsPerRun = builder.maxHandoffsPerRun;
-        validateProfiles(this.profiles, this.defaultProfileId, this.tools, this.modelSpec, this.modelBindingResolver);
+        this.runs = new RunRegistry(instanceId, leaseManager);
+        this.wakeups = new WakeupDispatcher(this, events);
+        this.ownsToolExecutor = builder.toolExecutor == null;
+        this.toolExecutor = ownsToolExecutor ? defaultToolExecutor.get() : builder.toolExecutor;
     }
 
-    private static void validateProfiles(Map<String, AgentProfile> profiles,
-                                         String defaultProfileId,
-                                         Map<String, AgentTool> runtimeTools,
-                                         ModelSpec runtimeModel,
-                                         ModelBindingResolver resolver) {
-        if (defaultProfileId != null && !profiles.containsKey(defaultProfileId)) {
-            throw new IllegalStateException(
-                    "defaultProfileId '" + defaultProfileId + "' is not registered in AgentRuntime.profiles()");
-        }
-        if (profiles.isEmpty()) {
-            return;
-        }
-        for (AgentProfile profile : profiles.values()) {
-            if (profile.inheritRuntimeTools()) {
-                for (String toolName : profile.tools().keySet()) {
-                    if (runtimeTools.containsKey(toolName)) {
-                        throw new IllegalStateException(
-                                "Profile '" + profile.id() + "' with inheritRuntimeTools=true defines duplicate tool '"
-                                        + toolName + "' already present on AgentRuntime");
-                    }
-                }
-            }
-            for (String targetId : profile.handoffTargets()) {
-                if (profile.id().equals(targetId)) {
-                    throw new IllegalArgumentException(
-                            "Profile '" + profile.id() + "' cannot declare self-handoff target '" + targetId + "'");
-                }
-                if (!profiles.containsKey(targetId)) {
-                    throw new IllegalStateException(
-                            "Profile '" + profile.id() + "' declares handoff target '" + targetId
-                                    + "' which is not registered in AgentRuntime.profiles()");
-                }
-                String transferToolName = AgentProfile.TRANSFER_TOOL_PREFIX + targetId;
-                if (profile.tools().containsKey(transferToolName)) {
-                    throw new IllegalStateException(
-                            "Profile '" + profile.id() + "' static tool '" + transferToolName
-                                    + "' collides with generated handoff tool");
-                }
-                if (runtimeTools.containsKey(transferToolName)) {
-                    throw new IllegalStateException(
-                            "Runtime static tool '" + transferToolName
-                                    + "' collides with generated handoff tool for target '" + targetId + "'");
-                }
-            }
+    private void validateProfileBindings(ModelBindingResolver resolver) {
+        ModelSpec runtimeModel = definition.modelSpec;
+        for (AgentProfile profile : definition.profiles.values()) {
             if (profile.modelSpec() != null && profile.llmClient() == null
                     && runtimeModel != null
                     && (!Objects.equals(profile.modelSpec().provider(), runtimeModel.provider())
@@ -324,27 +196,17 @@ public final class AgentRuntime implements AutoCloseable {
         return new Builder();
     }
 
+    public static Builder builder(AgentDefinition definition) {
+        return new Builder(Objects.requireNonNull(definition, "definition").copyDraft());
+    }
+
+    /** Copies this configuration, preserving identity constraints on bundled components. */
     public Builder toBuilder() {
-        Builder builder = new Builder()
+        Builder builder = new Builder(definition.copy())
                 .llmClient(llmClient)
-                .model(modelSpec)
-                .systemPrompt(systemPrompt)
-                .systemPromptSupplier(systemPromptSupplier)
-                .temperature(temperature)
-                .maxOutputTokens(maxOutputTokens)
-                .maxStepsPerTurn(maxStepsPerTurn)
-                .reasoningEffort(reasoningEffort)
-                .cacheRetention(cacheRetention)
-                .cacheKey(cacheKey)
-                .toolTimeout(toolTimeout)
                 .approvalTimeout(approvalTimeout)
-                .maxTotalTokensPerRun(maxTotalTokensPerRun)
-                .maxRunDuration(maxRunDuration)
-                .permissionPolicy(permissionPolicy)
                 .approvalHandler(approvalHandler)
-                .sessionStore(sessionStore)
                 .sessionAccessPolicy(sessionAccessPolicy)
-                .contextStrategy(contextStrategy)
                 .leaseTtl(leaseTtl)
                 .concurrentRunPolicy(concurrentRunPolicy)
                 .interruptGracePeriod(interruptGracePeriod)
@@ -353,32 +215,30 @@ public final class AgentRuntime implements AutoCloseable {
                 .modelBindingResolver(modelBindingResolver)
                 .wakeupRunOptionsResolver(wakeupRunOptionsResolver)
                 .runOptionsResolver(runOptionsResolver)
-                .turnStore(turnStore)
-                .toolExecutionJournal(toolExecutionJournal)
-                .approvalStore(approvalStore)
                 .eagerToolExecution(eagerToolExecution)
-                .bufferOutputUntilParallelGuardrailsPass(bufferOutputUntilParallelGuardrailsPass)
                 .quotaPolicy(quotaPolicy);
+        builder.sessionStore.restore(sessionStore, bundledRuntimeInfra);
+        if (approvalStore != null) {
+            builder.approvalStore.restore(approvalStore, bundledRuntimeInfra);
+        }
+        if (turnStore != null) {
+            builder.turnStore.restore(turnStore, bundledDurableInfra);
+        }
+        if (toolExecutionJournal != null) {
+            builder.toolExecutionJournal.restore(toolExecutionJournal, bundledDurableInfra);
+        }
         if (explicitLeaseManager) {
-            builder.leaseManager(leaseManager);
+            builder.leaseManager.restore(leaseManager, bundledRuntimeInfra);
         }
         if (explicitControlPlane) {
-            builder.controlPlane(controlPlane);
+            builder.controlPlane.restore(controlPlane, bundledRuntimeInfra);
         }
         if (!ownsToolExecutor) {
             builder.toolExecutor(toolExecutor);
         }
-        tools.values().forEach(builder::tool);
-        toolProviders.forEach(builder::toolProvider);
-        serverTools.forEach(builder::serverTool);
         stepInterceptors.forEach(builder::stepInterceptor);
         toolInterceptors.forEach(builder::toolInterceptor);
-        eventListeners.forEach(builder::eventListener);
-        inputGuardrails.forEach(builder::inputGuardrail);
-        outputStreamGuardrails.forEach(builder::outputStreamGuardrail);
-        profiles.values().forEach(builder::profile);
-        builder.defaultProfileId(defaultProfileId);
-        builder.maxHandoffsPerRun(maxHandoffsPerRun);
+        eventListeners().forEach(builder::eventListener);
         return builder;
     }
 
@@ -391,9 +251,11 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /**
-     * Returns a narrow public {@link DurableExecutionBridge} allowing {@code dev.openhusky.core.durable}
-     * (or external durable orchestrators) to drive 11-phase durable turn continuation without exposing
-     * package-private loop internals (RFC-028 §3.1, §3.3).
+     * Creates a bridge for durable orchestrators that claim work, maintain leases and commit results.
+     * Applications should normally use
+     * {@link dev.openhusky.core.durable.DurableTurnRuntime}.
+     *
+     * @see DurableExecutionBridge#forRuntime(AgentRuntime)
      */
     public DurableExecutionBridge durableExecutionBridge() {
         return new DurableExecutionBridge(this);
@@ -436,7 +298,7 @@ public final class AgentRuntime implements AutoCloseable {
                                  Principal principal,
                                  RunControlPlane.Command.Inject inject,
                                  boolean wakeOnIdle) {
-        return submitInject(sessionId, principal, inject, wakeOnIdle).wakeupSubmitted();
+        return wakeups.submitInject(sessionId, principal, inject, wakeOnIdle).wakeupSubmitted();
     }
 
     /**
@@ -447,355 +309,31 @@ public final class AgentRuntime implements AutoCloseable {
      * skip duplicate {@code commandId}s ({@link WakeupOutcome.Status#DUPLICATE_IGNORED}), preserve HITL
      * approval checkpoints ({@link WakeupOutcome.Status#DEFERRED_SUSPENDED_HITL}), and classify permanent
      * vs transient idle-wakeup errors.</p>
+     *
+     * <p>Shutdown rejects new wakeups but permits queue-only delivery ({@code wakeOnIdle == false}).
+     * Successful queue-only delivery also returns {@link WakeupOutcome.Status#DELIVERED_TO_ACTIVE}.</p>
      */
     public CompletableFuture<WakeupOutcome> deliverInjectAsync(String sessionId,
                                                                Principal principal,
                                                                RunControlPlane.Command.Inject inject,
                                                                boolean wakeOnIdle) {
-        return submitInject(sessionId, principal, inject, wakeOnIdle).outcome();
+        return wakeups.submitInject(sessionId, principal, inject, wakeOnIdle).outcome();
     }
-
-    private DeliverySubmission submitInject(String sessionId,
-                                            Principal principal,
-                                            RunControlPlane.Command.Inject inject,
-                                            boolean wakeOnIdle) {
-        Objects.requireNonNull(sessionId, "sessionId");
-        Objects.requireNonNull(inject, "inject");
-        if (!sessionId.equals(inject.sessionId())) {
-            throw new IllegalArgumentException(
-                    "Inject command sessionId '" + inject.sessionId() + "' does not match target '" + sessionId + "'");
-        }
-        // Pre-flight zombie-session protection: NEVER resurrect a deleted session.
-        if (sessionStore.getHeader(sessionId).isEmpty()) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.skippedSessionDeleted()));
-        }
-        // Session-mode isolation guard (RFC-028 §3.2): never trigger non-durable inline idle wakeup on durable/quarantined sessions.
-        if (wakeOnIdle && turnStore != null) {
-            rejectIfDurableOrQuarantined(sessionId);
-        }
-        // Fail fast before publishing an orphaned unclaimed command if this pod is shutting down.
-        if (wakeOnIdle && isShuttingDown()) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(
-                    WakeupOutcome.failedTransient("AgentRuntime is shutting down")));
-        }
-
-        Principal effectivePrincipal = principal != null ? principal : Principal.anonymous();
-        boolean inserted;
-        try {
-            inserted = controlPlane.publishIdempotent(inject);
-        } catch (RuntimeException ex) {
-            LOG.warn("Failed to publish inject command '{}' for session '{}': {}",
-                    inject.commandId(), sessionId, ex.getMessage(), ex);
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(
-                    classifyWakeupFailure(ex, false)));
-        }
-        if (!inserted) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.duplicateIgnored()));
-        }
-        notifyInjectListeners(inject);
-
-        if (!wakeOnIdle) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deliveredToActive()));
-        }
-        if (isShuttingDown()) {
-            releaseConsumedInjectQuietly(sessionId, inject.commandId());
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(
-                    WakeupOutcome.failedTransient("AgentRuntime is shutting down")));
-        }
-        if (leaseManager.isLeased(sessionId)) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deliveredToActive()));
-        }
-        // CRITICAL HITL GUARD: Never wake a session suspended on ApprovalMode.SUSPEND;
-        // leave the inject durably queued so resumeApproval() drains it cleanly.
-        Optional<SessionHead> headOpt = sessionStore.loadHead(sessionId);
-        if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(WakeupOutcome.deferredSuspendedHitl()));
-        }
-
-        CompletableFuture<WakeupOutcome> future = new CompletableFuture<>();
-        try {
-            toolExecutor.execute(() -> {
-                try {
-                    future.complete(executeIdleWakeup(sessionId, effectivePrincipal, inject, inject.commandId()));
-                } catch (Throwable t) {
-                    LOG.warn("Idle wakeup task threw unexpected error for session '{}': {}",
-                            sessionId, t.getMessage(), t);
-                    future.complete(classifyWakeupFailure(t, false));
-                }
-            });
-            return new DeliverySubmission(true, future);
-        } catch (RuntimeException ex) {
-            releaseConsumedInjectQuietly(sessionId, inject.commandId());
-            LOG.warn("Failed to submit idle wakeup task for session '{}': {}", sessionId, ex.getMessage(), ex);
-            return new DeliverySubmission(false, CompletableFuture.completedFuture(
-                    WakeupOutcome.failedTransient(errorMessageOf(ex))));
-        }
-    }
-
-    private WakeupOutcome executeIdleWakeup(String sessionId,
-                                            Principal principal,
-                                            RunControlPlane.Command.Inject triggeringInject,
-                                            String triggerCommandId) {
-        if (isShuttingDown()) {
-            releaseConsumedInjectQuietly(sessionId, triggerCommandId);
-            return WakeupOutcome.failedTransient("AgentRuntime is shutting down");
-        }
-        if (sessionStore.getHeader(sessionId).isEmpty()) {
-            return WakeupOutcome.skippedSessionDeleted();
-        }
-        Optional<SessionLease> leaseOpt = leaseManager.tryAcquire(sessionId, instanceId, "wakeup", leaseTtl);
-        if (leaseOpt.isEmpty()) {
-            return WakeupOutcome.deliveredToActive();
-        }
-        SessionLease lease = leaseOpt.get();
-        long leaseEpoch = Math.max(1L, lease.fencingToken());
-        boolean leaseTransferred = false;
-        boolean triggerDrained = false;
-        List<RunControlPlane.Command.Inject> piggybackedInjects = List.of();
-        List<String> claimedInjectIds = List.of();
-        AtomicBoolean stepStarted = new AtomicBoolean(false);
-        try {
-            // Double-check session-mode isolation under the acquired session lease lock (RFC-028 §3.2).
-            rejectIfDurableOrQuarantined(sessionId);
-            if (sessionStore.getHeader(sessionId).isEmpty()) {
-                return WakeupOutcome.skippedSessionDeleted();
-            }
-            // Double-check HITL suspend guard under the acquired lease to close concurrent suspend races.
-            Optional<SessionHead> headOpt = sessionStore.loadHead(sessionId);
-            if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
-                return WakeupOutcome.deferredSuspendedHitl();
-            }
-            // P1-11: Release any stale IN_FLIGHT commands from crashed older inline leases before two-phase claim.
-            Set<String> committedCmdIds = sessionStore.loadActiveWindow(sessionId)
-                    .map(w -> ControlPlaneBridge.collectCommittedCommandIds(w.entries()))
-                    .orElse(Set.of());
-            controlPlane.releaseInFlightForStaleGeneration(sessionId, null, leaseEpoch, committedCmdIds);
-
-            List<RunControlPlane.Command.Inject> drainedInjects =
-                    controlPlane.claimInjectInFlight(sessionId, null, leaseEpoch);
-            if (drainedInjects != null && !drainedInjects.isEmpty()) {
-                List<RunControlPlane.Command.Inject> others = new ArrayList<>();
-                List<String> ids = new ArrayList<>(drainedInjects.size());
-                for (RunControlPlane.Command.Inject cmd : drainedInjects) {
-                    if (cmd == null) {
-                        continue;
-                    }
-                    if (cmd.commandId() != null) {
-                        ids.add(cmd.commandId());
-                    }
-                    if (triggerCommandId != null && triggerCommandId.equals(cmd.commandId())) {
-                        triggerDrained = true;
-                    } else {
-                        others.add(cmd);
-                    }
-                }
-                piggybackedInjects = others;
-                claimedInjectIds = List.copyOf(ids);
-            }
-            ControlPlaneBridge.InjectedBatch batch = ControlPlaneBridge.mergeInjects(drainedInjects);
-            if (batch == null) {
-                if (!claimedInjectIds.isEmpty()) {
-                    controlPlane.commitInFlightCommands(sessionId, claimedInjectIds, leaseEpoch);
-                }
-                return WakeupOutcome.deliveredToActive();
-            }
-            RunOptions runOptions = RunOptions.empty();
-            RunOptionsResolver effectiveResolver = effectiveRunOptionsResolver();
-            if (effectiveResolver != null) {
-                try {
-                    RunOptions resolved = effectiveResolver.resolve(RunOptionsResolver.ResolveContext.forWakeup(
-                            sessionId, principal, batch.primarySource(), batch.metadata()));
-                    if (resolved != null) {
-                        runOptions = resolved;
-                    }
-                } catch (Throwable ex) {
-                    LOG.warn("RunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
-                    WakeupOutcome resolverOutcome = classifyWakeupFailure(ex, true);
-                    if (resolverOutcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
-                        rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
-                    } else {
-                        if (triggerDrained && triggerCommandId != null) {
-                            controlPlane.commitInFlightCommands(sessionId, List.of(triggerCommandId), leaseEpoch);
-                        }
-                        if (!piggybackedInjects.isEmpty()) {
-                            releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
-                        }
-                    }
-                    return resolverOutcome;
-                }
-            }
-            AgentSession session = openSession(sessionId, principal);
-            String triggerSource = ScheduleDispatcher.SOURCE_SCHEDULE.equals(batch.primarySource())
-                    ? "SCHEDULE"
-                    : "INJECT_WAKEUP";
-            leaseTransferred = true;
-            RunResult result = session.executeUnderAcquiredLease(
-                    lease,
-                    batch.toUserMessage(),
-                    runOptions,
-                    Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, triggerSource),
-                    event -> {
-                        if (event instanceof AgentEvent.StepStarted) {
-                            stepStarted.set(true);
-                        }
-                    });
-            if (result != null && result.stepsExecuted() == 0) {
-                RunTerminationReason reason = result.terminationReason();
-                if (reason == RunTerminationReason.QUOTA_EXCEEDED
-                        || reason == RunTerminationReason.ABORTED
-                        || reason == RunTerminationReason.DURATION_BUDGET_EXHAUSTED) {
-                    rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
-                    return WakeupOutcome.failedTransient(
-                            "Idle wakeup terminated before step 1: " + reason);
-                }
-            } else if (result != null && result.terminationReason() == RunTerminationReason.QUOTA_EXCEEDED) {
-                LOG.warn("Idle wakeup hit QUOTA_EXCEEDED after {} step(s) on session '{}'; "
-                        + "skipping retry to avoid duplicate side effects",
-                        result.stepsExecuted(), sessionId);
-            }
-            if (!claimedInjectIds.isEmpty()) {
-                controlPlane.commitInFlightCommands(sessionId, claimedInjectIds, leaseEpoch);
-            }
-            boolean quietOnNoAction = Boolean.TRUE.equals(batch.metadata().get("quietOnNoAction"))
-                    || Boolean.TRUE.equals(triggeringInject.metadata().get("quietOnNoAction"));
-            boolean suppressed = quietOnNoAction && isNoActionSentinel(result != null ? result.finalText() : null);
-            return WakeupOutcome.wokenAndCompleted(suppressed);
-        } catch (Throwable ex) {
-            LOG.warn("Idle wakeup execution failed for session '{}': {}", sessionId, ex.getMessage(), ex);
-            WakeupOutcome outcome = classifyWakeupFailure(ex, false);
-            if (!stepStarted.get()) {
-                if (outcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
-                    rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
-                } else {
-                    if (triggerDrained && triggerCommandId != null) {
-                        controlPlane.commitInFlightCommands(sessionId, List.of(triggerCommandId), leaseEpoch);
-                    }
-                    if (!piggybackedInjects.isEmpty()) {
-                        releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
-                    }
-                }
-            }
-            return outcome;
-        } finally {
-            if (!leaseTransferred) {
-                lease.close();
-            }
-        }
-    }
-
-    private void rollbackPreStep1WakeupInjects(String sessionId,
-                                               long leaseEpoch,
-                                               String triggerCommandId,
-                                               boolean triggerDrained,
-                                               List<RunControlPlane.Command.Inject> piggybackedInjects) {
-        if (triggerDrained && triggerCommandId != null) {
-            releaseConsumedInjectQuietly(sessionId, triggerCommandId);
-        }
-        if (piggybackedInjects != null && !piggybackedInjects.isEmpty()) {
-            releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
-        }
-    }
-
-    private void releaseOrUnclaimPiggybackedInjects(String sessionId,
-                                                    long leaseEpoch,
-                                                    List<RunControlPlane.Command.Inject> piggybackedInjects) {
-        try {
-            int released = controlPlane.releaseInFlightForStaleGeneration(
-                    sessionId, null, leaseEpoch + 1L, Set.of());
-            if (released > 0) {
-                return;
-            }
-        } catch (RuntimeException ex) {
-            LOG.error("Failed to release IN_FLIGHT piggybacked inject(s) for session '{}': {}",
-                    sessionId, DurableErrorSanitizer.sanitizeMessage(ex.getMessage()));
-        }
-        unclaimInjectsQuietly(sessionId, piggybackedInjects);
-    }
-
-    private void releaseConsumedInjectQuietly(String sessionId, String commandId) {
-        try {
-            controlPlane.releaseConsumedInject(sessionId, commandId);
-        } catch (RuntimeException ex) {
-            LOG.warn("Failed to release consumed inject '{}' for session '{}': {}",
-                    commandId, sessionId, ex.getMessage(), ex);
-        }
-    }
-
-    private void unclaimInjectsQuietly(String sessionId, List<RunControlPlane.Command.Inject> injects) {
-        try {
-            controlPlane.unclaimInjects(sessionId, injects);
-        } catch (RuntimeException ex) {
-            LOG.warn("Failed to unclaim {} piggybacked inject(s) for session '{}': {}",
-                    injects.size(), sessionId, ex.getMessage(), ex);
-        }
-    }
-
-    static WakeupOutcome classifyWakeupFailure(Throwable ex, boolean fromResolver) {
-        String msg = errorMessageOf(ex);
-        Throwable current = ex;
-        int depth = 0;
-        while (current != null && depth++ < 16) {
-            if (current instanceof TransientLlmException
-                    || current instanceof RateLimitException
-                    || current instanceof QuotaExceededException) {
-                return WakeupOutcome.failedTransient(msg);
-            }
-            if (current instanceof SessionAccessDeniedException || current instanceof AuthException) {
-                return WakeupOutcome.failedPermanent(msg);
-            }
-            if (current instanceof LlmException llmEx
-                    && (llmEx.statusCode() == 401 || llmEx.statusCode() == 403)) {
-                return WakeupOutcome.failedPermanent(msg);
-            }
-            current = current.getCause();
-        }
-        if (fromResolver) {
-            return WakeupOutcome.failedPermanent(msg);
-        }
-        return WakeupOutcome.failedTransient(msg);
-    }
-
-    public static boolean isNoActionSentinel(String text) {
-        if (text == null) {
-            return false;
-        }
-        String trimmed = text.trim();
-        if (trimmed.isEmpty()) {
-            return false;
-        }
-        return endsWithSentinel(trimmed, "NO_ACTION") || endsWithSentinel(trimmed, "HEARTBEAT_OK");
-    }
-
-    private static boolean endsWithSentinel(String trimmed, String sentinel) {
-        if (trimmed.equals(sentinel)) {
-            return true;
-        }
-        if (trimmed.length() > sentinel.length() && trimmed.endsWith(sentinel)) {
-            char prev = trimmed.charAt(trimmed.length() - sentinel.length() - 1);
-            return Character.isWhitespace(prev) || prev == ':' || prev == '-' || prev == '.';
-        }
-        return false;
-    }
-
-    private static String errorMessageOf(Throwable ex) {
-        if (ex == null) {
-            return "Unknown wakeup error";
-        }
-        return (ex.getMessage() != null && !ex.getMessage().isBlank())
-                ? ex.getMessage()
-                : ex.getClass().getSimpleName();
-    }
-
-    private record DeliverySubmission(boolean wakeupSubmitted, CompletableFuture<WakeupOutcome> outcome) {}
 
     /**
-     * Dynamically registers an event listener on this runtime (for example, background subagent
-     * abort-cascade monitoring). Close the returned handle to unregister.
+     * Recognizes a standalone trailing {@code NO_ACTION} or {@code HEARTBEAT_OK} marker.
+     * See {@link WakeupOutcome#suppressedNoAction()} for the actual wakeup outcome.
+     */
+    public static boolean isNoActionSentinel(String text) {
+        return WakeupDispatcher.isNoActionSentinel(text);
+    }
+
+    /**
+     * Registers a listener after the build-time listeners, in registration order. Close the handle
+     * to unsubscribe. A listener throwing {@link RuntimeException} does not prevent later notifications.
      */
     public AutoCloseable addEventListener(BiConsumer<EventContext, AgentEvent> listener) {
-        Objects.requireNonNull(listener, "listener");
-        dynamicEventListeners.add(listener);
-        return () -> dynamicEventListeners.remove(listener);
+        return events.addEventListener(listener);
     }
 
     /**
@@ -804,9 +342,7 @@ public final class AgentRuntime implements AutoCloseable {
      * {@link #deliverInjectAsync}.
      */
     public AutoCloseable addInjectListener(Consumer<RunControlPlane.Command.Inject> listener) {
-        Objects.requireNonNull(listener, "listener");
-        injectListeners.add(listener);
-        return () -> injectListeners.remove(listener);
+        return events.addInjectListener(listener);
     }
 
     /**
@@ -814,79 +350,32 @@ public final class AgentRuntime implements AutoCloseable {
      * runs for a session (RFC-019 §5.2).
      */
     public AutoCloseable addHumanTurnListener(Consumer<String> listener) {
-        Objects.requireNonNull(listener, "listener");
-        humanTurnListeners.add(listener);
-        return () -> humanTurnListeners.remove(listener);
+        return events.addHumanTurnListener(listener);
     }
 
     /**
-     * Records a genuine human user turn for {@code sessionId}, notifying registered listeners
-     * (such as {@code ScheduleDispatcher} to reset its autonomous wakeup counter).
+     * Synchronously notifies schedulers of human input so they can reset autonomous wakeup counts.
+     * Sessions already do this. External hosts should report each unreported human turn once and
+     * exclude injected messages. This call does not write session history.
      */
     public void recordHumanUserTurn(String sessionId) {
-        if (sessionId == null || sessionId.isBlank()) {
-            return;
-        }
-        for (Consumer<String> listener : humanTurnListeners) {
-            try {
-                listener.accept(sessionId);
-            } catch (RuntimeException ex) {
-                LOG.warn("Human turn listener threw exception for session '{}': {}",
-                        sessionId, ex.getMessage(), ex);
-            }
-        }
+        events.recordHumanUserTurn(sessionId);
     }
 
     /**
-     * Emits a runtime-level {@link AgentEvent} (such as {@link AgentEvent.BackgroundTaskUpdated}
-     * or {@link AgentEvent.ScheduleUpdated}) to all registered runtime event listeners.
+     * Publishes background or schedule events synchronously to runtime listeners only. Session and
+     * run subscribers are excluded. Defaults to the event session ID and an anonymous principal.
      */
     public void emitRuntimeEvent(String sessionId, Principal principal, AgentEvent event) {
-        Objects.requireNonNull(event, "event");
-        if (!hasEventListeners()) {
-            return;
-        }
-        EventContext ctx = new EventContext(
-                sessionId != null ? sessionId : event.sessionId(),
-                principal != null ? principal : Principal.anonymous(),
-                modelSpec
-        );
-        notifyEventListeners(ctx, event);
+        events.emitRuntimeEvent(sessionId, principal, event);
     }
 
     boolean hasEventListeners() {
-        return !eventListeners.isEmpty() || !dynamicEventListeners.isEmpty();
+        return events.hasEventListeners();
     }
 
     void notifyEventListeners(EventContext context, AgentEvent event) {
-        for (int i = 0, n = eventListeners.size(); i < n; i++) {
-            notifySingleRuntimeListener(eventListeners.get(i), context, event);
-        }
-        for (BiConsumer<EventContext, AgentEvent> listener : dynamicEventListeners) {
-            notifySingleRuntimeListener(listener, context, event);
-        }
-    }
-
-    private void notifySingleRuntimeListener(BiConsumer<EventContext, AgentEvent> listener,
-                                             EventContext context,
-                                             AgentEvent event) {
-        try {
-            listener.accept(context, event);
-        } catch (RuntimeException ex) {
-            LOG.warn("Runtime event listener threw exception while handling {} for session '{}': {}",
-                    event.getClass().getSimpleName(), context.sessionId(), ex.getMessage(), ex);
-        }
-    }
-
-    private void notifyInjectListeners(RunControlPlane.Command.Inject inject) {
-        for (Consumer<RunControlPlane.Command.Inject> listener : injectListeners) {
-            try {
-                listener.accept(inject);
-            } catch (RuntimeException ex) {
-                LOG.warn("Inject listener threw exception for session '{}': {}",
-                        inject.sessionId(), ex.getMessage(), ex);
-            }
-        }
+        events.notifyEventListeners(context, event);
     }
 
     public List<SessionSummary> listSessions(Principal principal) {
@@ -943,76 +432,15 @@ public final class AgentRuntime implements AutoCloseable {
      *         stragglers had to be force-aborted.
      */
     public boolean shutdownGracefully(Duration gracePeriod) {
-        shuttingDown.set(true);
-        List<ActiveRunHandle> snapshot = new ArrayList<>(activeRuns);
-        for (ActiveRunHandle handle : snapshot) {
-            handle.stopAtNextStepBoundary.set(true);
-        }
-        Duration effectiveGrace = (gracePeriod == null || gracePeriod.isNegative()) ? Duration.ZERO : gracePeriod;
-        long deadlineNanos = System.nanoTime() + effectiveGrace.toNanos();
-        boolean allDrained = true;
-        for (ActiveRunHandle handle : snapshot) {
-            long remaining = deadlineNanos - System.nanoTime();
-            if (remaining <= 0L) {
-                if (handle.finishedLatch.getCount() > 0L) {
-                    allDrained = false;
-                }
-                continue;
-            }
-            try {
-                if (!handle.finishedLatch.await(remaining, TimeUnit.NANOSECONDS)) {
-                    allDrained = false;
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                allDrained = false;
-                break;
-            }
-        }
-        if (!allDrained) {
-            for (ActiveRunHandle handle : activeRuns) {
-                handle.abortController.abort("Runtime shutting down");
-            }
-            long abortDrainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
-            for (ActiveRunHandle handle : snapshot) {
-                long remaining = abortDrainDeadline - System.nanoTime();
-                if (remaining > 0L) {
-                    try {
-                        handle.finishedLatch.await(remaining, TimeUnit.NANOSECONDS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-            }
-        }
-        leaseManager.releaseAllForOwner(instanceId);
-        return allDrained;
+        return runs.shutdownGracefully(gracePeriod);
     }
 
     public boolean isShuttingDown() {
-        return shuttingDown.get();
+        return runs.isShuttingDown();
     }
 
-    ActiveRunHandle registerActiveRun(String sessionId, AbortSignal.Controller controller) {
-        if (shuttingDown.get()) {
-            throw new RuntimeShuttingDownException("AgentRuntime '" + instanceId + "' is shutting down");
-        }
-        ActiveRunHandle handle = new ActiveRunHandle(sessionId, controller);
-        activeRuns.add(handle);
-        if (shuttingDown.get()) {
-            activeRuns.remove(handle);
-            handle.finishedLatch.countDown();
-            throw new RuntimeShuttingDownException("AgentRuntime '" + instanceId + "' is shutting down");
-        }
-        return handle;
-    }
-
-    void unregisterActiveRun(ActiveRunHandle handle) {
-        if (handle != null) {
-            activeRuns.remove(handle);
-            handle.finishedLatch.countDown();
-        }
+    RunRegistry runRegistry() {
+        return runs;
     }
 
     static ScheduledFuture<?> scheduleHeartbeat(Runnable task, long periodMillis) {
@@ -1036,49 +464,54 @@ public final class AgentRuntime implements AutoCloseable {
         }, safePeriod, safePeriod, TimeUnit.MILLISECONDS);
     }
 
+    /** Aborts active runs, releases leases and closes the owned executor. Use {@link #shutdownGracefully} to drain first. */
     @Override
     public void close() {
-        shuttingDown.set(true);
-        for (ActiveRunHandle handle : activeRuns) {
-            handle.stopAtNextStepBoundary.set(true);
-            handle.abortController.abort("Runtime closed");
-        }
-        leaseManager.releaseAllForOwner(instanceId);
-        if (ownsToolExecutor) {
-            toolExecutor.shutdownNow();
+        try {
+            runs.close();
+        } finally {
+            if (ownsToolExecutor) {
+                toolExecutor.shutdownNow();
+            }
         }
     }
 
+    /** Returns the optional logical agent ID. It does not govern leases or access control. */
+    public String agentId() { return definition.id; }
     public String instanceId() { return instanceId; }
     public LlmClient llmClient() { return llmClient; }
-    public ModelSpec modelSpec() { return modelSpec; }
-    public String systemPrompt() { return systemPrompt; }
-    public Function<SessionContext, String> systemPromptSupplier() { return systemPromptSupplier; }
-    public Double temperature() { return temperature; }
-    public Integer maxOutputTokens() { return maxOutputTokens; }
-    public int maxStepsPerTurn() { return maxStepsPerTurn; }
-    public ReasoningEffort reasoningEffort() { return reasoningEffort; }
-    public CacheRetention cacheRetention() { return cacheRetention; }
-    public String cacheKey() { return cacheKey; }
-    public Duration toolTimeout() { return toolTimeout; }
+    public ModelSpec modelSpec() { return definition.modelSpec; }
+    public String systemPrompt() { return definition.systemPrompt; }
+    public Function<SessionContext, String> systemPromptSupplier() { return definition.systemPromptSupplier; }
+    public Double temperature() { return definition.temperature; }
+    public Integer maxOutputTokens() { return definition.maxOutputTokens; }
+    public int maxStepsPerTurn() { return definition.maxStepsPerTurn; }
+    public ReasoningEffort reasoningEffort() { return definition.reasoningEffort; }
+    public CacheRetention cacheRetention() { return definition.cacheRetention; }
+    public String cacheKey() { return definition.cacheKey; }
+    public Duration toolTimeout() { return definition.toolTimeout; }
     public Duration approvalTimeout() { return approvalTimeout; }
-    public int maxTotalTokensPerRun() { return maxTotalTokensPerRun; }
-    public Duration maxRunDuration() { return maxRunDuration; }
-    public Map<String, AgentTool> tools() { return tools; }
-    public List<ToolProvider> toolProviders() { return toolProviders; }
-    public List<ServerTool> serverTools() { return serverTools; }
+    public int maxTotalTokensPerRun() { return definition.maxTotalTokensPerRun; }
+    public Duration maxRunDuration() { return definition.maxRunDuration; }
+    public Map<String, AgentTool> tools() { return definition.tools; }
+    public List<ToolProvider> toolProviders() { return definition.toolProviders; }
+    public List<ServerTool> serverTools() { return definition.serverTools; }
     ResolvedToolCatalog staticToolCatalog() { return staticToolCatalog; }
-    public PermissionPolicy permissionPolicy() { return permissionPolicy; }
+    public PermissionPolicy permissionPolicy() { return definition.permissionPolicy; }
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
     public SessionStore sessionStore() { return sessionStore; }
     public SessionAccessPolicy sessionAccessPolicy() { return sessionAccessPolicy; }
-    public ContextStrategy contextStrategy() { return contextStrategy; }
+    public ContextStrategy contextStrategy() { return definition.contextStrategy; }
+
+    /** Returns the pipeline or {@code null} for custom strategies. Prefer {@link #contextStrategy()}. */
     public ContextPipeline contextPipeline() {
-        return contextStrategy instanceof ContextPipeline cp ? cp : null;
+        return definition.contextStrategy instanceof ContextPipeline cp ? cp : null;
     }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
-    public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return eventListeners; }
+
+    /** Returns the immutable build-time listeners copied by {@link #toBuilder()}. */
+    public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return events.staticListeners(); }
     public ExecutorService toolExecutor() { return toolExecutor; }
     public SessionLeaseManager leaseManager() { return leaseManager; }
     public RunControlPlane controlPlane() { return controlPlane; }
@@ -1088,13 +521,15 @@ public final class AgentRuntime implements AutoCloseable {
     public ApprovalMode approvalMode() { return approvalMode; }
     public PendingApprovalPolicy pendingApprovalPolicy() { return pendingApprovalPolicy; }
     public ModelBindingResolver modelBindingResolver() { return modelBindingResolver; }
-    public WakeupRunOptionsResolver wakeupRunOptionsResolver() { return wakeupRunOptionsResolver; }
-    public RunOptionsResolver runOptionsResolver() { return effectiveRunOptionsResolver(); }
-    public TurnStore turnStore() { return turnStore; }
-    public ToolExecutionJournal toolExecutionJournal() { return toolExecutionJournal; }
-    public ApprovalStore approvalStore() { return approvalStore; }
 
-    RunOptionsResolver effectiveRunOptionsResolver() {
+    /** Returns the explicitly configured legacy resolver. See {@link #runOptionsResolver()} for the effective one. */
+    public WakeupRunOptionsResolver wakeupRunOptionsResolver() { return wakeupRunOptionsResolver; }
+
+    /**
+     * Returns the unified resolver, adapting a legacy resolver via {@link RunOptionsResolver#fromWakeupResolver}
+     * when needed. Returns {@code null} if neither is configured.
+     */
+    public RunOptionsResolver runOptionsResolver() {
         if (runOptionsResolver != null) {
             return runOptionsResolver;
         }
@@ -1103,48 +538,36 @@ public final class AgentRuntime implements AutoCloseable {
         }
         return null;
     }
+
+    public TurnStore turnStore() { return turnStore; }
+    public ToolExecutionJournal toolExecutionJournal() { return toolExecutionJournal; }
+    public ApprovalStore approvalStore() { return approvalStore; }
     public boolean eagerToolExecution() { return eagerToolExecution; }
-    public List<InputGuardrail> inputGuardrails() { return inputGuardrails; }
-    public List<OutputStreamGuardrail> outputStreamGuardrails() { return outputStreamGuardrails; }
-    public boolean bufferOutputUntilParallelGuardrailsPass() { return bufferOutputUntilParallelGuardrailsPass; }
+    public List<InputGuardrail> inputGuardrails() { return definition.inputGuardrails; }
+    public List<OutputStreamGuardrail> outputStreamGuardrails() { return definition.outputStreamGuardrails; }
+    public boolean bufferOutputUntilParallelGuardrailsPass() { return definition.bufferOutputUntilParallelGuardrailsPass; }
     public QuotaPolicy quotaPolicy() { return quotaPolicy; }
-    public Map<String, AgentProfile> profiles() { return profiles; }
+    public Map<String, AgentProfile> profiles() { return definition.profiles; }
     public Optional<AgentProfile> profile(String id) {
-        return id != null ? Optional.ofNullable(profiles.get(id)) : Optional.empty();
+        return id != null ? Optional.ofNullable(definition.profiles.get(id)) : Optional.empty();
     }
-    public String defaultProfileId() { return defaultProfileId; }
-    public int maxHandoffsPerRun() { return maxHandoffsPerRun; }
+    public String defaultProfileId() { return definition.defaultProfileId; }
+    public int maxHandoffsPerRun() { return definition.maxHandoffsPerRun; }
 
     public static final class Builder {
+        private final DefinitionDraft draft;
         private String instanceId;
         private LlmClient llmClient;
-        private ModelSpec modelSpec;
-        private String systemPrompt = "";
-        private Function<SessionContext, String> systemPromptSupplier;
-        private Double temperature;
-        private Integer maxOutputTokens;
-        private int maxStepsPerTurn = 32;
-        private ReasoningEffort reasoningEffort = ReasoningEffort.NONE;
-        private CacheRetention cacheRetention = CacheRetention.SHORT;
-        private String cacheKey;
-        private Duration toolTimeout = Duration.ofMinutes(2);
         private Duration approvalTimeout;
-        private int maxTotalTokensPerRun = 0;
-        private Duration maxRunDuration;
-        private final Map<String, AgentTool> tools = new LinkedHashMap<>();
-        private final List<ToolProvider> toolProviders = new ArrayList<>();
-        private final List<ServerTool> serverTools = new ArrayList<>();
-        private PermissionPolicy permissionPolicy;
         private ApprovalDecision.Handler approvalHandler;
-        private SessionStore sessionStore;
+        private final Binding<SessionStore> sessionStore = new Binding<>();
         private SessionAccessPolicy sessionAccessPolicy = SessionAccessPolicy.TENANT_ISOLATED;
-        private ContextStrategy contextStrategy;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
         private final List<BiConsumer<EventContext, AgentEvent>> eventListeners = new ArrayList<>();
         private ExecutorService toolExecutor;
-        private SessionLeaseManager leaseManager;
-        private RunControlPlane controlPlane;
+        private final Binding<SessionLeaseManager> leaseManager = new Binding<>();
+        private final Binding<RunControlPlane> controlPlane = new Binding<>();
         private Duration leaseTtl = Duration.ofSeconds(30);
         private ConcurrentRunPolicy concurrentRunPolicy = ConcurrentRunPolicy.REJECT;
         private Duration interruptGracePeriod = Duration.ofSeconds(5);
@@ -1153,17 +576,28 @@ public final class AgentRuntime implements AutoCloseable {
         private ModelBindingResolver modelBindingResolver;
         private WakeupRunOptionsResolver wakeupRunOptionsResolver;
         private RunOptionsResolver runOptionsResolver;
-        private TurnStore turnStore;
-        private ToolExecutionJournal toolExecutionJournal;
-        private ApprovalStore approvalStore;
+        private final Binding<TurnStore> turnStore = new Binding<>();
+        private final Binding<ToolExecutionJournal> toolExecutionJournal = new Binding<>();
+        private final Binding<ApprovalStore> approvalStore = new Binding<>();
         private boolean eagerToolExecution = false;
-        private final List<InputGuardrail> inputGuardrails = new ArrayList<>();
-        private final List<OutputStreamGuardrail> outputStreamGuardrails = new ArrayList<>();
-        private boolean bufferOutputUntilParallelGuardrailsPass = true;
         private QuotaPolicy quotaPolicy;
-        private final Map<String, AgentProfile> profiles = new LinkedHashMap<>();
-        private String defaultProfileId;
-        private int maxHandoffsPerRun = 5;
+
+        public Builder() {
+            this(new DefinitionDraft());
+        }
+
+        private Builder(DefinitionDraft draft) {
+            this.draft = draft;
+        }
+
+        /** Sets the logical agent ID, limited to 128 characters after trimming. */
+        public Builder agentId(String agentId) {
+            draft.agentId(agentId);
+            return this;
+        }
+
+        /** Returns the current logical agent ID for instrumentation during assembly. */
+        public String agentId() { return draft.id; }
 
         public Builder instanceId(String instanceId) {
             this.instanceId = instanceId;
@@ -1181,55 +615,52 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder model(ModelSpec modelSpec) {
-            this.modelSpec = modelSpec;
+            draft.modelSpec = modelSpec;
             return this;
         }
 
         public Builder systemPrompt(String systemPrompt) {
-            this.systemPrompt = systemPrompt;
+            draft.systemPrompt(systemPrompt);
             return this;
         }
 
         public Builder systemPromptSupplier(Function<SessionContext, String> systemPromptSupplier) {
-            this.systemPromptSupplier = systemPromptSupplier;
+            draft.systemPromptSupplier = systemPromptSupplier;
             return this;
         }
 
         public Builder temperature(Double temperature) {
-            this.temperature = temperature;
+            draft.temperature = temperature;
             return this;
         }
 
         public Builder maxOutputTokens(Integer maxOutputTokens) {
-            this.maxOutputTokens = maxOutputTokens;
+            draft.maxOutputTokens = maxOutputTokens;
             return this;
         }
 
         public Builder maxStepsPerTurn(int maxStepsPerTurn) {
-            if (maxStepsPerTurn <= 0) {
-                throw new IllegalArgumentException("maxStepsPerTurn must be positive");
-            }
-            this.maxStepsPerTurn = maxStepsPerTurn;
+            draft.maxStepsPerTurn(maxStepsPerTurn);
             return this;
         }
 
         public Builder reasoningEffort(ReasoningEffort reasoningEffort) {
-            this.reasoningEffort = reasoningEffort != null ? reasoningEffort : ReasoningEffort.NONE;
+            draft.reasoningEffort(reasoningEffort);
             return this;
         }
 
         public Builder cacheRetention(CacheRetention cacheRetention) {
-            this.cacheRetention = cacheRetention != null ? cacheRetention : CacheRetention.SHORT;
+            draft.cacheRetention(cacheRetention);
             return this;
         }
 
         public Builder cacheKey(String cacheKey) {
-            this.cacheKey = cacheKey;
+            draft.cacheKey = cacheKey;
             return this;
         }
 
         public Builder toolTimeout(Duration toolTimeout) {
-            this.toolTimeout = toolTimeout;
+            draft.toolTimeout = toolTimeout;
             return this;
         }
 
@@ -1245,110 +676,88 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder maxTotalTokensPerRun(int maxTotalTokensPerRun) {
-            if (maxTotalTokensPerRun < 0) {
-                throw new IllegalArgumentException("maxTotalTokensPerRun must be >= 0");
-            }
-            this.maxTotalTokensPerRun = maxTotalTokensPerRun;
+            draft.maxTotalTokensPerRun(maxTotalTokensPerRun);
             return this;
         }
 
         public Builder maxRunDuration(Duration maxRunDuration) {
-            this.maxRunDuration = maxRunDuration;
+            draft.maxRunDuration = maxRunDuration;
             return this;
         }
 
         public Builder tool(AgentTool tool) {
-            Objects.requireNonNull(tool, "tool");
-            this.tools.put(tool.spec().name(), tool);
+            draft.tool(tool);
             return this;
         }
 
         public Builder tools(AgentTool... tools) {
-            if (tools != null) {
-                for (AgentTool tool : tools) {
-                    tool(tool);
-                }
-            }
+            draft.tools(tools);
             return this;
         }
 
         public Builder tools(Collection<? extends AgentTool> tools) {
-            if (tools != null) {
-                for (AgentTool tool : tools) {
-                    tool(tool);
-                }
-            }
+            draft.tools(tools);
             return this;
         }
 
         public Builder toolsFrom(Object... beans) {
-            for (AgentTool tool : AnnotatedToolScanner.scan(beans)) {
-                tool(tool);
-            }
+            draft.toolsFrom(beans);
             return this;
         }
 
         public Builder removeTool(String toolName) {
-            if (toolName != null) {
-                this.tools.remove(toolName);
-            }
+            draft.removeTool(toolName);
             return this;
         }
 
         public Builder clearTools() {
-            this.tools.clear();
+            draft.tools.clear();
             return this;
         }
 
         public Builder toolProvider(ToolProvider provider) {
-            this.toolProviders.add(Objects.requireNonNull(provider, "provider"));
+            draft.toolProvider(provider);
             return this;
         }
 
         public Builder toolProviders(Collection<? extends ToolProvider> providers) {
-            if (providers != null) {
-                for (ToolProvider provider : providers) {
-                    toolProvider(provider);
-                }
-            }
+            draft.toolProviders(providers);
             return this;
         }
 
         public Builder clearToolProviders() {
-            this.toolProviders.clear();
+            draft.toolProviders.clear();
+            return this;
+        }
+
+        /** Filters current root tools and applies the same predicate whenever their providers resolve. */
+        public Builder filterTools(Predicate<String> keep) {
+            draft.filterTools(keep);
             return this;
         }
 
         public Builder serverTool(ServerTool serverTool) {
-            this.serverTools.add(Objects.requireNonNull(serverTool, "serverTool"));
+            draft.serverTool(serverTool);
             return this;
         }
 
         public Builder serverTools(ServerTool... serverTools) {
-            if (serverTools != null) {
-                for (ServerTool serverTool : serverTools) {
-                    serverTool(serverTool);
-                }
-            }
+            draft.serverTools(serverTools);
             return this;
         }
 
         public Builder serverTools(Collection<? extends ServerTool> serverTools) {
-            if (serverTools != null) {
-                for (ServerTool serverTool : serverTools) {
-                    serverTool(serverTool);
-                }
-            }
+            draft.serverTools(serverTools);
             return this;
         }
 
         public Builder clearServerTools() {
-            this.serverTools.clear();
+            draft.serverTools.clear();
             return this;
         }
 
         public Builder permissionPolicy(PermissionPolicy permissionPolicy) {
-            this.permissionPolicy = permissionPolicy;
+            draft.permissionPolicy = permissionPolicy;
             return this;
         }
 
@@ -1357,8 +766,60 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Binds all four components. Conflicting references fail at build time in either order. */
+        public Builder infrastructure(RuntimeInfrastructure infrastructure) {
+            Objects.requireNonNull(infrastructure, "infrastructure");
+            sessionStore.bind(infrastructure.sessionStore());
+            leaseManager.bind(infrastructure.leaseManager());
+            controlPlane.bind(infrastructure.controlPlane());
+            approvalStore.bind(infrastructure.approvalStore());
+            return this;
+        }
+
+        /** Also binds the queue and journal so direct writes respect durable session ownership. */
+        public Builder infrastructure(DurableInfrastructure infrastructure) {
+            infrastructure(Objects.requireNonNull(infrastructure, "infrastructure").runtime());
+            turnStore.bind(infrastructure.turnStore());
+            toolExecutionJournal.bind(infrastructure.toolExecutionJournal());
+            return this;
+        }
+
+        private static final class Binding<T> {
+            private boolean individualSet;
+            private T individualValue;
+            private boolean bundleSet;
+            private T bundledValue;
+            private boolean bundleConflict;
+
+            void set(T next) {
+                individualSet = true;
+                individualValue = next;
+            }
+
+            void bind(T next) {
+                bundleConflict |= bundleSet && bundledValue != next;
+                bundleSet = true;
+                bundledValue = next;
+            }
+
+            void restore(T value, boolean bundled) {
+                if (bundled) {
+                    bind(value);
+                } else {
+                    set(value);
+                }
+            }
+
+            T get(String name) {
+                if (bundleConflict || (bundleSet && individualSet && bundledValue != individualValue)) {
+                    throw new IllegalStateException("Conflicting infrastructure component: " + name);
+                }
+                return bundleSet ? bundledValue : individualValue;
+            }
+        }
+
         public Builder sessionStore(SessionStore sessionStore) {
-            this.sessionStore = sessionStore;
+            this.sessionStore.set(sessionStore);
             return this;
         }
 
@@ -1370,10 +831,11 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder contextStrategy(ContextStrategy contextStrategy) {
-            this.contextStrategy = contextStrategy;
+            draft.contextStrategy = contextStrategy;
             return this;
         }
 
+        /** Legacy pipeline setter. Prefer {@link #contextStrategy(ContextStrategy)}. */
         public Builder contextPipeline(ContextPipeline contextPipeline) {
             return contextStrategy(contextPipeline);
         }
@@ -1409,12 +871,12 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder leaseManager(SessionLeaseManager leaseManager) {
-            this.leaseManager = leaseManager;
+            this.leaseManager.set(leaseManager);
             return this;
         }
 
         public Builder controlPlane(RunControlPlane controlPlane) {
-            this.controlPlane = controlPlane;
+            this.controlPlane.set(controlPlane);
             return this;
         }
 
@@ -1458,28 +920,33 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Configures the legacy wakeup resolver. Prefer {@link #runOptionsResolver(RunOptionsResolver)},
+         * which takes precedence regardless of configuration order.
+         */
         public Builder wakeupRunOptionsResolver(WakeupRunOptionsResolver wakeupRunOptionsResolver) {
             this.wakeupRunOptionsResolver = wakeupRunOptionsResolver;
             return this;
         }
 
+        /** Sets the resolver for idle wakeups and durable execution. A durable worker can override it. */
         public Builder runOptionsResolver(RunOptionsResolver runOptionsResolver) {
             this.runOptionsResolver = runOptionsResolver;
             return this;
         }
 
         public Builder turnStore(TurnStore turnStore) {
-            this.turnStore = turnStore;
+            this.turnStore.set(turnStore);
             return this;
         }
 
         public Builder toolExecutionJournal(ToolExecutionJournal toolExecutionJournal) {
-            this.toolExecutionJournal = toolExecutionJournal;
+            this.toolExecutionJournal.set(toolExecutionJournal);
             return this;
         }
 
         public Builder approvalStore(ApprovalStore approvalStore) {
-            this.approvalStore = approvalStore;
+            this.approvalStore.set(approvalStore);
             return this;
         }
 
@@ -1495,40 +962,32 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder inputGuardrail(InputGuardrail guardrail) {
-            this.inputGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            draft.inputGuardrail(guardrail);
             return this;
         }
 
         public Builder inputGuardrails(Collection<? extends InputGuardrail> guardrails) {
-            if (guardrails != null) {
-                for (InputGuardrail guardrail : guardrails) {
-                    inputGuardrail(guardrail);
-                }
-            }
+            draft.inputGuardrails(guardrails);
             return this;
         }
 
         public Builder clearInputGuardrails() {
-            this.inputGuardrails.clear();
+            draft.inputGuardrails.clear();
             return this;
         }
 
         public Builder outputStreamGuardrail(OutputStreamGuardrail guardrail) {
-            this.outputStreamGuardrails.add(Objects.requireNonNull(guardrail, "guardrail"));
+            draft.outputStreamGuardrail(guardrail);
             return this;
         }
 
         public Builder outputStreamGuardrails(Collection<? extends OutputStreamGuardrail> guardrails) {
-            if (guardrails != null) {
-                for (OutputStreamGuardrail guardrail : guardrails) {
-                    outputStreamGuardrail(guardrail);
-                }
-            }
+            draft.outputStreamGuardrails(guardrails);
             return this;
         }
 
         public Builder clearOutputStreamGuardrails() {
-            this.outputStreamGuardrails.clear();
+            draft.outputStreamGuardrails.clear();
             return this;
         }
 
@@ -1537,7 +996,7 @@ public final class AgentRuntime implements AutoCloseable {
          * input guardrails finish passing. Defaults to {@code true} (zero-leak default).
          */
         public Builder bufferOutputUntilParallelGuardrailsPass(boolean enabled) {
-            this.bufferOutputUntilParallelGuardrailsPass = enabled;
+            draft.bufferOutputUntilParallelGuardrailsPass = enabled;
             return this;
         }
 
@@ -1551,43 +1010,32 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         public Builder profile(AgentProfile profile) {
-            Objects.requireNonNull(profile, "profile");
-            if (this.profiles.containsKey(profile.id())) {
-                throw new IllegalArgumentException("Duplicate AgentProfile id: " + profile.id());
-            }
-            this.profiles.put(profile.id(), profile);
+            draft.profile(profile);
             return this;
         }
 
         public Builder profiles(Collection<AgentProfile> profiles) {
-            if (profiles != null) {
-                for (AgentProfile profile : profiles) {
-                    profile(profile);
-                }
-            }
+            draft.profiles(profiles);
             return this;
         }
 
         public Builder defaultProfileId(String profileId) {
-            this.defaultProfileId = (profileId == null || profileId.isBlank()) ? null : profileId.trim();
+            draft.defaultProfileId(profileId);
             return this;
         }
 
         public Builder clearProfiles() {
-            this.profiles.clear();
+            draft.profiles.clear();
             return this;
         }
 
         public Builder maxHandoffsPerRun(int maxHandoffsPerRun) {
-            if (maxHandoffsPerRun <= 0) {
-                throw new IllegalArgumentException("maxHandoffsPerRun must be positive: " + maxHandoffsPerRun);
-            }
-            this.maxHandoffsPerRun = maxHandoffsPerRun;
+            draft.maxHandoffsPerRun(maxHandoffsPerRun);
             return this;
         }
 
         public AgentRuntime build() {
-            return new AgentRuntime(this);
+            return new AgentRuntime(this, HuskyExecutors::newVirtualOrCachedExecutor);
         }
     }
 }

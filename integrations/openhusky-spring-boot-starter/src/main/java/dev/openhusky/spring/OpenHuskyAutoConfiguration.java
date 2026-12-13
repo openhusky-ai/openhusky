@@ -72,6 +72,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Condition;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.annotation.AnnotationUtils;
 import org.springframework.core.type.AnnotatedTypeMetadata;
@@ -97,6 +98,7 @@ import java.util.function.Function;
 @AutoConfiguration
 @ConditionalOnClass(AgentRuntime.class)
 @ConditionalOnProperty(prefix = "openhusky", name = "enabled", havingValue = "true", matchIfMissing = true)
+@Import(OpenHuskyInfrastructureConfiguration.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskyAutoConfiguration {
 
@@ -637,6 +639,7 @@ public class OpenHuskyAutoConfiguration {
                 : rt.getOutputOffloadMaxBytes();
 
         AgentRuntime.Builder builder = AgentRuntime.builder()
+                .agentId(agentName)
                 .llmClient(llmClient)
                 .model(modelSpec)
                 .sessionStore(sessionStore)
@@ -897,20 +900,7 @@ public class OpenHuskyAutoConfiguration {
 
         List<String> toolPatterns = agentProps != null ? agentProps.getTools() : List.of();
         if (toolPatterns != null && !toolPatterns.isEmpty()) {
-            AgentRuntime probe = builder.build();
-            AgentRuntime.Builder filteredBuilder = probe.toBuilder()
-                    .clearTools()
-                    .clearToolProviders();
-            for (AgentTool tool : probe.tools().values()) {
-                if (OpenHuskyAgentRegistry.matchesAnyToolPattern(tool.spec().name(), toolPatterns)) {
-                    filteredBuilder.tool(tool);
-                }
-            }
-            for (ToolProvider tp : probe.toolProviders()) {
-                filteredBuilder.toolProvider(filterToolProvider(tp, toolPatterns));
-            }
-            probe.close();
-            return filteredBuilder.build();
+            builder.filterTools(name -> OpenHuskyAgentRegistry.matchesAnyToolPattern(name, toolPatterns));
         }
         return builder.build();
     }
@@ -930,22 +920,6 @@ public class OpenHuskyAutoConfiguration {
             }
         }
         return false;
-    }
-
-    private static ToolProvider filterToolProvider(ToolProvider delegate, List<String> patterns) {
-        return ctx -> {
-            List<AgentTool> resolved = delegate.resolve(ctx);
-            if (resolved == null || resolved.isEmpty()) {
-                return List.of();
-            }
-            List<AgentTool> filtered = new ArrayList<>(resolved.size());
-            for (AgentTool tool : resolved) {
-                if (tool != null && OpenHuskyAgentRegistry.matchesAnyToolPattern(tool.spec().name(), patterns)) {
-                    filtered.add(tool);
-                }
-            }
-            return filtered.isEmpty() ? List.of() : List.copyOf(filtered);
-        };
     }
 
     @Bean

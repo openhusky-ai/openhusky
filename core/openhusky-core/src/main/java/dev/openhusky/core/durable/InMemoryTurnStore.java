@@ -62,6 +62,10 @@ public final class InMemoryTurnStore implements TurnStore {
         this.clock = clock != null ? clock : Clock.systemUTC();
     }
 
+    Clock clock() {
+        return clock;
+    }
+
     void attachControlPlane(InMemoryRunControlPlane controlPlane) {
         this.controlPlane = controlPlane;
     }

@@ -10,6 +10,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Import;
 
 import java.nio.file.Path;
 
@@ -20,6 +21,7 @@ import java.nio.file.Path;
 @AutoConfiguration(before = OpenHuskyAutoConfiguration.class)
 @ConditionalOnClass(SqliteSessionStore.class)
 @Conditional(OpenHuskySqliteAutoConfiguration.SqliteEnabledCondition.class)
+@Import(OpenHuskyInfrastructureConfiguration.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
 public class OpenHuskySqliteAutoConfiguration {
 
