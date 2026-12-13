@@ -22,6 +22,7 @@ import dev.openhusky.core.durable.ApprovalStore;
 import dev.openhusky.core.durable.ContinuationCheckpoint;
 import dev.openhusky.core.durable.ContinuationPhase;
 import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableJsonCodec;
 import dev.openhusky.core.durable.DurableOwnership;
@@ -92,6 +93,7 @@ final class DurableTurnExecutor {
     private static final Logger LOG = LoggerFactory.getLogger(DurableTurnExecutor.class);
 
     static final String META_TURN_ID = "openhusky.durable.turnId";
+    static final String META_EXECUTION_INCARNATION = "openhusky.durable.executionIncarnation";
     static final String META_STEP = "openhusky.durable.step";
     static final String META_KIND = "openhusky.durable.kind";
     static final String META_CONSUMED_COMMAND_IDS = "openhusky.durable.consumedCommandIds";
@@ -117,6 +119,7 @@ final class DurableTurnExecutor {
     DurableExecutionBridge.ExecutionOutcome execute(DurableExecutionBridge.ExecutionRequest req) {
         TurnRecord turn = req.turn();
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
         long fencingToken = ownership.leaseFencingToken();
@@ -131,7 +134,7 @@ final class DurableTurnExecutor {
 
         // 1. Session existence & branch integrity verification (RFC-028 §5.2 #1)
         Optional<String> branchDivergenceReason = verifyOrCreateSessionAndBranchIntegrity(
-                sessionId, principal, cp.lastCommittedEntryId());
+                sessionId, principal, cp.lastCommittedEntryId(), turnStore);
         if (branchDivergenceReason.isPresent()) {
             String reason = branchDivergenceReason.get();
             LOG.error("Session branch diverged for durable turn '{}' on session '{}': {}", turnId, sessionId, reason);
@@ -141,8 +144,14 @@ final class DurableTurnExecutor {
 
         RunWindowState windowState = RunWindowState.load(runtime.sessionStore(), sessionId, () -> 0L);
 
-        // 2. Build EffectiveRunConfig & broadcaster
-        EffectiveRunConfig runConfig = buildEffectiveRunConfig(sessionId, principal, turn, cp, req.runOptions(), windowState);
+        // 2. Build EffectiveRunConfig & broadcaster (P1-9: cleanup/terminal phases MUST NOT require model/client!)
+        boolean cleanupOrTerminalOnEntry = cp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                || cp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING
+                || cp.phase() == ContinuationPhase.FINALIZATION_PENDING
+                || cp.phase() == ContinuationPhase.TERMINAL;
+        EffectiveRunConfig runConfig = cleanupOrTerminalOnEntry
+                ? null
+                : buildEffectiveRunConfig(sessionId, principal, turn, cp, req.runOptions(), windowState);
         Consumer<AgentEvent> emitter = createEmitter(sessionId, principal, runConfig, req.eventListener());
 
         // 3. Emit RunStarted (and TurnRecovered if executionGeneration > 1)
@@ -156,9 +165,10 @@ final class DurableTurnExecutor {
         }
 
         // 4. Release stale IN_FLIGHT two-phase STEER/INJECT commands from dead generations (RFC-028 §6.3)
-        Set<String> alreadyCommittedCmdIds = collectCommittedCommandIds(windowState, turnId);
+        Set<String> alreadyCommittedCmdIds = collectCommittedCommandIds(windowState, turnId, incarnation);
+        alreadyCommittedCmdIds.addAll(cp.blockedCommandIds());
         runtime.controlPlane().releaseInFlightForStaleGeneration(
-                sessionId, turnId, ownership.executionGeneration(), alreadyCommittedCmdIds);
+                sessionId, turnId, incarnation, ownership.executionGeneration(), alreadyCommittedCmdIds);
 
         // 5. Collaborators scoped to this execution
         ToolInvocationRunner toolRunner = new ToolInvocationRunner(runtime, sessionId, principal);
@@ -174,7 +184,7 @@ final class DurableTurnExecutor {
 
         try (AbortSignal.Controller loopController = AbortSignal.createLinked(req.abortSignal())) {
             // Initialize deadlineAt once on first start if maxRunDuration is configured
-            if (cp.deadlineAt() == null && runConfig.maxRunDuration() != null
+            if (runConfig != null && cp.deadlineAt() == null && runConfig.maxRunDuration() != null
                     && !runConfig.maxRunDuration().isZero() && !runConfig.maxRunDuration().isNegative()) {
                 cp = cp.toBuilder().deadlineAt(effectiveInstant(req).plus(runConfig.maxRunDuration())).build();
                 cp = persistCheckpoint(req, cp, latestCp);
@@ -190,7 +200,7 @@ final class DurableTurnExecutor {
             }
 
             // Acquire QuotaPolicy run lease if configured (unless entering cleanup/terminal directly)
-            if (quotaPolicy != null
+            if (quotaPolicy != null && runConfig != null
                     && cp.phase() != ContinuationPhase.CANCEL_CLEANUP_PENDING
                     && cp.phase() != ContinuationPhase.FAILURE_CLEANUP_PENDING
                     && cp.phase() != ContinuationPhase.FINALIZATION_PENDING
@@ -198,17 +208,18 @@ final class DurableTurnExecutor {
                 try {
                     quotaLease = acquireQuotaLease(quotaPolicy, sessionId, turnId, principal, turn.source(), runConfig);
                 } catch (QuotaExceededException qee) {
+                    DurableErrorSanitizer.SanitizedError sanitizedQuota = DurableErrorSanitizer.sanitize(qee);
                     AgentLoop.emit(emitter, new AgentEvent.QuotaExceeded(
-                            sessionId, turnId, qee.quotaType(), qee.getMessage(), qee.retryAfter(), Instant.now()));
+                            sessionId, turnId, qee.quotaType(), sanitizedQuota.errorMessage(), qee.retryAfter(), Instant.now()));
                     quotaTerminationReason = RunTerminationReason.QUOTA_EXCEEDED;
                     if (qee.retryAfter() != null) {
                         return DurableExecutionBridge.ExecutionOutcome.failedTransient(
-                                cp, "QUOTA_EXCEEDED", sanitizeError(qee), qee.retryAfter());
+                                cp, sanitizedQuota.errorCode(), sanitizedQuota.errorMessage(), qee.retryAfter());
                     }
                     cp = cp.toBuilder()
                             .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
-                            .pendingErrorCode("QUOTA_EXCEEDED")
-                            .pendingErrorMessage(sanitizeError(qee))
+                            .pendingErrorCode(sanitizedQuota.errorCode())
+                            .pendingErrorMessage(sanitizedQuota.errorMessage())
                             .build();
                     cp = persistCheckpoint(req, cp, latestCp);
                 }
@@ -231,6 +242,14 @@ final class DurableTurnExecutor {
                     cp = persistCheckpoint(req, cp, latestCp);
                 }
 
+                if (cp.pendingTerminationReason() == RunTerminationReason.GUARDRAIL_BLOCKED
+                        && (cp.phase() == ContinuationPhase.MODEL_STEP_PENDING
+                        || cp.phase() == ContinuationPhase.TOOL_BATCH_PENDING
+                        || cp.phase() == ContinuationPhase.POST_BATCH_PENDING)) {
+                    cp = persistCheckpoint(req, cp.toBuilder().activeStepInProgress(false)
+                            .activeAssistantEntryId(null).activeHandoffTargetProfileId(null)
+                            .phase(ContinuationPhase.FINALIZATION_PENDING).build(), latestCp);
+                }
                 ContinuationPhase phase = cp.phase();
                 if (phase == ContinuationPhase.INITIAL_INPUT_PENDING) {
                     cp = executeInitialInputPending(req, turn, cp, latestCp, windowState, runConfig,
@@ -288,11 +307,13 @@ final class DurableTurnExecutor {
                     return executeFinalizationPending(req, turn, cp, windowState, startedNanos, emitter);
                 } else if (phase == ContinuationPhase.CANCEL_CLEANUP_PENDING) {
                     quotaTerminationReason = RunTerminationReason.ABORTED;
-                    return executeCleanupPending(req, turn, cp, windowState, fencingToken, journal, approvalStore,
+                    return executeCleanupWithBoundedRetryOrQuarantine(
+                            req, turn, cp, latestCp, windowState, fencingToken, journal, approvalStore,
                             startedNanos, true, emitter);
                 } else if (phase == ContinuationPhase.FAILURE_CLEANUP_PENDING) {
                     quotaTerminationReason = RunTerminationReason.ERROR;
-                    return executeCleanupPending(req, turn, cp, windowState, fencingToken, journal, approvalStore,
+                    return executeCleanupWithBoundedRetryOrQuarantine(
+                            req, turn, cp, latestCp, windowState, fencingToken, journal, approvalStore,
                             startedNanos, false, emitter);
                 } else {
                     break;
@@ -320,47 +341,124 @@ final class DurableTurnExecutor {
             if (cause == AbortCause.COOPERATIVE_YIELD || req.yieldRequested().getAsBoolean()) {
                 return DurableExecutionBridge.ExecutionOutcome.yielded(latestCp.get());
             }
-            // User cancellation — run idempotent CANCEL_CLEANUP_PENDING under active lease
+            // User cancellation — run idempotent CANCEL_CLEANUP_PENDING under active lease (P0-5 safe)
+            ContinuationCheckpoint cancelCp = latestCp.get().toBuilder()
+                    .phase(ContinuationPhase.CANCEL_CLEANUP_PENDING)
+                    .build();
             try {
-                ContinuationCheckpoint cancelCp = latestCp.get().toBuilder()
-                        .phase(ContinuationPhase.CANCEL_CLEANUP_PENDING)
-                        .build();
                 cancelCp = persistCheckpoint(req, cancelCp, latestCp);
-                return executeCleanupPending(req, turn, cancelCp, windowState, fencingToken, journal, approvalStore,
-                        startedNanos, true, emitter);
             } catch (StaleTurnOwnershipException | StaleSessionWriteException lost) {
                 return DurableExecutionBridge.ExecutionOutcome.leaseLost(lost.getMessage());
+            } catch (Throwable persistEx) {
+                return handleCleanupFailure(req, turn, cancelCp, persistEx, true);
             }
+            return executeCleanupWithBoundedRetryOrQuarantine(
+                    req, turn, cancelCp, latestCp, windowState, fencingToken, journal, approvalStore,
+                    startedNanos, true, emitter);
         } catch (Throwable ex) {
             quotaTerminationReason = RunTerminationReason.ERROR;
-            if (isTransientFailure(ex)) {
-                Duration retryAfter = extractRetryAfter(ex);
-                LOG.warn("Transient failure on durable turn '{}' (session '{}'): {}", turnId, sessionId, ex.getMessage());
-                return DurableExecutionBridge.ExecutionOutcome.failedTransient(
-                        latestCp.get(), classifyErrorCode(ex), sanitizeError(ex), retryAfter);
+            DurableErrorSanitizer.SanitizedError sanitized = DurableErrorSanitizer.sanitize(ex);
+            ContinuationCheckpoint curCp = turnStore.getTurn(turnId)
+                    .filter(current -> current.executionIncarnation().equals(incarnation))
+                    .map(TurnRecord::checkpoint).orElse(latestCp.get());
+            if (curCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || curCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING) {
+                return handleCleanupFailure(
+                        req, turn, curCp, ex, curCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING);
             }
-            LOG.warn("Permanent failure on durable turn '{}' (session '{}'): {}", turnId, sessionId, ex.getMessage(), ex);
-            String errorCode = classifyErrorCode(ex);
-            String errorMsg = sanitizeError(ex);
+            if (isTransientFailure(ex) || (curCp.phase() == ContinuationPhase.FINALIZATION_PENDING
+                    && curCp.pendingTerminationReason() == RunTerminationReason.GUARDRAIL_BLOCKED)) {
+                Duration retryAfter = extractRetryAfter(ex);
+                LOG.warn("Transient failure on durable turn '{}' (session '{}'): {} ({})",
+                        turnId, sessionId, sanitized.errorCode(), sanitized.errorMessage());
+                return DurableExecutionBridge.ExecutionOutcome.failedTransient(
+                        curCp, sanitized.errorCode(), sanitized.errorMessage(), retryAfter);
+            }
+            LOG.warn("Permanent failure on durable turn '{}' (session '{}'): {} ({})",
+                    turnId, sessionId, sanitized.errorCode(), sanitized.errorMessage());
+            String errorCode = sanitized.errorCode();
+            String errorMsg = sanitized.errorMessage();
+            ContinuationCheckpoint failCp = curCp.toBuilder()
+                    .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                    .pendingErrorCode(errorCode)
+                    .pendingErrorMessage(errorMsg)
+                    .build();
             try {
-                ContinuationCheckpoint failCp = latestCp.get().toBuilder()
-                        .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
-                        .pendingErrorCode(errorCode)
-                        .pendingErrorMessage(errorMsg)
-                        .build();
                 failCp = persistCheckpoint(req, failCp, latestCp);
-                return executeCleanupPending(req, turn, failCp, windowState, fencingToken, journal, approvalStore,
-                        startedNanos, false, emitter);
             } catch (StaleTurnOwnershipException | StaleSessionWriteException lost) {
                 return DurableExecutionBridge.ExecutionOutcome.leaseLost(lost.getMessage());
-            } catch (Throwable cleanupEx) {
-                LOG.warn("Cleanup after permanent failure threw for turn '{}': {}", turnId, cleanupEx.getMessage());
-                return DurableExecutionBridge.ExecutionOutcome.failedPermanent(latestCp.get(), errorCode, errorMsg);
+            } catch (Throwable persistEx) {
+                return handleCleanupFailure(req, turn, failCp, persistEx, false);
             }
+            return executeCleanupWithBoundedRetryOrQuarantine(
+                    req, turn, failCp, latestCp, windowState, fencingToken, journal, approvalStore,
+                    startedNanos, false, emitter);
         } finally {
             releaseQuotaLeaseQuietly(quotaPolicy, quotaLease, turnId, quotaTerminationReason, latestCp.get(),
                     AbortableTaskExecutor.elapsedMillis(startedNanos));
         }
+    }
+
+    private DurableExecutionBridge.ExecutionOutcome executeCleanupWithBoundedRetryOrQuarantine(
+            DurableExecutionBridge.ExecutionRequest req,
+            TurnRecord turn,
+            ContinuationCheckpoint cp,
+            AtomicReference<ContinuationCheckpoint> latestCp,
+            RunWindowState windowState,
+            long fencingToken,
+            ToolExecutionJournal journal,
+            ApprovalStore approvalStore,
+            long startedNanos,
+            boolean isCancel,
+            Consumer<AgentEvent> emitter) {
+        try {
+            return executeCleanupPending(req, turn, cp, latestCp, windowState, fencingToken,
+                    journal, approvalStore, startedNanos, isCancel, emitter);
+        } catch (StaleTurnOwnershipException | StaleSessionWriteException lost) {
+            return DurableExecutionBridge.ExecutionOutcome.leaseLost(lost.getMessage());
+        } catch (Throwable cleanupEx) {
+            return handleCleanupFailure(req, turn, latestCp.get(), cleanupEx, isCancel);
+        }
+    }
+
+    private DurableExecutionBridge.ExecutionOutcome handleCleanupFailure(
+            DurableExecutionBridge.ExecutionRequest req,
+            TurnRecord turn,
+            ContinuationCheckpoint cp,
+            Throwable cleanupEx,
+            boolean isCancel) {
+        DurableErrorSanitizer.SanitizedError sanitized = DurableErrorSanitizer.sanitize(cleanupEx);
+        ContinuationPhase cleanupPhase = isCancel
+                ? ContinuationPhase.CANCEL_CLEANUP_PENDING
+                : ContinuationPhase.FAILURE_CLEANUP_PENDING;
+        int nextCleanupAttempt = cp.cleanupAttempts() + 1;
+        ContinuationCheckpoint updatedCp = cp.toBuilder()
+                .phase(cleanupPhase)
+                .cleanupAttempts(nextCleanupAttempt)
+                .pendingErrorCode(nonBlank(cp.pendingErrorCode(), sanitized.errorCode()))
+                .pendingErrorMessage(nonBlank(cp.pendingErrorMessage(), sanitized.errorMessage()))
+                .build();
+
+        if (nextCleanupAttempt < req.maxCleanupAttempts()) {
+            LOG.warn("Durable turn '{}' cleanup attempt {}/{} failed ({}): preserving {} and requeueing under reserved head",
+                    turn.turnId(), nextCleanupAttempt, req.maxCleanupAttempts(),
+                    sanitized.errorCode(), cleanupPhase);
+            return DurableExecutionBridge.ExecutionOutcome.failedTransient(
+                    updatedCp,
+                    updatedCp.pendingErrorCode(),
+                    updatedCp.pendingErrorMessage(),
+                    extractRetryAfter(cleanupEx));
+        }
+
+        String quarantineReason = "Durable turn '" + turn.turnId() + "' failed cleanup ("
+                + cleanupPhase + ") after " + nextCleanupAttempt + " attempt(s): " + sanitized.errorCode();
+        LOG.error("Quarantining session '{}' after durable turn '{}' exhausted cleanup retries ({}/{}): {}",
+                turn.sessionId(), turn.turnId(), nextCleanupAttempt, req.maxCleanupAttempts(), sanitized.errorCode());
+        return DurableExecutionBridge.ExecutionOutcome.sessionQuarantined(
+                updatedCp,
+                quarantineReason,
+                "CLEANUP_FAILED_QUARANTINED",
+                sanitized.errorMessage());
     }
 
     // =========================================================================
@@ -377,67 +475,14 @@ final class DurableTurnExecutor {
                                                               AbortSignal signal,
                                                               Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         List<SessionEntry> afterLast = entriesAfter(windowState.snapshotBranchAndProjection().branch(), cp.lastCommittedEntryId());
 
-        SessionEntry.MessageEntry existingInitialUser = findTaggedMessage(afterLast, turnId, KIND_INITIAL_USER);
-        SessionEntry.MessageEntry existingRedacted = findTaggedMessage(afterLast, turnId, KIND_GUARDRAIL_REDACTED_USER);
-        SessionEntry.MessageEntry existingRefusal = findTaggedMessage(afterLast, turnId, KIND_GUARDRAIL_REFUSAL);
-
-        GuardrailDecision gd = cp.guardrailDecision();
-        if (gd == GuardrailDecision.BLOCK_OMITTED) {
-            ContinuationCheckpoint next = cp.toBuilder()
-                    .phase(ContinuationPhase.FINALIZATION_PENDING)
-                    .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
-                    .build();
-            return persistCheckpoint(req, next, latestCp);
-        }
-        if (gd == GuardrailDecision.BLOCK_REDACTED || gd == GuardrailDecision.BLOCK_REFUSAL) {
-            String lastId = cp.lastCommittedEntryId();
-            if (gd == GuardrailDecision.BLOCK_REDACTED) {
-                if (existingRedacted == null) {
-                    String code = cp.pendingErrorCode() != null ? cp.pendingErrorCode() : "BLOCKED";
-                    Map<String, Object> redactedMeta = new LinkedHashMap<>();
-                    redactedMeta.put("guardrailRedacted", Boolean.TRUE);
-                    redactedMeta.put("guardrailCode", code);
-                    redactedMeta.put(META_TURN_ID, turnId);
-                    redactedMeta.put(META_KIND, KIND_GUARDRAIL_REDACTED_USER);
-                    SessionEntry appended = appendFencedMessage(windowState, fencingToken,
-                            Message.UserMessage.of("[REDACTED BY INPUT GUARDRAIL: " + code + "]", redactedMeta));
-                    lastId = appended.id();
-                } else {
-                    lastId = existingRedacted.id();
-                }
-            }
-            if (cp.pendingFinalOutputText() != null && !cp.pendingFinalOutputText().isEmpty()) {
-                if (existingRefusal == null) {
-                    Map<String, Object> refusalMeta = new LinkedHashMap<>();
-                    refusalMeta.put("guardrailBlocked", Boolean.TRUE);
-                    if (cp.pendingErrorCode() != null) {
-                        refusalMeta.put("guardrailCode", cp.pendingErrorCode());
-                    }
-                    if (cp.pendingErrorMessage() != null) {
-                        refusalMeta.put("guardrailReason", cp.pendingErrorMessage());
-                    }
-                    refusalMeta.put(META_TURN_ID, turnId);
-                    refusalMeta.put(META_KIND, KIND_GUARDRAIL_REFUSAL);
-                    Message.AssistantMessage refusal = new Message.AssistantMessage(
-                            List.of(new ContentBlock.TextBlock(cp.pendingFinalOutputText())),
-                            StopReason.END_TURN,
-                            TokenUsage.ZERO,
-                            refusalMeta);
-                    SessionEntry appended = appendFencedMessage(windowState, fencingToken, refusal);
-                    lastId = appended.id();
-                } else {
-                    lastId = existingRefusal.id();
-                }
-            }
-            ContinuationCheckpoint next = cp.toBuilder()
-                    .phase(ContinuationPhase.FINALIZATION_PENDING)
-                    .lastCommittedEntryId(lastId)
-                    .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
-                    .build();
-            return persistCheckpoint(req, next, latestCp);
+        SessionEntry.MessageEntry existingInitialUser = findTaggedMessage(afterLast, turnId, incarnation, KIND_INITIAL_USER);
+        if (cp.guardrailDecision() != GuardrailDecision.NONE && cp.guardrailDecision() != GuardrailDecision.ALLOW) {
+            return persistCheckpoint(req, cp.toBuilder().phase(ContinuationPhase.FINALIZATION_PENDING)
+                    .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED).build(), latestCp);
         }
 
         // If INITIAL_USER already exists after lastCommittedEntryId (crash after user msg append, before checkpoint)
@@ -481,30 +526,7 @@ final class DurableTurnExecutor {
                     AgentLoop.emit(emitter, new AgentEvent.GuardrailTriggered(
                             sessionId, turnId, GuardrailDirection.INPUT, guardrail.name(),
                             block.code(), block.reason(), GuardrailAction.BLOCK, false, Instant.now()));
-                    GuardrailDecision persistedDecision;
-                    if (block.historyPolicy() == InputGuardrail.HistoryPolicy.OMIT) {
-                        persistedDecision = GuardrailDecision.BLOCK_OMITTED;
-                    } else if (block.historyPolicy() == InputGuardrail.HistoryPolicy.PERSIST_REDACTED) {
-                        persistedDecision = GuardrailDecision.BLOCK_REDACTED;
-                    } else {
-                        persistedDecision = GuardrailDecision.BLOCK_REFUSAL;
-                    }
-                    String fallback = block.fallbackMessage() != null ? block.fallbackMessage() : "";
-                    // RFC-028 §5.2: Persist guardrailDecision FIRST before writing redacted/refusal entries!
-                    ContinuationCheckpoint blockedCp = cp.toBuilder()
-                            .guardrailDecision(persistedDecision)
-                            .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
-                            .pendingFinalOutputText(fallback.isEmpty() ? null : fallback)
-                            .pendingErrorCode(block.code())
-                            .pendingErrorMessage(block.reason())
-                            .build();
-                    blockedCp = persistCheckpoint(req, blockedCp, latestCp);
-                    if (!fallback.isEmpty()) {
-                        AgentLoop.emit(emitter, new AgentEvent.TextDelta(sessionId, turnId, fallback, Instant.now()));
-                    }
-                    // Recurse/return in INITIAL_INPUT_PENDING so the idempotent block-writing path runs cleanly
-                    return executeInitialInputPending(req, turn, blockedCp, latestCp, windowState, runConfig,
-                            fencingToken, signal, emitter);
+                    return checkpointInputBlock(req, cp, latestCp, block, List.of(), emitter);
                 } else {
                     throw new IllegalStateException("Unhandled InputGuardrail.Result: " + result);
                 }
@@ -545,6 +567,7 @@ final class DurableTurnExecutor {
         // Tag INITIAL_USER with reserved durable metadata and append
         Map<String, Object> taggedMeta = new LinkedHashMap<>(effectiveUser.metadata());
         taggedMeta.put(META_TURN_ID, turnId);
+        taggedMeta.put(META_EXECUTION_INCARNATION, incarnation);
         taggedMeta.put(META_KIND, KIND_INITIAL_USER);
         Message.UserMessage taggedUser = new Message.UserMessage(effectiveUser.content(), taggedMeta);
         SessionEntry userEntry = appendFencedMessage(windowState, fencingToken, taggedUser);
@@ -574,12 +597,17 @@ final class DurableTurnExecutor {
                                                     QuotaPolicy.QuotaLease quotaLease,
                                                     Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
 
         // 1. Reconcile any committed ASSISTANT entry after lastCommittedEntryId (W1 crash recovery!)
         List<SessionEntry> afterLast = entriesAfter(windowState.snapshotBranchAndProjection().branch(), cp.lastCommittedEntryId());
-        SessionEntry.MessageEntry existingAssistant = findTaggedMessage(afterLast, turnId, KIND_ASSISTANT);
+        SessionEntry.MessageEntry existingAssistant = findTaggedMessage(afterLast, turnId, incarnation, KIND_ASSISTANT);
+        // 旧版本可能先写入输出拒绝消息，再提交终态检查点。
+        if (existingAssistant == null) {
+            existingAssistant = findTaggedMessage(afterLast, turnId, incarnation, KIND_GUARDRAIL_REFUSAL);
+        }
         if (existingAssistant != null && existingAssistant.message() instanceof Message.AssistantMessage am) {
             int msgStep = extractStepNumber(am.metadata(), cp.stepInTurn() + 1);
             int newStepInTurn = Math.max(cp.stepInTurn(), msgStep);
@@ -595,24 +623,65 @@ final class DurableTurnExecutor {
                     .totalTokens(cp.totalTokens() + usage.totalTokens())
                     .lastCommittedEntryId(existingAssistant.id());
 
+            if (KIND_GUARDRAIL_REFUSAL.equals(am.metadata().get(META_KIND))) {
+                var blocked = committedGuardrailBlock(afterLast, turn, b.guardrailDecision(GuardrailDecision.BLOCK_REFUSAL));
+                return PhaseStepResult.next(persistCheckpoint(req, blocked, latestCp));
+            }
+
             if (!am.toolCalls().isEmpty()) {
                 b.activeStepInProgress(true)
                         .activeAssistantEntryId(existingAssistant.id())
                         .phase(ContinuationPhase.TOOL_BATCH_PENDING);
-            } else {
-                boolean doomBroken = Boolean.TRUE.equals(am.metadata().get(META_DOOM_LOOP_BROKEN));
-                RunTerminationReason termReason = doomBroken
-                        ? RunTerminationReason.NO_PROGRESS
-                        : (am.stopReason() == StopReason.MAX_TOKENS
-                                ? RunTerminationReason.MODEL_MAX_TOKENS
-                                : RunTerminationReason.COMPLETED);
+                return PhaseStepResult.next(persistCheckpoint(req, b.build(), latestCp));
+            }
+
+            // P1-11: Check if a late STEER/INJECT (or guardrail block) was already committed AFTER existingAssistant
+            // before the continuation checkpoint was persisted!
+            List<SessionEntry> afterAsst = entriesAfter(afterLast, existingAssistant.id());
+            ContinuationCheckpoint blocked = committedGuardrailBlock(afterAsst, turn, b);
+            if (blocked != null) {
+                return PhaseStepResult.next(persistCheckpoint(req, blocked, latestCp));
+            }
+
+            SessionEntry.MessageEntry latestLateInput = findLatestTaggedSteerOrInject(afterAsst, turnId, incarnation);
+            if (latestLateInput != null) {
+                Set<String> committedIds = extractConsumedCommandIds(latestLateInput);
+                if (!committedIds.isEmpty()) {
+                    runtime.controlPlane().commitInFlightCommands(sessionId, committedIds, ownership.executionGeneration());
+                }
                 b.activeStepInProgress(false)
                         .activeAssistantEntryId(null)
-                        .pendingTerminationReason(termReason)
-                        .pendingFinalOutputText(am.plainText())
-                        .phase(ContinuationPhase.FINALIZATION_PENDING);
+                        .lastCommittedEntryId(latestLateInput.id())
+                        .phase(ContinuationPhase.MODEL_STEP_PENDING);
+                return PhaseStepResult.next(persistCheckpoint(req, b.build(), latestCp));
             }
-            return PhaseStepResult.next(persistCheckpoint(req, b.build(), latestCp));
+
+            ContinuationCheckpoint afterAsstCp = b.activeStepInProgress(false).activeAssistantEntryId(null).build();
+            MidTurnInputResult lateResult = tryConsumeLateSteerOrInject(
+                    req, turn, afterAsstCp, latestCp, windowState, runConfig, fencingToken, loopController.signal(), emitter);
+            if (lateResult.blockedCheckpoint() != null) {
+                return PhaseStepResult.next(lateResult.blockedCheckpoint());
+            }
+            if (lateResult.appendedEntry() != null) {
+                ContinuationCheckpoint continueCp = afterAsstCp.toBuilder()
+                        .lastCommittedEntryId(lateResult.appendedEntry().id())
+                        .phase(ContinuationPhase.MODEL_STEP_PENDING)
+                        .build();
+                return PhaseStepResult.next(persistCheckpoint(req, continueCp, latestCp));
+            }
+
+            boolean doomBroken = Boolean.TRUE.equals(am.metadata().get(META_DOOM_LOOP_BROKEN));
+            RunTerminationReason termReason = doomBroken
+                    ? RunTerminationReason.NO_PROGRESS
+                    : (am.stopReason() == StopReason.MAX_TOKENS
+                            ? RunTerminationReason.MODEL_MAX_TOKENS
+                            : RunTerminationReason.COMPLETED);
+            ContinuationCheckpoint finalCp = afterAsstCp.toBuilder()
+                    .pendingTerminationReason(termReason)
+                    .pendingFinalOutputText(am.plainText())
+                    .phase(ContinuationPhase.FINALIZATION_PENDING)
+                    .build();
+            return PhaseStepResult.next(persistCheckpoint(req, finalCp, latestCp));
         }
 
         // 2. Re-enter enclosing budget & step-limit checks BEFORE calling LLM (NEVER double-charge step!)
@@ -695,37 +764,37 @@ final class DurableTurnExecutor {
             ChatResponse resp = stepResult.response();
             Message.AssistantMessage refusalMsg = resp.message();
             TokenUsage stepUsage = resp.usage() != null ? resp.usage() : TokenUsage.ZERO;
-            String lastId = cp.lastCommittedEntryId();
-            String finalText = null;
-            if (!refusalMsg.content().isEmpty()) {
-                Map<String, Object> refusalMeta = new LinkedHashMap<>(refusalMsg.metadata());
-                refusalMeta.put(META_TURN_ID, turnId);
-                refusalMeta.put(META_STEP, nextStepInTurn);
-                refusalMeta.put(META_KIND, KIND_GUARDRAIL_REFUSAL);
-                Message.AssistantMessage taggedRefusal = new Message.AssistantMessage(
-                        refusalMsg.content(), refusalMsg.stopReason(), refusalMsg.usage(), refusalMeta);
-                SessionEntry appended = appendFencedMessage(windowState, fencingToken, taggedRefusal);
-                lastId = appended.id();
-                finalText = taggedRefusal.plainText();
-            }
-            AgentLoop.emit(emitter, new AgentEvent.StepFinished(
-                    sessionId, turnId, nextTotalSteps, stepUsage,
-                    stepResult.ttftMs(), stepResult.generationMs(), stepResult.totalMs(), Instant.now()));
             ContinuationCheckpoint next = cp.toBuilder()
                     .stepInTurn(nextStepInTurn)
                     .totalSteps(nextTotalSteps)
                     .activeStepInProgress(false)
                     .activeAssistantEntryId(null)
-                    .lastCommittedEntryId(lastId)
+                    .guardrailDecision(GuardrailDecision.BLOCK_REFUSAL)
+                    .pendingErrorCode((String) refusalMsg.metadata().get("guardrailCode"))
+                    .pendingErrorMessage((String) refusalMsg.metadata().get("guardrailReason"))
                     .inputTokens(cp.inputTokens() + stepUsage.inputTokens())
                     .outputTokens(cp.outputTokens() + stepUsage.outputTokens())
                     .totalTokens(cp.totalTokens() + stepUsage.totalTokens())
                     .totalCostUsd(cp.totalCostUsd() + stepCostHolder[0])
                     .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
-                    .pendingFinalOutputText(finalText)
+                    .pendingFinalOutputText(refusalMsg.content().isEmpty() ? null : refusalMsg.plainText())
                     .phase(ContinuationPhase.FINALIZATION_PENDING)
                     .build();
-            return PhaseStepResult.next(persistCheckpoint(req, next, latestCp));
+            var saved = persistCheckpoint(req, next, latestCp);
+            if (!refusalMsg.content().isEmpty()) {
+                Map<String, Object> refusalMeta = new LinkedHashMap<>(refusalMsg.metadata());
+                refusalMeta.put(META_TURN_ID, turnId);
+                refusalMeta.put(META_EXECUTION_INCARNATION, incarnation);
+                refusalMeta.put(META_STEP, nextStepInTurn);
+                refusalMeta.put(META_KIND, KIND_GUARDRAIL_REFUSAL);
+                Message.AssistantMessage taggedRefusal = new Message.AssistantMessage(
+                        refusalMsg.content(), refusalMsg.stopReason(), refusalMsg.usage(), refusalMeta);
+                appendFencedMessage(windowState, fencingToken, taggedRefusal);
+            }
+            AgentLoop.emit(emitter, new AgentEvent.StepFinished(
+                    sessionId, turnId, nextTotalSteps, stepUsage,
+                    stepResult.ttftMs(), stepResult.generationMs(), stepResult.totalMs(), Instant.now()));
+            return PhaseStepResult.next(saved);
         }
 
         // 7. Tag AssistantMessage and append to SessionStore using pre-allocated assistantMessageEntryId
@@ -734,6 +803,7 @@ final class DurableTurnExecutor {
         TokenUsage stepUsage = response.usage() != null ? response.usage() : TokenUsage.ZERO;
         Map<String, Object> asstMeta = new LinkedHashMap<>(rawAssistant.metadata());
         asstMeta.put(META_TURN_ID, turnId);
+        asstMeta.put(META_EXECUTION_INCARNATION, incarnation);
         asstMeta.put(META_STEP, nextStepInTurn);
         asstMeta.put(META_KIND, KIND_ASSISTANT);
         if (stepResult.doomLoopBroken()) {
@@ -775,13 +845,16 @@ final class DurableTurnExecutor {
             return PhaseStepResult.next(persistCheckpoint(req, nextCpBuilder.build(), latestCp));
         }
 
-        // No tool calls: check late two-phase STEER / INJECT before finalizing
+        // No tool calls: check late two-phase STEER / INJECT before finalizing (with InputGuardrail evaluation)
         ContinuationCheckpoint afterAsst = nextCpBuilder.activeStepInProgress(false).activeAssistantEntryId(null).build();
-        Optional<SessionEntry> consumedMidTurn = tryConsumeLateSteerOrInject(
-                req, turn, afterAsst, windowState, runConfig, fencingToken, loopController.signal(), emitter);
-        if (consumedMidTurn.isPresent()) {
+        MidTurnInputResult consumedMidTurn = tryConsumeLateSteerOrInject(
+                req, turn, afterAsst, latestCp, windowState, runConfig, fencingToken, loopController.signal(), emitter);
+        if (consumedMidTurn.blockedCheckpoint() != null) {
+            return PhaseStepResult.next(consumedMidTurn.blockedCheckpoint());
+        }
+        if (consumedMidTurn.appendedEntry() != null) {
             ContinuationCheckpoint continueCp = afterAsst.toBuilder()
-                    .lastCommittedEntryId(consumedMidTurn.get().id())
+                    .lastCommittedEntryId(consumedMidTurn.appendedEntry().id())
                     .phase(ContinuationPhase.MODEL_STEP_PENDING)
                     .build();
             return PhaseStepResult.next(persistCheckpoint(req, continueCp, latestCp));
@@ -804,6 +877,28 @@ final class DurableTurnExecutor {
     // Phase 3: TOOL_BATCH_PENDING
     // =========================================================================
 
+    private static ContinuationCheckpoint committedGuardrailBlock(List<SessionEntry> afterAssistant, TurnRecord turn,
+                                                                   ContinuationCheckpoint.Builder builder) {
+        String id = turn.turnId();
+        String incarnation = turn.executionIncarnation();
+        var entry = findLatestTaggedMessage(afterAssistant, id, incarnation, KIND_GUARDRAIL_REFUSAL);
+        if (entry == null) {
+            entry = findLatestTaggedMessage(afterAssistant, id, incarnation, KIND_GUARDRAIL_REDACTED_USER);
+        }
+        if (entry == null) return null;
+        var metadata = entry.message().metadata();
+        return builder.activeStepInProgress(false)
+                .activeAssistantEntryId(null)
+                .activeHandoffTargetProfileId(null)
+                .lastCommittedEntryId(entry.id())
+                .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
+                .pendingFinalOutputText(entry.message() instanceof Message.AssistantMessage refusal ? refusal.plainText() : null)
+                .pendingErrorCode((String) metadata.get("guardrailCode"))
+                .pendingErrorMessage((String) metadata.get("guardrailReason"))
+                .phase(ContinuationPhase.FINALIZATION_PENDING)
+                .build();
+    }
+
     private PhaseStepResult executeToolBatchPending(DurableExecutionBridge.ExecutionRequest req,
                                                     TurnRecord turn,
                                                     ContinuationCheckpoint cp,
@@ -815,6 +910,7 @@ final class DurableTurnExecutor {
                                                     ToolBatchExecutor toolBatchExecutor,
                                                     Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
         ToolExecutionJournal journal = req.journal();
@@ -825,7 +921,7 @@ final class DurableTurnExecutor {
         SessionProjection projection = snap.projection();
 
         // 1. Resolve active AssistantMessage entry
-        SessionEntry.MessageEntry asstEntry = findAssistantEntry(branch, cp.activeAssistantEntryId(), turnId);
+        SessionEntry.MessageEntry asstEntry = findAssistantEntry(branch, cp.activeAssistantEntryId(), turnId, incarnation);
         if (asstEntry == null || !(asstEntry.message() instanceof Message.AssistantMessage am) || am.toolCalls().isEmpty()) {
             // No unclosed tool batch exists — advance cleanly to POST_BATCH_PENDING
             ContinuationCheckpoint next = cp.toBuilder()
@@ -838,19 +934,28 @@ final class DurableTurnExecutor {
 
         // 2. Check if tagged TOOL_BATCH ToolMessage already exists AFTER activeAsstId (W4 crash!)
         List<SessionEntry> afterAsst = entriesAfter(branch, activeAsstId);
-        SessionEntry.MessageEntry existingToolBatch = findTaggedMessage(afterAsst, turnId, KIND_TOOL_BATCH);
+        SessionEntry.MessageEntry existingToolBatch = findTaggedMessage(afterAsst, turnId, incarnation, KIND_TOOL_BATCH);
+        ContinuationCheckpoint blocked = committedGuardrailBlock(afterAsst, turn, cp.toBuilder());
+        if (blocked != null) {
+            return PhaseStepResult.next(persistCheckpoint(req, blocked, latestCp));
+        }
         if (existingToolBatch != null) {
+            // 工具结果可能已提交，但同批 STEER 的拒绝检查点尚未写入。
+            var steer = tryConsumeSteer(req, turn, cp, latestCp, windowState, runConfig,
+                    fencingToken, loopController.signal(), emitter);
+            if (steer.blockedCheckpoint() != null) return PhaseStepResult.next(steer.blockedCheckpoint());
             ContinuationCheckpoint next = cp.toBuilder()
                     .activeAssistantEntryId(activeAsstId)
-                    .lastCommittedEntryId(existingToolBatch.id())
+                    .lastCommittedEntryId(steer.appendedEntry() == null ? existingToolBatch.id() : steer.appendedEntry().id())
                     .phase(ContinuationPhase.POST_BATCH_PENDING)
                     .build();
             return PhaseStepResult.next(persistCheckpoint(req, next, latestCp));
         }
 
-        // 3. Check if an active PendingApprovalEntry matches this turn
-        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
-        if (pendingOpt.isPresent() && turnId.equals(pendingOpt.get().runId())) {
+        // 3. Check if an active PendingApprovalEntry matches this turn + executionIncarnation
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval()
+                .filter(p -> matchesPendingApprovalForTurn(p, turnId, incarnation));
+        if (pendingOpt.isPresent()) {
             SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
             Optional<DurableApprovalRecord> decOpt = approvalStore.getDecision(sessionId, pending.approvalId());
             if (decOpt.isPresent()) {
@@ -1024,10 +1129,10 @@ final class DurableTurnExecutor {
         } else {
             DurableToolContext durableCtx = new DurableToolContext(
                     turnId, sessionId, activeAsstId, cp.totalSteps(), ownership,
-                    journal, retryApprovedCallIds, allCalls, null);
+                    journal, retryApprovedCallIds, allCalls, null, incarnation);
             Supplier<String> twoPhaseSteerDrainer = () -> {
                 List<RunControlPlane.Command.Steer> steers = runtime.controlPlane().claimSteerInFlight(
-                        sessionId, turnId, ownership.executionGeneration());
+                        sessionId, turnId, incarnation, ownership.executionGeneration());
                 if (steers == null || steers.isEmpty()) {
                     return null;
                 }
@@ -1101,6 +1206,7 @@ final class DurableTurnExecutor {
         // 9. Append closing ToolMessage tagged with openhusky.durable.kind = TOOL_BATCH
         Map<String, Object> toolMsgMeta = new LinkedHashMap<>(batchOutcome.metadata());
         toolMsgMeta.put(META_TURN_ID, turnId);
+        toolMsgMeta.put(META_EXECUTION_INCARNATION, incarnation);
         toolMsgMeta.put(META_STEP, Math.max(1, cp.stepInTurn()));
         toolMsgMeta.put(META_KIND, KIND_TOOL_BATCH);
         SessionEntry toolMsgEntry = appendFencedMessage(
@@ -1108,24 +1214,31 @@ final class DurableTurnExecutor {
                 new Message.ToolMessage(List.copyOf(batchOutcome.results()), toolMsgMeta));
         String latestEntryId = toolMsgEntry.id();
 
-        // 10. If steering arrived mid-batch, append tagged STEER UserMessage & commit two-phase commands
+        // 10. If steering arrived mid-batch, evaluate InputGuardrails, append tagged STEER UserMessage & commit two-phase commands
         if (batchOutcome.steeringText() != null && !batchOutcome.steeringText().isBlank()) {
             Map<String, Object> steerMeta = new LinkedHashMap<>();
             steerMeta.put("steering", Boolean.TRUE);
             steerMeta.put(META_TURN_ID, turnId);
+            steerMeta.put(META_EXECUTION_INCARNATION, incarnation);
             steerMeta.put(META_KIND, KIND_STEER);
             if (!claimedSteerIds.isEmpty()) {
                 steerMeta.put(META_CONSUMED_COMMAND_IDS, List.copyOf(claimedSteerIds));
             }
-            SessionEntry steerEntry = appendFencedMessage(
-                    windowState, fencingToken,
-                    Message.UserMessage.of(batchOutcome.steeringText(), steerMeta));
-            latestEntryId = steerEntry.id();
-            if (!claimedSteerIds.isEmpty()) {
-                runtime.controlPlane().commitInFlightCommands(sessionId, claimedSteerIds, ownership.executionGeneration());
+            Message.UserMessage rawSteer = Message.UserMessage.of(batchOutcome.steeringText(), steerMeta);
+            MidTurnInputResult guardResult = evaluateAndPersistMidTurnInput(
+                    req, turn, cp, latestCp, windowState, runConfig, fencingToken, InputGuardrail.Source.STEERING,
+                    rawSteer, claimedSteerIds, loopController.signal(), emitter);
+            if (guardResult.blockedCheckpoint() != null) {
+                return PhaseStepResult.next(guardResult.blockedCheckpoint());
             }
-            AgentLoop.emit(emitter, new AgentEvent.SteeringApplied(
-                    sessionId, turnId, batchOutcome.steeringText(), batchOutcome.skippedCount(), Instant.now()));
+            if (guardResult.appendedEntry() != null) {
+                latestEntryId = guardResult.appendedEntry().id();
+                String appliedText = (guardResult.appendedEntry() instanceof SessionEntry.MessageEntry me
+                        && me.message() instanceof Message.UserMessage um)
+                        ? um.plainText() : batchOutcome.steeringText();
+                AgentLoop.emit(emitter, new AgentEvent.SteeringApplied(
+                        sessionId, turnId, appliedText, batchOutcome.skippedCount(), Instant.now()));
+            }
         }
 
         String finalHandoffTarget = batchOutcome.handoffTargetProfileId() != null
@@ -1192,24 +1305,40 @@ final class DurableTurnExecutor {
                                                          ToolExecutionJournal journal,
                                                          Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
 
         RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
         List<SessionEntry> branch = snap.branch();
         SessionProjection projection = snap.projection();
-        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval()
+                .filter(p -> matchesPendingApprovalForTurn(p, turnId, incarnation));
 
-        // Case B: No active pending approval left in SessionStore -> already resolved before crash!
-        if (pendingOpt.isEmpty() || !turnId.equals(pendingOpt.get().runId())) {
+        // P1-10: If no active PENDING entry remains on branch, recover the RESOLVED PendingApprovalEntry
+        // by checkpoint.activeApprovalId() so a crash in the RESOLVED-to-dispatch/reject window NEVER
+        // discards the user's modified args or rejection decision!
+        SessionEntry.PendingApprovalEntry pending;
+        if (pendingOpt.isPresent()) {
+            pending = pendingOpt.get();
+        } else if (cp.activeApprovalId() != null) {
+            SessionEntry.PendingApprovalEntry recovered = findPendingApprovalById(
+                    branch, cp.activeApprovalId(), turnId, incarnation);
+            if (recovered == null) {
+                ContinuationCheckpoint next = cp.toBuilder()
+                        .activeApprovalId(null)
+                        .phase(ContinuationPhase.TOOL_BATCH_PENDING)
+                        .build();
+                return PhaseStepResult.next(persistCheckpoint(req, next, latestCp));
+            }
+            pending = recovered;
+        } else {
             ContinuationCheckpoint next = cp.toBuilder()
                     .activeApprovalId(null)
                     .phase(ContinuationPhase.TOOL_BATCH_PENDING)
                     .build();
             return PhaseStepResult.next(persistCheckpoint(req, next, latestCp));
         }
-
-        SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
 
         // Case A: Chained 2nd approval in the same batch!
         if (cp.activeApprovalId() != null && !cp.activeApprovalId().equals(pending.approvalId())) {
@@ -1334,7 +1463,8 @@ final class DurableTurnExecutor {
                 journal,
                 isRetryApproved ? Set.of(pending.pendingToolCallId()) : Set.of(),
                 allOriginalCalls,
-                pending.approvalId()
+                pending.approvalId(),
+                incarnation
         );
 
         long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
@@ -1466,11 +1596,12 @@ final class DurableTurnExecutor {
                                                            AbortSignal signal,
                                                            Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
 
         // 1. Commit any IN_FLIGHT commands whose messages already landed on active branch
-        Set<String> committedIds = collectCommittedCommandIds(windowState, turnId);
+        Set<String> committedIds = collectCommittedCommandIds(windowState, turnId, incarnation);
         if (!committedIds.isEmpty()) {
             runtime.controlPlane().commitInFlightCommands(sessionId, committedIds, ownership.executionGeneration());
         }
@@ -1478,12 +1609,16 @@ final class DurableTurnExecutor {
         // 2. Evaluate endsTurnOnSuccess() when no handoff and no post-batch steering occurred
         RunWindowState.Snapshot snap = windowState.snapshotBranchAndProjection();
         List<SessionEntry> branch = snap.branch();
-        SessionEntry.MessageEntry asstEntry = findAssistantEntry(branch, cp.activeAssistantEntryId(), turnId);
+        SessionEntry.MessageEntry asstEntry = findAssistantEntry(branch, cp.activeAssistantEntryId(), turnId, incarnation);
+        List<SessionEntry> afterAsst = entriesAfter(branch, asstEntry != null ? asstEntry.id() : cp.lastCommittedEntryId());
+        ContinuationCheckpoint blocked = committedGuardrailBlock(afterAsst, turn, cp.toBuilder());
+        if (blocked != null) {
+            return persistCheckpoint(req, blocked, latestCp);
+        }
         if (asstEntry != null && asstEntry.message() instanceof Message.AssistantMessage am
                 && cp.activeHandoffTargetProfileId() == null) {
-            List<SessionEntry> afterAsst = entriesAfter(branch, asstEntry.id());
-            SessionEntry.MessageEntry toolBatchEntry = findTaggedMessage(afterAsst, turnId, KIND_TOOL_BATCH);
-            boolean hasSteerAfter = findTaggedMessage(afterAsst, turnId, KIND_STEER) != null;
+            SessionEntry.MessageEntry toolBatchEntry = findTaggedMessage(afterAsst, turnId, incarnation, KIND_TOOL_BATCH);
+            boolean hasSteerAfter = findTaggedMessage(afterAsst, turnId, incarnation, KIND_STEER) != null;
             if (toolBatchEntry != null && !hasSteerAfter
                     && toolBatchEntry.message() instanceof Message.ToolMessage tm
                     && shouldEndTurnAfterBatch(sessionId, am.toolCalls(), tm, cp, runConfig, snap.projection(), turn.source(), req.principal())) {
@@ -1499,15 +1634,18 @@ final class DurableTurnExecutor {
             }
         }
 
-        // 3. Drain mid-turn two-phase INJECT commands if within budget & step limits
+        // 3. Drain mid-turn two-phase INJECT commands if within budget & step limits (evaluating InputGuardrails)
         String lastId = cp.lastCommittedEntryId();
         if (cp.stepInTurn() < runConfig.maxStepsPerTurn()
                 && (runConfig.maxTotalTokensPerRun() <= 0 || cp.totalTokens() < runConfig.maxTotalTokensPerRun())
                 && (cp.deadlineAt() == null || effectiveInstant(req).isBefore(cp.deadlineAt()))) {
-            Optional<SessionEntry> injected = tryConsumeTwoPhaseInject(
-                    req, turn, cp, windowState, runConfig, fencingToken, signal, emitter);
-            if (injected.isPresent()) {
-                lastId = injected.get().id();
+            MidTurnInputResult injected = tryConsumeTwoPhaseInject(
+                    req, turn, cp, latestCp, windowState, runConfig, fencingToken, signal, emitter);
+            if (injected.blockedCheckpoint() != null) {
+                return injected.blockedCheckpoint();
+            }
+            if (injected.appendedEntry() != null) {
+                lastId = injected.appendedEntry().id();
             }
         }
 
@@ -1526,6 +1664,74 @@ final class DurableTurnExecutor {
     // Phase 8: FINALIZATION_PENDING
     // =========================================================================
 
+    private ContinuationCheckpoint checkpointInputBlock(DurableExecutionBridge.ExecutionRequest req,
+                                                         ContinuationCheckpoint cp,
+                                                         AtomicReference<ContinuationCheckpoint> latestCp,
+                                                         InputGuardrail.Result.Block block,
+                                                         List<String> commandIds,
+                                                         Consumer<AgentEvent> emitter) {
+        GuardrailDecision decision = switch (block.historyPolicy()) {
+            case OMIT -> GuardrailDecision.BLOCK_OMITTED;
+            case PERSIST_REDACTED -> GuardrailDecision.BLOCK_REDACTED;
+            case PERSIST_REFUSAL_ONLY -> GuardrailDecision.BLOCK_REFUSAL;
+        };
+        String fallback = block.fallbackMessage();
+        var saved = persistCheckpoint(req, cp.toBuilder()
+                .phase(ContinuationPhase.FINALIZATION_PENDING)
+                .activeStepInProgress(false).activeAssistantEntryId(null).activeHandoffTargetProfileId(null)
+                .guardrailDecision(decision).blockedCommandIds(commandIds)
+                .pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
+                .pendingFinalOutputText(fallback == null || fallback.isEmpty() ? null : fallback)
+                .pendingErrorCode(block.code()).pendingErrorMessage(block.reason()).build(), latestCp);
+        var turn = req.turn();
+        if (!commandIds.isEmpty()) {
+            runtime.controlPlane().commitInFlightCommands(turn.sessionId(), commandIds, req.ownership().executionGeneration());
+        }
+        if (saved.pendingFinalOutputText() != null) {
+            AgentLoop.emit(emitter, new AgentEvent.TextDelta(turn.sessionId(), turn.turnId(), fallback, Instant.now()));
+        }
+        return saved;
+    }
+
+    private ContinuationCheckpoint ensureBlockedHistory(TurnRecord turn, ContinuationCheckpoint cp,
+                                                          RunWindowState windowState, long fencingToken) {
+        var branch = windowState.snapshotBranchAndProjection().branch();
+        String id = turn.turnId();
+        String incarnation = turn.executionIncarnation();
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put(META_TURN_ID, id);
+        metadata.put(META_EXECUTION_INCARNATION, incarnation);
+        if (!cp.blockedCommandIds().isEmpty()) metadata.put(META_CONSUMED_COMMAND_IDS, cp.blockedCommandIds());
+        String lastId = cp.lastCommittedEntryId();
+        if (cp.guardrailDecision() == GuardrailDecision.BLOCK_REDACTED) {
+            SessionEntry redacted = findTaggedMessage(branch, id, incarnation, KIND_GUARDRAIL_REDACTED_USER);
+            if (redacted == null) {
+                String code = cp.pendingErrorCode() == null ? "BLOCKED" : cp.pendingErrorCode();
+                var tags = new LinkedHashMap<>(metadata);
+                tags.put(META_KIND, KIND_GUARDRAIL_REDACTED_USER);
+                tags.put("guardrailRedacted", true);
+                tags.put("guardrailCode", code);
+                redacted = appendFencedMessage(windowState, fencingToken,
+                        Message.UserMessage.of("[REDACTED BY INPUT GUARDRAIL: " + code + "]", tags));
+            }
+            lastId = redacted.id();
+        }
+        if (cp.pendingFinalOutputText() != null && !cp.pendingFinalOutputText().isEmpty()) {
+            SessionEntry refusal = findTaggedMessage(branch, id, incarnation, KIND_GUARDRAIL_REFUSAL);
+            if (refusal == null) {
+                metadata.put(META_KIND, KIND_GUARDRAIL_REFUSAL);
+                metadata.put("guardrailBlocked", true);
+                if (cp.pendingErrorCode() != null) metadata.put("guardrailCode", cp.pendingErrorCode());
+                if (cp.pendingErrorMessage() != null) metadata.put("guardrailReason", cp.pendingErrorMessage());
+                refusal = appendFencedMessage(windowState, fencingToken, new Message.AssistantMessage(
+                        List.of(new ContentBlock.TextBlock(cp.pendingFinalOutputText())),
+                        StopReason.END_TURN, TokenUsage.ZERO, metadata));
+            }
+            lastId = refusal.id();
+        }
+        return cp.toBuilder().lastCommittedEntryId(lastId).build();
+    }
+
     private DurableExecutionBridge.ExecutionOutcome executeFinalizationPending(
             DurableExecutionBridge.ExecutionRequest req,
             TurnRecord turn,
@@ -1536,14 +1742,20 @@ final class DurableTurnExecutor {
         String turnId = turn.turnId();
         String sessionId = turn.sessionId();
 
+        if (cp.guardrailDecision() == GuardrailDecision.BLOCK_REDACTED
+                || cp.guardrailDecision() == GuardrailDecision.BLOCK_REFUSAL) {
+            cp = ensureBlockedHistory(turn, cp, windowState, req.ownership().leaseFencingToken());
+        }
+
         // Close unconsumed turn-targeted control commands while preserving session-scoped discardOnAbort=false injects
-        runtime.controlPlane().cancelTargetedForTurn(sessionId, turnId);
+        runtime.controlPlane().cancelTargetedForTurn(sessionId, turnId, turn.executionIncarnation());
 
         RunTerminationReason termReason = cp.pendingTerminationReason() != null
                 ? cp.pendingTerminationReason() : RunTerminationReason.COMPLETED;
         String finalText = cp.pendingFinalOutputText();
-        Message.AssistantMessage lastAssistant = findLatestAssistantMessageForTurn(windowState, turnId);
-        if (finalText == null && lastAssistant != null) {
+        Message.AssistantMessage lastAssistant = findLatestAssistantMessageForTurn(
+                windowState, turnId, turn.executionIncarnation());
+        if (finalText == null && lastAssistant != null && termReason != RunTerminationReason.GUARDRAIL_BLOCKED) {
             finalText = lastAssistant.plainText();
         }
         TokenUsage totalUsage = new TokenUsage((int) Math.min(Integer.MAX_VALUE, cp.inputTokens()),
@@ -1581,6 +1793,7 @@ final class DurableTurnExecutor {
             DurableExecutionBridge.ExecutionRequest req,
             TurnRecord turn,
             ContinuationCheckpoint cp,
+            AtomicReference<ContinuationCheckpoint> latestCp,
             RunWindowState windowState,
             long fencingToken,
             ToolExecutionJournal journal,
@@ -1589,6 +1802,7 @@ final class DurableTurnExecutor {
             boolean isCancel,
             Consumer<AgentEvent> emitter) {
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         String sessionId = turn.sessionId();
         DurableOwnership ownership = req.ownership();
         String cleanupLabel = isCancel ? "cancelled" : "failed";
@@ -1597,13 +1811,17 @@ final class DurableTurnExecutor {
         List<SessionEntry> branch = snap.branch();
         SessionProjection projection = snap.projection();
 
-        // Step A: Close active pending approval matching turnId idempotently (RFC-028 §5.3)
-        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval();
-        if (pendingOpt.isPresent() && turnId.equals(pendingOpt.get().runId())) {
+        // Step A: Close active pending approval matching (turnId, executionIncarnation) idempotently (RFC-028 §5.3)
+        Optional<SessionEntry.PendingApprovalEntry> pendingOpt = projection.activePendingApproval()
+                .filter(p -> matchesPendingApprovalForTurn(p, turnId, incarnation));
+        if (pendingOpt.isPresent()) {
             SessionEntry.PendingApprovalEntry pending = pendingOpt.get();
+            final String cancelApprovalReason = isCancel
+                    ? nonBlank(turn.cancelReason(), "Turn cancelled")
+                    : nonBlank(cp.pendingErrorMessage(), "Turn failed");
             approvalStore.markCancelledIfNotDecided(
                     sessionId, pending.approvalId(), turnId, req.principal().id(), req.nowSupplier().get());
-            windowState.appendFenced(fencingToken, parentId ->
+            SessionEntry cancelledApprovalEntry = windowState.appendFenced(fencingToken, parentId ->
                     new SessionEntry.PendingApprovalEntry(
                             UUID.randomUUID().toString(),
                             parentId,
@@ -1618,7 +1836,7 @@ final class DurableTurnExecutor {
                             pending.pendingToolCallId(),
                             pending.pendingToolName(),
                             pending.pendingToolArgumentsJson(),
-                            isCancel ? nonBlank(turn.cancelReason(), "Turn cancelled") : nonBlank(cp.pendingErrorMessage(), "Turn failed"),
+                            cancelApprovalReason,
                             pending.remainingToolCalls(),
                             pending.completedResults(),
                             pending.completedToolDetails(),
@@ -1628,6 +1846,8 @@ final class DurableTurnExecutor {
                             pending.policyFingerprint(),
                             pending.metadata()
                     ));
+            cp = cp.toBuilder().lastCommittedEntryId(cancelledApprovalEntry.id()).build();
+            latestCp.set(cp);
             AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                     sessionId, turnId, pending.approvalId(), pending.pendingToolName(),
                     false, "Turn " + cleanupLabel, false, null, Instant.now()));
@@ -1636,9 +1856,9 @@ final class DurableTurnExecutor {
         }
 
         // Step B: ALWAYS scan SessionStore active branch for ANY unclosed AssistantMessage(tool_calls)
-        // belonging to this turn (even if active_assistant_entry_id == null due to W1 crash!) (RFC-028 §5.3)
+        // belonging to this (turnId, executionIncarnation) (even if active_assistant_entry_id == null due to W1 crash!)
         SessionEntry.MessageEntry unclosedAsst = findUnclosedAssistantToolCallForTurn(
-                branch, turnId, cp.activeAssistantEntryId());
+                branch, turnId, incarnation, cp.activeAssistantEntryId());
         if (unclosedAsst != null && unclosedAsst.message() instanceof Message.AssistantMessage am) {
             String discoveredAsstId = unclosedAsst.id();
 
@@ -1647,6 +1867,8 @@ final class DurableTurnExecutor {
                     sessionId, ownership, turnId, discoveredAsstId, req.nowSupplier().get());
             for (SessionEntry.StatePatchEntry patch : flushed) {
                 windowState.recordExternallyCommittedEntry(patch);
+                cp = cp.toBuilder().lastCommittedEntryId(patch.id()).build();
+                latestCp.set(cp);
                 AgentLoop.emit(emitter, new AgentEvent.StateDelta(
                         sessionId, turnId, patch.namespace(), patch.patch(), Instant.now()));
             }
@@ -1722,13 +1944,16 @@ final class DurableTurnExecutor {
             Map<String, Object> cleanupMeta = new LinkedHashMap<>(
                     ApprovalCheckpointRecovery.buildToolMessageMetadata(detailsByCallId, approvalModsByCallId));
             cleanupMeta.put(META_TURN_ID, turnId);
+            cleanupMeta.put(META_EXECUTION_INCARNATION, incarnation);
             cleanupMeta.put(META_KIND, KIND_CLEANUP_TOOL_BATCH);
-            appendFencedMessage(windowState, fencingToken,
+            SessionEntry cleanupToolEntry = appendFencedMessage(windowState, fencingToken,
                     new Message.ToolMessage(List.copyOf(orderedResults), cleanupMeta));
+            cp = cp.toBuilder().lastCommittedEntryId(cleanupToolEntry.id()).build();
+            latestCp.set(cp);
         }
 
         // Step C: Close turn-targeted control commands (preserving session-scoped discardOnAbort=false injects)
-        runtime.controlPlane().cancelTargetedForTurn(sessionId, turnId);
+        runtime.controlPlane().cancelTargetedForTurn(sessionId, turnId, turn.executionIncarnation());
 
         TokenUsage totalUsage = new TokenUsage((int) Math.min(Integer.MAX_VALUE, cp.inputTokens()),
                 (int) Math.min(Integer.MAX_VALUE, cp.outputTokens()), 0, 0);
@@ -1751,7 +1976,8 @@ final class DurableTurnExecutor {
         }
 
         String errorCode = nonBlank(cp.pendingErrorCode(), "DURABLE_TURN_FAILED");
-        String errorMessage = nonBlank(cp.pendingErrorMessage(), "Durable turn failed");
+        String sanitizedPending = DurableErrorSanitizer.sanitizeMessage(cp.pendingErrorMessage());
+        String errorMessage = nonBlank(sanitizedPending, "Durable turn failed");
         AgentLoop.emit(emitter, new AgentEvent.RunError(sessionId, turnId, errorMessage, null, Instant.now()));
         AgentLoop.emit(emitter, new AgentEvent.RunFinished(
                 sessionId, turnId, StopReason.ERROR, RunTerminationReason.ERROR,
@@ -1765,7 +1991,8 @@ final class DurableTurnExecutor {
 
     private Optional<String> verifyOrCreateSessionAndBranchIntegrity(String sessionId,
                                                                      Principal principal,
-                                                                     String lastCommittedEntryId) {
+                                                                     String lastCommittedEntryId,
+                                                                     TurnStore turnStore) {
         SessionStore store = runtime.sessionStore();
         if (lastCommittedEntryId == null) {
             Optional<SessionHeader> existing = store.getHeader(sessionId);
@@ -1775,9 +2002,10 @@ final class DurableTurnExecutor {
                 }
                 return Optional.empty();
             }
+            Principal owner = turnStore.getSessionOwner(sessionId).orElse(principal);
             SessionHeader header = SessionHeader.builder(sessionId)
-                    .tenantId(principal.tenantId())
-                    .principalId(principal.id())
+                    .tenantId(owner.tenantId())
+                    .principalId(owner.id())
                     .build();
             try {
                 store.create(header);
@@ -1901,7 +2129,7 @@ final class DurableTurnExecutor {
                                                Principal principal,
                                                EffectiveRunConfig runConfig,
                                                Consumer<AgentEvent> perTurnListener) {
-        ModelSpec model = runConfig.modelBindingSupplier().get() != null
+        ModelSpec model = (runConfig != null && runConfig.modelBindingSupplier().get() != null)
                 ? runConfig.modelBindingSupplier().get().model()
                 : runtime.modelSpec();
         EventContext eventContext = new EventContext(sessionId, principal, model);
@@ -1954,7 +2182,7 @@ final class DurableTurnExecutor {
         if (initialTurn.cancelRequested()) {
             return true;
         }
-        if (runtime.controlPlane().pollAbort(initialTurn.sessionId(), initialTurn.turnId()).isPresent()) {
+        if (runtime.controlPlane().pollAbort(initialTurn.sessionId(), initialTurn.turnId(), initialTurn.executionIncarnation()).isPresent()) {
             return true;
         }
         return req.turnStore().getTurn(initialTurn.turnId())
@@ -2043,20 +2271,41 @@ final class DurableTurnExecutor {
         }
     }
 
-    private Optional<SessionEntry> tryConsumeLateSteerOrInject(DurableExecutionBridge.ExecutionRequest req,
-                                                               TurnRecord turn,
-                                                               ContinuationCheckpoint cp,
-                                                               RunWindowState windowState,
-                                                               EffectiveRunConfig runConfig,
-                                                               long fencingToken,
-                                                               AbortSignal signal,
-                                                               Consumer<AgentEvent> emitter) {
+    private MidTurnInputResult tryConsumeLateSteerOrInject(DurableExecutionBridge.ExecutionRequest req,
+                                                           TurnRecord turn,
+                                                           ContinuationCheckpoint cp,
+                                                           AtomicReference<ContinuationCheckpoint> latestCp,
+                                                           RunWindowState windowState,
+                                                           EffectiveRunConfig runConfig,
+                                                           long fencingToken,
+                                                           AbortSignal signal,
+                                                           Consumer<AgentEvent> emitter) {
+        var steering = tryConsumeSteer(req, turn, cp, latestCp, windowState, runConfig, fencingToken, signal, emitter);
+        if (steering != MidTurnInputResult.NONE) return steering;
+        if (cp.stepInTurn() < runConfig.maxStepsPerTurn()
+                && (runConfig.maxTotalTokensPerRun() <= 0 || cp.totalTokens() < runConfig.maxTotalTokensPerRun())
+                && (cp.deadlineAt() == null || effectiveInstant(req).isBefore(cp.deadlineAt()))) {
+            return tryConsumeTwoPhaseInject(req, turn, cp, latestCp, windowState, runConfig, fencingToken, signal, emitter);
+        }
+        return MidTurnInputResult.NONE;
+    }
+
+    private MidTurnInputResult tryConsumeSteer(DurableExecutionBridge.ExecutionRequest req,
+                                              TurnRecord turn,
+                                              ContinuationCheckpoint cp,
+                                              AtomicReference<ContinuationCheckpoint> latestCp,
+                                              RunWindowState windowState,
+                                              EffectiveRunConfig runConfig,
+                                              long fencingToken,
+                                              AbortSignal signal,
+                                              Consumer<AgentEvent> emitter) {
         String sessionId = turn.sessionId();
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         DurableOwnership ownership = req.ownership();
 
         List<RunControlPlane.Command.Steer> steers = runtime.controlPlane().claimSteerInFlight(
-                sessionId, turnId, ownership.executionGeneration());
+                sessionId, turnId, incarnation, ownership.executionGeneration());
         if (steers != null && !steers.isEmpty()) {
             List<String> cmdIds = new ArrayList<>(steers.size());
             List<String> texts = new ArrayList<>(steers.size());
@@ -2073,41 +2322,48 @@ final class DurableTurnExecutor {
                 Map<String, Object> meta = new LinkedHashMap<>();
                 meta.put("steering", Boolean.TRUE);
                 meta.put(META_TURN_ID, turnId);
+                meta.put(META_EXECUTION_INCARNATION, incarnation);
                 meta.put(META_KIND, KIND_STEER);
                 meta.put(META_CONSUMED_COMMAND_IDS, List.copyOf(cmdIds));
-                SessionEntry appended = appendFencedMessage(windowState, fencingToken,
-                        Message.UserMessage.of(merged, meta));
+                Message.UserMessage rawSteer = Message.UserMessage.of(merged, meta);
+                MidTurnInputResult res = evaluateAndPersistMidTurnInput(
+                        req, turn, cp, latestCp, windowState, runConfig, fencingToken,
+                        InputGuardrail.Source.STEERING, rawSteer, cmdIds, signal, emitter);
+                if (res.appendedEntry() != null) {
+                    String appliedText = (res.appendedEntry() instanceof SessionEntry.MessageEntry me
+                            && me.message() instanceof Message.UserMessage um)
+                            ? um.plainText() : merged;
+                    AgentLoop.emit(emitter, new AgentEvent.SteeringApplied(
+                            sessionId, turnId, appliedText, 0, Instant.now()));
+                }
+                return res;
+            }
+            if (!cmdIds.isEmpty()) {
                 runtime.controlPlane().commitInFlightCommands(sessionId, cmdIds, ownership.executionGeneration());
-                AgentLoop.emit(emitter, new AgentEvent.SteeringApplied(
-                        sessionId, turnId, merged, 0, Instant.now()));
-                return Optional.of(appended);
             }
         }
 
-        if (cp.stepInTurn() < runConfig.maxStepsPerTurn()
-                && (runConfig.maxTotalTokensPerRun() <= 0 || cp.totalTokens() < runConfig.maxTotalTokensPerRun())
-                && (cp.deadlineAt() == null || effectiveInstant(req).isBefore(cp.deadlineAt()))) {
-            return tryConsumeTwoPhaseInject(req, turn, cp, windowState, runConfig, fencingToken, signal, emitter);
-        }
-        return Optional.empty();
+        return MidTurnInputResult.NONE;
     }
 
-    private Optional<SessionEntry> tryConsumeTwoPhaseInject(DurableExecutionBridge.ExecutionRequest req,
-                                                            TurnRecord turn,
-                                                            ContinuationCheckpoint cp,
-                                                            RunWindowState windowState,
-                                                            EffectiveRunConfig runConfig,
-                                                            long fencingToken,
-                                                            AbortSignal signal,
-                                                            Consumer<AgentEvent> emitter) {
+    private MidTurnInputResult tryConsumeTwoPhaseInject(DurableExecutionBridge.ExecutionRequest req,
+                                                        TurnRecord turn,
+                                                        ContinuationCheckpoint cp,
+                                                        AtomicReference<ContinuationCheckpoint> latestCp,
+                                                        RunWindowState windowState,
+                                                        EffectiveRunConfig runConfig,
+                                                        long fencingToken,
+                                                        AbortSignal signal,
+                                                        Consumer<AgentEvent> emitter) {
         String sessionId = turn.sessionId();
         String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
         DurableOwnership ownership = req.ownership();
 
         List<RunControlPlane.Command.Inject> injects = runtime.controlPlane().claimInjectInFlight(
-                sessionId, turnId, ownership.executionGeneration());
+                sessionId, turnId, incarnation, ownership.executionGeneration());
         if (injects == null || injects.isEmpty()) {
-            return Optional.empty();
+            return MidTurnInputResult.NONE;
         }
         List<String> cmdIds = new ArrayList<>(injects.size());
         for (RunControlPlane.Command.Inject inj : injects) {
@@ -2120,23 +2376,100 @@ final class DurableTurnExecutor {
             if (!cmdIds.isEmpty()) {
                 runtime.controlPlane().commitInFlightCommands(sessionId, cmdIds, ownership.executionGeneration());
             }
-            return Optional.empty();
+            return MidTurnInputResult.NONE;
         }
         Map<String, Object> meta = new LinkedHashMap<>(batch.metadata());
         meta.put(META_TURN_ID, turnId);
+        meta.put(META_EXECUTION_INCARNATION, incarnation);
         meta.put(META_KIND, KIND_INJECT);
         if (!cmdIds.isEmpty()) {
             meta.put(META_CONSUMED_COMMAND_IDS, List.copyOf(cmdIds));
         }
-        Message.UserMessage injectMsg = Message.UserMessage.of(batch.mergedText(), meta);
-        SessionEntry appended = appendFencedMessage(windowState, fencingToken, injectMsg);
-        if (!cmdIds.isEmpty()) {
-            runtime.controlPlane().commitInFlightCommands(sessionId, cmdIds, ownership.executionGeneration());
+        Message.UserMessage rawInject = Message.UserMessage.of(batch.mergedText(), meta);
+        MidTurnInputResult res = evaluateAndPersistMidTurnInput(
+                req, turn, cp, latestCp, windowState, runConfig, fencingToken,
+                InputGuardrail.Source.CONTEXT_INJECT, rawInject, cmdIds, signal, emitter);
+        if (res.appendedEntry() != null) {
+            String appliedText = (res.appendedEntry() instanceof SessionEntry.MessageEntry me
+                    && me.message() instanceof Message.UserMessage um)
+                    ? um.plainText() : batch.mergedText();
+            AgentLoop.emit(emitter, new AgentEvent.ContextInjected(
+                    sessionId, turnId, batch.primarySource(),
+                    ControlPlaneBridge.textPreview(appliedText), batch.count(), Instant.now()));
         }
-        AgentLoop.emit(emitter, new AgentEvent.ContextInjected(
-                sessionId, turnId, batch.primarySource(),
-                ControlPlaneBridge.textPreview(injectMsg.plainText()), batch.count(), Instant.now()));
-        return Optional.of(appended);
+        return res;
+    }
+
+    /**
+     * Evaluates configured {@link InputGuardrail}s on durable {@code STEER} and {@code INJECT}
+     * messages before appending to {@code SessionStore} and committing the two-phase control-plane
+     * commands (P1-11).
+     */
+    private MidTurnInputResult evaluateAndPersistMidTurnInput(DurableExecutionBridge.ExecutionRequest req,
+                                                              TurnRecord turn,
+                                                              ContinuationCheckpoint cp,
+                                                              AtomicReference<ContinuationCheckpoint> latestCp,
+                                                              RunWindowState windowState,
+                                                              EffectiveRunConfig runConfig,
+                                                              long fencingToken,
+                                                              InputGuardrail.Source source,
+                                                              Message.UserMessage rawMessage,
+                                                              List<String> claimedCmdIds,
+                                                              AbortSignal signal,
+                                                              Consumer<AgentEvent> emitter) {
+        String sessionId = turn.sessionId();
+        String turnId = turn.turnId();
+        DurableOwnership ownership = req.ownership();
+
+        Message.UserMessage effectiveMsg = rawMessage;
+        List<InputGuardrail> guardrails = runConfig != null ? runConfig.inputGuardrails() : List.of();
+        if (!guardrails.isEmpty()) {
+            Map<String, Map<String, Object>> sessionState = windowState.projection().state();
+            Map<String, Object> attrs = ToolInvocationRunner.buildResolutionAttributes(Map.of(), runConfig.toolAttributes());
+            for (InputGuardrail guardrail : guardrails) {
+                InputGuardrail.Context gCtx = new InputGuardrail.Context(
+                        sessionId, turnId, cp.turnIndex(), req.principal(), source,
+                        effectiveMsg, sessionState, attrs, signal);
+                InputGuardrail.Result result = guardrail.evaluate(gCtx);
+                if (result == null) {
+                    throw new IllegalStateException("InputGuardrail '" + guardrail.name() + "' returned null");
+                }
+                if (result instanceof InputGuardrail.Result.Allow) {
+                    continue;
+                }
+                if (result instanceof InputGuardrail.Result.Modify mod) {
+                    Message.UserMessage sanitized = mod.sanitizedMessage();
+                    // Preserve durable provenance metadata across guardrail modification
+                    Map<String, Object> mergedMeta = new LinkedHashMap<>(sanitized.metadata());
+                    for (Map.Entry<String, Object> e : rawMessage.metadata().entrySet()) {
+                        if (e.getKey() != null && e.getKey().startsWith(DurableJsonCodec.RESERVED_METADATA_PREFIX)) {
+                            mergedMeta.put(e.getKey(), e.getValue());
+                        }
+                    }
+                    if (Boolean.TRUE.equals(rawMessage.metadata().get("steering"))) {
+                        mergedMeta.putIfAbsent("steering", Boolean.TRUE);
+                    }
+                    effectiveMsg = new Message.UserMessage(sanitized.content(), mergedMeta);
+                    AgentLoop.emit(emitter, new AgentEvent.GuardrailTriggered(
+                            sessionId, turnId, GuardrailDirection.INPUT, guardrail.name(),
+                            mod.code(), mod.reason(), GuardrailAction.MODIFY, false, Instant.now()));
+                } else if (result instanceof InputGuardrail.Result.Block block) {
+                    AgentLoop.emit(emitter, new AgentEvent.GuardrailTriggered(
+                            sessionId, turnId, GuardrailDirection.INPUT, guardrail.name(),
+                            block.code(), block.reason(), GuardrailAction.BLOCK, false, Instant.now()));
+                    var blocked = checkpointInputBlock(req, cp, latestCp, block, claimedCmdIds, emitter);
+                    return new MidTurnInputResult(null, blocked);
+                } else {
+                    throw new IllegalStateException("Unhandled InputGuardrail.Result: " + result);
+                }
+            }
+        }
+
+        SessionEntry appended = appendFencedMessage(windowState, fencingToken, effectiveMsg);
+        if (claimedCmdIds != null && !claimedCmdIds.isEmpty()) {
+            runtime.controlPlane().commitInFlightCommands(sessionId, claimedCmdIds, ownership.executionGeneration());
+        }
+        return MidTurnInputResult.appended(appended);
     }
 
     private boolean shouldEndTurnAfterBatch(String sessionId,
@@ -2239,13 +2572,57 @@ final class DurableTurnExecutor {
         return branch;
     }
 
+    private static boolean matchesTurnIncarnation(Map<String, Object> meta,
+                                                  String turnId,
+                                                  String incarnation) {
+        if (meta == null || !turnId.equals(meta.get(META_TURN_ID))) {
+            return false;
+        }
+        if (incarnation == null) {
+            return true;
+        }
+        return incarnation.equals(meta.get(META_EXECUTION_INCARNATION));
+    }
+
+    private static boolean matchesPendingApprovalForTurn(SessionEntry.PendingApprovalEntry pending,
+                                                         String turnId,
+                                                         String incarnation) {
+        if (pending == null || !turnId.equals(pending.runId())) {
+            return false;
+        }
+        if (incarnation == null) {
+            return true;
+        }
+        Object metaInc = pending.metadata() != null ? pending.metadata().get(META_EXECUTION_INCARNATION) : null;
+        return incarnation.equals(metaInc);
+    }
+
+    private static SessionEntry.PendingApprovalEntry findPendingApprovalById(List<SessionEntry> branch,
+                                                                             String approvalId,
+                                                                             String turnId,
+                                                                             String incarnation) {
+        if (branch == null || approvalId == null) {
+            return null;
+        }
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.PendingApprovalEntry pae
+                    && approvalId.equals(pae.approvalId())
+                    && matchesPendingApprovalForTurn(pae, turnId, incarnation)) {
+                return pae;
+            }
+        }
+        return null;
+    }
+
     private static SessionEntry.MessageEntry findTaggedMessage(List<SessionEntry> entries,
                                                                String turnId,
+                                                               String incarnation,
                                                                String expectedKind) {
         for (SessionEntry entry : entries) {
             if (entry instanceof SessionEntry.MessageEntry me) {
                 Map<String, Object> meta = messageMetadata(me.message());
-                if (turnId.equals(meta.get(META_TURN_ID)) && expectedKind.equals(meta.get(META_KIND))) {
+                if (matchesTurnIncarnation(meta, turnId, incarnation) && expectedKind.equals(meta.get(META_KIND))) {
                     return me;
                 }
             }
@@ -2253,9 +2630,61 @@ final class DurableTurnExecutor {
         return null;
     }
 
+    private static SessionEntry.MessageEntry findLatestTaggedMessage(List<SessionEntry> entries,
+                                                                     String turnId,
+                                                                     String incarnation,
+                                                                     String expectedKind) {
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            SessionEntry entry = entries.get(i);
+            if (entry instanceof SessionEntry.MessageEntry me) {
+                Map<String, Object> meta = messageMetadata(me.message());
+                if (matchesTurnIncarnation(meta, turnId, incarnation) && expectedKind.equals(meta.get(META_KIND))) {
+                    return me;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static SessionEntry.MessageEntry findLatestTaggedSteerOrInject(List<SessionEntry> entries,
+                                                                           String turnId,
+                                                                           String incarnation) {
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            SessionEntry entry = entries.get(i);
+            if (entry instanceof SessionEntry.MessageEntry me) {
+                Map<String, Object> meta = messageMetadata(me.message());
+                if (matchesTurnIncarnation(meta, turnId, incarnation)) {
+                    Object kind = meta.get(META_KIND);
+                    if (KIND_STEER.equals(kind) || KIND_INJECT.equals(kind)) {
+                        return me;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Set<String> extractConsumedCommandIds(SessionEntry.MessageEntry me) {
+        if (me == null) {
+            return Set.of();
+        }
+        Object raw = messageMetadata(me.message()).get(META_CONSUMED_COMMAND_IDS);
+        if (!(raw instanceof Collection<?> col) || col.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (Object item : col) {
+            if (item != null) {
+                ids.add(String.valueOf(item));
+            }
+        }
+        return ids;
+    }
+
     private static SessionEntry.MessageEntry findAssistantEntry(List<SessionEntry> branch,
                                                                 String activeAssistantEntryId,
-                                                                String turnId) {
+                                                                String turnId,
+                                                                String incarnation) {
         if (activeAssistantEntryId != null) {
             for (int i = branch.size() - 1; i >= 0; i--) {
                 SessionEntry e = branch.get(i);
@@ -2269,7 +2698,7 @@ final class DurableTurnExecutor {
             if (e instanceof SessionEntry.MessageEntry me
                     && me.message() instanceof Message.AssistantMessage am
                     && !am.toolCalls().isEmpty()
-                    && turnId.equals(am.metadata().get(META_TURN_ID))) {
+                    && matchesTurnIncarnation(am.metadata(), turnId, incarnation)) {
                 return me;
             }
         }
@@ -2278,6 +2707,7 @@ final class DurableTurnExecutor {
 
     private static SessionEntry.MessageEntry findUnclosedAssistantToolCallForTurn(List<SessionEntry> branch,
                                                                                   String turnId,
+                                                                                  String incarnation,
                                                                                   String activeAssistantEntryId) {
         SessionEntry.MessageEntry latestAsst = null;
         int latestAsstIdx = -1;
@@ -2285,7 +2715,7 @@ final class DurableTurnExecutor {
             SessionEntry entry = branch.get(i);
             if (entry instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.AssistantMessage am) {
                 boolean matches = (activeAssistantEntryId != null && activeAssistantEntryId.equals(me.id()))
-                        || turnId.equals(am.metadata().get(META_TURN_ID));
+                        || matchesTurnIncarnation(am.metadata(), turnId, incarnation);
                 if (matches && !am.toolCalls().isEmpty()) {
                     latestAsst = me;
                     latestAsstIdx = i;
@@ -2305,25 +2735,29 @@ final class DurableTurnExecutor {
         return latestAsst;
     }
 
-    private static Message.AssistantMessage findLatestAssistantMessageForTurn(RunWindowState windowState, String turnId) {
+    private static Message.AssistantMessage findLatestAssistantMessageForTurn(RunWindowState windowState,
+                                                                              String turnId,
+                                                                              String incarnation) {
         List<SessionEntry> branch = windowState.snapshotBranchAndProjection().branch();
         for (int i = branch.size() - 1; i >= 0; i--) {
             SessionEntry entry = branch.get(i);
             if (entry instanceof SessionEntry.MessageEntry me
                     && me.message() instanceof Message.AssistantMessage am
-                    && turnId.equals(am.metadata().get(META_TURN_ID))) {
+                    && matchesTurnIncarnation(am.metadata(), turnId, incarnation)) {
                 return am;
             }
         }
         return null;
     }
 
-    private static Set<String> collectCommittedCommandIds(RunWindowState windowState, String turnId) {
+    private static Set<String> collectCommittedCommandIds(RunWindowState windowState,
+                                                          String turnId,
+                                                          String incarnation) {
         Set<String> ids = new LinkedHashSet<>();
         for (SessionEntry entry : windowState.snapshotBranchAndProjection().branch()) {
             if (entry instanceof SessionEntry.MessageEntry me) {
                 Map<String, Object> meta = messageMetadata(me.message());
-                if (turnId.equals(meta.get(META_TURN_ID))) {
+                if (matchesTurnIncarnation(meta, turnId, incarnation)) {
                     Object raw = meta.get(META_CONSUMED_COMMAND_IDS);
                     if (raw instanceof Collection<?> col) {
                         for (Object item : col) {
@@ -2436,45 +2870,16 @@ final class DurableTurnExecutor {
         return null;
     }
 
-    private static String classifyErrorCode(Throwable ex) {
-        if (ex instanceof QuotaExceededException) {
-            return "QUOTA_EXCEEDED";
-        }
-        if (ex instanceof RateLimitException) {
-            return "RATE_LIMITED";
-        }
-        if (ex instanceof TransientLlmException) {
-            return "TRANSIENT_LLM_ERROR";
-        }
-        if (ex instanceof DurableInfrastructureException) {
-            return "DURABLE_INFRASTRUCTURE_ERROR";
-        }
-        if (ex instanceof AuthException) {
-            return "AUTH_ERROR";
-        }
-        if (ex instanceof SessionAccessDeniedException) {
-            return "ACCESS_DENIED";
-        }
-        if (ex instanceof LlmException llmEx) {
-            return "LLM_ERROR_" + llmEx.statusCode();
-        }
-        return "EXECUTION_ERROR";
-    }
-
-    private static String sanitizeError(Throwable ex) {
-        if (ex == null) {
-            return "Unknown error";
-        }
-        String raw = ex.getMessage();
-        if (raw == null || raw.isBlank()) {
-            return ex.getClass().getSimpleName();
-        }
-        String clean = raw.replace('\r', ' ').replace('\n', ' ').trim();
-        return clean.length() > 512 ? clean.substring(0, 512) + "..." : clean;
-    }
-
     private static String nonBlank(String value, String fallback) {
         return (value != null && !value.isBlank()) ? value : fallback;
+    }
+
+    private record MidTurnInputResult(SessionEntry appendedEntry, ContinuationCheckpoint blockedCheckpoint) {
+        static final MidTurnInputResult NONE = new MidTurnInputResult(null, null);
+
+        static MidTurnInputResult appended(SessionEntry entry) {
+            return new MidTurnInputResult(entry, null);
+        }
     }
 
     private static void awaitAbortableDelay(Duration delay, AbortSignal signal) {

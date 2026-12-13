@@ -23,8 +23,8 @@ public record TurnSubmission(
         String providerId,
         String profileId,
         Map<String, Object> metadata,
-        int maxAttempts,
-        int maxYields,
+        Integer maxAttempts,
+        Integer maxYields,
         Instant nextAttemptAt
 ) {
     public static final int MAX_TURN_ID_LENGTH = 96;
@@ -55,12 +55,35 @@ public record TurnSubmission(
         profileId = (profileId == null || profileId.isBlank()) ? null : profileId.trim();
         DurableJsonCodec.rejectReservedMetadataKeys(metadata);
         metadata = DurableJsonCodec.nullPreservingUnmodifiableCopy(metadata);
-        if (maxAttempts <= 0) {
-            maxAttempts = DEFAULT_MAX_ATTEMPTS;
+        if (maxAttempts != null && maxAttempts <= 0) {
+            maxAttempts = null;
         }
-        if (maxYields < 0) {
-            maxYields = DEFAULT_MAX_YIELDS;
+        if (maxYields != null && maxYields < 0) {
+            maxYields = null;
         }
+    }
+
+    /**
+     * Resolves the effective max recovery attempts, preferring an explicit per-submission override
+     * and falling back to {@code runtimeDefault} (or {@value #DEFAULT_MAX_ATTEMPTS} if unset).
+     */
+    public int effectiveMaxAttempts(int runtimeDefault) {
+        if (maxAttempts != null && maxAttempts > 0) {
+            return maxAttempts;
+        }
+        return runtimeDefault > 0 ? runtimeDefault : DEFAULT_MAX_ATTEMPTS;
+    }
+
+    /**
+     * Resolves the effective max cooperative shutdown yields, preferring an explicit per-submission
+     * override (including {@code 0}) and falling back to {@code runtimeDefault} (or
+     * {@value #DEFAULT_MAX_YIELDS} if unset).
+     */
+    public int effectiveMaxYields(int runtimeDefault) {
+        if (maxYields != null && maxYields >= 0) {
+            return maxYields;
+        }
+        return runtimeDefault >= 0 ? runtimeDefault : DEFAULT_MAX_YIELDS;
     }
 
     public static TurnSubmission text(String sessionId, String promptText) {
@@ -109,8 +132,8 @@ public record TurnSubmission(
         private String providerId;
         private String profileId;
         private Map<String, Object> metadata = Map.of();
-        private int maxAttempts = DEFAULT_MAX_ATTEMPTS;
-        private int maxYields = DEFAULT_MAX_YIELDS;
+        private Integer maxAttempts;
+        private Integer maxYields;
         private Instant nextAttemptAt;
 
         private Builder(String sessionId, List<ContentBlock> inputContent) {

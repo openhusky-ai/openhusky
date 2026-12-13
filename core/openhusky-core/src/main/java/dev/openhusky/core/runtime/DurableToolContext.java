@@ -24,7 +24,8 @@ record DurableToolContext(
         ToolExecutionJournal journal,
         Set<String> retryApprovedCallIds,
         List<ContentBlock.ToolCallBlock> allOriginalCalls,
-        String activeApprovalId
+        String activeApprovalId,
+        String executionIncarnation
 ) {
     DurableToolContext {
         turnId = Objects.requireNonNull(turnId, "turnId");
@@ -54,7 +55,8 @@ record DurableToolContext(
                 journal,
                 retryApprovedCallIds,
                 allOriginalCalls,
-                approvalId
+                approvalId,
+                executionIncarnation
         );
     }
 

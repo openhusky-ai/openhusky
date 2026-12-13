@@ -2,6 +2,7 @@ package dev.openhusky.otel;
 
 import dev.openhusky.ai.provider.LlmInterceptor;
 import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.runtime.AgentRuntime;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.metrics.Meter;
@@ -82,11 +83,18 @@ public final class OpenHuskyOtel {
             OpenTelemetry openTelemetry,
             OpenHuskyOtelConfig config
     ) {
+        return durableTurnObserver(openTelemetry, config, null);
+    }
+
+    /** Supply the shared turn store for cluster-wide gauges. Close the observer to unregister them. */
+    public static OtelDurableTurnObserver durableTurnObserver(
+            OpenTelemetry openTelemetry, OpenHuskyOtelConfig config, TurnStore turnStore
+    ) {
         Objects.requireNonNull(openTelemetry, "openTelemetry");
         OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
         Tracer tracer = openTelemetry.getTracer(INSTRUMENTATION_NAME);
         Meter meter = effective.metricsEnabled() ? openTelemetry.getMeter(INSTRUMENTATION_NAME) : null;
-        return new OtelDurableTurnObserver(tracer, meter, effective);
+        return new OtelDurableTurnObserver(tracer, meter, effective, turnStore);
     }
 
     /**

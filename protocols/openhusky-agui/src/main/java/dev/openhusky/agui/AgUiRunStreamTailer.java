@@ -1,5 +1,6 @@
 package dev.openhusky.agui;
 
+import dev.openhusky.agui.EventStreamLog.StreamIdentity;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.SessionEntry;
@@ -63,20 +64,45 @@ final class AgUiRunStreamTailer {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("runId must not be blank");
         }
+        streamAuthorized(runId, runner.authorizeStream(runId, threadId, principal), afterSequenceId, signal, sink);
+    }
+
+    void streamAuthorized(String runId, StreamIdentity expected, long afterSequenceId, AbortSignal signal,
+                          Consumer<EventStreamLog.SequencedEvent> sink) {
         Objects.requireNonNull(sink, "sink");
         long effectiveAfterSeq = Math.max(0L, afterSequenceId);
         AbortSignal effectiveSignal = signal == null ? AbortSignal.none() : signal;
 
-        String effectiveThreadId = runner.verifyStreamAccess(runId, threadId, principal);
+        String effectiveThreadId = expected.sessionId();
         EventStreamLog eventStreamLog = runner.eventStreamLog();
 
+        boolean durableLive = runner.reconcileDurableStream(runId, expected);
+        if (!isCurrent(eventStreamLog, runId, expected)) {
+            if (expected.incarnation() == null && eventStreamLog.streamMetadata(runId).isEmpty()) {
+                emitReconstructedSnapshots(effectiveThreadId, sink);
+            }
+            return;
+        }
         BoundedTailBuffer buffer = new BoundedTailBuffer(liveQueueCapacity);
 
-        try (AutoCloseable eventSub = eventStreamLog.subscribe(runId, buffer::offer);
-             AutoCloseable termSub = eventStreamLog.onTerminal(runId, buffer::markTerminal);
+        try (AutoCloseable eventSub = eventStreamLog.subscribe(runId, expected, frame -> {
+                 if (expected.equals(frame.identity())) {
+                     buffer.offer(frame);
+                 } else if (!isCurrent(eventStreamLog, runId, expected)) {
+                     buffer.markAborted();
+                 }
+             });
+             AutoCloseable termSub = eventStreamLog.onTerminal(runId, expected, () -> {
+                 var meta = eventStreamLog.streamMetadata(runId).orElse(null);
+                 if (meta == null || !expected.equals(meta.identity())) {
+                     buffer.markAborted();
+                 } else if (meta.isTerminal()) {
+                     buffer.markTerminal();
+                 }
+             });
              AutoCloseable abortReg = effectiveSignal.onAbort(buffer::markAborted)) {
 
-            if (effectiveSignal.isAborted()) {
+            if (effectiveSignal.isAborted() || !isCurrent(eventStreamLog, runId, expected)) {
                 return;
             }
 
@@ -84,15 +110,14 @@ final class AgUiRunStreamTailer {
             long highWaterSeq = effectiveAfterSeq;
 
             if (!cursorValid) {
-                boolean durableLive = runner.isDurableTurnLive(runId);
                 if (durableLive && effectiveAfterSeq == 0L) {
                     // Durable turn is queued/starting before its first event — wait cleanly without synthetic snapshot fallback.
                     highWaterSeq = 0L;
                 } else {
                     emitReconstructedSnapshots(effectiveThreadId, sink);
-                    boolean hasLiveRun = !eventStreamLog.isTerminal(runId)
+                    boolean hasLiveRun = !isExpectedTerminal(eventStreamLog, runId, expected)
                             && (durableLive
-                            || !eventStreamLog.readAfter(runId, 0L, 1).isEmpty()
+                            || !eventStreamLog.readAfter(runId, expected, 0L, 1).isEmpty()
                             || (effectiveThreadId != null && runner.isRunning(effectiveThreadId)));
                     if (!hasLiveRun) {
                         return;
@@ -100,21 +125,21 @@ final class AgUiRunStreamTailer {
                     highWaterSeq = 0L;
                 }
             } else {
-                ReplayResult replay = replayBufferedEvents(eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                ReplayResult replay = replayBufferedEvents(eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                 highWaterSeq = replay.highWaterSeq();
-                if (replay.sawTerminalEvent()) {
+                if (replay.sawTerminalEvent() || !isCurrent(eventStreamLog, runId, expected)) {
                     return;
                 }
-                if (eventStreamLog.isTerminal(runId)) {
+                if (isExpectedTerminal(eventStreamLog, runId, expected)) {
                     ReplayResult finalReplay = replayBufferedEvents(
-                            eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                            eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                     highWaterSeq = finalReplay.highWaterSeq();
                     drainBuffer(buffer, highWaterSeq, sink);
                     return;
                 }
             }
 
-            tailLiveBuffer(eventStreamLog, runId, effectiveThreadId, buffer, highWaterSeq, effectiveSignal, sink);
+            tailLiveBuffer(eventStreamLog, runId, expected, buffer, highWaterSeq, effectiveSignal, sink);
         } catch (AbortSignal.AbortedException ignored) {
             // Normal tailer cancellation / client disconnect.
         } catch (RuntimeException ex) {
@@ -124,11 +149,22 @@ final class AgUiRunStreamTailer {
         }
     }
 
+    private static boolean isCurrent(EventStreamLog log, String runId, StreamIdentity expected) {
+        return log.streamMetadata(runId).map(metadata -> expected.equals(metadata.identity())).orElse(false);
+    }
+
+    private static boolean isExpectedTerminal(EventStreamLog log, String runId, StreamIdentity expected) {
+        return log.streamMetadata(runId)
+                .map(metadata -> expected.equals(metadata.identity()) && metadata.isTerminal())
+                .orElse(false);
+    }
+
     private record ReplayResult(long highWaterSeq, boolean sawTerminalEvent) {}
 
     private static ReplayResult replayBufferedEvents(
             EventStreamLog eventStreamLog,
             String runId,
+            StreamIdentity expected,
             long initialHighWaterSeq,
             AbortSignal effectiveSignal,
             Consumer<EventStreamLog.SequencedEvent> sink
@@ -138,7 +174,7 @@ final class AgUiRunStreamTailer {
         while (true) {
             effectiveSignal.throwIfAborted();
             List<EventStreamLog.SequencedEvent> batch =
-                    eventStreamLog.readAfter(runId, highWaterSeq, REPLAY_BATCH_SIZE);
+                    eventStreamLog.readAfter(runId, expected, highWaterSeq, REPLAY_BATCH_SIZE);
             if (batch.isEmpty()) {
                 break;
             }
@@ -162,7 +198,7 @@ final class AgUiRunStreamTailer {
     private void tailLiveBuffer(
             EventStreamLog eventStreamLog,
             String runId,
-            String effectiveThreadId,
+            StreamIdentity expected,
             BoundedTailBuffer buffer,
             long initialHighWaterSeq,
             AbortSignal effectiveSignal,
@@ -170,6 +206,7 @@ final class AgUiRunStreamTailer {
     ) {
         long highWaterSeq = initialHighWaterSeq;
         long timeoutNanos = livenessCheckInterval.toNanos();
+        String effectiveThreadId = expected.sessionId();
 
         while (!effectiveSignal.isAborted()) {
             PollOutcome outcome;
@@ -180,12 +217,12 @@ final class AgUiRunStreamTailer {
                 return;
             }
 
-            if (outcome.kind() == PollOutcome.Kind.ABORTED) {
+            if (outcome.kind() == PollOutcome.Kind.ABORTED || !isCurrent(eventStreamLog, runId, expected)) {
                 return;
             }
             if (outcome.kind() == PollOutcome.Kind.TERMINAL) {
                 ReplayResult finalReplay = replayBufferedEvents(
-                        eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                        eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                 highWaterSeq = finalReplay.highWaterSeq();
                 drainBuffer(buffer, highWaterSeq, sink);
                 return;
@@ -193,7 +230,7 @@ final class AgUiRunStreamTailer {
             if (outcome.kind() == PollOutcome.Kind.OVERFLOW) {
                 if (eventStreamLog.hasCursor(runId, highWaterSeq)) {
                     ReplayResult catchUp = replayBufferedEvents(
-                            eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                            eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                     highWaterSeq = catchUp.highWaterSeq();
                     if (catchUp.sawTerminalEvent()) {
                         return;
@@ -201,12 +238,12 @@ final class AgUiRunStreamTailer {
                 } else {
                     emitReconstructedSnapshots(effectiveThreadId, sink);
                     ReplayResult catchUp = replayBufferedEvents(
-                            eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                            eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                     highWaterSeq = catchUp.highWaterSeq();
                     if (catchUp.sawTerminalEvent()) {
                         return;
                     }
-                    if (eventStreamLog.isTerminal(runId)) {
+                    if (isExpectedTerminal(eventStreamLog, runId, expected)) {
                         drainBuffer(buffer, highWaterSeq, sink);
                         return;
                     }
@@ -214,13 +251,12 @@ final class AgUiRunStreamTailer {
                 continue;
             }
             if (outcome.kind() == PollOutcome.Kind.TIMEOUT) {
-                boolean durableLive = runner.isDurableTurnLive(runId);
-                boolean shouldExit = eventStreamLog.isTerminal(runId)
-                        || runner.isDurableTurnTerminal(runId)
+                boolean durableLive = runner.reconcileDurableStream(runId, expected);
+                boolean shouldExit = isExpectedTerminal(eventStreamLog, runId, expected)
                         || (!durableLive && effectiveThreadId != null && !runner.isRunning(effectiveThreadId));
                 if (shouldExit) {
                     ReplayResult finalReplay = replayBufferedEvents(
-                            eventStreamLog, runId, highWaterSeq, effectiveSignal, sink);
+                            eventStreamLog, runId, expected, highWaterSeq, effectiveSignal, sink);
                     highWaterSeq = finalReplay.highWaterSeq();
                     drainBuffer(buffer, highWaterSeq, sink);
                     return;

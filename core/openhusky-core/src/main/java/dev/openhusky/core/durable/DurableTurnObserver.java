@@ -36,6 +36,9 @@ public interface DurableTurnObserver {
     /** Called immediately before executing a claimed turn attempt under {@code ownership}. */
     default void onTurnAttemptStarted(TurnRecord turn, DurableOwnership ownership) {}
 
+    /** Retire this exact attempt on exit, lease loss or forced shutdown. May repeat for the same ownership. */
+    default void onTurnAttemptEnded(String turnId, DurableOwnership ownership) {}
+
     /** Called for every {@link AgentEvent} emitted during a claimed durable turn attempt. */
     default void onTurnEvent(TurnRecord turn, DurableOwnership ownership, AgentEvent event) {}
 
@@ -73,6 +76,9 @@ public interface DurableTurnObserver {
 
     /** Called when a stale writer (turn ownership, session fencing, or stream generation) is rejected. */
     default void onStaleWriterRejected(String turnId) {}
+
+    /** Called after retention commits, even if the terminal notification was missed. */
+    default void onTurnPurged(String turnId, String executionIncarnation) {}
 
     /** Called when terminal-turn retention cleanup deletes one or more expired turns. */
     default void onCleanupDeleted(int deletedCount) {}

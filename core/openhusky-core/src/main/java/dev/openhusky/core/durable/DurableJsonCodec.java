@@ -102,6 +102,12 @@ public final class DurableJsonCodec {
         if (checkpoint.effectiveProviderId() != null) {
             extra.put("effectiveProviderId", checkpoint.effectiveProviderId());
         }
+        if (!checkpoint.blockedCommandIds().isEmpty()) {
+            extra.put("blockedCommandIds", checkpoint.blockedCommandIds());
+        }
+        if (checkpoint.cleanupAttempts() > 0) {
+            extra.put("cleanupAttempts", checkpoint.cleanupAttempts());
+        }
         if (extra.isEmpty()) {
             return null;
         }

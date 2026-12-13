@@ -1,12 +1,17 @@
 package dev.openhusky.core.durable;
 
+import dev.openhusky.ai.error.LlmException;
+import dev.openhusky.ai.error.RateLimitException;
+import dev.openhusky.ai.error.TransientLlmException;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.AbortCause;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.DurableExecutionBridge;
@@ -69,6 +74,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
     public static final Duration DEFAULT_TURN_RETENTION = Duration.ofDays(7);
     public static final Duration DEFAULT_BASE_RETRY_BACKOFF = Duration.ofSeconds(1);
     public static final Duration DEFAULT_MAX_RETRY_BACKOFF = Duration.ofSeconds(60);
+    public static final int DEFAULT_MAX_CLEANUP_ATTEMPTS = DurableExecutionBridge.ExecutionRequest.DEFAULT_MAX_CLEANUP_ATTEMPTS;
 
     private final AgentRuntime runtime;
     private final DurableExecutionBridge bridge;
@@ -88,6 +94,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
     private final Duration maxRetryBackoff;
     private final int defaultMaxAttempts;
     private final int defaultMaxYields;
+    private final int maxCleanupAttempts;
     private final TurnQuotas quotas;
     private final int maxInputBytes;
     private final int maxMetadataBytes;
@@ -123,6 +130,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
         this.turnStore = builder.turnStore != null ? builder.turnStore : this.runtime.turnStore();
         this.journal = builder.journal != null ? builder.journal : this.runtime.toolExecutionJournal();
         this.approvalStore = builder.approvalStore != null ? builder.approvalStore : this.runtime.approvalStore();
+        if (this.turnStore instanceof InMemoryTurnStore memory && runtime.controlPlane() instanceof InMemoryRunControlPlane plane) {
+            memory.attachControlPlane(plane);
+        }
         Objects.requireNonNull(this.turnStore, "turnStore must be configured on DurableTurnRuntime or AgentRuntime");
         Objects.requireNonNull(this.journal, "toolExecutionJournal must be configured on DurableTurnRuntime or AgentRuntime");
         Objects.requireNonNull(this.approvalStore, "approvalStore must be configured on DurableTurnRuntime or AgentRuntime");
@@ -144,6 +154,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         this.maxRetryBackoff = builder.maxRetryBackoff;
         this.defaultMaxAttempts = builder.defaultMaxAttempts;
         this.defaultMaxYields = builder.defaultMaxYields;
+        this.maxCleanupAttempts = builder.maxCleanupAttempts;
         this.quotas = builder.quotas != null ? builder.quotas : TurnQuotas.unlimited();
         this.maxInputBytes = builder.maxInputBytes;
         this.maxMetadataBytes = builder.maxMetadataBytes;
@@ -253,8 +264,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 submission.providerId(),
                 submission.profileId(),
                 submission.metadata(),
-                submission.maxAttempts() > 0 ? submission.maxAttempts() : defaultMaxAttempts,
-                submission.maxYields() >= 0 ? submission.maxYields() : defaultMaxYields,
+                submission.effectiveMaxAttempts(defaultMaxAttempts),
+                submission.effectiveMaxYields(defaultMaxYields),
                 submission.nextAttemptAt()
         );
 
@@ -275,7 +286,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
             }
         }
 
-        TurnRecord submitted = turnStore.submit(effective, effectiveSubmission, quotas, nowOverride());
+        TurnRecord submitted = turnStore.submit(
+                effective, runtime.sessionAccessPolicy(), effectiveSubmission, quotas, nowOverride());
         notifyObservers(o -> o.onTurnSubmitted(submitted));
         signalWorkAvailable();
         return submitted;
@@ -315,14 +327,20 @@ public final class DurableTurnRuntime implements AutoCloseable {
     public TurnRecord cancelTurn(Principal principal, String turnId, String reason) {
         Principal effective = requirePrincipal(principal);
         TurnRecord existing = requireAuthorizedTurn(effective, turnId);
-        TurnRecord cancelled = turnStore.requestCancel(turnId, effective.id(), reason, nowOverride());
+        TurnRecord cancelled = turnStore.requestCancel(turnId, existing.executionIncarnation(), effective.id(), reason, nowOverride());
         if (cancelled.status() == TurnStatus.CANCELLED && existing.status() != TurnStatus.CANCELLED) {
             notifyObservers(o -> o.onTurnCancelled(cancelled, null));
         }
 
+        if (cancelled.status().isTerminal()) {
+            signalWorkAvailable();
+            signalTurnStateChanged();
+            return cancelled;
+        }
+
         // Accelerate cancellation of any locally running or cross-pod worker
         for (ActiveWorkerHandle handle : activeWorkers) {
-            if (turnId.equals(handle.turnId)) {
+            if (turnId.equals(handle.turnId) && existing.executionIncarnation().equals(handle.incarnation)) {
                 handle.abortCause.compareAndSet(null, AbortCause.USER_CANCEL);
                 handle.abortController.abort(reason != null ? reason : "Cancelled by user");
             }
@@ -333,7 +351,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 turnId,
                 reason != null ? reason : "Cancelled by user",
                 effective.id(),
-                effectiveNow()
+                effectiveNow(), existing.executionIncarnation()
         ));
         signalWorkAvailable();
         signalTurnStateChanged();
@@ -356,7 +374,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 instruction,
                 effective.id(),
                 effectiveNow(),
-                turnId
+                turnId, existing.executionIncarnation()
         ));
     }
 
@@ -385,7 +403,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 discardOnAbort,
                 effective.id(),
                 effectiveNow(),
-                turnId
+                turnId, existing.executionIncarnation()
         ));
     }
 
@@ -396,10 +414,10 @@ public final class DurableTurnRuntime implements AutoCloseable {
         Principal effective = requirePrincipal(principal);
         Objects.requireNonNull(approvalId, "approvalId");
         Objects.requireNonNull(decision, "decision");
-        requireAuthorizedTurn(effective, turnId);
+        TurnRecord turn = requireAuthorizedTurn(effective, turnId);
         String policyFp = runtime.permissionPolicy() != null ? runtime.permissionPolicy().fingerprint() : null;
         TurnRecord resumed = turnStore.recordApprovalAndResume(
-                turnId, approvalId, decision, effective.id(), policyFp, nowOverride());
+                turnId, turn.executionIncarnation(), approvalId, decision, effective.id(), policyFp, nowOverride());
         signalWorkAvailable();
         signalTurnStateChanged();
         return resumed;
@@ -412,6 +430,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         List<JournalEntry> rows = asstId != null
                 ? journal.listByAssistantEntry(turnId, asstId)
                 : journal.listByTurn(turnId);
+        requireSameTurn(turn);
         List<UnknownEffectInfo> out = new ArrayList<>();
         for (JournalEntry row : rows) {
             if (row.status().isBlockingUnknown()) {
@@ -434,15 +453,19 @@ public final class DurableTurnRuntime implements AutoCloseable {
         Objects.requireNonNull(resolution, "resolution");
         TurnRecord turn = requireAuthorizedTurn(effective, turnId);
 
-        JournalEntry entry = journal.get(invocationId)
-                .orElseThrow(() -> new DurableException("JOURNAL_ENTRY_NOT_FOUND",
-                        "Journal entry not found: " + invocationId));
+        if (!turnId.equals(invocationId.turnId())) {
+            throw new IllegalArgumentException("invocationId.turnId does not match turnId");
+        }
+        Optional<JournalEntry> found = journal.get(invocationId);
+        requireSameTurn(turn);
+        JournalEntry entry = found.orElseThrow(() -> new DurableException("JOURNAL_ENTRY_NOT_FOUND",
+                "Journal entry not found: " + invocationId));
         UnknownEffectInfo info = UnknownEffectInfo.fromJournalEntry(turn.sessionId(), entry);
         if (!reconciliationPolicy.canReconcile(effective, turn, info, resolution)) {
             throw new ReconciliationDeniedException(turnId, invocationId);
         }
         ReconciliationOutcome outcome = journal.reconcile(
-                turnId, invocationId, resolution, effective.id(), nowOverride());
+                turnId, turn.executionIncarnation(), invocationId, resolution, effective.id(), nowOverride());
         notifyObservers(o -> o.onTurnReconciled(outcome.turn(), resolution.type(), outcome.turnResumed()));
         if (outcome.turnResumed()) {
             signalWorkAvailable();
@@ -458,14 +481,13 @@ public final class DurableTurnRuntime implements AutoCloseable {
     public TurnRecord awaitCompletion(Principal principal, String turnId, Duration timeout) {
         Principal effective = requirePrincipal(principal);
         Objects.requireNonNull(timeout, "timeout");
-        TurnRecord current = requireAuthorizedTurn(effective, turnId);
-        if (current.status().isTerminal()) {
-            return current;
+        TurnRecord initial = requireAuthorizedTurn(effective, turnId);
+        if (initial.status().isTerminal()) {
+            return initial;
         }
         long deadlineNanos = System.nanoTime() + Math.max(0L, timeout.toNanos());
         while (true) {
-            current = turnStore.getTurn(turnId)
-                    .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+            TurnRecord current = requireSameTurn(initial);
             if (current.status().isTerminal()) {
                 return current;
             }
@@ -538,7 +560,11 @@ public final class DurableTurnRuntime implements AutoCloseable {
             return 0;
         }
         Instant cutoff = effectiveNow().minus(turnRetention);
-        int deleted = turnStore.purgeTerminalBefore(cutoff, 500);
+        var purged = turnStore.purgeTerminalTurns(cutoff, 500);
+        for (var turn : purged) {
+            notifyObservers(o -> o.onTurnPurged(turn.turnId(), turn.executionIncarnation()));
+        }
+        int deleted = purged.size();
         if (deleted > 0) {
             notifyObservers(o -> o.onCleanupDeleted(deleted));
         }
@@ -596,6 +622,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
         if (!allDrained) {
             for (ActiveWorkerHandle handle : activeWorkers) {
+                notifyObservers(o -> o.onTurnAttemptEnded(handle.turnId, handle.ownership));
                 handle.abortCause.set(AbortCause.FORCED_SHUTDOWN);
                 handle.abortController.abort("DurableTurnRuntime forced shutdown");
             }
@@ -749,7 +776,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         DurableOwnership ownership = claimed.ownership();
 
         AbortSignal.Controller abortController = AbortSignal.create();
-        ActiveWorkerHandle handle = new ActiveWorkerHandle(turnId, sessionId, abortController);
+        ActiveWorkerHandle handle = new ActiveWorkerHandle(turn, ownership, abortController);
         activeWorkers.add(handle);
 
         AtomicBoolean heartbeatStopped = new AtomicBoolean(false);
@@ -759,7 +786,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 return;
             }
             try {
-                runtime.controlPlane().pollAbort(sessionId, turnId).ifPresent(cmd -> {
+                runtime.controlPlane().pollAbort(sessionId, turnId, turn.executionIncarnation()).ifPresent(cmd -> {
                     handle.abortCause.compareAndSet(null, AbortCause.USER_CANCEL);
                     abortController.abort(cmd.reason() != null ? cmd.reason() : "Cancelled");
                 });
@@ -788,12 +815,55 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         notifyObservers(o -> o.onTurnEvent(turn, ownership, event));
                     }
                 };
+        AtomicReference<ContinuationCheckpoint> latestCheckpoint = new AtomicReference<>(turn.checkpoint());
+        AtomicReference<TurnRecord> latestTurnRecord = new AtomicReference<>(turn);
+
         try {
             Principal turnPrincipal = Principal.of(turn.principalId(), turn.tenantId());
-            RunOptions resolvedOptions = resolveRunOptions(turn, turnPrincipal);
+            ContinuationPhase entryPhase = turn.checkpoint().phase();
+            boolean skipResolverForCleanupOrTerminal = entryPhase == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || entryPhase == ContinuationPhase.FAILURE_CLEANUP_PENDING
+                    || entryPhase == ContinuationPhase.FINALIZATION_PENDING
+                    || entryPhase == ContinuationPhase.TERMINAL;
+
+            RunOptions resolvedOptions = RunOptions.empty();
+            TurnRecord turnToExecute = turn;
+            if (!skipResolverForCleanupOrTerminal) {
+                try {
+                    resolvedOptions = resolveRunOptions(turn, turnPrincipal);
+                } catch (Throwable resolverEx) {
+                    DurableErrorSanitizer.SanitizedError sanitized =
+                            DurableErrorSanitizer.sanitizeResolverFailure(resolverEx);
+                    LOG.warn("RunOptionsResolver failed for durable turn '{}' (session '{}'): {} ({})",
+                            turnId, sessionId, sanitized.errorCode(), sanitized.errorMessage());
+                    if (isTransientBootstrapFailure(resolverEx)
+                            && (turn.recoveryAttempts() + 1) < turn.maxAttempts()) {
+                        Duration backoff = computeRetryBackoff(turn.recoveryAttempts(), null);
+                        TurnRecord committed = turnStore.requeueForRetry(
+                                turnId, ownership, latestCheckpoint.get(), backoff,
+                                sanitized.errorCode(), sanitized.errorMessage(), nowOverride());
+                        ownershipHandedOffToStore = true;
+                        notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, sanitized.errorCode()));
+                        return;
+                    }
+                    // Permanent resolver error or maxAttempts exhausted -> transition directly into
+                    // FAILURE_CLEANUP_PENDING and run cleanup immediately WITHOUT calling resolver again!
+                    ContinuationCheckpoint cleanupCp = latestCheckpoint.get().toBuilder()
+                            .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
+                            .pendingErrorCode(sanitized.errorCode())
+                            .pendingErrorMessage(sanitized.errorMessage())
+                            .build();
+                    TurnRecord updatedForCleanup = turnStore.updateCheckpoint(
+                            turnId, ownership, cleanupCp, nowOverride());
+                    latestCheckpoint.set(updatedForCleanup.checkpoint());
+                    latestTurnRecord.set(updatedForCleanup);
+                    turnToExecute = updatedForCleanup;
+                    resolvedOptions = RunOptions.empty();
+                }
+            }
 
             DurableExecutionBridge.ExecutionRequest req = new DurableExecutionBridge.ExecutionRequest(
-                    turn,
+                    turnToExecute,
                     ownership,
                     turnPrincipal,
                     resolvedOptions,
@@ -805,7 +875,16 @@ public final class DurableTurnRuntime implements AutoCloseable {
                     handle.yieldRequested::get,
                     this::nowOverride,
                     compositeEventListener,
-                    updated -> signalTurnStateChanged()
+                    updated -> {
+                        if (updated != null) {
+                            latestTurnRecord.set(updated);
+                            if (updated.checkpoint() != null) {
+                                latestCheckpoint.set(updated.checkpoint());
+                            }
+                        }
+                        signalTurnStateChanged();
+                    },
+                    maxCleanupAttempts
             );
 
             DurableExecutionBridge.ExecutionOutcome outcome = bridge.executeTurn(req);
@@ -816,41 +895,45 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.COMPLETED, outcome.checkpoint(),
                         outcome.terminationReason(), outcome.finalOutputText(), null, null, now);
                 ownershipHandedOffToStore = true;
-                notifyObservers(o -> o.onTurnCompleted(committed, ownership));
+                notifyCommittedOutcome(committed, ownership, o -> o.onTurnCompleted(committed, ownership));
             } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_APPROVAL) {
                 TurnRecord committed = turnStore.suspend(turnId, ownership, TurnStatus.SUSPENDED_WAITING_APPROVAL,
                         outcome.checkpoint(), now);
                 ownershipHandedOffToStore = true;
-                notifyObservers(o -> o.onTurnSuspendedWaitingApproval(committed, ownership));
+                notifyCommittedOutcome(committed, ownership, o -> o.onTurnSuspendedWaitingApproval(committed, ownership));
             } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT) {
                 TurnRecord committed = turnStore.suspend(turnId, ownership, TurnStatus.SUSPENDED_UNKNOWN_EFFECT,
                         outcome.checkpoint(), now);
                 ownershipHandedOffToStore = true;
-                notifyObservers(o -> o.onTurnSuspendedUnknownEffect(committed, ownership));
+                notifyCommittedOutcome(committed, ownership, o -> o.onTurnSuspendedUnknownEffect(committed, ownership));
             } else if (kind == DurableExecutionBridge.OutcomeKind.YIELDED) {
                 TurnRecord committed = turnStore.yieldForShutdown(turnId, ownership, outcome.checkpoint(),
                         baseRetryBackoff, now);
                 ownershipHandedOffToStore = true;
-                notifyObservers(o -> o.onTurnYielded(committed, ownership));
+                notifyCommittedOutcome(committed, ownership, o -> o.onTurnYielded(committed, ownership));
             } else if (kind == DurableExecutionBridge.OutcomeKind.CANCELLED) {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.CANCELLED, outcome.checkpoint(),
-                        RunTerminationReason.ABORTED, null, null, outcome.errorMessage(), now);
+                        RunTerminationReason.ABORTED, null, null,
+                        DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnCancelled(committed, ownership));
             } else if (kind == DurableExecutionBridge.OutcomeKind.FAILED_PERMANENT) {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.FAILED, outcome.checkpoint(),
-                        RunTerminationReason.ERROR, null, outcome.errorCode(), outcome.errorMessage(), now);
+                        RunTerminationReason.ERROR, null, outcome.errorCode(),
+                        DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
-                notifyObservers(o -> o.onTurnFailed(committed, ownership, outcome.errorCode()));
+                notifyCommittedOutcome(committed, ownership, o -> o.onTurnFailed(committed, ownership, outcome.errorCode()));
             } else if (kind == DurableExecutionBridge.OutcomeKind.FAILED_TRANSIENT) {
                 Duration backoff = computeRetryBackoff(turn.recoveryAttempts(), outcome.retryAfter());
                 TurnRecord committed = turnStore.requeueForRetry(turnId, ownership, outcome.checkpoint(), backoff,
-                        outcome.errorCode(), outcome.errorMessage(), now);
+                        outcome.errorCode(), DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, outcome.errorCode()));
             } else if (kind == DurableExecutionBridge.OutcomeKind.SESSION_QUARANTINED) {
                 TurnRecord committed = turnStore.quarantineSessionAndFailTurn(turnId, ownership,
-                        outcome.quarantineReason(), outcome.errorCode(), outcome.errorMessage(), now);
+                        DurableErrorSanitizer.sanitizeMessage(outcome.quarantineReason()),
+                        outcome.errorCode(),
+                        DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnFailed(committed, ownership, outcome.errorCode()));
             } else if (kind == DurableExecutionBridge.OutcomeKind.LEASE_LOST) {
@@ -864,20 +947,52 @@ public final class DurableTurnRuntime implements AutoCloseable {
             notifyObservers(o -> o.onStaleWriterRejected(turnId));
             LOG.info("Stale ownership committing outcome for durable turn '{}': {}", turnId, stale.getMessage());
         } catch (Throwable ex) {
-            LOG.error("Unexpected worker error executing durable turn '{}': {}", turnId, ex.getMessage(), ex);
+            DurableErrorSanitizer.SanitizedError sanitized = DurableErrorSanitizer.sanitizeWorkerFailure(ex);
+            LOG.error("Unexpected worker error executing durable turn '{}': {} ({})",
+                    turnId, sanitized.errorCode(), sanitized.errorMessage());
             if (!lostLease && !ownershipHandedOffToStore) {
                 try {
-                    Duration backoff = computeRetryBackoff(turn.recoveryAttempts(), null);
-                    TurnRecord committed = turnStore.requeueForRetry(turnId, ownership, turn.checkpoint(), backoff,
-                            "WORKER_ERROR", ex.getMessage(), nowOverride());
-                    ownershipHandedOffToStore = true;
-                    notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, "WORKER_ERROR"));
+                    ContinuationCheckpoint authoritativeCp = turnStore.getTurn(turnId)
+                            .filter(current -> current.executionIncarnation().equals(turn.executionIncarnation()))
+                            .map(TurnRecord::checkpoint).orElse(latestCheckpoint.get());
+                    boolean inCleanup = authoritativeCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                            || authoritativeCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+                    if (inCleanup) {
+                        int nextCleanupAttempt = authoritativeCp.cleanupAttempts() + 1;
+                        if (nextCleanupAttempt >= maxCleanupAttempts) {
+                            String qReason = "Durable turn '" + turnId + "' failed cleanup ("
+                                    + authoritativeCp.phase() + ") after " + nextCleanupAttempt
+                                    + " attempt(s): " + sanitized.errorCode();
+                            TurnRecord committed = turnStore.quarantineSessionAndFailTurn(
+                                    turnId, ownership, qReason, "CLEANUP_FAILED_QUARANTINED",
+                                    sanitized.errorMessage(), nowOverride());
+                            ownershipHandedOffToStore = true;
+                            notifyObservers(o -> o.onTurnFailed(committed, ownership, "CLEANUP_FAILED_QUARANTINED"));
+                        } else {
+                            ContinuationCheckpoint retryCleanupCp = authoritativeCp.toBuilder()
+                                    .cleanupAttempts(nextCleanupAttempt)
+                                    .build();
+                            Duration backoff = computeRetryBackoff(nextCleanupAttempt, null);
+                            TurnRecord committed = turnStore.requeueForRetry(
+                                    turnId, ownership, retryCleanupCp, backoff,
+                                    sanitized.errorCode(), sanitized.errorMessage(), nowOverride());
+                            ownershipHandedOffToStore = true;
+                            notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, sanitized.errorCode()));
+                        }
+                    } else {
+                        Duration backoff = computeRetryBackoff(turn.recoveryAttempts(), null);
+                        TurnRecord committed = turnStore.requeueForRetry(turnId, ownership, authoritativeCp, backoff,
+                                sanitized.errorCode(), sanitized.errorMessage(), nowOverride());
+                        ownershipHandedOffToStore = true;
+                        notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, sanitized.errorCode()));
+                    }
                 } catch (Throwable ignored) {
                     // Lease expiry + reaper will recover cleanly
                 }
             }
         } finally {
             heartbeatStopped.set(true);
+            notifyObservers(o -> o.onTurnAttemptEnded(turnId, ownership));
             if (heartbeatFuture != null) {
                 heartbeatFuture.cancel(false);
             }
@@ -924,10 +1039,12 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         }
                         boolean renewed = turnStore.renewHeartbeat(turnId, ownership, leaseTtl, nowOverride());
                         if (!renewed) {
+                            notifyObservers(o -> o.onTurnAttemptEnded(turnId, ownership));
                             handle.abortCause.set(AbortCause.LEASE_LOST);
                             handle.abortController.abort("Turn/session lease heartbeat rejected");
                         }
                     } catch (StaleTurnOwnershipException stale) {
+                        notifyObservers(o -> o.onTurnAttemptEnded(turnId, ownership));
                         handle.abortCause.set(AbortCause.LEASE_LOST);
                         handle.abortController.abort("Turn/session lease ownership lost: " + stale.getMessage());
                     } catch (Throwable ex) {
@@ -1070,6 +1187,27 @@ public final class DurableTurnRuntime implements AutoCloseable {
         return Objects.requireNonNull(principal, "principal");
     }
 
+    private static boolean isTransientBootstrapFailure(Throwable ex) {
+        Throwable cur = ex;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (cur instanceof TransientLlmException
+                    || cur instanceof RateLimitException
+                    || cur instanceof DurableInfrastructureException) {
+                return true;
+            }
+            if (cur instanceof QuotaExceededException qee) {
+                return qee.retryAfter() != null;
+            }
+            if (cur instanceof LlmException llmEx) {
+                int status = llmEx.statusCode();
+                return status == 429 || status >= 500 || status == 408;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     private void authorizeSessionAccess(Principal caller, String sessionId) {
         SessionAccessPolicy policy = runtime.sessionAccessPolicy();
         if (policy == SessionAccessPolicy.UNRESTRICTED) {
@@ -1077,6 +1215,10 @@ public final class DurableTurnRuntime implements AutoCloseable {
         }
         Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
         if (header.isPresent() && !policy.permits(header.get(), caller)) {
+            throw new SessionAccessDeniedException(sessionId, policy);
+        }
+        Optional<Principal> queueOwner = turnStore.getSessionOwner(sessionId);
+        if (queueOwner.isPresent() && !policy.permits(queueOwner.get(), caller)) {
             throw new SessionAccessDeniedException(sessionId, policy);
         }
     }
@@ -1093,12 +1235,29 @@ public final class DurableTurnRuntime implements AutoCloseable {
         authorizeSessionAccess(caller, turn.sessionId());
     }
 
+    private TurnRecord requireSameTurn(TurnRecord authorized) {
+        return turnStore.getTurn(authorized.turnId())
+                .filter(current -> authorized.sessionId().equals(current.sessionId())
+                        && authorized.executionIncarnation().equals(current.executionIncarnation()))
+                .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + authorized.turnId()));
+    }
+
     private TurnRecord requireAuthorizedTurn(Principal caller, String turnId) {
         Objects.requireNonNull(turnId, "turnId");
         TurnRecord turn = turnStore.getTurn(turnId)
                 .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
         authorizeTurnAccess(caller, turn);
         return turn;
+    }
+
+    private void notifyCommittedOutcome(TurnRecord committed, DurableOwnership ownership,
+                                        Consumer<DurableTurnObserver> outcome) {
+        if (committed.status() == TurnStatus.QUEUED
+                && committed.continuationPhase() == ContinuationPhase.CANCEL_CLEANUP_PENDING) {
+            notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, "CANCEL_CLEANUP_PENDING"));
+            return;
+        }
+        notifyObservers(outcome);
     }
 
     private void notifyObservers(Consumer<DurableTurnObserver> action) {
@@ -1125,15 +1284,17 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
     private static final class ActiveWorkerHandle {
         final String turnId;
-        final String sessionId;
+        final String incarnation;
+        final DurableOwnership ownership;
         final AbortSignal.Controller abortController;
         final AtomicBoolean yieldRequested = new AtomicBoolean(false);
         final AtomicReference<AbortCause> abortCause = new AtomicReference<>();
         final CountDownLatch finishedLatch = new CountDownLatch(1);
 
-        ActiveWorkerHandle(String turnId, String sessionId, AbortSignal.Controller abortController) {
-            this.turnId = turnId;
-            this.sessionId = sessionId;
+        ActiveWorkerHandle(TurnRecord turn, DurableOwnership ownership, AbortSignal.Controller abortController) {
+            this.turnId = turn.turnId();
+            this.incarnation = turn.executionIncarnation();
+            this.ownership = ownership;
             this.abortController = abortController;
         }
     }
@@ -1157,6 +1318,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         private Duration maxRetryBackoff = DEFAULT_MAX_RETRY_BACKOFF;
         private int defaultMaxAttempts = TurnSubmission.DEFAULT_MAX_ATTEMPTS;
         private int defaultMaxYields = TurnSubmission.DEFAULT_MAX_YIELDS;
+        private int maxCleanupAttempts = DEFAULT_MAX_CLEANUP_ATTEMPTS;
         private TurnQuotas quotas = TurnQuotas.unlimited();
         private int maxInputBytes = DEFAULT_MAX_INPUT_BYTES;
         private int maxMetadataBytes = DEFAULT_MAX_METADATA_BYTES;
@@ -1280,6 +1442,14 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 throw new IllegalArgumentException("defaultMaxYields must be >= 0");
             }
             this.defaultMaxYields = defaultMaxYields;
+            return this;
+        }
+
+        public Builder maxCleanupAttempts(int maxCleanupAttempts) {
+            if (maxCleanupAttempts <= 0) {
+                throw new IllegalArgumentException("maxCleanupAttempts must be positive");
+            }
+            this.maxCleanupAttempts = maxCleanupAttempts;
             return this;
         }
 

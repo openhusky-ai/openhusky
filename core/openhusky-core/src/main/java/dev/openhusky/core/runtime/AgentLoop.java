@@ -153,6 +153,10 @@ final class AgentLoop {
                                                      StructuredOutputTask<T> structuredTask) {
         RunWindowState windowState = RunWindowState.load(
                 runtime.sessionStore(), sessionId, externalMutationVersionSupplier);
+        // P1-11: Bind inline control-plane two-phase commands to this lease epoch and recover stale IN_FLIGHT commands.
+        long leaseEpoch = Math.max(1L, fencingToken);
+        controlPlane.bindGeneration(leaseEpoch);
+        controlPlane.releaseStaleInFlight(windowState, leaseEpoch);
         // Resolve dangling approvals (may throw PendingApprovalConflictException before starting)
         // and self-heal any unclosed AssistantMessage(tool_calls) left by a crashed worker.
         approvalRecovery.handleDanglingApprovalAndCrashRecovery(windowState, runConfig, fencingToken);
@@ -182,6 +186,9 @@ final class AgentLoop {
                              long fencingToken,
                              Map<String, Object> inheritedAttributes,
                              Consumer<AgentEvent> emitter) {
+        long leaseEpoch = Math.max(1L, fencingToken);
+        controlPlane.bindGeneration(leaseEpoch);
+        controlPlane.releaseStaleInFlight(windowState, leaseEpoch);
         RunExecutionContext ctx = new RunExecutionContext(
                 windowState, runConfig, controller, activeRunIdRef, nudgedSinceLastFollowUpPoll,
                 drainRequested, fencingToken, inheritedAttributes, emitter);
@@ -483,6 +490,7 @@ final class AgentLoop {
             BlockingEvalOutcome blockingOutcome = evaluateBlockingInputGuardrails(
                     state, upcomingTurnIndex, nextTurn.source(), nextTurn.message(), ctx);
             if (blockingOutcome.blocked()) {
+                controlPlane.commitConsumedIdsFromMessage(nextTurn.message());
                 // Omit TurnStarted & TurnFinished on pre-turn BLOCKING rejection (RFC-022 §4.3 #3).
                 break;
             }
@@ -891,7 +899,14 @@ final class AgentLoop {
                 continue;
             }
             if (result instanceof InputGuardrail.Result.Modify mod) {
-                effective = mod.sanitizedMessage();
+                Message.UserMessage sanitized = mod.sanitizedMessage();
+                Object consumedIds = effective.metadata().get(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS);
+                if (consumedIds != null && !sanitized.metadata().containsKey(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS)) {
+                    Map<String, Object> mergedMeta = new LinkedHashMap<>(sanitized.metadata());
+                    mergedMeta.put(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS, consumedIds);
+                    sanitized = new Message.UserMessage(sanitized.content(), mergedMeta);
+                }
+                effective = sanitized;
                 emit(ctx.emitter(), new AgentEvent.GuardrailTriggered(
                         sessionId, state.runId, GuardrailDirection.INPUT, guardrail.name(),
                         mod.code(), mod.reason(), GuardrailAction.MODIFY, false, Instant.now()));
@@ -1063,10 +1078,17 @@ final class AgentLoop {
         ctx.signal().throwIfAborted();
         String lateSteering = controlPlane.drainSteeringMerged();
         if (lateSteering != null) {
-            Message.UserMessage rawSteer = Message.UserMessage.of(lateSteering, Map.of("steering", true));
+            List<String> steerCmdIds = controlPlane.consumeClaimedSteerCommandIds();
+            Map<String, Object> steerMeta = new LinkedHashMap<>();
+            steerMeta.put("steering", true);
+            if (!steerCmdIds.isEmpty()) {
+                steerMeta.put(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS, steerCmdIds);
+            }
+            Message.UserMessage rawSteer = Message.UserMessage.of(lateSteering, steerMeta);
             BlockingEvalOutcome outcome = evaluateBlockingInputGuardrails(
                     state, turnIndex, InputGuardrail.Source.STEERING, rawSteer, ctx);
             if (outcome.blocked()) {
+                controlPlane.commitClaimedCommands(steerCmdIds);
                 return NoToolCallsDecision.STOP_OUTER_LOOP;
             }
             Message.UserMessage steerMsg = outcome.message();
@@ -1091,6 +1113,7 @@ final class AgentLoop {
                 BlockingEvalOutcome outcome = evaluateBlockingInputGuardrails(
                         state, turnIndex, InputGuardrail.Source.CONTEXT_INJECT, rawInject, ctx);
                 if (outcome.blocked()) {
+                    controlPlane.commitConsumedIdsFromMessage(rawInject);
                     return NoToolCallsDecision.STOP_OUTER_LOOP;
                 }
                 Message.UserMessage injectMsg = outcome.message();
@@ -1160,10 +1183,17 @@ final class AgentLoop {
         ctx.signal().throwIfAborted();
 
         if (batchOutcome.steeringText() != null) {
-            Message.UserMessage rawSteer = Message.UserMessage.of(batchOutcome.steeringText(), Map.of("steering", true));
+            List<String> steerCmdIds = controlPlane.consumeClaimedSteerCommandIds();
+            Map<String, Object> steerMeta = new LinkedHashMap<>();
+            steerMeta.put("steering", true);
+            if (!steerCmdIds.isEmpty()) {
+                steerMeta.put(ControlPlaneBridge.META_CONSUMED_COMMAND_IDS, steerCmdIds);
+            }
+            Message.UserMessage rawSteer = Message.UserMessage.of(batchOutcome.steeringText(), steerMeta);
             BlockingEvalOutcome outcome = evaluateBlockingInputGuardrails(
                     state, turnIndex, InputGuardrail.Source.STEERING, rawSteer, ctx);
             if (outcome.blocked()) {
+                controlPlane.commitClaimedCommands(steerCmdIds);
                 return BatchCommitOutcome.STOP_OUTER_LOOP;
             }
             Message.UserMessage steerMsg = outcome.message();
@@ -1191,6 +1221,7 @@ final class AgentLoop {
                 BlockingEvalOutcome outcome = evaluateBlockingInputGuardrails(
                         state, turnIndex, InputGuardrail.Source.CONTEXT_INJECT, rawInject, ctx);
                 if (outcome.blocked()) {
+                    controlPlane.commitConsumedIdsFromMessage(rawInject);
                     return BatchCommitOutcome.STOP_OUTER_LOOP;
                 }
                 Message.UserMessage injectMsg = outcome.message();
@@ -1312,8 +1343,10 @@ final class AgentLoop {
     }
 
     private SessionEntry appendMessageWithId(String entryId, Message message, RunExecutionContext ctx) {
-        return ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
+        SessionEntry appended = ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.MessageEntry(entryId, parentId, Instant.now(), message));
+        controlPlane.commitConsumedIdsFromMessage(message);
+        return appended;
     }
 
     private static CancelTiming buildCancelTiming(AbortSignal signal, Instant outputStoppedAt) {

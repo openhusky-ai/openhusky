@@ -120,7 +120,7 @@ public class OpenHuskyDurableAutoConfiguration {
                 .autoStart(false)
                 .maxConcurrentTurns(d.getMaxConcurrentTurns())
                 .defaultMaxAttempts(d.getDefaultMaxAttempts())
-                .defaultMaxYields(d.getMaxYields())
+                .defaultMaxYields(d.getDefaultMaxYields())
                 .quotas(new TurnQuotas(d.getMaxQueuedPerSession(), d.getMaxQueuedPerTenant()));
 
         if (d.getPollInterval() != null) {
@@ -192,6 +192,7 @@ public class OpenHuskyDurableAutoConfiguration {
         @ConditionalOnMissingBean(OtelDurableTurnObserver.class)
         public OtelDurableTurnObserver openHuskyOtelDurableTurnObserver(
                 OpenTelemetry openTelemetry,
+                TurnStore turnStore,
                 OpenHuskyProperties properties
         ) {
             OpenHuskyProperties.Otel otel = properties.getOtel();
@@ -199,7 +200,7 @@ public class OpenHuskyDurableAutoConfiguration {
                     .agentName(otel.getAgentName())
                     .metricsEnabled(otel.isMetricsEnabled())
                     .build();
-            return OpenHuskyOtel.durableTurnObserver(openTelemetry, config);
+            return OpenHuskyOtel.durableTurnObserver(openTelemetry, config, turnStore);
         }
     }
 
@@ -212,10 +213,11 @@ public class OpenHuskyDurableAutoConfiguration {
         @ConditionalOnMissingBean(DurableAgUiStreamBridge.class)
         public DurableAgUiStreamBridge openHuskyDurableAgUiStreamBridge(
                 EventStreamLog eventStreamLog,
+                TurnStore turnStore,
                 OpenHuskyProperties properties
         ) {
             return DurableAgUiStreamBridge.create(
-                    eventStreamLog,
+                    eventStreamLog, turnStore,
                     properties.getAgui().isEmitInitialStateSnapshot()
             );
         }

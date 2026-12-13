@@ -162,12 +162,9 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markTerminalIfRunning(String taskId,
-                                         BackgroundTaskStatus status,
-                                         String resultText,
-                                         String errorMessage,
-                                         Map<String, Object> details,
-                                         Instant completedAt) {
+    public boolean markTerminalIfRunningAndBound(String taskId, String expectedDurableTurnId,
+                                                  BackgroundTaskStatus status, String resultText, String errorMessage,
+                                                  Map<String, Object> details, Instant completedAt) {
         Objects.requireNonNull(status, "status");
         if (!status.isTerminal()) {
             throw new IllegalArgumentException("Status must be terminal: " + status);
@@ -179,7 +176,8 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
         lock.lock();
         try {
             BackgroundTaskRecord current = tasks.get(taskId);
-            if (current == null) {
+            if (current == null || (expectedDurableTurnId != null
+                    && !expectedDurableTurnId.equals(current.details().get("durableTurnId")))) {
                 return false;
             }
             boolean eligible = current.status() == BackgroundTaskStatus.RUNNING
@@ -217,7 +215,8 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markSuspendedIfRunning(String taskId, String approvalId, String toolName, Instant updatedAt) {
+    public boolean markSuspendedIfRunningAndBound(String taskId, String expectedDurableTurnId,
+                                                   String approvalId, String toolName, Instant updatedAt) {
         if (taskId == null || taskId.isBlank()) {
             return false;
         }
@@ -225,7 +224,8 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
         lock.lock();
         try {
             BackgroundTaskRecord current = tasks.get(taskId);
-            if (current == null || current.status() != BackgroundTaskStatus.RUNNING) {
+            if (current == null || current.status() != BackgroundTaskStatus.RUNNING
+                    || (expectedDurableTurnId != null && !expectedDurableTurnId.equals(current.details().get("durableTurnId")))) {
                 return false;
             }
             Map<String, Object> extra = new LinkedHashMap<>();
@@ -263,7 +263,7 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markResumedRunning(String taskId, String ownerInstanceId, Instant heartbeatAt) {
+    public boolean markResumedRunning(String taskId, String ownerInstanceId, Instant heartbeatAt, Map<String, Object> details) {
         if (taskId == null || taskId.isBlank()) {
             return false;
         }
@@ -287,7 +287,7 @@ public final class InMemoryBackgroundTaskStore implements BackgroundTaskStore {
                     current.parentClosePolicy(),
                     current.resultText(),
                     null,
-                    current.details(),
+                    details == null ? current.details() : details,
                     ownerInstanceId,
                     effective,
                     current.createdAt(),

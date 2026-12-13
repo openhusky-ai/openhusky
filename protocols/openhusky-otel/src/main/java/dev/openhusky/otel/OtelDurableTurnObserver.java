@@ -4,9 +4,11 @@ import dev.openhusky.core.durable.DurableOwnership;
 import dev.openhusky.core.durable.DurableTurnObserver;
 import dev.openhusky.core.durable.ReconciliationResolutionType;
 import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnStore;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.metrics.BatchCallback;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.LongHistogram;
 import io.opentelemetry.api.metrics.LongUpDownCounter;
@@ -30,7 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code sessionId}; those identifiers are recorded exclusively on trace spans
  * ({@code openhusky.turn.id}, {@code openhusky.turn.attempt}, {@code openhusky.turn.recovered}).</p>
  */
-public final class OtelDurableTurnObserver implements DurableTurnObserver {
+public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoCloseable {
 
     private static final int MAX_ERROR_CODE_CHARS = 64;
     private static final List<Long> QUEUE_AGE_MS_BUCKETS = List.of(
@@ -57,7 +59,8 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
     private final LongCounter recoveredCounter;
     private final LongCounter yieldedCounter;
     private final LongCounter staleWriterRejectedCounter;
-    private final LongUpDownCounter activeUnknownEffectsGauge;
+    private final LongUpDownCounter localUnknownEffects;
+    private final BatchCallback storeGauges;
     private final LongHistogram queueAgeMsHistogram;
     private final LongCounter claimContentionCounter;
     private final LongCounter cleanupDeletedCounter;
@@ -65,7 +68,7 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
     private final ConcurrentHashMap<String, Span> activeAttemptSpans = new ConcurrentHashMap<>();
     private final Set<String> activeUnknownEffectTurns = ConcurrentHashMap.newKeySet();
 
-    OtelDurableTurnObserver(Tracer tracer, Meter meter, OpenHuskyOtelConfig config) {
+    OtelDurableTurnObserver(Tracer tracer, Meter meter, OpenHuskyOtelConfig config, TurnStore store) {
         this.tracer = Objects.requireNonNull(tracer, "tracer");
         OpenHuskyOtelConfig effective = config != null ? config : OpenHuskyOtelConfig.defaults();
         this.agentName = effective.agentName();
@@ -100,10 +103,13 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
                     .setUnit("{event}")
                     .setDescription("Count of stale writer rejections across turn/session/stream fencing")
                     .build();
-            this.activeUnknownEffectsGauge = meter.upDownCounterBuilder("openhusky.durable.turns.unknown_effects.active")
-                    .setUnit("{turn}")
-                    .setDescription("Current count of turns suspended with uncertain external tool effects")
-                    .build();
+            this.localUnknownEffects = store == null
+                    ? meter.upDownCounterBuilder("openhusky.durable.turns.unknown_effects.active")
+                            .setUnit("{turn}")
+                            .setDescription("Locally observed turns suspended with uncertain external tool effects")
+                            .build()
+                    : null;
+            this.storeGauges = store == null ? null : registerStoreGauges(meter, store);
             this.queueAgeMsHistogram = meter.histogramBuilder("openhusky.durable.turns.queue_age_ms")
                     .ofLongs()
                     .setUnit("ms")
@@ -126,10 +132,37 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
             this.recoveredCounter = null;
             this.yieldedCounter = null;
             this.staleWriterRejectedCounter = null;
-            this.activeUnknownEffectsGauge = null;
+            this.localUnknownEffects = null;
+            this.storeGauges = null;
             this.queueAgeMsHistogram = null;
             this.claimContentionCounter = null;
             this.cleanupDeletedCounter = null;
+        }
+    }
+
+    private BatchCallback registerStoreGauges(Meter meter, TurnStore store) {
+        var unknown = meter.gaugeBuilder("openhusky.durable.turns.unknown_effects.active")
+                .ofLongs().setUnit("{turn}").buildObserver();
+        var approvals = meter.gaugeBuilder("openhusky.durable.turns.approvals.suspended")
+                .ofLongs().setUnit("{turn}").buildObserver();
+        var cleanup = meter.gaugeBuilder("openhusky.durable.turns.cleanup_backlog")
+                .ofLongs().setUnit("{turn}").buildObserver();
+        var age = meter.gaugeBuilder("openhusky.durable.turns.oldest_suspension_age_ms")
+                .ofLongs().setUnit("ms").buildObserver();
+        Attributes attributes = baseMetricAttributes();
+        return meter.batchCallback(() -> {
+            var metrics = store.queryMetrics(null);
+            unknown.record(metrics.activeUnknownEffects(), attributes);
+            approvals.record(metrics.suspendedApprovalCount(), attributes);
+            cleanup.record(metrics.cleanupBacklogCount(), attributes);
+            age.record(metrics.oldestSuspensionAgeMillis(), attributes);
+        }, unknown, approvals, cleanup, age);
+    }
+
+    @Override
+    public void close() {
+        if (storeGauges != null) {
+            storeGauges.close();
         }
     }
 
@@ -232,8 +265,8 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
 
     @Override
     public void onTurnSuspendedUnknownEffect(TurnRecord turn, DurableOwnership ownership) {
-        if (turn != null && activeUnknownEffectTurns.add(turn.turnId()) && metricsEnabled) {
-            activeUnknownEffectsGauge.add(1L, baseMetricAttributes());
+        if (localUnknownEffects != null && turn != null && activeUnknownEffectTurns.add(turn.turnId())) {
+            localUnknownEffects.add(1L, baseMetricAttributes());
         }
         endAttemptSpan(turn, ownership, "SUSPENDED_UNKNOWN_EFFECT", false, null);
     }
@@ -279,8 +312,8 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver {
     }
 
     private void clearUnknownEffectIfTracked(String turnId) {
-        if (turnId != null && activeUnknownEffectTurns.remove(turnId) && metricsEnabled) {
-            activeUnknownEffectsGauge.add(-1L, baseMetricAttributes());
+        if (localUnknownEffects != null && turnId != null && activeUnknownEffectTurns.remove(turnId)) {
+            localUnknownEffects.add(-1L, baseMetricAttributes());
         }
     }
 

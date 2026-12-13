@@ -102,8 +102,8 @@ public sealed interface SessionEntry permits
      * Durable shared domain/UI state patch (aligned with AG-UI STATE_DELTA, e.g. shopping cart updates).
      * A {@code null} value for a key deletes that key during state folding.
      *
-     * <p>Optional execution provenance ({@code turnId}, {@code invocationId}) tags state patches
-     * committed by a durable turn tool execution for unambiguous recovery and audit (RFC-028).</p>
+     * <p>Optional execution provenance ({@code turnId}, {@code invocationId}, {@code executionIncarnation})
+     * tags state patches committed by a durable turn tool execution for unambiguous recovery and audit (RFC-028).</p>
      */
     record StatePatchEntry(
             String id,
@@ -112,7 +112,8 @@ public sealed interface SessionEntry permits
             String namespace,
             Map<String, Object> patch,
             String turnId,
-            String invocationId
+            String invocationId,
+            String executionIncarnation
     ) implements SessionEntry {
         public StatePatchEntry {
             id = Objects.requireNonNull(id, "id");
@@ -121,6 +122,20 @@ public sealed interface SessionEntry permits
             patch = unmodifiableMap(patch);
             turnId = (turnId == null || turnId.isBlank()) ? null : turnId.trim();
             invocationId = (invocationId == null || invocationId.isBlank()) ? null : invocationId.trim();
+            executionIncarnation = (executionIncarnation == null || executionIncarnation.isBlank())
+                    ? null : executionIncarnation.trim();
+        }
+
+        public StatePatchEntry(
+                String id,
+                String parentId,
+                Instant timestamp,
+                String namespace,
+                Map<String, Object> patch,
+                String turnId,
+                String invocationId
+        ) {
+            this(id, parentId, timestamp, namespace, patch, turnId, invocationId, null);
         }
 
         public StatePatchEntry(
@@ -130,7 +145,7 @@ public sealed interface SessionEntry permits
                 String namespace,
                 Map<String, Object> patch
         ) {
-            this(id, parentId, timestamp, namespace, patch, null, null);
+            this(id, parentId, timestamp, namespace, patch, null, null, null);
         }
     }
 

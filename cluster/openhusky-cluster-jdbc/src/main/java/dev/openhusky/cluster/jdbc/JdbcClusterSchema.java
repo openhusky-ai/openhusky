@@ -102,6 +102,7 @@ public final class JdbcClusterSchema {
                     + "session_id VARCHAR(128) NOT NULL, "
                     + "run_id VARCHAR(128), "
                     + "target_turn_id VARCHAR(96), "
+                    + "target_incarnation VARCHAR(64), "
                     + "command_type VARCHAR(32) NOT NULL, "
                     + "actor_id VARCHAR(128), "
                     + "payload_json " + textType + ", "
@@ -188,6 +189,7 @@ public final class JdbcClusterSchema {
                     + "trimmed_through_seq BIGINT NOT NULL DEFAULT 0, "
                     + "is_terminal " + boolType + " NOT NULL DEFAULT " + boolFalse + ", "
                     + "terminal_at " + tsType + ", "
+                    + "incarnation VARCHAR(64), "
                     + "writer_generation BIGINT NOT NULL DEFAULT 0, "
                     + "open_spans_json " + textType + ", "
                     + "created_at " + tsType + " NOT NULL, "
@@ -353,6 +355,7 @@ public final class JdbcClusterSchema {
                     + "cancel_condition_target VARCHAR(128), "
                     + "status VARCHAR(32) NOT NULL, "
                     + "next_run_at " + tsType + ", "
+                    + "occurrence_at " + tsType + ", "
                     + "last_run_at " + tsType + ", "
                     + "fire_count INT NOT NULL DEFAULT 0, "
                     + "max_fires INT NOT NULL DEFAULT 0, "
@@ -571,8 +574,14 @@ public final class JdbcClusterSchema {
 
         try (Connection conn = dataSource.getConnection();
              Statement st = conn.createStatement()) {
+            st.execute(createPrefix + prefix + "tenant_quotas ("
+                    + "tenant_id VARCHAR(255) PRIMARY KEY, "
+                    + "updated_at " + tsType + " NOT NULL"
+                    + ")" + tableSuffix);
             st.execute(createPrefix + queuesTable + " ("
                     + "session_id VARCHAR(128) PRIMARY KEY, "
+                    + "owner_tenant_id VARCHAR(255), "
+                    + "owner_principal_id VARCHAR(255), "
                     + "active_turn_id VARCHAR(96), "
                     + "next_seq_no BIGINT NOT NULL DEFAULT 1, "
                     + "durable_mode " + boolType + " NOT NULL DEFAULT " + boolTrue + ", "
@@ -587,6 +596,7 @@ public final class JdbcClusterSchema {
 
             st.execute(createPrefix + turnsTable + " ("
                     + "turn_id VARCHAR(96) PRIMARY KEY, "
+                    + "execution_incarnation VARCHAR(64) NOT NULL, "
                     + "session_id VARCHAR(128) NOT NULL, "
                     + "seq_no BIGINT NOT NULL, "
                     + "tenant_id VARCHAR(128), "

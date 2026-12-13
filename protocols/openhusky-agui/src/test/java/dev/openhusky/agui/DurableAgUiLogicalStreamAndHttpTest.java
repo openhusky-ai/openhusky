@@ -165,7 +165,9 @@ class DurableAgUiLogicalStreamAndHttpTest {
         assertFalse(log.isTerminal("turn-1"));
 
         // Stale unterminated reaping purges old non-terminal streams without touching fresh or terminal streams
+        log.claimWriterGeneration("turn-fresh", "sess-2", 1L);
         log.appendFenced("turn-fresh", 1L, new AgUiEvent.RunStarted("sess-2", "turn-fresh", 1L, Map.of()), EventStreamLog.OpenSpansSnapshot.EMPTY);
+        log.claimWriterGeneration("turn-done", "sess-3", 1L);
         log.appendFenced("turn-done", 1L, new AgUiEvent.RunStarted("sess-3", "turn-done", 1L, Map.of()), EventStreamLog.OpenSpansSnapshot.EMPTY);
         log.markTerminalFenced("turn-done", 1L);
 
@@ -195,7 +197,7 @@ class DurableAgUiLogicalStreamAndHttpTest {
         bridge.onTurnSubmitted(submitted);
 
         // Attempt 1 starts, opens step-1 + text message + tool call, then crashes without finishing!
-        DurableOwnership gen1 = new DurableOwnership("pod-1", 1L, 1L);
+        DurableOwnership gen1 = new DurableOwnership("pod-1", 1L, 1L, submitted.executionIncarnation());
         bridge.onTurnAttemptStarted(submitted, gen1);
         bridge.onTurnEvent(submitted, gen1, new AgentEvent.RunStarted("sess-crash", "turn-crash-1", now, Map.of()));
         bridge.onTurnEvent(submitted, gen1, new AgentEvent.StepStarted("sess-crash", "turn-crash-1", 1, now));
@@ -215,7 +217,7 @@ class DurableAgUiLogicalStreamAndHttpTest {
 
         // Attempt 2 takes over on a fresh bridge instance (simulating another pod!)
         DurableAgUiStreamBridge pod2Bridge = DurableAgUiStreamBridge.create(streamLog, true);
-        DurableOwnership gen2 = new DurableOwnership("pod-2", 2L, 2L);
+        DurableOwnership gen2 = new DurableOwnership("pod-2", 2L, 2L, submitted.executionIncarnation());
         pod2Bridge.onTurnAttemptStarted(submitted, gen2);
         // Attempt 2's RunStarted must be suppressed!
         pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.RunStarted("sess-crash", "turn-crash-1", now, Map.of()));
@@ -235,7 +237,7 @@ class DurableAgUiLogicalStreamAndHttpTest {
                 submitted.providerId(), submitted.profileId(), submitted.metadata(),
                 2L, 1, 3, 0, 5, "pod-2", 2L, now, now, false, null,
                 RunTerminationReason.COMPLETED, "final answer", null, null,
-                now, now, now, now);
+                now, now, now, now, submitted.executionIncarnation());
         pod2Bridge.onTurnCompleted(terminal, gen2);
 
         assertTrue(streamLog.isTerminal("turn-crash-1"));

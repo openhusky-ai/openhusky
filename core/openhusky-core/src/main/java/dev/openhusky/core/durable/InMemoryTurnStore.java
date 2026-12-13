@@ -1,12 +1,16 @@
 package dev.openhusky.core.durable;
 
+import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionStore;
 
 import java.time.Clock;
@@ -20,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -38,6 +43,7 @@ public final class InMemoryTurnStore implements TurnStore {
     private final Map<String, SessionQueueState> queues = new HashMap<>();
     private final Map<String, TurnRecord> turnsById = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> idempotencyIndex = new HashMap<>();
+    private volatile InMemoryRunControlPlane controlPlane;
     private volatile InMemoryToolExecutionJournal linkedJournal;
 
     public InMemoryTurnStore() {
@@ -54,6 +60,10 @@ public final class InMemoryTurnStore implements TurnStore {
         this.sessionStore = sessionStore;
         this.approvalStore = approvalStore != null ? approvalStore : new InMemoryApprovalStore(clock);
         this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    void attachControlPlane(InMemoryRunControlPlane controlPlane) {
+        this.controlPlane = controlPlane;
     }
 
     void attachJournal(InMemoryToolExecutionJournal journal) {
@@ -75,12 +85,14 @@ public final class InMemoryTurnStore implements TurnStore {
     @Override
     public TurnRecord submit(
             Principal principal,
+            SessionAccessPolicy accessPolicy,
             TurnSubmission submission,
             TurnQuotas quotas,
             Instant nowOverride
     ) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(submission, "submission");
+        SessionAccessPolicy effectivePolicy = accessPolicy != null ? accessPolicy : SessionAccessPolicy.TENANT_ISOLATED;
         TurnQuotas effectiveQuotas = quotas != null ? quotas : TurnQuotas.unlimited();
         Instant now = resolveNow(nowOverride);
         String sessionId = submission.sessionId();
@@ -91,13 +103,32 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             SessionQueueState queue = queues.get(sessionId);
             if (queue == null) {
-                if (leaseManager.isLeased(sessionId)) {
+                Optional<SessionHeader> existingHeader = sessionStore != null
+                        ? sessionStore.getHeader(sessionId) : Optional.empty();
+                if (existingHeader.isPresent() && !effectivePolicy.permits(existingHeader.get(), principal)) {
+                    throw new SessionAccessDeniedException(sessionId, effectivePolicy);
+                }
+                boolean busy = leaseManager instanceof InMemorySessionLeaseManager memory
+                        ? memory.advanceFencingEpoch(sessionId, null, 0L, true, now) < 0L
+                        : leaseManager.isLeased(sessionId);
+                if (busy) {
                     throw new SessionBusyException(sessionId, "durable-adopt",
                             "Session '" + sessionId + "' currently holds an active inline lease");
                 }
                 DurableSessionAdoptionGuard.verifySafeForDurableAdoption(sessionStore, sessionId);
-                queue = new SessionQueueState(sessionId, null, 1L, true, false, null, now);
-                queues.put(sessionId, queue);
+                String ownerTenantId = existingHeader.isPresent()
+                        ? existingHeader.get().tenantId() : principal.tenantId();
+                String ownerPrincipalId = existingHeader.isPresent()
+                        ? existingHeader.get().principalId() : principal.id();
+                queue = new SessionQueueState(
+                        sessionId, null, 1L, true, false, null, ownerTenantId, ownerPrincipalId, now);
+            } else {
+                if (queue.ownerPrincipalId != null || queue.ownerTenantId != null) {
+                    Principal owner = Principal.of(queue.ownerPrincipalId, queue.ownerTenantId);
+                    if (!effectivePolicy.permits(owner, principal)) {
+                        throw new SessionAccessDeniedException(sessionId, effectivePolicy);
+                    }
+                }
             }
             if (queue.quarantined) {
                 throw new SessionQuarantinedException(sessionId, queue.quarantineReason);
@@ -111,6 +142,10 @@ public final class InMemoryTurnStore implements TurnStore {
                     if (existingTurnId != null) {
                         TurnRecord existing = turnsById.get(existingTurnId);
                         if (existing != null) {
+                            Principal existingOwner = Principal.of(existing.principalId(), existing.tenantId());
+                            if (!effectivePolicy.permits(existingOwner, principal)) {
+                                throw new SessionAccessDeniedException(sessionId, effectivePolicy);
+                            }
                             if (existing.payloadDigest().equals(payloadDigest)) {
                                 return existing;
                             }
@@ -156,6 +191,9 @@ public final class InMemoryTurnStore implements TurnStore {
             Instant nextAttemptAt = submission.nextAttemptAt() != null ? submission.nextAttemptAt() : now;
             ContinuationCheckpoint initialCp = ContinuationCheckpoint.initial(
                     submission.profileId(), submission.modelId(), submission.providerId());
+            int effectiveMaxAttempts = submission.effectiveMaxAttempts(TurnSubmission.DEFAULT_MAX_ATTEMPTS);
+            int effectiveMaxYields = submission.effectiveMaxYields(TurnSubmission.DEFAULT_MAX_YIELDS);
+            String executionIncarnation = UUID.randomUUID().toString();
 
             TurnRecord record = new TurnRecord(
                     submission.turnId(),
@@ -175,9 +213,9 @@ public final class InMemoryTurnStore implements TurnStore {
                     submission.metadata(),
                     0L,
                     0,
-                    submission.maxAttempts(),
+                    effectiveMaxAttempts,
                     0,
-                    submission.maxYields(),
+                    effectiveMaxYields,
                     null,
                     0L,
                     null,
@@ -191,8 +229,10 @@ public final class InMemoryTurnStore implements TurnStore {
                     now,
                     now,
                     null,
-                    null
+                    null,
+                    executionIncarnation
             );
+            queues.put(sessionId, queue);
             turnsById.put(record.turnId(), record);
             if (submission.idempotencyKey() != null) {
                 idempotencyIndex.computeIfAbsent(sessionId, ignored -> new HashMap<>())
@@ -230,6 +270,82 @@ public final class InMemoryTurnStore implements TurnStore {
                     .sorted(Comparator.comparingLong(TurnRecord::seqNo))
                     .limit(effectiveLimit)
                     .toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public TurnStoreMetrics queryMetrics(Instant now) {
+        lock.lock();
+        try {
+            long unknown = 0, approvals = 0, cleanup = 0;
+            Instant oldest = null;
+            for (TurnRecord turn : turnsById.values()) {
+                if (turn.status().isTerminal()) {
+                    continue;
+                }
+                if (turn.status().isSuspended()) {
+                    if (turn.status() == TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
+                        unknown++;
+                    } else {
+                        approvals++;
+                    }
+                    if (oldest == null || turn.nextAttemptAt().isBefore(oldest)) {
+                        oldest = turn.nextAttemptAt();
+                    }
+                }
+                if (turn.continuationPhase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        || turn.continuationPhase() == ContinuationPhase.FAILURE_CLEANUP_PENDING) {
+                    cleanup++;
+                }
+            }
+            return TurnStoreMetrics.of(unknown, approvals, cleanup, oldest, resolveNow(now));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<TurnRecord> findActiveTurn(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            SessionQueueState q = queues.get(sessionId);
+            if (q != null && q.activeTurnId != null) {
+                TurnRecord active = turnsById.get(q.activeTurnId);
+                if (active != null && active.status().isActive()) {
+                    return Optional.of(active);
+                }
+            }
+            TurnRecord earliest = null;
+            for (TurnRecord t : turnsById.values()) {
+                if (sessionId.equals(t.sessionId()) && t.status().isActive()) {
+                    if (earliest == null || t.seqNo() < earliest.seqNo()) {
+                        earliest = t;
+                    }
+                }
+            }
+            return Optional.ofNullable(earliest);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<Principal> getSessionOwner(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            SessionQueueState q = queues.get(sessionId);
+            if (q == null || (q.ownerPrincipalId == null && q.ownerTenantId == null)) {
+                return Optional.empty();
+            }
+            return Optional.of(Principal.of(q.ownerPrincipalId, q.ownerTenantId));
         } finally {
             lock.unlock();
         }
@@ -323,7 +439,8 @@ public final class InMemoryTurnStore implements TurnStore {
                         candidate.createdAt(),
                         now,
                         candidate.startedAt() != null ? candidate.startedAt() : now,
-                        candidate.completedAt()
+                        candidate.completedAt(),
+                        candidate.executionIncarnation()
                 );
                 turnsById.put(claimed.turnId(), claimed);
                 return Optional.of(new ClaimedTurn(claimed, lease));
@@ -348,10 +465,7 @@ public final class InMemoryTurnStore implements TurnStore {
 
         lock.lock();
         try {
-            TurnRecord turn = turnsById.get(turnId);
-            if (!matchesRunningOwnership(turn, ownership)) {
-                return false;
-            }
+            TurnRecord turn = requireRunningOwned(turnId, ownership);
             if (leaseManager instanceof InMemorySessionLeaseManager im) {
                 if (!im.renewForOwner(turn.sessionId(), ownership.ownerInstanceId(),
                         ownership.leaseFencingToken(), leaseTtl)) {
@@ -415,10 +529,13 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = requireRunningOwned(turnId, ownership);
             advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+            if (turn.cancelRequested()) {
+                return queueCancellation(turn, checkpoint, now);
+            }
             TurnRecord updated = copyTurn(turn, suspendedStatus, checkpoint,
                     turn.recoveryAttempts(), turn.yieldCount(),
                     null, 0L, null,
-                    turn.nextAttemptAt(), turn.cancelRequested(), turn.cancelReason(),
+                    now, turn.cancelRequested(), turn.cancelReason(),
                     turn.terminationReason(), turn.finalOutputText(),
                     turn.errorCode(), turn.errorMessage(), now, null);
             turnsById.put(turnId, updated);
@@ -446,17 +563,22 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = requireRunningOwned(turnId, ownership);
             advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+            if (turn.cancelRequested()) {
+                return queueCancellation(turn, checkpoint, now);
+            }
 
             int nextYield = turn.yieldCount();
             int nextRecovery = turn.recoveryAttempts();
             ContinuationCheckpoint nextCp = checkpoint;
             Instant nextAttemptAt = now;
 
+            boolean alreadyInCleanup = checkpoint.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || checkpoint.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
             if (turn.yieldCount() < turn.maxYields()) {
                 nextYield = turn.yieldCount() + 1;
             } else {
                 nextRecovery = turn.recoveryAttempts() + 1;
-                if (nextRecovery >= turn.maxAttempts()) {
+                if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
                     nextCp = checkpoint.toBuilder()
                             .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                             .pendingErrorCode("YIELD_AND_RECOVERY_EXHAUSTED")
@@ -500,11 +622,16 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = requireRunningOwned(turnId, ownership);
             advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+            if (turn.cancelRequested() && checkpoint.phase() != ContinuationPhase.CANCEL_CLEANUP_PENDING) {
+                return queueCancellation(turn, checkpoint, now);
+            }
 
             int nextRecovery = turn.recoveryAttempts() + 1;
             ContinuationCheckpoint nextCp = checkpoint;
             Instant nextAttemptAt = now.plus(delay);
-            if (nextRecovery >= turn.maxAttempts()) {
+            boolean alreadyInCleanup = checkpoint.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || checkpoint.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+            if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
                 nextCp = checkpoint.toBuilder()
                         .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                         .pendingErrorCode(errorCode != null ? errorCode : "RETRY_BUDGET_EXHAUSTED")
@@ -551,6 +678,9 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = requireRunningOwned(turnId, ownership);
             advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+            if (turn.cancelRequested() && terminalStatus != TurnStatus.CANCELLED) {
+                return queueCancellation(turn, checkpoint, now);
+            }
 
             ContinuationCheckpoint terminalCp = checkpoint.toBuilder()
                     .phase(ContinuationPhase.TERMINAL)
@@ -598,9 +728,6 @@ public final class InMemoryTurnStore implements TurnStore {
             if (queue != null) {
                 queue.quarantined = true;
                 queue.quarantineReason = quarantineReason;
-                if (turnId.equals(queue.activeTurnId)) {
-                    queue.activeTurnId = null;
-                }
                 queue.updatedAt = now;
             }
 
@@ -646,9 +773,15 @@ public final class InMemoryTurnStore implements TurnStore {
                 if (reclaimed.size() >= limit) {
                     break;
                 }
+                if (!turn.turnId().equals(queues.get(turn.sessionId()).activeTurnId)) {
+                    continue;
+                }
                 if (leaseManager instanceof InMemorySessionLeaseManager im) {
-                    long advanced = im.advanceFencingEpoch(
-                            turn.sessionId(), null, turn.leaseFencingToken(), true, now);
+                    long token = im.currentFencingToken(turn.sessionId());
+                    if (token < turn.leaseFencingToken()) {
+                        continue;
+                    }
+                    long advanced = im.advanceFencingEpoch(turn.sessionId(), null, token, true, now);
                     if (advanced < 0L) {
                         continue;
                     }
@@ -656,10 +789,16 @@ public final class InMemoryTurnStore implements TurnStore {
                     continue;
                 }
 
+                if (turn.cancelRequested()) {
+                    reclaimed.add(queueCancellation(turn, turn.checkpoint(), now));
+                    continue;
+                }
                 int nextRecovery = turn.recoveryAttempts() + 1;
                 ContinuationCheckpoint nextCp = turn.checkpoint();
                 Instant nextAttemptAt = now.plus(delay);
-                if (nextRecovery >= turn.maxAttempts()) {
+                boolean alreadyInCleanup = nextCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        || nextCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+                if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
                     nextCp = nextCp.toBuilder()
                             .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                             .pendingErrorCode("RECOVERY_ATTEMPTS_EXHAUSTED")
@@ -683,9 +822,19 @@ public final class InMemoryTurnStore implements TurnStore {
         }
     }
 
+    private TurnRecord queueCancellation(TurnRecord turn, ContinuationCheckpoint checkpoint, Instant now) {
+        var cleanup = checkpoint.toBuilder().phase(ContinuationPhase.CANCEL_CLEANUP_PENDING).build();
+        TurnRecord queued = copyTurn(turn, TurnStatus.QUEUED, cleanup, turn.recoveryAttempts(), turn.yieldCount(),
+                null, 0L, null, now, true, turn.cancelReason(), turn.terminationReason(), turn.finalOutputText(),
+                turn.errorCode(), turn.errorMessage(), now, null);
+        turnsById.put(turn.turnId(), queued);
+        return queued;
+    }
+
     @Override
     public TurnRecord requestCancel(
             String turnId,
+            String expectedIncarnation,
             String actorPrincipalId,
             String reason,
             Instant nowOverride
@@ -697,6 +846,9 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = turnsById.get(turnId);
             if (turn == null) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
                 throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
             }
             if (turn.status().isTerminal()) {
@@ -761,6 +913,7 @@ public final class InMemoryTurnStore implements TurnStore {
     @Override
     public TurnRecord recordApprovalAndResume(
             String turnId,
+            String expectedIncarnation,
             String approvalId,
             ApprovalDecision decision,
             String actorPrincipalId,
@@ -776,6 +929,9 @@ public final class InMemoryTurnStore implements TurnStore {
         try {
             TurnRecord turn = turnsById.get(turnId);
             if (turn == null) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
                 throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
             }
             DurableApprovalRecord incoming = DurableApprovalRecord.fromDecision(
@@ -858,7 +1014,7 @@ public final class InMemoryTurnStore implements TurnStore {
     }
 
     @Override
-    public int purgeTerminalBefore(Instant cutoff, int maxBatchSize) {
+    public List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize) {
         Objects.requireNonNull(cutoff, "cutoff");
         int limit = maxBatchSize <= 0 ? 500 : maxBatchSize;
         lock.lock();
@@ -878,8 +1034,9 @@ public final class InMemoryTurnStore implements TurnStore {
                 toDelete.add(turn.turnId());
             }
             if (toDelete.isEmpty()) {
-                return 0;
+                return List.of();
             }
+            List<PurgedTurn> purged = new ArrayList<>(toDelete.size());
             approvalStore.deleteByTurnIds(toDelete);
             InMemoryToolExecutionJournal journal = linkedJournal;
             if (journal != null) {
@@ -887,14 +1044,18 @@ public final class InMemoryTurnStore implements TurnStore {
             }
             for (String turnId : toDelete) {
                 TurnRecord removed = turnsById.remove(turnId);
-                if (removed != null && removed.idempotencyKey() != null) {
+                purged.add(new PurgedTurn(turnId, removed.executionIncarnation()));
+                if (controlPlane != null) {
+                    controlPlane.purgeTargeted(removed.sessionId(), turnId, removed.executionIncarnation());
+                }
+                if (removed.idempotencyKey() != null) {
                     Map<String, String> byKey = idempotencyIndex.get(removed.sessionId());
                     if (byKey != null) {
                         byKey.remove(removed.idempotencyKey(), turnId);
                     }
                 }
             }
-            return toDelete.size();
+            return purged;
         } finally {
             lock.unlock();
         }
@@ -954,6 +1115,7 @@ public final class InMemoryTurnStore implements TurnStore {
     private boolean matchesRunningOwnership(TurnRecord turn, DurableOwnership ownership) {
         return turn != null
                 && turn.status() == TurnStatus.RUNNING
+                && turn.executionIncarnation().equals(ownership.executionIncarnation())
                 && Objects.equals(turn.ownerInstanceId(), ownership.ownerInstanceId())
                 && turn.executionGeneration() == ownership.executionGeneration()
                 && turn.leaseFencingToken() == ownership.leaseFencingToken();
@@ -1036,7 +1198,8 @@ public final class InMemoryTurnStore implements TurnStore {
                 src.createdAt(),
                 updatedAt,
                 src.startedAt(),
-                completedAt
+                completedAt,
+                src.executionIncarnation()
         );
     }
 
@@ -1047,6 +1210,8 @@ public final class InMemoryTurnStore implements TurnStore {
         boolean durableMode;
         boolean quarantined;
         String quarantineReason;
+        final String ownerTenantId;
+        final String ownerPrincipalId;
         Instant updatedAt;
 
         SessionQueueState(
@@ -1056,6 +1221,8 @@ public final class InMemoryTurnStore implements TurnStore {
                 boolean durableMode,
                 boolean quarantined,
                 String quarantineReason,
+                String ownerTenantId,
+                String ownerPrincipalId,
                 Instant updatedAt
         ) {
             this.sessionId = sessionId;
@@ -1064,6 +1231,8 @@ public final class InMemoryTurnStore implements TurnStore {
             this.durableMode = durableMode;
             this.quarantined = quarantined;
             this.quarantineReason = quarantineReason;
+            this.ownerTenantId = ownerTenantId;
+            this.ownerPrincipalId = ownerPrincipalId;
             this.updatedAt = updatedAt;
         }
     }

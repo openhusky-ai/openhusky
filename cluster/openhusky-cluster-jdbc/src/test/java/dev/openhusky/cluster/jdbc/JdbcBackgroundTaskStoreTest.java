@@ -54,6 +54,28 @@ class JdbcBackgroundTaskStoreTest {
         );
     }
 
+    @org.junit.jupiter.api.Test
+    void delayedObserversCannotTransitionReplacementBinding() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "bound");
+        var now = Instant.parse("2026-12-09T10:00:00Z");
+        for (var store : List.of(JdbcBackgroundTaskStore.builder(ds).schemaAutoInit(true).build(),
+                new dev.openhusky.core.subagent.InMemoryBackgroundTaskStore())) {
+            store.create(newTask("task", "parent", "pod1", now, now));
+            assertTrue(store.markSuspendedIfRunning("task", "approval", null, now));
+            assertTrue(store.markResumedRunning("task", "pod1", now, Map.of("durableTurnId", "one")));
+            String old = (String) store.get("task").orElseThrow().details().get("durableTurnId");
+            assertTrue(store.markTerminalIfRunningAndBound("task", old, BackgroundTaskStatus.COMPLETED,
+                    "done", null, Map.of(), now));
+            assertTrue(store.markResumedRunning("task", "pod2", now, Map.of("durableTurnId", "two")));
+            var replacement = store.get("task").orElseThrow();
+            assertFalse(store.markTerminalIfRunningAndBound("task", old, BackgroundTaskStatus.FAILED,
+                    null, "late", Map.of(), now));
+            assertFalse(store.markSuspendedIfRunningAndBound("task", old, "late", null, now));
+            assertEquals(replacement, store.get("task").orElseThrow());
+            assertTrue(store.markSuspendedIfRunningAndBound("task", "two", "approval2", null, now));
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(JdbcDialect.class)
     void crudScopingHeartbeatAndStaleDetectionAcrossAllDialects(JdbcDialect mode) {
@@ -182,7 +204,9 @@ class JdbcBackgroundTaskStoreTest {
         assertFalse(store.updateHeartbeat("t-flow", "pod-2", t0.plusSeconds(25)));
 
         // COMPLETED -> RUNNING via markResumedRunning (send_subagent follow-up)
-        assertTrue(store.markResumedRunning("t-flow", "pod-3", t0.plusSeconds(30)));
+        assertTrue(store.markResumedRunning("t-flow", "pod-3", t0.plusSeconds(30),
+                Map.of("durableTurnId", "new-turn")));
+        assertEquals("new-turn", store.get("t-flow").orElseThrow().details().get("durableTurnId"));
         assertEquals(BackgroundTaskStatus.RUNNING, store.get("t-flow").orElseThrow().status());
 
         // SUSPENDED_WAITING_APPROVAL -> CANCELLED is permitted

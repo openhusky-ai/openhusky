@@ -848,10 +848,11 @@ class JdbcMultiPodClusterIntegrationTest {
     }
 
     @Test
-    void packagedV2ClusterSqlMigrationExecutesCleanlyAndSupportsSchemaAutoInitFalse() throws Exception {
+    void packagedClusterMigrationsSupportSchemaAutoInitFalse() throws Exception {
         DataSource ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.POSTGRESQL, "v2_cluster_mig");
         for (String resource : List.of(
                 "/META-INF/openhusky/sql/generic/V2__openhusky_cluster.sql",
+                "/META-INF/openhusky/sql/generic/V3__openhusky_scheduling.sql",
                 "/META-INF/openhusky/sql/generic/V5__openhusky_durable_turns.sql")) {
             String sql;
             try (InputStream is = getClass().getResourceAsStream(resource)) {

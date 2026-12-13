@@ -4,6 +4,7 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.durable.ApprovalStore;
 import dev.openhusky.core.durable.ContinuationCheckpoint;
 import dev.openhusky.core.durable.DurableOwnership;
+import dev.openhusky.core.durable.StaleTurnOwnershipException;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStore;
@@ -63,11 +64,17 @@ public final class DurableExecutionBridge {
             BooleanSupplier yieldRequested,
             Supplier<Instant> nowSupplier,
             Consumer<AgentEvent> eventListener,
-            Consumer<TurnRecord> onCheckpointUpdated
+            Consumer<TurnRecord> onCheckpointUpdated,
+            int maxCleanupAttempts
     ) {
+        public static final int DEFAULT_MAX_CLEANUP_ATTEMPTS = 3;
+
         public ExecutionRequest {
             turn = Objects.requireNonNull(turn, "turn");
             ownership = Objects.requireNonNull(ownership, "ownership");
+            if (!turn.executionIncarnation().equals(ownership.executionIncarnation())) {
+                throw new StaleTurnOwnershipException(turn.turnId(), ownership, "Turn incarnation changed: " + turn.turnId());
+            }
             principal = principal != null ? principal : Principal.anonymous();
             runOptions = runOptions != null ? runOptions : RunOptions.empty();
             turnStore = Objects.requireNonNull(turnStore, "turnStore");
@@ -77,6 +84,29 @@ public final class DurableExecutionBridge {
             abortCauseSupplier = abortCauseSupplier != null ? abortCauseSupplier : () -> null;
             yieldRequested = yieldRequested != null ? yieldRequested : () -> false;
             nowSupplier = nowSupplier != null ? nowSupplier : () -> null;
+            if (maxCleanupAttempts <= 0) {
+                maxCleanupAttempts = DEFAULT_MAX_CLEANUP_ATTEMPTS;
+            }
+        }
+
+        public ExecutionRequest(
+                TurnRecord turn,
+                DurableOwnership ownership,
+                Principal principal,
+                RunOptions runOptions,
+                TurnStore turnStore,
+                ToolExecutionJournal journal,
+                ApprovalStore approvalStore,
+                AbortSignal abortSignal,
+                Supplier<AbortCause> abortCauseSupplier,
+                BooleanSupplier yieldRequested,
+                Supplier<Instant> nowSupplier,
+                Consumer<AgentEvent> eventListener,
+                Consumer<TurnRecord> onCheckpointUpdated
+        ) {
+            this(turn, ownership, principal, runOptions, turnStore, journal, approvalStore,
+                    abortSignal, abortCauseSupplier, yieldRequested, nowSupplier,
+                    eventListener, onCheckpointUpdated, DEFAULT_MAX_CLEANUP_ATTEMPTS);
         }
     }
 

@@ -27,18 +27,26 @@ public final class DurableSessionAdoptionGuard {
             return;
         }
         SessionHead head = headOpt.get();
-        if (head.snapshot().activePendingApproval().isPresent()) {
-            String approvalId = head.snapshot().activePendingApproval().get().approvalId();
+        verifyApproval(sessionId, head.snapshot().activePendingApproval());
+        sessionStore.loadActiveWindow(sessionId).ifPresent(window -> verifyBatch(sessionId, window.entries()));
+    }
+
+    public static void verifySafeForDurableAdoption(ActiveSessionWindow window) {
+        String sessionId = window.header().id();
+        verifyApproval(sessionId, window.project().activePendingApproval());
+        verifyBatch(sessionId, window.entries());
+    }
+
+    private static void verifyApproval(String sessionId, Optional<SessionEntry.PendingApprovalEntry> approval) {
+        if (approval.isPresent()) {
             throw new DurableSessionConflictException(
                     sessionId,
-                    "Session '" + sessionId + "' has an active inline pending approval ('" + approvalId
+                    "Session '" + sessionId + "' has an active inline pending approval ('" + approval.get().approvalId()
                             + "'); resolve or cancel it before adopting durable mode");
         }
-        Optional<ActiveSessionWindow> windowOpt = sessionStore.loadActiveWindow(sessionId);
-        if (windowOpt.isEmpty()) {
-            return;
-        }
-        List<SessionEntry> entries = windowOpt.get().entries();
+    }
+
+    private static void verifyBatch(String sessionId, List<SessionEntry> entries) {
         for (int i = entries.size() - 1; i >= 0; i--) {
             SessionEntry entry = entries.get(i);
             if (entry instanceof SessionEntry.MessageEntry me) {

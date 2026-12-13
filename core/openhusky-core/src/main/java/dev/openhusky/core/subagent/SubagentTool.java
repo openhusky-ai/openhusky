@@ -7,6 +7,7 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime;
@@ -158,7 +159,7 @@ public final class SubagentTool implements AgentTool {
                 parentClosePolicy = ParentClosePolicy.parse(
                         policyObj instanceof String s ? s : null, defaultParentClosePolicy);
             } catch (IllegalArgumentException ex) {
-                return ToolResult.error(ex.getMessage());
+                return ToolResult.error(DurableErrorSanitizer.toolFailureMessage(ex));
             }
             return backgroundManager.launchOrWait(
                     context,
@@ -270,7 +271,7 @@ public final class SubagentTool implements AgentTool {
         } catch (AbortSignal.AbortedException aborted) {
             throw aborted;
         } catch (Exception ex) {
-            return ToolResult.error("Subagent '" + spec.name() + "' failed: " + ex.getMessage(),
+            return ToolResult.error("Subagent '" + spec.name() + "' failed: " + DurableErrorSanitizer.toolFailureMessage(ex),
                     Map.of("childSessionId", childSessionId));
         }
     }

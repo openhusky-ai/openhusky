@@ -7,11 +7,13 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.durable.ReconciliationOutcome;
 import dev.openhusky.core.durable.ReconciliationResolution;
 import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.TurnView;
 import dev.openhusky.core.event.AgentEvent;
@@ -23,6 +25,7 @@ import dev.openhusky.core.runtime.RunOptions;
 import dev.openhusky.core.runtime.RunResult;
 import dev.openhusky.core.runtime.RuntimeShuttingDownException;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.ActiveSessionWindow;
 import dev.openhusky.session.SessionEntry;
@@ -226,10 +229,11 @@ public final class AgUiRunner implements AutoCloseable {
                            Consumer<EventStreamLog.SequencedEvent> sink) {
         DurableTurnRuntime dtr = requireDurableTurnRuntime();
         Principal effective = principal != null ? principal : Principal.anonymous();
-        TurnView view = dtr.getTurnView(effective, turnId)
-                .orElseThrow(() -> new dev.openhusky.core.durable.DurableException(
+        TurnRecord turn = dtr.getTurn(effective, turnId)
+                .orElseThrow(() -> new DurableException(
                         "TURN_NOT_FOUND", "Turn not found: " + turnId));
-        streamTailer.streamRun(turnId, view.sessionId(), effective, afterSequenceId, signal, sink);
+        var expected = authorizeStream(turnId, turn.sessionId(), effective, dtr.turnStore(), Optional.of(turn));
+        streamTailer.streamAuthorized(turnId, expected, afterSequenceId, signal, sink);
     }
 
     /**
@@ -270,22 +274,18 @@ public final class AgUiRunner implements AutoCloseable {
         return Optional.empty();
     }
 
-    boolean isDurableTurnLive(String runId) {
-        if (durableTurnRuntime == null || runId == null || runId.isBlank()) {
+    boolean reconcileDurableStream(String runId, EventStreamLog.StreamIdentity expected) {
+        if (durableTurnRuntime == null || expected.incarnation() == null) {
             return false;
         }
-        return durableTurnRuntime.turnStore().getTurn(runId)
-                .map(t -> !t.status().isTerminal())
-                .orElse(false);
-    }
-
-    boolean isDurableTurnTerminal(String runId) {
-        if (durableTurnRuntime == null || runId == null || runId.isBlank()) {
-            return false;
+        var turn = durableTurnRuntime.turnStore().getTurn(runId)
+                .filter(t -> expected.incarnation().equals(t.executionIncarnation()) && t.sessionId().equals(expected.sessionId()));
+        if (turn.isEmpty()) return false;
+        if (!turn.get().status().isTerminal()) {
+            return durableStreamBridge.registerCurrentTurn(turn.get());
         }
-        return durableTurnRuntime.turnStore().getTurn(runId)
-                .map(t -> t.status().isTerminal())
-                .orElse(false);
+        durableStreamBridge.reconcileTerminal(turn.get());
+        return !eventStreamLog.isTerminal(runId);
     }
 
     private DurableTurnRuntime requireDurableTurnRuntime() {
@@ -484,24 +484,18 @@ public final class AgUiRunner implements AutoCloseable {
      * Sends a mid-run steering instruction to an active {@code threadId} (works locally or cross-pod).
      */
     public boolean steer(String threadId, String instruction) {
-        return steerInternal(threadId, instruction, null, false);
+        return steer(threadId, null, instruction);
     }
 
     /**
      * Sends a mid-run steering instruction to an active {@code threadId} across pods,
      * verifying {@code principal} against {@link AgentRuntime#sessionAccessPolicy()}.
      */
-    public boolean steer(String threadId, Principal principal, String text) {
-        return steerInternal(threadId, text, principal, principal != null);
-    }
-
-    private boolean steerInternal(String threadId, String instruction, Principal principal, boolean enforceAccess) {
+    public boolean steer(String threadId, Principal principal, String instruction) {
         if (threadId == null || threadId.isBlank() || instruction == null || instruction.isBlank()) {
             return false;
         }
-        if (enforceAccess) {
-            verifyThreadAccess(threadId, principal);
-        }
+        verifyThreadAccess(threadId, principal);
         ActiveRunEntry local = activeRuns.get(threadId);
         if (local != null) {
             local.session().steer(instruction);
@@ -509,8 +503,10 @@ public final class AgUiRunner implements AutoCloseable {
         }
         if (runtime.leaseManager().isLeased(threadId)) {
             String actorId = principal != null ? principal.id() : null;
+            var target = activeDurableTurn(threadId);
             runtime.controlPlane().publish(new RunControlPlane.Command.Steer(
-                    UUID.randomUUID().toString(), threadId, instruction, actorId, Instant.now()));
+                    UUID.randomUUID().toString(), threadId, instruction, actorId, Instant.now(),
+                    target.map(TurnRecord::turnId).orElse(null), target.map(TurnRecord::executionIncarnation).orElse(null)));
             return true;
         }
         return false;
@@ -540,9 +536,7 @@ public final class AgUiRunner implements AutoCloseable {
         if (threadId == null || threadId.isBlank() || text == null || text.isBlank()) {
             return false;
         }
-        if (principal != null) {
-            verifyThreadAccess(threadId, principal);
-        }
+        verifyThreadAccess(threadId, principal);
         if (runtime.isShuttingDown()) {
             throw new RuntimeShuttingDownException(
                     "AgentRuntime '" + runtime.instanceId() + "' is shutting down and not accepting follow-up requests");
@@ -601,7 +595,7 @@ public final class AgUiRunner implements AutoCloseable {
      * Cooperatively aborts an active {@code threadId} (locally or cross-pod).
      */
     public boolean abort(String threadId, String reason) {
-        return abortInternal(threadId, null, null, reason, false);
+        return abort(threadId, null, null, reason);
     }
 
     /**
@@ -609,22 +603,10 @@ public final class AgUiRunner implements AutoCloseable {
      * locally and/or across pods via {@link RunControlPlane}.
      */
     public boolean abort(String threadId, String runId, Principal principal, String reason) {
-        return abortInternal(threadId, runId, principal, reason, principal != null);
-    }
-
-    private boolean abortInternal(
-            String threadId,
-            String runId,
-            Principal principal,
-            String reason,
-            boolean enforceAccess
-    ) {
         if (threadId == null || threadId.isBlank()) {
             return false;
         }
-        if (enforceAccess) {
-            verifyThreadAccess(threadId, principal);
-        }
+        verifyThreadAccess(threadId, principal);
         String effectiveReason = (reason != null && !reason.isBlank()) ? reason : "Aborted by client";
 
         ActiveRunEntry local = activeRuns.get(threadId);
@@ -646,10 +628,14 @@ public final class AgUiRunner implements AutoCloseable {
         }
         if (runtime.leaseManager().isLeased(threadId)) {
             String actorId = principal != null ? principal.id() : null;
-            // AgentLoop uses an internal runId, so pass null runId in the control-plane command
-            // (single-writer lease guarantees at most one active run per sessionId).
+            var target = activeDurableTurn(threadId);
+            if (target.isPresent() && runId != null && !runId.isBlank() && !runId.equals(target.get().turnId())) {
+                return false;
+            }
+            // 内联执行使用独立的内部 runId，只有持久化回合可以按外部 ID 定向。
             runtime.controlPlane().publish(new RunControlPlane.Command.Abort(
-                    UUID.randomUUID().toString(), threadId, null, effectiveReason, actorId, Instant.now()));
+                    UUID.randomUUID().toString(), threadId, target.map(TurnRecord::turnId).orElse(null),
+                    effectiveReason, actorId, Instant.now(), target.map(TurnRecord::executionIncarnation).orElse(null)));
             if (approvalBroker != null) {
                 approvalBroker.cancelForSession(threadId, effectiveReason);
             }
@@ -702,8 +688,7 @@ public final class AgUiRunner implements AutoCloseable {
     }
 
     /**
-     * Returns the current execution status of {@code threadId} without enforcing principal checks
-     * (for single-tenant direct Java callers).
+     * Returns the current execution status of {@code threadId} for an anonymous caller.
      */
     public ThreadStatus getThreadStatus(String threadId) {
         return getThreadStatus(threadId, null);
@@ -719,20 +704,13 @@ public final class AgUiRunner implements AutoCloseable {
             throw new IllegalArgumentException("threadId must not be blank");
         }
 
+        verifyThreadAccess(threadId, principal);
         ActiveRunEntry local = activeRuns.get(threadId);
         if (local != null) {
-            if (principal != null) {
-                verifyControlAccess(threadId, local.session().principal(), principal);
-            }
             return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, local.runId(), null);
         }
 
         Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(threadId);
-        if (principal != null && headOpt.isPresent()
-                && !runtime.sessionAccessPolicy().permits(headOpt.get().header(), principal)) {
-            throw new SessionAccessDeniedException(threadId, runtime.sessionAccessPolicy());
-        }
-
         if (runtime.leaseManager().isLeased(threadId)) {
             String activeRunId = eventStreamLog.activeRunIdForThread(threadId).orElse(null);
             return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, activeRunId, null);
@@ -777,18 +755,52 @@ public final class AgUiRunner implements AutoCloseable {
         streamTailer.streamRun(runId, threadId, principal, afterSequenceId, signal, sink);
     }
 
-    /**
-     * Resolves {@code threadId} for {@code runId} and enforces {@link AgentRuntime#sessionAccessPolicy()}
-     * when {@code principal} is non-null. Package-private helper for HTTP handlers and stream tailer.
-     */
     String verifyStreamAccess(String runId, String threadId, Principal principal) {
-        String effectiveThreadId = (threadId != null && !threadId.isBlank())
-                ? threadId
-                : eventStreamLog.threadIdForRun(runId).orElse(null);
-        if (principal != null && effectiveThreadId != null) {
-            verifyThreadAccess(effectiveThreadId, principal);
+        return authorizeStream(runId, threadId, principal).sessionId();
+    }
+
+    EventStreamLog.StreamIdentity authorizeStream(String runId, String threadId, Principal principal) {
+        TurnStore store = durableTurnRuntime == null ? runtime.turnStore() : durableTurnRuntime.turnStore();
+        return authorizeStream(runId, threadId, principal, store, store == null ? Optional.empty() : store.getTurn(runId));
+    }
+
+    private EventStreamLog.StreamIdentity authorizeStream(String runId, String threadId, Principal principal,
+                                                          TurnStore store, Optional<TurnRecord> turn) {
+        Principal caller = principal != null ? principal : Principal.anonymous();
+        SessionAccessPolicy policy = runtime.sessionAccessPolicy();
+        var metadata = eventStreamLog.streamMetadata(runId);
+        String bound = metadata.map(EventStreamLog.StreamMetadata::sessionId).filter(id -> !id.isBlank()).orElse(null);
+        String sessionId = turn.map(TurnRecord::sessionId).orElse(bound);
+        String incarnation = turn.map(TurnRecord::executionIncarnation)
+                .orElseGet(() -> metadata.map(EventStreamLog.StreamMetadata::incarnation).orElse(null));
+        if (sessionId == null) {
+            if (policy == SessionAccessPolicy.UNRESTRICTED) {
+                return new EventStreamLog.StreamIdentity(threadId, incarnation);
+            }
+            if (metadata.isEmpty() && threadId == null) {
+                throw new DurableException("RUN_NOT_FOUND", "Run stream not found: " + runId);
+            }
+            throw new SessionAccessDeniedException(runId, policy);
         }
-        return effectiveThreadId;
+        if ((bound != null && !bound.equals(sessionId))
+                || (threadId != null && !threadId.isBlank() && !threadId.equals(sessionId))) {
+            throw new SessionAccessDeniedException(runId, policy);
+        }
+        if (policy == SessionAccessPolicy.UNRESTRICTED) {
+            return new EventStreamLog.StreamIdentity(sessionId, incarnation);
+        }
+        if (turn.isPresent()) {
+            TurnRecord record = turn.get();
+            verifyControlAccess(sessionId, Principal.of(record.principalId(), record.tenantId()), caller);
+        }
+        Optional<Principal> owner = store == null ? Optional.empty() : store.getSessionOwner(sessionId);
+        Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
+        if ((turn.isEmpty() && owner.isEmpty() && header.isEmpty())
+                || (owner.isPresent() && !policy.permits(owner.get(), caller))
+                || (header.isPresent() && !policy.permits(header.get(), caller))) {
+            throw new SessionAccessDeniedException(sessionId, policy);
+        }
+        return new EventStreamLog.StreamIdentity(sessionId, incarnation);
     }
 
     /**
@@ -850,6 +862,11 @@ public final class AgUiRunner implements AutoCloseable {
             String failureMessage,
             TrackedRunExecutor executor
     ) {
+        var turnStore = durableTurnRuntime != null ? durableTurnRuntime.turnStore() : runtime.turnStore();
+        if (turnStore != null && turnStore.getTurn(runId).isPresent()) {
+            throw new SecurityException("Run ID already belongs to a durable turn");
+        }
+        eventStreamLog.registerRunThread(runId, threadId);
         AgUiEventMapper mapper = new AgUiEventMapper(threadId, runId);
         ActiveRunEntry runEntry = new ActiveRunEntry(runId, session);
         AtomicBoolean runStarted = new AtomicBoolean(false);
@@ -875,7 +892,7 @@ public final class AgUiRunner implements AutoCloseable {
             locallyTrackedRunIds.remove(runId);
             locallyTrackedRunIds.removeAll(trackedInternalRunIds);
             if (runStarted.get()) {
-                eventStreamLog.markTerminal(runId);
+                eventStreamLog.markTerminal(runId, threadId);
             }
         }
     }
@@ -920,12 +937,11 @@ public final class AgUiRunner implements AutoCloseable {
             }
             if (runStarted.compareAndSet(false, true)) {
                 activeRuns.put(threadId, runEntry);
-                eventStreamLog.registerRunThread(runId, threadId);
             }
         }
         List<AgUiEvent> events = mapper.map(agentEvent);
         for (AgUiEvent agUiEvent : events) {
-            long seq = eventStreamLog.append(runId, agUiEvent);
+            long seq = eventStreamLog.append(runId, threadId, agUiEvent);
             sink.accept(new EventStreamLog.SequencedEvent(seq, agUiEvent));
             if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
                 Map<String, Map<String, Object>> projected = ((AgentEvent.RunStarted) agentEvent).initialState();
@@ -933,7 +949,7 @@ public final class AgUiRunner implements AutoCloseable {
                     Map<String, Object> snapshot = new LinkedHashMap<>(projected);
                     AgUiEvent.StateSnapshot snapEvent = new AgUiEvent.StateSnapshot(
                             snapshot, agUiEvent.timestamp(), Map.of());
-                    long snapSeq = eventStreamLog.append(runId, snapEvent);
+                    long snapSeq = eventStreamLog.append(runId, threadId, snapEvent);
                     sink.accept(new EventStreamLog.SequencedEvent(snapSeq, snapEvent));
                 }
             }
@@ -963,6 +979,7 @@ public final class AgUiRunner implements AutoCloseable {
             if (threadId == null || threadId.isBlank()) {
                 return;
             }
+            eventStreamLog.registerRunThread(runId, threadId);
             WakeupStreamState state = new WakeupStreamState(threadId, runId);
             if (wakeupStreams.putIfAbsent(runId, state) != null) {
                 return;
@@ -972,7 +989,6 @@ public final class AgUiRunner implements AutoCloseable {
                 if (state.terminal) {
                     return;
                 }
-                eventStreamLog.registerRunThread(runId, threadId);
                 appendMappedWakeupEvents(state, rs);
             } finally {
                 state.lock.unlock();
@@ -1000,7 +1016,7 @@ public final class AgUiRunner implements AutoCloseable {
                 if (isTerminal) {
                     state.terminal = true;
                     wakeupStreams.remove(runId, state);
-                    eventStreamLog.markTerminal(runId);
+                    eventStreamLog.markTerminal(runId, state.threadId);
                 }
             }
         } finally {
@@ -1011,14 +1027,14 @@ public final class AgUiRunner implements AutoCloseable {
     private void appendMappedWakeupEvents(WakeupStreamState state, AgentEvent agentEvent) {
         List<AgUiEvent> events = state.mapper.map(agentEvent);
         for (AgUiEvent agUiEvent : events) {
-            eventStreamLog.append(state.runId, agUiEvent);
+            eventStreamLog.append(state.runId, state.threadId, agUiEvent);
             if (emitInitialStateSnapshot && agUiEvent instanceof AgUiEvent.RunStarted) {
                 Map<String, Map<String, Object>> projected = ((AgentEvent.RunStarted) agentEvent).initialState();
                 if (!projected.isEmpty()) {
                     Map<String, Object> snapshot = new LinkedHashMap<>(projected);
                     AgUiEvent.StateSnapshot snapEvent = new AgUiEvent.StateSnapshot(
                             snapshot, agUiEvent.timestamp(), Map.of());
-                    eventStreamLog.append(state.runId, snapEvent);
+                    eventStreamLog.append(state.runId, state.threadId, snapEvent);
                 }
             }
         }
@@ -1140,11 +1156,24 @@ public final class AgUiRunner implements AutoCloseable {
         return runtime.modelBindingResolver() != null && runtime.sessionStore().getHeader(threadId).isPresent();
     }
 
+    private Optional<TurnRecord> activeDurableTurn(String sessionId) {
+        TurnStore store = durableTurnRuntime == null ? runtime.turnStore() : durableTurnRuntime.turnStore();
+        return store == null ? Optional.empty() : store.findActiveTurn(sessionId);
+    }
+
     private void verifyThreadAccess(String sessionId, Principal caller) {
+        if (runtime.sessionAccessPolicy() == SessionAccessPolicy.UNRESTRICTED) {
+            return;
+        }
         ActiveRunEntry active = activeRuns.get(sessionId);
         if (active != null) {
             verifyControlAccess(sessionId, active.session().principal(), caller);
-            return;
+        }
+        TurnStore store = durableTurnRuntime == null ? runtime.turnStore() : durableTurnRuntime.turnStore();
+        if (store != null) {
+            store.getSessionOwner(sessionId).ifPresent(owner -> verifyControlAccess(sessionId, owner, caller));
+            store.findActiveTurn(sessionId).ifPresent(turn ->
+                    verifyControlAccess(sessionId, Principal.of(turn.principalId(), turn.tenantId()), caller));
         }
         Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
         if (header.isPresent() && !runtime.sessionAccessPolicy().permits(header.get(), caller)) {

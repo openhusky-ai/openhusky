@@ -215,9 +215,7 @@ public class OpenHuskyAgUiMvcController {
             String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxRequestBodyBytes);
             AgUiHttpProtocol.SteerRequest req = AgUiHttpProtocol.parseSteerRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
-            boolean accepted = principal != null
-                    ? targetRunner.steer(req.threadId(), principal, req.instruction())
-                    : targetRunner.steer(req.threadId(), req.instruction());
+            boolean accepted = targetRunner.steer(req.threadId(), principal, req.instruction());
             return ResponseEntity.ok(Map.of("accepted", accepted));
         } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
             return payloadTooLargeEntity(ex);
@@ -364,7 +362,7 @@ public class OpenHuskyAgUiMvcController {
                     ? req.turnId()
                     : targetRunner.findDurableTurnIdForApproval(req.threadId(), req.approvalId()).orElse(null);
             if (durableTurnId != null) {
-                return handleDurableApprove(targetRunner, request, response, durableTurnId, req.approvalId(), req.decision(), principal);
+                return handleDurableApprove(targetRunner, request, response, durableTurnId, req, principal);
             }
         }
 
@@ -561,6 +559,9 @@ public class OpenHuskyAgUiMvcController {
             AgUiHttpProtocol.SubmitTurnRequest req = AgUiHttpProtocol.parseSubmitTurnRequest(
                     AgUiHttpProtocol.parseJsonObject(rawBody));
             submitted = targetRunner.submitTurn(principal, req.submission());
+            if (AgUiHttpProtocol.wantsEventStream(request.getHeader("Accept"))) {
+                AgUiHttpProtocol.verifyStreamAccess(targetRunner, submitted.turnId(), submitted.sessionId(), principal);
+            }
         } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
             return payloadTooLargeEntity(ex);
         } catch (RuntimeException ex) {
@@ -634,7 +635,7 @@ public class OpenHuskyAgUiMvcController {
         }
     }
 
-    @GetMapping("/turns/{turnId}/events")
+    @GetMapping({"/turns/{turnId}/events", "/turns/{turnId}/stream"})
     public SseEmitter streamTurnEvents(
             HttpServletRequest request,
             HttpServletResponse response,
@@ -645,7 +646,7 @@ public class OpenHuskyAgUiMvcController {
         return streamTurnEventsInternal(null, request, response, turnId, afterSeqParam, lastEventIdHeader);
     }
 
-    @GetMapping("/{agentName}/turns/{turnId}/events")
+    @GetMapping({"/{agentName}/turns/{turnId}/events", "/{agentName}/turns/{turnId}/stream"})
     public SseEmitter streamTurnEventsForAgent(
             @PathVariable("agentName") String agentName,
             HttpServletRequest request,
@@ -687,6 +688,7 @@ public class OpenHuskyAgUiMvcController {
                 return null;
             }
             view = found.get();
+            AgUiHttpProtocol.verifyStreamAccess(targetRunner, turnId, request.getParameter("threadId"), principal);
         } catch (RuntimeException ex) {
             if (writeMappedError(response, ex)) {
                 return null;
@@ -815,13 +817,13 @@ public class OpenHuskyAgUiMvcController {
             HttpServletRequest request,
             HttpServletResponse response,
             String turnId,
-            String approvalId,
-            ApprovalDecision decision,
+            AgUiHttpProtocol.ApproveRequest approval,
             Principal principal
     ) {
         final TurnView resumed;
         try {
-            resumed = targetRunner.resumeDurableApproval(principal, turnId, approvalId, decision);
+            AgUiHttpProtocol.verifyStreamAccess(targetRunner, turnId, approval.threadId(), principal);
+            resumed = targetRunner.resumeDurableApproval(principal, turnId, approval.approvalId(), approval.decision());
         } catch (RuntimeException ex) {
             ResponseEntity<Map<String, Object>> error = mappedErrorEntity(ex);
             if (error != null) {
@@ -887,9 +889,7 @@ public class OpenHuskyAgUiMvcController {
                         .contentType(MediaType.APPLICATION_JSON)
                         .body(Map.of("error", unknownAgentMessage(agentName)));
             }
-            ThreadStatus status = principal != null
-                    ? targetRunner.getThreadStatus(threadId, principal)
-                    : targetRunner.getThreadStatus(threadId);
+            ThreadStatus status = targetRunner.getThreadStatus(threadId, principal);
             return ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(status);

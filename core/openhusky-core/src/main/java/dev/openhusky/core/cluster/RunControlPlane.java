@@ -35,14 +35,22 @@ public interface RunControlPlane {
 
         Instant createdAt();
 
+        /** Paired with the durable target ID. Session-scoped and inline commands use null. */
+        default String targetIncarnation() { return null; }
+
         record Abort(
                 String commandId,
                 String sessionId,
                 String runId,
                 String reason,
                 String actorId,
-                Instant createdAt
+                Instant createdAt,
+                String targetIncarnation
         ) implements Command {
+            public Abort(String commandId, String sessionId, String runId, String reason, String actorId, Instant createdAt) {
+                this(commandId, sessionId, runId, reason, actorId, createdAt, null);
+            }
+
             public Abort {
                 commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
                 sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -56,8 +64,14 @@ public interface RunControlPlane {
                 String text,
                 String actorId,
                 Instant createdAt,
-                String targetTurnId
+                String targetTurnId,
+                String targetIncarnation
         ) implements Command {
+            public Steer(String commandId, String sessionId, String text, String actorId, Instant createdAt,
+                         String targetTurnId) {
+                this(commandId, sessionId, text, actorId, createdAt, targetTurnId, null);
+            }
+
             public Steer {
                 commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
                 sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -106,8 +120,14 @@ public interface RunControlPlane {
                 boolean discardOnAbort,
                 String actorId,
                 Instant createdAt,
-                String targetTurnId
+                String targetTurnId,
+                String targetIncarnation
         ) implements Command {
+            public Inject(String commandId, String sessionId, String text, String source, Map<String, Object> metadata,
+                          boolean discardOnAbort, String actorId, Instant createdAt, String targetTurnId) {
+                this(commandId, sessionId, text, source, metadata, discardOnAbort, actorId, createdAt, targetTurnId, null);
+            }
+
             public Inject {
                 commandId = (commandId == null || commandId.isBlank()) ? UUID.randomUUID().toString() : commandId;
                 sessionId = Objects.requireNonNull(sessionId, "sessionId");
@@ -154,12 +174,12 @@ public interface RunControlPlane {
     }
 
     /**
-     * Atomically claims and removes all pending {@link Command.Steer} commands for {@code sessionId}.
+     * Atomically claims and removes pending session-scoped {@link Command.Steer} commands for {@code sessionId}.
      */
     List<Command.Steer> drainSteer(String sessionId);
 
     /**
-     * Atomically claims and removes all pending {@link Command.Inject} commands for {@code sessionId}
+     * Atomically claims and removes pending session-scoped {@link Command.Inject} commands for {@code sessionId}
      * in FIFO order.
      */
     default List<Command.Inject> drainInject(String sessionId) {
@@ -167,7 +187,7 @@ public interface RunControlPlane {
     }
 
     /**
-     * Atomically claims and discards only pending {@link Command.Inject} commands for {@code sessionId}
+     * Atomically claims and discards only pending session-scoped {@link Command.Inject} commands for {@code sessionId}
      * where {@link Command.Inject#discardOnAbort()} is {@code true}, preserving durable notifications
      * (such as completed background subagent reports).
      */
@@ -241,10 +261,31 @@ public interface RunControlPlane {
      * {@code targetTurnId} while strictly preserving session-scoped ({@code targetTurnId == null})
      * notifications with {@code discardOnAbort == false} for the next turn.
      *
-     * @return number of turn-targeted commands closed
+     * @return number of targeted commands and in-flight abortable session injections closed
      */
     default int cancelTargetedForTurn(String sessionId, String targetTurnId) {
         return 0;
+    }
+
+    default List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
+        throw new UnsupportedOperationException("Durable control commands require incarnation scoping");
+    }
+
+    default List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
+        throw new UnsupportedOperationException("Durable control commands require incarnation scoping");
+    }
+
+    default int cancelTargetedForTurn(String sessionId, String targetTurnId, String incarnation) {
+        throw new UnsupportedOperationException("Durable control commands require incarnation scoping");
+    }
+
+    default Optional<Command.Abort> pollAbort(String sessionId, String runId, String incarnation) {
+        throw new UnsupportedOperationException("Durable control commands require incarnation scoping");
+    }
+
+    default int releaseInFlightForStaleGeneration(String sessionId, String targetTurnId, String incarnation,
+                                                  long generation, Collection<String> committed) {
+        throw new UnsupportedOperationException("Durable control commands require incarnation scoping");
     }
 
     /**

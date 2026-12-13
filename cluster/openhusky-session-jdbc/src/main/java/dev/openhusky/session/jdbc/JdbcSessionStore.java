@@ -82,6 +82,10 @@ public final class JdbcSessionStore implements SessionStore {
         return dialect instanceof JdbcDialect jd ? jd : null;
     }
 
+    public boolean usesDataSource(DataSource source) {
+        return dataSource == source;
+    }
+
     public SqlDialect sqlDialect() {
         return dialect;
     }
@@ -390,6 +394,13 @@ public final class JdbcSessionStore implements SessionStore {
     public Optional<ActiveSessionWindow> loadActiveWindow(String sessionId) {
         SessionHeader.requireSafeSessionId(sessionId);
         return queryExecutor.loadActiveWindow(sessionId);
+    }
+
+    /** Reads the active branch on the caller's transaction without borrowing another connection. */
+    public Optional<ActiveSessionWindow> loadActiveWindowInTransaction(Connection conn, String sessionId)
+            throws SQLException {
+        SessionHeader.requireSafeSessionId(sessionId);
+        return queryExecutor.loadActiveWindow(conn, sessionId);
     }
 
     @Override

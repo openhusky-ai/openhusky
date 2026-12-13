@@ -25,6 +25,14 @@ public record JournalEntry(
         Instant createdAt,
         Instant updatedAt
 ) {
+    public static JournalEntry unknown(UnknownEffectInfo effect, DurableOwnership ownership, Instant now) {
+        return new JournalEntry(effect.invocationId(), effect.stepIndex(), effect.toolName(), effect.approvalId(),
+                effect.effectiveArgumentsJson(), effect.effectiveArgsDigest(),
+                effect.invocationId().durableIdempotencyKey(effect.sessionId()), effect.recoveryPolicySnapshot(),
+                JournalEntryStatus.UNKNOWN, ownership.executionGeneration(), ownership.leaseFencingToken(),
+                null, false, null, now, now);
+    }
+
     public JournalEntry {
         invocationId = Objects.requireNonNull(invocationId, "invocationId");
         toolName = Objects.requireNonNull(toolName, "toolName");

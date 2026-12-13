@@ -137,6 +137,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         if (command instanceof Command.Abort abort) {
             commandType = TYPE_ABORT;
             runId = abort.runId();
+            if (abort.targetIncarnation() != null) targetTurnId = runId;
             Map<String, Object> payload = new LinkedHashMap<>();
             if (abort.reason() != null) {
                 payload.put("reason", abort.reason());
@@ -166,8 +167,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
         String insertSql = "INSERT INTO " + commandsTable
                 + " (command_id, session_id, run_id, target_turn_id, command_type, actor_id, payload_json,"
-                + " claim_state, claimed_generation, claimed_at, created_at)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)";
+                + " claim_state, claimed_generation, claimed_at, created_at, target_incarnation)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)";
 
         try (Connection conn = dataSource.getConnection()) {
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
@@ -180,6 +181,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(7, payloadJson);
                 ps.setString(8, STATE_PENDING);
                 JdbcSupport.setTimestampUtc(ps, 9, Timestamp.from(command.createdAt()));
+                ps.setString(10, command.targetIncarnation());
                 ps.executeUpdate();
             }
             nudgeDispatcher.emitPgNotifyBestEffort(conn, command.sessionId());
@@ -202,9 +204,9 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         return JdbcSupport.inTransaction(dataSource, conn -> {
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder(
-                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at FROM ")
+                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at, target_incarnation FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
-                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? ORDER BY seq_no ASC");
+                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? AND target_turn_id IS NULL ORDER BY seq_no ASC");
             dialect.appendForUpdate(selectSql);
             List<Long> seqNos = new ArrayList<>();
             List<Command.Steer> drained = new ArrayList<>();
@@ -234,9 +236,9 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         return JdbcSupport.inTransaction(dataSource, conn -> {
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder(
-                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at FROM ")
+                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at, target_incarnation FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
-                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? ORDER BY seq_no ASC");
+                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? AND target_turn_id IS NULL ORDER BY seq_no ASC");
             dialect.appendForUpdate(selectSql);
             List<Long> seqNos = new ArrayList<>();
             List<Command.Inject> drained = new ArrayList<>();
@@ -260,17 +262,23 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, long generation) {
+        return claimSteerInFlight(sessionId, targetTurnId, null, generation);
+    }
+
+    @Override
+    public List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
         if (sessionId == null || sessionId.isBlank()) {
             return List.of();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder(
-                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at FROM ")
+                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at, target_incarnation FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
                     .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ?");
             if (targetTurnId != null && !targetTurnId.isBlank()) {
-                selectSql.append(" AND (target_turn_id IS NULL OR target_turn_id = ?)");
+                selectSql.append(" AND (target_turn_id IS NULL OR (target_turn_id = ? AND ")
+                        .append(incarnationPredicate(incarnation)).append("))");
             } else {
                 selectSql.append(" AND target_turn_id IS NULL");
             }
@@ -285,6 +293,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(3, STATE_PENDING);
                 if (targetTurnId != null && !targetTurnId.isBlank()) {
                     ps.setString(4, targetTurnId);
+                    if (incarnation != null) ps.setString(5, incarnation);
                 }
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -302,17 +311,23 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, long generation) {
+        return claimInjectInFlight(sessionId, targetTurnId, null, generation);
+    }
+
+    @Override
+    public List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
         if (sessionId == null || sessionId.isBlank()) {
             return List.of();
         }
         return JdbcSupport.inTransaction(dataSource, conn -> {
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder(
-                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at FROM ")
+                    "SELECT seq_no, command_id, target_turn_id, actor_id, payload_json, created_at, target_incarnation FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
                     .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ?");
             if (targetTurnId != null && !targetTurnId.isBlank()) {
-                selectSql.append(" AND (target_turn_id IS NULL OR target_turn_id = ?)");
+                selectSql.append(" AND (target_turn_id IS NULL OR (target_turn_id = ? AND ")
+                        .append(incarnationPredicate(incarnation)).append("))");
             } else {
                 selectSql.append(" AND target_turn_id IS NULL");
             }
@@ -327,6 +342,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(3, STATE_PENDING);
                 if (targetTurnId != null && !targetTurnId.isBlank()) {
                     ps.setString(4, targetTurnId);
+                    if (incarnation != null) ps.setString(5, incarnation);
                 }
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -384,9 +400,16 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     }
 
     @Override
+    public int releaseInFlightForStaleGeneration(String sessionId, String targetTurnId, long generation,
+                                                 Collection<String> committed) {
+        return releaseInFlightForStaleGeneration(sessionId, targetTurnId, null, generation, committed);
+    }
+
+    @Override
     public int releaseInFlightForStaleGeneration(
             String sessionId,
             String targetTurnId,
+            String incarnation,
             long currentGeneration,
             Collection<String> alreadyCommittedCommandIds
     ) {
@@ -403,7 +426,10 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
                     .append(" WHERE session_id = ? AND claim_state = ? AND claimed_generation < ?");
             if (targetTurnId != null && !targetTurnId.isBlank()) {
-                selectSql.append(" AND (target_turn_id IS NULL OR target_turn_id = ?)");
+                selectSql.append(" AND (target_turn_id IS NULL OR (target_turn_id = ? AND ")
+                        .append(incarnationPredicate(incarnation)).append("))");
+            } else {
+                selectSql.append(" AND target_turn_id IS NULL");
             }
             selectSql.append(" ORDER BY seq_no ASC");
             dialect.appendForUpdate(selectSql);
@@ -416,6 +442,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setLong(3, currentGeneration);
                 if (targetTurnId != null && !targetTurnId.isBlank()) {
                     ps.setString(4, targetTurnId);
+                    if (incarnation != null) ps.setString(5, incarnation);
                 }
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -441,6 +468,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public int cancelTargetedForTurn(String sessionId, String targetTurnId) {
+        return cancelTargetedForTurn(sessionId, targetTurnId, null);
+    }
+
+    @Override
+    public int cancelTargetedForTurn(String sessionId, String targetTurnId, String incarnation) {
         if (sessionId == null || sessionId.isBlank() || targetTurnId == null || targetTurnId.isBlank()) {
             return 0;
         }
@@ -450,7 +482,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     "SELECT seq_no, target_turn_id, command_type, claim_state, payload_json FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
                     .append(" WHERE session_id = ? AND claim_state IN (?, ?)")
-                    .append(" AND (target_turn_id = ? OR (target_turn_id IS NULL AND command_type = ? AND claim_state = ?))")
+                    .append(" AND ((target_turn_id = ? AND ").append(incarnationPredicate(incarnation))
+                    .append(") OR (target_turn_id IS NULL AND command_type = ? AND claim_state = ?))")
                     .append(" ORDER BY seq_no ASC");
             dialect.appendForUpdate(selectSql);
 
@@ -461,8 +494,10 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(2, STATE_PENDING);
                 ps.setString(3, STATE_IN_FLIGHT);
                 ps.setString(4, targetTurnId);
-                ps.setString(5, TYPE_INJECT);
-                ps.setString(6, STATE_IN_FLIGHT);
+                int index = 5;
+                if (incarnation != null) ps.setString(index++, incarnation);
+                ps.setString(index++, TYPE_INJECT);
+                ps.setString(index, STATE_IN_FLIGHT);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         long seqNo = rs.getLong(1);
@@ -474,7 +509,9 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                         } else if (cmdTarget == null && TYPE_INJECT.equals(cmdType) && STATE_IN_FLIGHT.equals(state)) {
                             JsonNode payload = parseJsonPayload(rs.getString(5));
                             boolean discardOnAbort = payload != null && payload.path("discardOnAbort").asBoolean(false);
-                            if (!discardOnAbort) {
+                            if (discardOnAbort) {
+                                toClose.add(seqNo);
+                            } else {
                                 toPreserveRelease.add(seqNo);
                             }
                         }
@@ -500,7 +537,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder("SELECT seq_no, payload_json FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
-                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? ORDER BY seq_no ASC");
+                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? AND target_turn_id IS NULL ORDER BY seq_no ASC");
             dialect.appendForUpdate(selectSql);
             List<Long> abortableSeqNos = new ArrayList<>();
             try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
@@ -581,7 +618,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             Instant now = JdbcDurableSupport.resolveNow(conn, dialect, clock, null);
             StringBuilder selectSql = new StringBuilder("SELECT seq_no, command_id, actor_id, payload_json, created_at FROM ")
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
-                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? ORDER BY seq_no ASC");
+                    .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ? AND target_turn_id IS NULL ORDER BY seq_no ASC");
             dialect.appendLimitForUpdate(selectSql, 1, false);
             try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
@@ -606,6 +643,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public Optional<Command.Abort> pollAbort(String sessionId, String runId) {
+        return pollAbort(sessionId, runId, null);
+    }
+
+    @Override
+    public Optional<Command.Abort> pollAbort(String sessionId, String runId, String incarnation) {
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
         }
@@ -615,7 +657,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     .append(SqlDialect.formatTableWithLockHint(commandsTable, dialect))
                     .append(" WHERE session_id = ? AND command_type = ? AND claim_state = ?");
             if (runId != null) {
-                selectSql.append(" AND (run_id IS NULL OR run_id = ?)");
+                selectSql.append(" AND (run_id IS NULL OR (run_id = ? AND ")
+                        .append(incarnationPredicate(incarnation)).append("))");
             } else {
                 selectSql.append(" AND run_id IS NULL");
             }
@@ -627,6 +670,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 ps.setString(3, STATE_PENDING);
                 if (runId != null) {
                     ps.setString(4, runId);
+                    if (incarnation != null) ps.setString(5, incarnation);
                 }
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
@@ -639,7 +683,8 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                     String reason = readJsonField(rs.getString(5), "reason");
                     Instant createdAt = JdbcSupport.getInstantUtc(rs, 6);
                     markCommitted(conn, List.of(seqNo), now);
-                    return Optional.of(new Command.Abort(cmdId, sessionId, cmdRunId, reason, actorId, createdAt));
+                    return Optional.of(new Command.Abort(cmdId, sessionId, cmdRunId, reason, actorId, createdAt,
+                            cmdRunId == null ? null : incarnation));
                 }
             }
         }, "Failed to poll abort command for session " + sessionId);
@@ -752,13 +797,17 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         }
     }
 
+    private static String incarnationPredicate(String incarnation) {
+        return incarnation == null ? "target_incarnation IS NULL" : "target_incarnation = ?";
+    }
+
     private static Command.Steer mapSteerRow(String sessionId, ResultSet rs) throws SQLException {
         String cmdId = rs.getString(2);
         String targetTurnId = rs.getString(3);
         String actorId = rs.getString(4);
         String text = readJsonField(rs.getString(5), "text");
         Instant createdAt = JdbcSupport.getInstantUtc(rs, 6);
-        return new Command.Steer(cmdId, sessionId, text == null ? "" : text, actorId, createdAt, targetTurnId);
+        return new Command.Steer(cmdId, sessionId, text == null ? "" : text, actorId, createdAt, targetTurnId, rs.getString(7));
     }
 
     private static Command.Inject mapInjectRow(String sessionId, ResultSet rs) throws SQLException {
@@ -773,7 +822,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         Map<String, Object> metadata = readMetadataField(payload);
         return new Command.Inject(
                 cmdId, sessionId, text == null ? "" : text, source, metadata,
-                discardOnAbort, actorId, createdAt, targetTurnId);
+                discardOnAbort, actorId, createdAt, targetTurnId, rs.getString(7));
     }
 
     private static String encodeJson(Map<String, Object> payload) {

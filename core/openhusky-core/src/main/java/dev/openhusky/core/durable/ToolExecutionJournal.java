@@ -74,6 +74,12 @@ public interface ToolExecutionJournal {
     );
 
     /**
+     * Under the ownership lock, inserts a missing UNKNOWN row or marks DISPATCHED / RETRY_APPROVED
+     * unknown. Returns false only if a finalized row supersedes the timeout.
+     */
+    boolean recordOrMarkUnknown(DurableOwnership ownership, UnknownEffectInfo effect, Instant nowOverride);
+
+    /**
      * Transitions a {@code DISPATCHED} or {@code RETRY_APPROVED} row to
      * {@link JournalEntryStatus#UNKNOWN} under active ownership (e.g., on tool timeout/interrupt or
      * cleanup superseding an approved retry).
@@ -110,6 +116,16 @@ public interface ToolExecutionJournal {
      */
     ReconciliationOutcome reconcile(
             String turnId,
+            ToolInvocationId invocationId,
+            ReconciliationResolution resolution,
+            String operatorPrincipalId,
+            Instant nowOverride
+    );
+
+    /** Verify the authorized incarnation under the turn lock before processing the journal entry. */
+    ReconciliationOutcome reconcile(
+            String turnId,
+            String expectedIncarnation,
             ToolInvocationId invocationId,
             ReconciliationResolution resolution,
             String operatorPrincipalId,

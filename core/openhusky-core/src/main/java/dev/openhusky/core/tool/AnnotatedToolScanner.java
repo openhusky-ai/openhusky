@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.schema.JsonSchemaGenerator;
 
@@ -263,7 +264,7 @@ public final class AnnotatedToolScanner {
                             }
                             args[i] = Optional.ofNullable(converted);
                         } catch (IllegalArgumentException ex) {
-                            violations.add(binding.name() + ": invalid value (" + ex.getMessage() + ")");
+                            violations.add(binding.name() + ": invalid value (" + DurableErrorSanitizer.toolFailureMessage(ex) + ")");
                         }
                     }
                 }
@@ -285,7 +286,7 @@ public final class AnnotatedToolScanner {
                             binding.constraints().validate(binding.name(), converted, violations);
                             args[i] = converted;
                         } catch (IllegalArgumentException ex) {
-                            violations.add(binding.name() + ": invalid value (" + ex.getMessage() + ")");
+                            violations.add(binding.name() + ": invalid value (" + DurableErrorSanitizer.toolFailureMessage(ex) + ")");
                         }
                     }
                 }
@@ -319,10 +320,10 @@ public final class AnnotatedToolScanner {
             if (cause instanceof AbortSignal.AbortedException aborted) {
                 throw aborted;
             }
-            String msg = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            String msg = DurableErrorSanitizer.toolFailureMessage(cause);
             return ToolResult.error("Tool '" + toolName + "' failed: " + msg);
         } catch (Exception ex) {
-            return ToolResult.error("Tool '" + toolName + "' execution error: " + ex.getMessage());
+            return ToolResult.error("Tool '" + toolName + "' execution error: " + DurableErrorSanitizer.toolFailureMessage(ex));
         }
     }
 

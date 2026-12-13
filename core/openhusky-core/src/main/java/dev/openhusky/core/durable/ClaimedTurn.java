@@ -18,7 +18,8 @@ public record ClaimedTurn(
     }
 
     public DurableOwnership ownership() {
-        return new DurableOwnership(lease.ownerId(), turn.executionGeneration(), lease.fencingToken());
+        return new DurableOwnership(lease.ownerId(), turn.executionGeneration(), lease.fencingToken(),
+                turn.executionIncarnation());
     }
 
     @Override

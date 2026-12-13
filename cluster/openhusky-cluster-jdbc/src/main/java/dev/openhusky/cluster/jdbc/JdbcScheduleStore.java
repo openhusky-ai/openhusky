@@ -518,12 +518,12 @@ public final class JdbcScheduleStore implements ScheduleStore {
         String sql = terminal
                 ? "UPDATE " + schedulesTable
                         + " SET status = ?, next_run_at = NULL, last_run_at = ?, fire_count = ?,"
-                        + " consecutive_failures = 0, last_error = NULL, claimed_by = NULL,"
+                        + " occurrence_at = NULL, consecutive_failures = 0, last_error = NULL, claimed_by = NULL,"
                         + " claim_expires_at = NULL, active_dedup_key = NULL, updated_at = ?"
                         + " WHERE schedule_id = ? AND claimed_by = ? AND status = ?"
                 : "UPDATE " + schedulesTable
                         + " SET status = ?, next_run_at = ?, last_run_at = ?, fire_count = ?,"
-                        + " consecutive_failures = 0, last_error = NULL, claimed_by = NULL,"
+                        + " occurrence_at = NULL, consecutive_failures = 0, last_error = NULL, claimed_by = NULL,"
                         + " claim_expires_at = NULL, updated_at = ?"
                         + " WHERE schedule_id = ? AND claimed_by = ? AND status = ?";
 
@@ -658,6 +658,54 @@ public final class JdbcScheduleStore implements ScheduleStore {
         if (sessionId == null || sessionId.isBlank()) {
             return false;
         }
+        return JdbcSupport.inTransaction(dataSource, conn -> incrementWakeup(conn, sessionId, maxAllowed, now),
+                8, e -> e instanceof SQLException se && dialect.isDuplicateKeyException(se),
+                "JDBC error incrementing autonomous wakeup count for session " + sessionId,
+                () -> new IllegalStateException("Failed to increment autonomous wakeup count for session " + sessionId));
+    }
+
+    @Override
+    public Optional<Instant> reservedDurableWakeup(ScheduleRecord claimed) {
+        return durableWakeup(claimed, false, 0, null);
+    }
+
+    @Override
+    public Optional<Instant> reserveDurableWakeup(ScheduleRecord claimed, int maxAllowed, Instant now) {
+        return durableWakeup(claimed, true, maxAllowed, now);
+    }
+
+    private Optional<Instant> durableWakeup(ScheduleRecord claimed, boolean reserve, int maxAllowed, Instant now) {
+        StringBuilder sql = new StringBuilder("SELECT occurrence_at, next_run_at FROM ")
+                .append(SqlDialect.formatTableWithLockHint(schedulesTable, dialect))
+                .append(" WHERE schedule_id = ? AND claimed_by = ? AND fire_count = ? AND session_id = ?");
+        dialect.appendForUpdate(sql);
+        return JdbcSupport.inTransaction(dataSource, conn -> {
+            Instant occurrence;
+            try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                ps.setString(1, claimed.scheduleId());
+                ps.setString(2, claimed.claimedBy());
+                ps.setInt(3, claimed.fireCount());
+                ps.setString(4, claimed.sessionId());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) throw new IllegalStateException("Schedule claim no longer owns this occurrence");
+                    Instant reserved = JdbcSupport.getInstantUtc(rs, 1);
+                    if (!reserve || reserved != null) return Optional.ofNullable(reserved);
+                    occurrence = JdbcSupport.getInstantUtc(rs, 2);
+                }
+            }
+            if (!incrementWakeup(conn, claimed.sessionId(), maxAllowed, now)) return Optional.empty();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + schedulesTable + " SET occurrence_at = ? WHERE schedule_id = ?")) {
+                JdbcSupport.setTimestampUtc(ps, 1, occurrence);
+                ps.setString(2, claimed.scheduleId());
+                ps.executeUpdate();
+            }
+            return Optional.of(occurrence);
+        }, 8, e -> e instanceof SQLException se && dialect.isDuplicateKeyException(se),
+                "Failed to reserve durable wakeup", () -> new IllegalStateException("Failed to reserve durable wakeup"));
+    }
+
+    private boolean incrementWakeup(Connection conn, String sessionId, int maxAllowed, Instant now) throws SQLException {
         StringBuilder selectSqlBuilder = new StringBuilder("SELECT autonomous_count FROM ")
                 .append(SqlDialect.formatTableWithLockHint(countersTable, dialect))
                 .append(" WHERE session_id = ?");
@@ -669,46 +717,35 @@ public final class JdbcScheduleStore implements ScheduleStore {
                 + " SET autonomous_count = autonomous_count + 1, updated_at = ?"
                 + " WHERE session_id = ?";
 
-        Boolean incremented = JdbcSupport.inTransaction(
-                dataSource,
-                conn -> {
-                    Instant effectiveNow = resolveNow(conn, now);
-                    validateMysqlTimestamp("updatedAt", effectiveNow);
-                    Integer current = null;
-                    try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
-                        ps.setString(1, sessionId);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            if (rs.next()) {
-                                current = Math.max(0, rs.getInt(1));
-                            }
-                        }
-                    }
-                    if (current == null) {
-                        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                            ps.setString(1, sessionId);
-                            ps.setInt(2, 1);
-                            JdbcSupport.setTimestampUtc(ps, 3, effectiveNow);
-                            ps.executeUpdate();
-                        }
-                        return Boolean.TRUE;
-                    }
-                    if (maxAllowed > 0 && current >= maxAllowed) {
-                        return Boolean.FALSE;
-                    }
-                    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                        JdbcSupport.setTimestampUtc(ps, 1, effectiveNow);
-                        ps.setString(2, sessionId);
-                        ps.executeUpdate();
-                    }
-                    return Boolean.TRUE;
-                },
-                8,
-                e -> e instanceof SQLException se && dialect.isDuplicateKeyException(se),
-                "JDBC error incrementing autonomous wakeup count for session " + sessionId,
-                () -> new IllegalStateException(
-                        "Failed to increment autonomous wakeup count after retries for session " + sessionId)
-        );
-        return Boolean.TRUE.equals(incremented);
+        Instant effectiveNow = resolveNow(conn, now);
+        validateMysqlTimestamp("updatedAt", effectiveNow);
+        Integer current = null;
+        try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    current = Math.max(0, rs.getInt(1));
+                }
+            }
+        }
+        if (current == null) {
+            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+                ps.setString(1, sessionId);
+                ps.setInt(2, 1);
+                JdbcSupport.setTimestampUtc(ps, 3, effectiveNow);
+                ps.executeUpdate();
+            }
+            return true;
+        }
+        if (maxAllowed > 0 && current >= maxAllowed) {
+            return false;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+            JdbcSupport.setTimestampUtc(ps, 1, effectiveNow);
+            ps.setString(2, sessionId);
+            ps.executeUpdate();
+        }
+        return true;
     }
 
     @Override

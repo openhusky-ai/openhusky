@@ -65,7 +65,7 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
 
         lock.lock();
         try {
-            turnStore.requireRunningOwnedLocked(invocationId.turnId(), ownership);
+            requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
             JournalEntry existing = entries.get(invocationId);
             if (existing != null && existing.status() != JournalEntryStatus.DISPATCHED) {
                 throw new DurableSessionConflictException(sessionId,
@@ -123,10 +123,14 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
 
         lock.lock();
         try {
-            turnStore.requireRunningOwnedLocked(invocationId.turnId(), ownership);
+            TurnRecord activeTurn = requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
 
             JournalEntry existing = entries.get(invocationId);
-            if (existing != null && existing.status() == JournalEntryStatus.DISPATCHED) {
+            if (existing != null && existing.status() != JournalEntryStatus.DISPATCHED) {
+                throw new DurableSessionConflictException(sessionId,
+                        "Journal entry already finalized in status " + existing.status() + ": " + invocationId);
+            }
+            if (existing != null) {
                 if (existing.executionGeneration() != ownership.executionGeneration()
                         || existing.leaseFencingToken() != ownership.leaseFencingToken()) {
                     throw new StaleTurnOwnershipException(invocationId.turnId(), ownership,
@@ -139,6 +143,7 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
             boolean statePatchApplied = true;
             if (resultPayload != null && resultPayload.hasStateDelta()) {
                 if (sessionStore != null) {
+                    String incarnation = activeTurn.executionIncarnation();
                     try {
                         SessionEntry appended = sessionStore.appendToLeafFenced(
                                 sessionId,
@@ -150,7 +155,8 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
                                         resultPayload.stateNamespace(),
                                         resultPayload.stateDelta(),
                                         invocationId.turnId(),
-                                        invocationId.canonicalKey()));
+                                        invocationId.canonicalKey(),
+                                        incarnation));
                         committedPatch = (SessionEntry.StatePatchEntry) appended;
                         statePatchEntryId = committedPatch.id();
                     } catch (StaleSessionWriteException e) {
@@ -249,7 +255,7 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
 
         lock.lock();
         try {
-            turnStore.requireRunningOwnedLocked(invocationId.turnId(), ownership);
+            requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
             JournalEntry existing = entries.get(invocationId);
             if (existing == null
                     || existing.status() != JournalEntryStatus.RETRY_APPROVED
@@ -283,12 +289,18 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
     }
 
     @Override
-    public boolean markUnknown(
-            String sessionId,
-            DurableOwnership ownership,
-            ToolInvocationId invocationId,
-            Instant nowOverride
-    ) {
+    public boolean recordOrMarkUnknown(DurableOwnership ownership, UnknownEffectInfo effect, Instant nowOverride) {
+        return markUnknown(effect.sessionId(), ownership, effect.invocationId(), nowOverride, effect);
+    }
+
+    @Override
+    public boolean markUnknown(String sessionId, DurableOwnership ownership, ToolInvocationId invocationId,
+                               Instant nowOverride) {
+        return markUnknown(sessionId, ownership, invocationId, nowOverride, null);
+    }
+
+    private boolean markUnknown(String sessionId, DurableOwnership ownership, ToolInvocationId invocationId,
+                                Instant nowOverride, UnknownEffectInfo effect) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(ownership, "ownership");
         Objects.requireNonNull(invocationId, "invocationId");
@@ -296,11 +308,17 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
 
         lock.lock();
         try {
-            turnStore.requireRunningOwnedLocked(invocationId.turnId(), ownership);
+            requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
             JournalEntry existing = entries.get(invocationId);
-            if (existing == null || (existing.status() != JournalEntryStatus.DISPATCHED
-                    && existing.status() != JournalEntryStatus.RETRY_APPROVED)) {
-                return false;
+            if (existing == null) {
+                if (effect == null) {
+                    return false;
+                }
+                entries.put(invocationId, JournalEntry.unknown(effect, ownership, now));
+                return true;
+            }
+            if (existing.status() != JournalEntryStatus.DISPATCHED && existing.status() != JournalEntryStatus.RETRY_APPROVED) {
+                return effect != null && existing.status() == JournalEntryStatus.UNKNOWN;
             }
             JournalEntry updated = new JournalEntry(
                     existing.invocationId(),
@@ -343,7 +361,8 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
 
         lock.lock();
         try {
-            turnStore.requireRunningOwnedLocked(turnId, ownership);
+            TurnRecord activeTurn = requireOwnedTurn(sessionId, turnId, ownership);
+            String incarnation = activeTurn.executionIncarnation();
             List<SessionEntry.StatePatchEntry> flushed = new ArrayList<>();
             for (JournalEntry entry : List.copyOf(entries.values())) {
                 if (!turnId.equals(entry.invocationId().turnId())
@@ -366,7 +385,8 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
                                         entry.resultPayload().stateNamespace(),
                                         entry.resultPayload().stateDelta(),
                                         entry.invocationId().turnId(),
-                                        entry.invocationId().canonicalKey()));
+                                        entry.invocationId().canonicalKey(),
+                                        incarnation));
                         SessionEntry.StatePatchEntry patchEntry = (SessionEntry.StatePatchEntry) appended;
                         patchEntryId = patchEntry.id();
                         flushed.add(patchEntry);
@@ -401,8 +421,18 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
     }
 
     @Override
+    public ReconciliationOutcome reconcile(String turnId, ToolInvocationId invocationId,
+                                            ReconciliationResolution resolution, String operatorPrincipalId,
+                                            Instant nowOverride) {
+        var current = turnStore.getTurn(turnId)
+                .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+        return reconcile(turnId, current.executionIncarnation(), invocationId, resolution, operatorPrincipalId, nowOverride);
+    }
+
+    @Override
     public ReconciliationOutcome reconcile(
             String turnId,
+            String expectedIncarnation,
             ToolInvocationId invocationId,
             ReconciliationResolution resolution,
             String operatorPrincipalId,
@@ -421,6 +451,9 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
         try {
             TurnRecord turn = turnStore.getTurnLocked(turnId);
             if (turn == null) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
                 throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
             }
             if (turn.status() != TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
@@ -628,6 +661,14 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
         } finally {
             lock.unlock();
         }
+    }
+
+    private TurnRecord requireOwnedTurn(String sessionId, String turnId, DurableOwnership ownership) {
+        TurnRecord turn = turnStore.requireRunningOwnedLocked(turnId, ownership);
+        if (!turn.sessionId().equals(sessionId)) {
+            throw new DurableSessionConflictException(sessionId, "Journal session does not match the turn");
+        }
+        return turn;
     }
 
     private Instant resolveNow(Instant nowOverride) {

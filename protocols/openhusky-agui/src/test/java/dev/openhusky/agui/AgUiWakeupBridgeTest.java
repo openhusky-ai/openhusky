@@ -451,6 +451,11 @@ class AgUiWakeupBridgeTest {
         }
 
         @Override
+        public Optional<StreamMetadata> streamMetadata(String runId) {
+            return delegate.streamMetadata(runId);
+        }
+
+        @Override
         public Optional<String> threadIdForRun(String runId) {
             return delegate.threadIdForRun(runId);
         }

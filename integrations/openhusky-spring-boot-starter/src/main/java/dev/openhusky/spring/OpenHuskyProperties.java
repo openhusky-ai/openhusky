@@ -2779,6 +2779,8 @@ public class OpenHuskyProperties {
         /**
          * Default maximum cooperative graceful-shutdown yields per turn before charging recovery budget.
          */
+        private Integer defaultMaxYields;
+
         private int maxYields = TurnSubmission.DEFAULT_MAX_YIELDS;
 
         /**
@@ -2867,6 +2869,14 @@ public class OpenHuskyProperties {
 
         public void setDefaultMaxAttempts(int defaultMaxAttempts) {
             this.defaultMaxAttempts = defaultMaxAttempts;
+        }
+
+        public int getDefaultMaxYields() {
+            return defaultMaxYields != null ? defaultMaxYields : maxYields;
+        }
+
+        public void setDefaultMaxYields(int defaultMaxYields) {
+            this.defaultMaxYields = defaultMaxYields;
         }
 
         public int getMaxYields() {

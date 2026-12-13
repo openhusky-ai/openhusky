@@ -2,6 +2,7 @@ package dev.openhusky.agui;
 
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.runtime.RunTerminationReason;
 
@@ -102,7 +103,9 @@ public final class AgUiEventMapper {
         long ts = timestamp > 0L ? timestamp : System.currentTimeMillis();
         List<AgUiEvent> out = new ArrayList<>(4);
         if (snapshot.openReasoningId() != null) {
-            out.add(new AgUiEvent.ReasoningMessageEnd(snapshot.openReasoningId(), ts, Map.of()));
+            if (!snapshot.reasoningEnvelopeOnly()) {
+                out.add(new AgUiEvent.ReasoningMessageEnd(snapshot.openReasoningId(), ts, Map.of()));
+            }
             out.add(new AgUiEvent.ReasoningEnd(snapshot.openReasoningId(), ts, Map.of()));
         }
         if (snapshot.openTextMessageId() != null) {
@@ -278,12 +281,13 @@ public final class AgUiEventMapper {
                 meta.put("isError", tcf.isError());
                 meta.put("durationMs", tcf.durationMs());
                 if (tcf.details() != null && !tcf.details().isEmpty()) {
-                    meta.put("details", tcf.details());
+                    meta.put("details", tcf.isError() ? DurableErrorSanitizer.sanitizeDetails(tcf.details()) : tcf.details());
                 }
                 out.add(new AgUiEvent.ToolCallResult(
                         UUID.randomUUID().toString(),
                         callId,
-                        tcf.outputPreview() != null ? tcf.outputPreview() : "",
+                        tcf.outputPreview() == null ? "" : tcf.isError()
+                                ? DurableErrorSanitizer.redactCredentials(tcf.outputPreview()) : tcf.outputPreview(),
                         "tool",
                         ts,
                         meta

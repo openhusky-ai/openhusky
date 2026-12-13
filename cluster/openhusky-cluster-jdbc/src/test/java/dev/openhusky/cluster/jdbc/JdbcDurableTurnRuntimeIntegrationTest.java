@@ -2,6 +2,13 @@ package dev.openhusky.cluster.jdbc;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.openhusky.agui.AgUiEvent;
+import dev.openhusky.agui.AgUiRunInput;
+import dev.openhusky.agui.InMemoryEventStreamLog;
+import dev.openhusky.agui.AgUiRunner;
+import dev.openhusky.ai.model.StreamEvent;
+import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
@@ -23,6 +30,13 @@ import dev.openhusky.core.durable.ReconciliationAuditEntry;
 import dev.openhusky.core.durable.ReconciliationOutcome;
 import dev.openhusky.core.durable.ReconciliationResolution;
 import dev.openhusky.core.durable.StaleTurnOwnershipException;
+import dev.openhusky.core.durable.InMemoryApprovalStore;
+import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
+import dev.openhusky.core.durable.InMemoryTurnStore;
+import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
+import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.durable.TurnRecord;
@@ -45,6 +59,8 @@ import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.jdbc.JdbcDialect;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -92,6 +108,74 @@ class JdbcDurableTurnRuntimeIntegrationTest {
         @Override public ZoneId getZone() { return ZoneOffset.UTC; }
         @Override public Clock withZone(ZoneId zone) { return this; }
         @Override public Instant instant() { return current.get(); }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void purgedCommandsCannotReachReplacement(boolean jdbc) {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "purge_commands");
+        var sessions = new InMemorySessionStore();
+        var leases = new InMemorySessionLeaseManager();
+        var approvals = new InMemoryApprovalStore();
+        var store = new InMemoryTurnStore(leases, sessions, approvals, Clock.systemUTC());
+        LlmProvider provider = (req, signal, sink) -> new ChatResponse(Message.AssistantMessage.text("done"),
+                StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+             var rt = jdbc ? buildRuntime("pod", cluster, provider, List.of(), PermissionPolicy.allowAll())
+                     : AgentRuntime.builder().provider(provider).model(MODEL).sessionStore(sessions)
+                     .leaseManager(leases).turnStore(store).approvalStore(approvals)
+                     .toolExecutionJournal(new InMemoryToolExecutionJournal(store, sessions)).build();
+             var worker = DurableTurnRuntime.builder(rt).autoStart(false).build()) {
+            var submission = TurnSubmission.builder("s", "first").turnId("t").build();
+            var first = worker.submit(USER, submission);
+            worker.steerTurn(USER, "t", "stale steer");
+            worker.injectTurn(USER, "t", "stale inject", "test", Map.of(), false);
+            assertEquals(TurnStatus.CANCELLED, worker.cancelTurn(USER, "t", "cancel").status());
+            var cp = rt.controlPlane();
+            String old = first.executionIncarnation();
+            assertTrue(cp.pollAbort("s", "t", old).isEmpty());
+            assertEquals(1, worker.turnStore().purgeTerminalBefore(Instant.now().plusSeconds(1), 1));
+            assertTrue(cp.claimSteerInFlight("s", "t", old, 1).isEmpty());
+            assertTrue(cp.claimInjectInFlight("s", "t", old, 1).isEmpty());
+            var replacement = worker.submit(USER, submission);
+            assertNotEquals(old, replacement.executionIncarnation());
+            cp.publish(new RunControlPlane.Command.Abort("late1", "s", "t", "stale", "user", Instant.now(), old));
+            cp.publish(new RunControlPlane.Command.Steer("late2", "s", "stale", "user", Instant.now(), "t", old));
+            cp.publish(new RunControlPlane.Command.Inject("late3", "s", "stale", "test", Map.of(),
+                    true, "user", Instant.now(), "t", old));
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(TurnStatus.COMPLETED, worker.getTurn(USER, "t").orElseThrow().status());
+            assertFalse(rt.sessionStore().getAllEntries("s").toString().contains("stale"));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void inlineCollisionCannotWriteOrFinishQueuedDurableStream(boolean jdbc) {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "collision");
+        var calls = new AtomicInteger();
+        try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+             var rt = buildRuntime("pod", cluster, (req, signal, listener) -> {
+                 calls.incrementAndGet();
+                 listener.accept(new StreamEvent.TextDelta("foreign"));
+                 return new ChatResponse(Message.AssistantMessage.text("foreign"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+             }, List.of(), PermissionPolicy.allowAll());
+             var worker = DurableTurnRuntime.builder(rt).autoStart(false).build();
+             var sql = JdbcEventStreamLog.builder(ds).build();
+             var ui = AgUiRunner.builder(rt).durableTurnRuntime(worker)
+                     .eventStreamLog(jdbc ? sql : new InMemoryEventStreamLog()).build()) {
+            ui.submitTurn(USER, TurnSubmission.builder("s", "queued").turnId("shared").build());
+            var log = ui.eventStreamLog();
+            var before = log.streamMetadata("shared").orElseThrow();
+            var input = new AgUiRunInput("other", "shared", Map.of(),
+                    List.of(new AgUiRunInput.InputMessage(null, "user", "foreign")), List.of(), List.of(), Map.of());
+            assertThrows(SecurityException.class, () -> ui.run(input, Principal.of("bob", "b"),
+                    AbortSignal.none(), ignored -> fail("foreign event")));
+            assertEquals(0, calls.get());
+            assertEquals(before, log.streamMetadata("shared").orElseThrow());
+            assertTrue(log.readAfter("shared", 0, 10).isEmpty());
+            assertFalse(log.isTerminal("shared"));
+        }
     }
 
     @ParameterizedTest
@@ -375,6 +459,198 @@ class JdbcDurableTurnRuntimeIntegrationTest {
                 assertEquals(RunTerminationReason.COMPLETED, done.terminationReason());
                 assertEquals("yield-takeover-ok", done.finalOutputText());
                 assertTrue(podBEvents.stream().anyMatch(AgentEvent.TurnRecovered.class::isInstance));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void cancellingFirstAdmissionDoesNotTransferSessionOwnershipToNextSubmitter(JdbcDialect mode) {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "owner");
+        LlmProvider provider = (req, sig, listener) -> new ChatResponse(Message.AssistantMessage.text("ok"),
+                StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        try (var cluster = JdbcCluster.builder(ds).dialect(mode).schemaAutoInit(true).build();
+             var rt = buildRuntime("pod", cluster, provider, List.of(), PermissionPolicy.allowAll());
+             var worker = DurableTurnRuntime.builder(rt).autoStart(false).build()) {
+            var first = worker.submit(USER, TurnSubmission.text("s", "first"));
+            worker.submit(OPS, TurnSubmission.text("s", "next"));
+            worker.cancelTurn(USER, first.turnId(), "stop");
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(USER, cluster.turnStore().getSessionOwner("s").orElseThrow());
+            assertEquals(USER.id(), cluster.sessionStore().getHeader("s").orElseThrow().principalId());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdbcDialect.class)
+    void reusedTurnIdAfterPurgeInvokesModelAgain(JdbcDialect mode) {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(mode, "reuse");
+        var clock = new MutableClock(Instant.parse("2026-12-12T12:00:00Z"));
+        var calls = new AtomicInteger();
+        LlmProvider provider = (req, sig, listener) -> {
+            String answer = "answer-" + calls.incrementAndGet();
+            listener.accept(new StreamEvent.TextDelta(answer));
+            return new ChatResponse(Message.AssistantMessage.text(answer), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var cluster = JdbcCluster.builder(ds).dialect(mode).schemaAutoInit(true).clock(clock).build();
+             var rt = buildRuntime("pod", cluster, provider, List.of(), PermissionPolicy.allowAll());
+             var worker = DurableTurnRuntime.builder(rt).autoStart(false).clock(clock).build();
+             var log = JdbcEventStreamLog.builder(ds).dialect(mode).clock(clock).build();
+             var ui = AgUiRunner.builder(rt).durableTurnRuntime(worker).eventStreamLog(log).build()) {
+            var first = worker.submit(USER, TurnSubmission.builder("s", "first").turnId("t").build());
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals("answer-1", worker.getTurn(USER, "t").orElseThrow().finalOutputText());
+            var output = new java.util.ArrayList<String>();
+            ui.streamTurn("t", USER, 0, AbortSignal.none(), e -> {
+                if (e.event() instanceof AgUiEvent.TextMessageContent text) output.add(text.delta());
+            });
+            assertEquals(List.of("answer-1"), output);
+            clock.advance(Duration.ofSeconds(1));
+            assertEquals(1, cluster.turnStore().purgeTerminalBefore(clock.instant(), 1));
+            assertTrue(log.streamMetadata("t").isEmpty());
+            // 模拟另一套保留策略留下的旧流。
+            log.claimWriterGeneration("t", "s", 9);
+            log.appendFenced("t", 9, new AgUiEvent.TextMessageContent("m", "old", 1, Map.of()));
+            log.markTerminalFenced("t", 9);
+            var second = worker.submit(USER, TurnSubmission.builder("s", "second").turnId("t").build());
+            assertNotEquals(first.executionIncarnation(), second.executionIncarnation());
+            assertEquals(second.executionIncarnation(), cluster.turnStore().getTurn("t").orElseThrow().executionIncarnation());
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals("answer-2", worker.getTurn(USER, "t").orElseThrow().finalOutputText());
+            output.clear();
+            ui.streamRun("t", "s", USER, 0, AbortSignal.none(), e -> {
+                if (e.event() instanceof AgUiEvent.TextMessageContent text) output.add(text.delta());
+            });
+            assertEquals(List.of("answer-2"), output);
+            assertEquals(2, calls.get());
+            java.util.UUID.fromString(second.executionIncarnation());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,SUSPEND_FOR_RECONCILIATION", "true,SUSPEND_FOR_RECONCILIATION",
+            "false,FAIL_TO_MODEL", "true,FAIL_TO_MODEL"})
+    void timeoutBeforeDispatchInsertPreservesEvidence(boolean jdbc, ToolRecoveryPolicy policy) throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var finished = new CountDownLatch(1);
+        var executions = new AtomicInteger();
+        AgentTool tool = new AgentTool() {
+            public ToolSpec spec() { return new ToolSpec("write", "write", emptySchema()); }
+            public ToolRecoveryPolicy recoveryPolicy() { return policy; }
+            public ToolExecutionMode executionMode() {
+                return policy == ToolRecoveryPolicy.FAIL_TO_MODEL ? ToolExecutionMode.PARALLEL_SAFE : ToolExecutionMode.SEQUENTIAL;
+            }
+            public Duration timeout() { return Duration.ofMillis(300); }
+            public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
+                executions.incrementAndGet();
+                return ToolResult.ok("executed");
+            }
+        };
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "delayed");
+        try (var cluster = jdbc ? JdbcCluster.builder(ds).schemaAutoInit(true).build() : null;
+             var rt = jdbc ? buildRuntime("pod", cluster, writeProvider(), List.of(tool), PermissionPolicy.allowAll())
+                     : memoryRuntime(tool)) {
+            var journal = rt.toolExecutionJournal();
+            var delayed = (ToolExecutionJournal) java.lang.reflect.Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[]{ToolExecutionJournal.class}, (proxy, method, args) -> {
+                        boolean dispatch = method.getName().equals("recordDispatched");
+                        try {
+                            if (dispatch) {
+                                entered.countDown();
+                                // 模拟尚未进入数据库且不能中断的写入。
+                                while (release.getCount() > 0) {
+                                    try {
+                                        assertTrue(release.await(5, TimeUnit.SECONDS));
+                                    } catch (InterruptedException ignored) {
+                                        // 超时中断后仍需等待测试放行。
+                                    }
+                                }
+                            }
+                            return method.invoke(journal, args);
+                        } catch (java.lang.reflect.InvocationTargetException ex) {
+                            throw ex.getCause();
+                        } finally {
+                            if (dispatch) finished.countDown();
+                        }
+                    });
+            try (var worker = DurableTurnRuntime.builder(rt).autoStart(false).toolExecutionJournal(delayed)
+                    .reconciliationPolicy((op, t, u, r) -> OPS.equals(op)).build()) {
+                var turn = worker.submit(USER, TurnSubmission.text("s", "write"));
+                assertTrue(worker.processNextTurnOnce());
+                assertEquals(0, entered.getCount());
+                boolean suspend = policy == ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION;
+                assertEquals(suspend ? TurnStatus.SUSPENDED_UNKNOWN_EFFECT : TurnStatus.COMPLETED,
+                        worker.getTurn(USER, turn.turnId()).orElseThrow().status());
+                var rows = journal.listByTurn(turn.turnId());
+                assertEquals(1, rows.size());
+                var row = rows.get(0);
+                assertEquals(JournalEntryStatus.UNKNOWN, row.status());
+                assertEquals("{}", row.effectiveArgumentsJson());
+                assertEquals(ToolInvocationId.sha256LowerHex("{}"), row.effectiveArgsDigest());
+                assertEquals(policy, row.recoveryPolicySnapshot());
+                if (suspend) {
+                    assertTrue(worker.reconcileUnknownEffect(OPS, turn.turnId(), row.invocationId(),
+                            ReconciliationResolution.supplyResult(JournalResultPayload.okText("verified"), "checked")).turnResumed());
+                }
+                release.countDown();
+                assertTrue(finished.await(5, TimeUnit.SECONDS));
+                if (suspend) {
+                    assertTrue(worker.processNextTurnOnce());
+                }
+                assertEquals(TurnStatus.COMPLETED, worker.getTurn(USER, turn.turnId()).orElseThrow().status());
+                assertEquals(suspend ? JournalEntryStatus.RECONCILED : JournalEntryStatus.UNKNOWN,
+                        journal.get(row.invocationId()).orElseThrow().status());
+                assertEquals(0, executions.get());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    private static AgentRuntime memoryRuntime(AgentTool tool) {
+        var sessions = new InMemorySessionStore();
+        var leases = new InMemorySessionLeaseManager();
+        var approvals = new InMemoryApprovalStore();
+        var store = new InMemoryTurnStore(leases, sessions, approvals, Clock.systemUTC());
+        return AgentRuntime.builder().provider(writeProvider()).model(MODEL).sessionStore(sessions)
+                .leaseManager(leases).turnStore(store).approvalStore(approvals)
+                .toolExecutionJournal(new InMemoryToolExecutionJournal(store, sessions))
+                .permissionPolicy(PermissionPolicy.allowAll()).tool(tool).build();
+    }
+
+    private static LlmProvider writeProvider() {
+        var first = new AtomicBoolean(true);
+        return (req, sig, listener) -> first.getAndSet(false)
+                ? new ChatResponse(new Message.AssistantMessage(List.of(new ContentBlock.ToolCallBlock("c", "write", "{}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id())
+                : new ChatResponse(Message.AssistantMessage.text("done"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+    }
+
+    @Test
+    void parallelToolFailureDoesNotPersistCredentials() {
+        var ds = JdbcSessionLeaseManagerTest.createDataSource(JdbcDialect.H2, "redact");
+        AgentTool tool = new AgentTool() {
+            public ToolSpec spec() { return new ToolSpec("write", "write", emptySchema()); }
+            public ToolExecutionMode executionMode() { return ToolExecutionMode.PARALLEL_SAFE; }
+            public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
+                throw new IllegalStateException("write rejected Authorization: Bearer sampleBearer api_key=sampleKey "
+                        + "jdbc:mysql://host/privateDb?password=samplePwd");
+            }
+        };
+        try (var cluster = JdbcCluster.builder(ds).schemaAutoInit(true).build();
+             var rt = buildRuntime("pod", cluster, writeProvider(), List.of(tool), PermissionPolicy.allowAll());
+             var worker = DurableTurnRuntime.builder(rt).autoStart(false).build()) {
+            var turn = worker.submit(USER, TurnSubmission.text("s", "write"));
+            assertTrue(worker.processNextTurnOnce());
+            String journal = cluster.toolExecutionJournal().listByTurn(turn.turnId()).toString();
+            String history = cluster.sessionStore().getAllEntries("s").toString();
+            assertTrue(journal.contains("write rejected"));
+            assertTrue(history.contains("write rejected"));
+            for (String surface : List.of(journal, history, worker.getTurnView(USER, turn.turnId()).orElseThrow().toString())) {
+                for (String secret : List.of("sampleBearer", "sampleKey", "privateDb", "samplePwd")) {
+                    assertFalse(surface.contains(secret));
+                }
             }
         }
     }

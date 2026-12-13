@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
@@ -158,7 +159,7 @@ public final class ScheduleToolkit {
                 deliveryMode = ScheduleDeliveryMode.parse(readString(arguments.get("delivery_mode")), ScheduleDeliveryMode.WAKEUP);
                 overlapPolicy = OverlapPolicy.parse(readString(arguments.get("overlap_policy")), OverlapPolicy.INJECT_AT_STEP);
             } catch (IllegalArgumentException ex) {
-                return ToolResult.error(ex.getMessage());
+                return ToolResult.error(DurableErrorSanitizer.toolFailureMessage(ex));
             }
             boolean discardOnAbort = readBoolean(arguments.get("discard_on_abort"));
             String dedupKey = readString(arguments.get("dedup_key"));
@@ -213,7 +214,7 @@ public final class ScheduleToolkit {
                 }
                 return ToolResult.okWithDetails(toJson(summary), summary);
             } catch (RuntimeException ex) {
-                return ToolResult.error("Failed to schedule wakeup: " + ex.getMessage());
+                return ToolResult.error("Failed to schedule wakeup: " + DurableErrorSanitizer.toolFailureMessage(ex));
             }
         }
     }
@@ -311,7 +312,7 @@ public final class ScheduleToolkit {
                 deliveryMode = ScheduleDeliveryMode.parse(readString(arguments.get("delivery_mode")), ScheduleDeliveryMode.WAKEUP);
                 overlapPolicy = OverlapPolicy.parse(readString(arguments.get("overlap_policy")), OverlapPolicy.SKIP_IF_BUSY);
             } catch (IllegalArgumentException ex) {
-                return ToolResult.error(ex.getMessage());
+                return ToolResult.error(DurableErrorSanitizer.toolFailureMessage(ex));
             }
             boolean quietOnNoAction = readBoolean(arguments.get("quiet_on_no_action"));
             boolean discardOnAbort = readBoolean(arguments.get("discard_on_abort"));
@@ -335,7 +336,7 @@ public final class ScheduleToolkit {
                 Map<String, Object> summary = summarize(record);
                 return ToolResult.okWithDetails(toJson(summary), summary);
             } catch (RuntimeException ex) {
-                return ToolResult.error("Failed to schedule recurring wakeup: " + ex.getMessage());
+                return ToolResult.error("Failed to schedule recurring wakeup: " + DurableErrorSanitizer.toolFailureMessage(ex));
             }
         }
     }

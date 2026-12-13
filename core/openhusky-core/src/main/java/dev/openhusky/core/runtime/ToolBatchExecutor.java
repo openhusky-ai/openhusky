@@ -3,6 +3,7 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.JournalEntryStatus;
 import dev.openhusky.core.durable.JournalResultPayload;
 import dev.openhusky.core.durable.ToolInvocationId;
@@ -23,6 +24,8 @@ import dev.openhusky.session.StaleSessionWriteException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -418,7 +421,7 @@ final class ToolBatchExecutor {
             parsedArgs = ToolInvocationRunner.parseArgsStrict(call.argumentsJson());
         } catch (Exception ex) {
             commitParallelPreDispatchError(ctx, call, tool,
-                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()), startNanos);
+                    ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + DurableErrorSanitizer.toolFailureMessage(ex)), startNanos);
             ctx.signal().throwIfAborted();
             return;
         }
@@ -545,9 +548,19 @@ final class ToolBatchExecutor {
         String modelId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().id() : null;
         String providerId = ctx.binding() != null && ctx.binding().model() != null ? ctx.binding().model().provider() : null;
 
-        Map<String, Object> pendingMeta = (ctx.handoffCount() > 0 || !runtime.profiles().isEmpty())
-                ? Map.of("handoffCount", ctx.handoffCount())
-                : Map.of();
+        Map<String, Object> pendingMeta = new LinkedHashMap<>();
+        if (ctx.handoffCount() > 0 || !runtime.profiles().isEmpty()) {
+            pendingMeta.put("handoffCount", ctx.handoffCount());
+        }
+        if (ctx.durableCtx() != null) {
+            pendingMeta.put(DurableTurnExecutor.META_TURN_ID, ctx.durableCtx().turnId());
+            if (ctx.durableCtx().executionIncarnation() != null) {
+                pendingMeta.put(DurableTurnExecutor.META_EXECUTION_INCARNATION,
+                        ctx.durableCtx().executionIncarnation());
+            }
+        }
+        Map<String, Object> finalPendingMeta = pendingMeta.isEmpty()
+                ? Map.of() : Collections.unmodifiableMap(pendingMeta);
 
         SessionEntry pendingEntry = ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.PendingApprovalEntry(
@@ -572,7 +585,7 @@ final class ToolBatchExecutor {
                         modelId,
                         providerId,
                         sr.policyFingerprint(),
-                        pendingMeta
+                        finalPendingMeta
                 ));
         ctx.ledger().closeWithoutPersisting();
         AgentLoop.emit(ctx.emitter(), new AgentEvent.ApprovalRequested(
@@ -740,8 +753,16 @@ final class ToolBatchExecutor {
                 }
                 long durationMs = Math.max(executionMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos()));
                 String errorMsg = ex instanceof AbortSignal.AbortedException aborted
-                        ? "Tool '" + toolName + "' aborted: " + aborted.getMessage()
-                        : "Tool execution failed: " + ex.getMessage();
+                        ? "Tool '" + toolName + "' aborted: " + DurableErrorSanitizer.toolFailureMessage(aborted)
+                        : "Tool execution failed: " + DurableErrorSanitizer.toolFailureMessage(ex);
+                if (durableCtx != null && dispatchState != null && dispatchState.isTimedOutUncertain()
+                        && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY
+                        && !ctx.signal().isAborted()) {
+                    ToolResult uncertain = toolRunner.markDispatchedUnknownOrThrow(
+                            toolName, errorMsg, durableCtx, dispatchState);
+                    return ctx.ledger().commitExternallyPersistedAndEmit(
+                            ctx.runId(), call, uncertain, durationMs, 0L, executionMs, false, ctx.emitter());
+                }
                 ToolResult err = ToolResult.error(errorMsg);
                 if (durableCtx != null) {
                     toolRunner.persistDurableToolFinished(
@@ -756,13 +777,14 @@ final class ToolBatchExecutor {
 
             @Override
             public ContentBlock.ToolResultBlock onTimeout(String timeoutMsg, long elapsedMs) {
-                if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                boolean uncertain = dispatchState != null && dispatchState.markTimedOutOrCancelled();
+                if (durableCtx != null && uncertain
                         && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY
                         && !ctx.signal().isAborted()) {
-                    ToolResult uncertain = toolRunner.markDispatchedUnknownOrThrow(
+                    ToolResult uncertainResult = toolRunner.markDispatchedUnknownOrThrow(
                             toolName, timeoutMsg, durableCtx, dispatchState);
                     return ctx.ledger().commitExternallyPersistedAndEmit(
-                            ctx.runId(), call, uncertain,
+                            ctx.runId(), call, uncertainResult,
                             Math.max(elapsedMs, AbortableTaskExecutor.elapsedMillis(prep.startNanos())),
                             0L, elapsedMs, false, ctx.emitter());
                 }
@@ -782,7 +804,7 @@ final class ToolBatchExecutor {
 
             @Override
             public ContentBlock.ToolResultBlock onRejected(RejectedExecutionException rejected) {
-                ToolResult err = ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage());
+                ToolResult err = ToolResult.error("Tool '" + toolName + "' rejected by executor: " + DurableErrorSanitizer.toolFailureMessage(rejected));
                 if (durableCtx != null) {
                     toolRunner.persistDurableToolFinished(
                             ctx.windowState(), call, prep.tool(), prep.parsedArgs(), null, err,

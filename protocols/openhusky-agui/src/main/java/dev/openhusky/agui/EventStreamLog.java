@@ -17,12 +17,20 @@ import java.util.function.Consumer;
  */
 public interface EventStreamLog {
 
+    /** Stable across writer handoffs, distinct for each fresh durable admission. */
+    record StreamIdentity(String sessionId, String incarnation) {}
+
     /**
      * An emitted {@link AgUiEvent} paired with its per-run monotonic {@code sequenceId}.
      * {@code sequenceId == 0} is reserved for synthetic snapshot events (e.g. reconstructed
      * {@code STATE_SNAPSHOT} / {@code MESSAGES_SNAPSHOT}) emitted on cursor fallback.
      */
-    record SequencedEvent(long sequenceId, AgUiEvent event) {
+    record SequencedEvent(long sequenceId, AgUiEvent event, StreamIdentity identity) {
+        /** For synthetic snapshots and direct, non-log delivery. */
+        public SequencedEvent(long sequenceId, AgUiEvent event) {
+            this(sequenceId, event, null);
+        }
+
         public SequencedEvent {
             if (sequenceId < 0L) {
                 throw new IllegalArgumentException("sequenceId must be >= 0: " + sequenceId);
@@ -40,9 +48,14 @@ public interface EventStreamLog {
             String openTextMessageId,
             String openReasoningId,
             List<String> openToolCallIds,
-            Integer openStepIndex
+            Integer openStepIndex,
+            boolean reasoningEnvelopeOnly
     ) {
         public static final OpenSpansSnapshot EMPTY = new OpenSpansSnapshot(null, null, List.of(), null);
+
+        public OpenSpansSnapshot(String text, String reasoning, List<String> calls, Integer step) {
+            this(text, reasoning, calls, step, false);
+        }
 
         public OpenSpansSnapshot {
             openTextMessageId = (openTextMessageId == null || openTextMessageId.isBlank()) ? null : openTextMessageId;
@@ -58,6 +71,32 @@ public interface EventStreamLog {
                     || !openToolCallIds.isEmpty()
                     || openStepIndex != null;
         }
+    }
+
+    /** Persisted ownership and cursor from one stream row. An unbound sessionId is not authorization. */
+    record StreamMetadata(String sessionId, long writerGeneration, boolean isTerminal,
+                          long lastSequenceId, Instant updatedAt, String incarnation) {
+        public StreamIdentity identity() {
+            return new StreamIdentity(sessionId, incarnation);
+        }
+
+        public StreamMetadata(String sessionId, long generation, boolean terminal, long lastSeq, Instant updatedAt) {
+            this(sessionId, generation, terminal, lastSeq, updatedAt, null);
+        }
+    }
+
+    default Optional<StreamMetadata> streamMetadata(String runId) {
+        return Optional.empty();
+    }
+
+    /** Atomically fences this generation without closing spans. A later or terminal writer is untouched. */
+    default boolean revokeWriter(String runId, long writerGeneration) {
+        return revokeWriter(runId, writerGeneration, null);
+    }
+
+    /** Reject a different incarnation even if its generation matches. */
+    default boolean revokeWriter(String runId, long writerGeneration, String incarnation) {
+        throw new UnsupportedOperationException("Durable logs must implement incarnation fencing");
     }
 
     /**
@@ -79,6 +118,24 @@ public interface EventStreamLog {
      */
     long append(String runId, AgUiEvent event);
 
+    /** Mutable logs must check the registered inline session and append under the same lock. */
+    default long append(String runId, String expectedThreadId, AgUiEvent event) {
+        verifyInlineOwner(runId, expectedThreadId);
+        return append(runId, event);
+    }
+
+    /** Mutable logs must check the registered inline session and terminalize under the same lock. */
+    default void markTerminal(String runId, String expectedThreadId) {
+        verifyInlineOwner(runId, expectedThreadId);
+        markTerminal(runId);
+    }
+
+    private void verifyInlineOwner(String runId, String expectedThreadId) {
+        if (threadIdForRun(runId).filter(expectedThreadId::equals).isEmpty()) {
+            throw new SecurityException("Missing or mismatched run stream binding");
+        }
+    }
+
     /**
      * Atomically claims writer ownership of {@code runId} for {@code writerGeneration} ({@code >= 1}).
      * Rejects stale generations ({@code writerGeneration < currentWriterGeneration}) with
@@ -91,9 +148,15 @@ public interface EventStreamLog {
         return new WriterClaimResult(writerGeneration, 0L, loadOpenSpans(runId), isTerminal(runId));
     }
 
+    /** Durable logs atomically prepare the incarnation and claim its writer. */
+    default WriterClaimResult claimWriterGeneration(String runId, String threadId, long generation, String incarnation) {
+        return claimWriterGeneration(runId, threadId, generation);
+    }
+
     /**
      * Appends an event strictly fenced by {@code writerGeneration} and optionally updates the
-     * persisted {@link OpenSpansSnapshot} ({@code null} leaves existing open spans unchanged;
+     * persisted {@link OpenSpansSnapshot} in the same transaction. Supply the snapshot immediately
+     * after this exact frame, including each individual synthetic closing frame ({@code null} leaves existing open spans unchanged;
      * {@link OpenSpansSnapshot#EMPTY} clears them).
      *
      * @throws StaleStreamWriteException if {@code writerGeneration} is stale
@@ -102,7 +165,13 @@ public interface EventStreamLog {
                               long writerGeneration,
                               AgUiEvent event,
                               OpenSpansSnapshot openSpans) {
-        return append(runId, event);
+        return appendFenced(runId, writerGeneration, null, event, openSpans);
+    }
+
+    /** Only the exact claimed incarnation and generation may append. An append cannot claim a writer. */
+    default long appendFenced(String runId, long generation, String incarnation, AgUiEvent event,
+                              OpenSpansSnapshot openSpans) {
+        throw new UnsupportedOperationException("Durable logs must implement incarnation fencing");
     }
 
     /**
@@ -143,7 +212,11 @@ public interface EventStreamLog {
      * @throws StaleStreamWriteException if {@code writerGeneration} is stale
      */
     default void markTerminalFenced(String runId, long writerGeneration) {
-        markTerminal(runId);
+        markTerminalFenced(runId, writerGeneration, null);
+    }
+
+    default void markTerminalFenced(String runId, long generation, String incarnation) {
+        throw new UnsupportedOperationException("Durable logs must implement incarnation fencing");
     }
 
     /**
@@ -161,6 +234,15 @@ public interface EventStreamLog {
      * capped at {@code limit}.
      */
     List<SequencedEvent> readAfter(String runId, long afterSequenceId, int limit);
+
+    /** Replayed and subscribed frames must carry the identity captured atomically with the payload. */
+    default List<SequencedEvent> readAfter(String runId, StreamIdentity expected, long afterSequenceId, int limit) {
+        var batch = readAfter(runId, afterSequenceId, limit);
+        for (var frame : batch) {
+            if (!expected.equals(frame.identity())) return List.of();
+        }
+        return batch;
+    }
 
     /**
      * Marks the run stream terminal (retains events for replay TTL and wakes active tailers).
@@ -184,6 +266,21 @@ public interface EventStreamLog {
     AutoCloseable subscribe(String runId, Consumer<SequencedEvent> listener);
 
     /**
+     * Subscribes to live events scoped to a specific {@link StreamIdentity}.
+     * Implementations must ignore delayed frames from a different session or incarnation without advancing
+     * the subscriber's sequence cursor.
+     */
+    default AutoCloseable subscribe(String runId, StreamIdentity expected, Consumer<SequencedEvent> listener) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(listener, "listener");
+        return subscribe(runId, frame -> {
+            if (expected.equals(frame.identity())) {
+                listener.accept(frame);
+            }
+        });
+    }
+
+    /**
      * Subscribes to terminal-state notification for {@code runId}.
      * Implementations must invoke {@code listener} when {@link #markTerminal(String)} is called
      * (or immediately if already terminal).
@@ -191,10 +288,33 @@ public interface EventStreamLog {
     AutoCloseable onTerminal(String runId, Runnable listener);
 
     /**
+     * Subscribes to terminal-state notification scoped to a specific {@link StreamIdentity}.
+     * Implementations must ignore delayed terminal signals belonging to a different session or incarnation.
+     */
+    default AutoCloseable onTerminal(String runId, StreamIdentity expected, Runnable listener) {
+        return onTerminal(runId, listener);
+    }
+
+    /**
      * Records the {@code threadId} owning {@code runId} for cross-pod status and
      * snapshot-fallback lookups.
      */
     void registerRunThread(String runId, String threadId);
+
+    /** Compare and delete the stream, frames and spans atomically under the stream lock. */
+    default void purgeIfIncarnationMatches(String runId, String incarnation) {
+        purgeIncarnation(runId, incarnation);
+    }
+
+    /** Delete only the specified durable incarnation, including its frames and open spans. */
+    default void purgeIncarnation(String runId, String incarnation) {
+        throw new UnsupportedOperationException("Durable logs must implement incarnation retention");
+    }
+
+    /** Bind a stream without taking over an existing durable incarnation. */
+    default void registerRunThread(String runId, String threadId, String incarnation) {
+        registerRunThread(runId, threadId);
+    }
 
     /**
      * Returns the {@code threadId} associated with {@code runId}, if known.

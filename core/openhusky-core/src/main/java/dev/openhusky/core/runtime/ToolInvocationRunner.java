@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.HandoffCommitSpec;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -87,8 +89,16 @@ final class ToolInvocationRunner {
                 || t instanceof DurableSessionConflictException;
     }
 
+    enum DispatchLifecycle {
+        INIT,
+        DISPATCHING,
+        DISPATCHED,
+        TIMED_OUT_BEFORE_DISPATCH,
+        TIMED_OUT_UNCERTAIN
+    }
+
     static final class DurableDispatchState {
-        volatile boolean dispatched;
+        private final AtomicReference<DispatchLifecycle> lifecycle = new AtomicReference<>(DispatchLifecycle.INIT);
         volatile boolean markedUnknownFailToModel;
         volatile String effectiveArgsJson;
         volatile String effectiveArgsDigest;
@@ -108,6 +118,49 @@ final class ToolInvocationRunner {
             this.skipWriteAhead = skipWriteAhead;
             this.retryApproved = retryApproved;
             this.approvalId = approvalId;
+        }
+
+        boolean tryBeginDispatch() {
+            return lifecycle.compareAndSet(DispatchLifecycle.INIT, DispatchLifecycle.DISPATCHING);
+        }
+
+        boolean completeDispatch() {
+            return lifecycle.compareAndSet(DispatchLifecycle.DISPATCHING, DispatchLifecycle.DISPATCHED);
+        }
+
+        /**
+         * Atomically coordinates timeout/cancellation with write-ahead dispatch (P0-2):
+         * returns {@code false} if timeout won strictly before write-ahead began (guaranteeing
+         * the worker will never dispatch or execute the tool), or {@code true} if write-ahead was
+         * already in flight or completed (forcing uncertain/UNKNOWN handling rather than FAILED).
+         */
+        boolean markTimedOutOrCancelled() {
+            while (true) {
+                DispatchLifecycle cur = lifecycle.get();
+                if (cur == DispatchLifecycle.INIT) {
+                    if (lifecycle.compareAndSet(DispatchLifecycle.INIT, DispatchLifecycle.TIMED_OUT_BEFORE_DISPATCH)) {
+                        return false;
+                    }
+                } else if (cur == DispatchLifecycle.TIMED_OUT_BEFORE_DISPATCH) {
+                    return false;
+                } else if (cur == DispatchLifecycle.DISPATCHING || cur == DispatchLifecycle.DISPATCHED) {
+                    if (lifecycle.compareAndSet(cur, DispatchLifecycle.TIMED_OUT_UNCERTAIN)) {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
+
+        boolean isTimedOut() {
+            DispatchLifecycle cur = lifecycle.get();
+            return cur == DispatchLifecycle.TIMED_OUT_BEFORE_DISPATCH
+                    || cur == DispatchLifecycle.TIMED_OUT_UNCERTAIN;
+        }
+
+        boolean isTimedOutUncertain() {
+            return lifecycle.get() == DispatchLifecycle.TIMED_OUT_UNCERTAIN;
         }
     }
 
@@ -213,7 +266,7 @@ final class ToolInvocationRunner {
         } catch (Exception ex) {
             return new SingleToolOutcome(
                     commitPreDispatchError(runId, windowState, call, tool,
-                            ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + ex.getMessage()),
+                            ToolResult.error("Invalid JSON arguments for tool '" + toolName + "': " + DurableErrorSanitizer.toolFailureMessage(ex)),
                             AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
@@ -394,18 +447,19 @@ final class ToolInvocationRunner {
             signal.throwIfAborted();
             return new SingleToolOutcome(committed, null, handoffCommitted);
         } catch (AbortSignal.AbortedException aborted) {
+            boolean uncertain = dispatchState != null && dispatchState.markTimedOutOrCancelled();
             if (signal.isAborted()) {
                 throw aborted;
             }
-            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+            if (durableCtx != null && uncertain
                     && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
                 return handleDispatchedUncertainInterrupt(
-                        runId, call, toolName, "Tool '" + toolName + "' aborted: " + aborted.getMessage(),
+                        runId, call, toolName, "Tool '" + toolName + "' aborted: " + DurableErrorSanitizer.toolFailureMessage(aborted),
                         startNanos, execStartNanos, safeApprovalWaitMs, emitter, ledger, durableCtx, dispatchState);
             }
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
-            ToolResult err = ToolResult.error("Tool '" + toolName + "' aborted: " + aborted.getMessage());
+            ToolResult err = ToolResult.error("Tool '" + toolName + "' aborted: " + DurableErrorSanitizer.toolFailureMessage(aborted));
             ContentBlock.ToolResultBlock block = commitFailedExecutionResult(
                     runId, windowState, call, tool, effectiveArgs, modifiedCanonicalJson, err,
                     totalDurationMs, safeApprovalWaitMs, executionMs, emitter, ledger, durableCtx, dispatchState);
@@ -421,7 +475,7 @@ final class ToolInvocationRunner {
             }
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             long totalDurationMs = Math.max(safeApprovalWaitMs + executionMs, AbortableTaskExecutor.elapsedMillis(startNanos));
-            ToolResult err = ToolResult.error("Tool execution failed: " + ex.getMessage());
+            ToolResult err = ToolResult.error("Tool execution failed: " + DurableErrorSanitizer.toolFailureMessage(ex));
             ContentBlock.ToolResultBlock block = commitFailedExecutionResult(
                     runId, windowState, call, tool, effectiveArgs, modifiedCanonicalJson, err,
                     totalDurationMs, safeApprovalWaitMs, executionMs, emitter, ledger, durableCtx, dispatchState);
@@ -644,24 +698,16 @@ final class ToolInvocationRunner {
                                             String reasonMessage,
                                             DurableToolContext durableCtx,
                                             DurableDispatchState dispatchState) {
-        durableCtx.journal().markUnknown(sessionId, durableCtx.ownership(), dispatchState.invocationId, null);
         String idemKey = dispatchState.invocationId.durableIdempotencyKey(sessionId);
+        Instant now = Instant.now();
+        UnknownEffectInfo info = new UnknownEffectInfo(dispatchState.invocationId, sessionId, durableCtx.stepIndex(),
+                toolName, idemKey, dispatchState.effectiveArgsJson, dispatchState.effectiveArgsDigest,
+                dispatchState.approvalId, dispatchState.policySnapshot, JournalEntryStatus.UNKNOWN, now, now);
+        if (!durableCtx.journal().recordOrMarkUnknown(durableCtx.ownership(), info, null)) {
+            throw new DurableSessionConflictException(sessionId, "Tool invocation already finalized: " + info.invocationId());
+        }
+        reasonMessage = DurableErrorSanitizer.sanitizeOrFallback(reasonMessage, "Tool interrupted");
         if (dispatchState.policySnapshot == ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION) {
-            Instant now = Instant.now();
-            UnknownEffectInfo info = new UnknownEffectInfo(
-                    dispatchState.invocationId,
-                    sessionId,
-                    durableCtx.stepIndex(),
-                    toolName,
-                    idemKey,
-                    dispatchState.effectiveArgsJson,
-                    dispatchState.effectiveArgsDigest != null ? dispatchState.effectiveArgsDigest : "",
-                    dispatchState.approvalId,
-                    dispatchState.policySnapshot,
-                    JournalEntryStatus.UNKNOWN,
-                    now,
-                    now
-            );
             throw new ToolUnknownEffectException(info, reasonMessage);
         }
         dispatchState.markedUnknownFailToModel = true;
@@ -727,7 +773,8 @@ final class ToolInvocationRunner {
 
                     @Override
                     public ToolResult onTimeout(String timeoutMessage, long elapsedMs) {
-                        if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+                        boolean uncertain = dispatchState != null && dispatchState.markTimedOutOrCancelled();
+                        if (durableCtx != null && uncertain
                                 && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY
                                 && !parentSignal.isAborted()) {
                             return markDispatchedUnknownOrThrow(toolName, timeoutMessage, durableCtx, dispatchState);
@@ -737,26 +784,28 @@ final class ToolInvocationRunner {
 
                     @Override
                     public ToolResult onRejected(RejectedExecutionException rejected) {
-                        return ToolResult.error("Tool '" + toolName + "' rejected by executor: " + rejected.getMessage());
+                        return ToolResult.error("Tool '" + toolName + "' rejected by executor: " + DurableErrorSanitizer.toolFailureMessage(rejected));
                     }
                 });
         try {
             return handle.await(parentSignal);
         } catch (CancellationException ce) {
+            boolean uncertain = dispatchState != null && dispatchState.markTimedOutOrCancelled();
             if (parentSignal.isAborted()) {
                 throw new AbortSignal.AbortedException(parentSignal.reason());
             }
-            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+            if (durableCtx != null && uncertain
                     && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
                 return markDispatchedUnknownOrThrow(
                         toolName, "Tool '" + toolName + "' cancelled", durableCtx, dispatchState);
             }
             return ToolResult.error("Tool '" + toolName + "' cancelled");
         } catch (AbortableTaskExecutor.TaskInterruptedException tie) {
+            boolean uncertain = dispatchState != null && dispatchState.markTimedOutOrCancelled();
             if (parentSignal.isAborted()) {
                 throw new AbortSignal.AbortedException(parentSignal.reason());
             }
-            if (durableCtx != null && dispatchState != null && dispatchState.dispatched
+            if (durableCtx != null && uncertain
                     && dispatchState.policySnapshot != ToolRecoveryPolicy.AUTO_RETRY) {
                 return markDispatchedUnknownOrThrow(
                         toolName, "Tool '" + toolName + "' interrupted", durableCtx, dispatchState);
@@ -802,43 +851,59 @@ final class ToolInvocationRunner {
             if (blockedMsg != null) {
                 return ToolResult.error(blockedMsg);
             }
-            // RFC-028 §6.1: Innermost terminal write-ahead DISPATCHED / CAS RETRY_APPROVED -> DISPATCHED
+            // RFC-028 §6.1 & P0-2: Innermost terminal atomic write-ahead DISPATCHED / CAS RETRY_APPROVED -> DISPATCHED
             // strictly after ToolInterceptor withArguments(...) transforms and final permission check!
             if (durableCtx != null && dispatchState != null) {
                 String canonicalArgs = safeSerializeArgs(inv.arguments(), "{}");
                 String argsDigest = ToolInvocationId.sha256LowerHex(canonicalArgs);
                 dispatchState.effectiveArgsJson = canonicalArgs;
                 dispatchState.effectiveArgsDigest = argsDigest;
-                if (dispatchState.retryApproved) {
-                    boolean claimed = durableCtx.journal().casRetryApprovedToDispatched(
-                            sessionId,
-                            durableCtx.ownership(),
-                            dispatchState.invocationId,
-                            inv.tool().spec().name(),
-                            argsDigest,
-                            null
-                    );
-                    if (!claimed) {
-                        throw new DurableSessionConflictException(sessionId,
-                                "Atomic CAS RETRY_APPROVED -> DISPATCHED failed for " + dispatchState.invocationId
-                                        + " (toolName or effectiveArgsDigest mismatch)");
+                if (dispatchState.retryApproved || !dispatchState.skipWriteAhead) {
+                    if (inv.context().abortSignal().isAborted()) {
+                        dispatchState.markTimedOutOrCancelled();
+                        throw new AbortSignal.AbortedException(inv.context().abortSignal().reason());
                     }
-                    dispatchState.dispatched = true;
-                } else if (!dispatchState.skipWriteAhead) {
-                    durableCtx.journal().recordDispatched(
-                            sessionId,
-                            durableCtx.ownership(),
-                            dispatchState.invocationId,
-                            durableCtx.stepIndex(),
-                            inv.tool().spec().name(),
-                            dispatchState.approvalId,
-                            canonicalArgs,
-                            argsDigest,
-                            dispatchState.policySnapshot,
-                            null
-                    );
-                    dispatchState.dispatched = true;
+                    if (!dispatchState.tryBeginDispatch()) {
+                        throw new AbortSignal.AbortedException("Tool timed out before write-ahead dispatch");
+                    }
+                    if (dispatchState.retryApproved) {
+                        boolean claimed = durableCtx.journal().casRetryApprovedToDispatched(
+                                sessionId,
+                                durableCtx.ownership(),
+                                dispatchState.invocationId,
+                                inv.tool().spec().name(),
+                                argsDigest,
+                                null
+                        );
+                        if (!claimed) {
+                            throw new DurableSessionConflictException(sessionId,
+                                    "Atomic CAS RETRY_APPROVED -> DISPATCHED failed for " + dispatchState.invocationId
+                                            + " (toolName or effectiveArgsDigest mismatch)");
+                        }
+                    } else {
+                        durableCtx.journal().recordDispatched(
+                                sessionId,
+                                durableCtx.ownership(),
+                                dispatchState.invocationId,
+                                durableCtx.stepIndex(),
+                                inv.tool().spec().name(),
+                                dispatchState.approvalId,
+                                canonicalArgs,
+                                argsDigest,
+                                dispatchState.policySnapshot,
+                                null
+                        );
+                    }
+                    if (!dispatchState.completeDispatch()) {
+                        throw new AbortSignal.AbortedException("Tool timed out during write-ahead dispatch");
+                    }
                 }
+            }
+            if (inv.context().abortSignal().isAborted()
+                    || (dispatchState != null && dispatchState.isTimedOut())) {
+                String reason = inv.context().abortSignal().reason();
+                throw new AbortSignal.AbortedException(
+                        reason != null ? reason : "Tool invocation timed out or cancelled before execution");
             }
             return inv.tool().execute(inv.context(), inv.arguments());
         };
@@ -849,7 +914,17 @@ final class ToolInvocationRunner {
             ToolInterceptor.Chain next = chain;
             chain = inv -> interceptor.intercept(inv, next);
         }
-        return chain.proceed(invocation);
+        ToolResult result = chain.proceed(invocation);
+        if (result == null || !result.isError()) {
+            return result;
+        }
+        // 适配器可能已将异常转换为工具错误，保留原有的多模态内容和格式。
+        List<ContentBlock> content = result.content().stream()
+                .map(block -> block instanceof ContentBlock.TextBlock text
+                        ? new ContentBlock.TextBlock(DurableErrorSanitizer.redactCredentials(text.text())) : block)
+                .toList();
+        return new ToolResult(content, true, result.stateNamespace(), result.stateDelta(),
+                DurableErrorSanitizer.sanitizeDetails(result.details()));
     }
 
     static String safeSerializeArgs(Map<String, Object> args, String fallback) {

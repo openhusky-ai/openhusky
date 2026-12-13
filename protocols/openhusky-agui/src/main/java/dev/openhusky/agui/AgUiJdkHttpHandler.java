@@ -124,6 +124,9 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         // Durable turn routes (opt-in when DurableTurnRuntime is wired on AgUiRunner — RFC-028 §7.2)
         if (runner.durableTurnRuntime() != null) {
             String eventsTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/events");
+            if (eventsTurnId == null) {
+                eventsTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/stream");
+            }
             if (eventsTurnId != null) {
                 if (!"GET".equals(method)) {
                     httpSupport.sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
@@ -295,9 +298,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         }
         try {
             AgUiHttpProtocol.SteerRequest req = AgUiHttpProtocol.parseSteerRequest(node);
-            boolean accepted = auth.principal() != null
-                    ? runner.steer(req.threadId(), auth.principal(), req.instruction())
-                    : runner.steer(req.threadId(), req.instruction());
+            boolean accepted = runner.steer(req.threadId(), auth.principal(), req.instruction());
             httpSupport.sendJson(exchange, 200, Map.of("accepted", accepted));
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {
@@ -384,7 +385,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                     ? req.turnId()
                     : runner.findDurableTurnIdForApproval(req.threadId(), req.approvalId()).orElse(null);
             if (durableTurnId != null) {
-                handleDurableApprove(exchange, durableTurnId, req.approvalId(), req.decision(), auth.principal());
+                handleDurableApprove(exchange, durableTurnId, req, auth.principal());
                 return;
             }
         }
@@ -567,6 +568,9 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
         try {
             AgUiHttpProtocol.SubmitTurnRequest req = AgUiHttpProtocol.parseSubmitTurnRequest(node);
             submitted = runner.submitTurn(auth.principal(), req.submission());
+            if (AgUiHttpProtocol.wantsEventStream(exchange.getRequestHeaders().getFirst("Accept"))) {
+                AgUiHttpProtocol.verifyStreamAccess(runner, submitted.turnId(), submitted.sessionId(), auth.principal());
+            }
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {
                 return;
@@ -618,6 +622,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 return;
             }
             view = found.get();
+            AgUiHttpProtocol.verifyStreamAccess(runner, turnId, query.get("threadId"), auth.principal());
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {
                 return;
@@ -673,12 +678,12 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
 
     private void handleDurableApprove(HttpExchange exchange,
                                       String turnId,
-                                      String approvalId,
-                                      ApprovalDecision decision,
+                                      AgUiHttpProtocol.ApproveRequest request,
                                       Principal principal) throws IOException {
         final TurnView resumed;
         try {
-            resumed = runner.resumeDurableApproval(principal, turnId, approvalId, decision);
+            AgUiHttpProtocol.verifyStreamAccess(runner, turnId, request.threadId(), principal);
+            resumed = runner.resumeDurableApproval(principal, turnId, request.approvalId(), request.decision());
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {
                 return;
@@ -722,9 +727,7 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             return;
         }
         try {
-            ThreadStatus status = auth.principal() != null
-                    ? runner.getThreadStatus(threadId, auth.principal())
-                    : runner.getThreadStatus(threadId);
+            ThreadStatus status = runner.getThreadStatus(threadId, auth.principal());
             httpSupport.sendJsonObject(exchange, 200, status);
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {

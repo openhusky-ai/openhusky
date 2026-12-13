@@ -129,6 +129,15 @@ public interface ScheduleStore {
      */
     boolean tryIncrementAutonomousWakeup(String sessionId, int maxAllowed, Instant now);
 
+    /** Return the original firing time if this claimed occurrence has already reserved quota. */
+    Optional<Instant> reservedDurableWakeup(ScheduleRecord claimed);
+
+    /**
+     * Atomically reserve one quota unit for the claimed schedule and fire count. Retries return the
+     * original occurrence time without charging again. Empty means the session limit was reached.
+     */
+    Optional<Instant> reserveDurableWakeup(ScheduleRecord claimed, int maxAllowed, Instant now);
+
     /**
      * Decrements the autonomous wakeup counter for {@code sessionId} (floored at {@code 0}),
      * refunding a previously reserved slot when wakeup delivery fails, is skipped, or is

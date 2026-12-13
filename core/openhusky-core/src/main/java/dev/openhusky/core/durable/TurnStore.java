@@ -2,6 +2,7 @@ package dev.openhusky.core.durable;
 
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.tool.Principal;
 
 import java.time.Duration;
@@ -21,27 +22,76 @@ public interface TurnStore {
     /**
      * Serializes durable submission per session:
      * <ol>
-     *   <li>On first durable adoption for {@code sessionId}, checks under session lease that no
-     *       inline run holds an active lease and no inline pending approval or unclosed inline
-     *       {@code AssistantMessage(tool_calls)} exists (throwing {@code SessionBusyException} or
+     *   <li>On first durable adoption for {@code sessionId}, atomically verifies ownership against any
+     *       existing {@code SessionHeader} or establishes the session's authoritative owner under the
+     *       session queue lock, checks that no inline run holds an active lease and no inline pending
+     *       approval or unclosed inline {@code AssistantMessage(tool_calls)} exists (throwing
+     *       {@code SessionAccessDeniedException}, {@code SessionBusyException}, or
      *       {@link DurableSessionConflictException} otherwise).</li>
+     *   <li>On subsequent submissions, enforces {@code accessPolicy} against the authoritative session
+     *       owner BEFORE idempotency deduplication, quota checks, or queueing.</li>
      *   <li>Rejects quarantined sessions with {@link SessionQuarantinedException}.</li>
      *   <li>Deduplicates {@code (sessionId, idempotencyKey)} BEFORE charging queue quotas, throwing
      *       {@link TurnIdempotencyConflictException} on digest mismatch.</li>
      *   <li>Enforces per-session and per-tenant {@link TurnQuotas}.</li>
-     *   <li>Allocates monotonic {@code seqNo} and inserts the {@link TurnStatus#QUEUED} turn atomically.</li>
+     *   <li>Allocates monotonic {@code seqNo} and a fresh immutable {@code executionIncarnation}, and
+     *       inserts the {@link TurnStatus#QUEUED} turn atomically.</li>
      * </ol>
      */
     TurnRecord submit(
             Principal principal,
+            SessionAccessPolicy accessPolicy,
             TurnSubmission submission,
             TurnQuotas quotas,
             Instant nowOverride
     );
 
+    /**
+     * Uses {@link SessionAccessPolicy#PRINCIPAL_ISOLATED} for admission and deduplication.
+     * Callers requiring unrestricted access must explicitly pass {@link SessionAccessPolicy#UNRESTRICTED}
+     * to the five-argument overload.
+     */
+    default TurnRecord submit(
+            Principal principal,
+            TurnSubmission submission,
+            TurnQuotas quotas,
+            Instant nowOverride
+    ) {
+        return submit(principal, SessionAccessPolicy.PRINCIPAL_ISOLATED, submission, quotas, nowOverride);
+    }
+
+    /** Backend-wide snapshot, using the backend clock if now is null. */
+    default TurnStoreMetrics queryMetrics(Instant now) {
+        return TurnStoreMetrics.EMPTY;
+    }
+
     Optional<TurnRecord> getTurn(String turnId);
 
     List<TurnRecord> listTurnsBySession(String sessionId, int limit);
+
+    /**
+     * Returns the authoritative active (non-terminal) turn for {@code sessionId} (checking reserved
+     * queue head first, then any pending {@link TurnStatus#QUEUED} turn), or {@link Optional#empty()}
+     * when the session has no active turn.
+     */
+    Optional<TurnRecord> findActiveTurn(String sessionId);
+
+    /**
+     * Returns {@code true} iff {@code sessionId} currently has any non-terminal durable turn
+     * ({@code QUEUED}, {@code RUNNING}, {@code SUSPENDED_WAITING_APPROVAL}, or
+     * {@code SUSPENDED_UNKNOWN_EFFECT}).
+     */
+    default boolean hasActiveTurn(String sessionId) {
+        return findActiveTurn(sessionId).isPresent();
+    }
+
+    /**
+     * Returns the authoritative owner {@link Principal} recorded for {@code sessionId} on durable
+     * admission (even before the first worker creates a {@code SessionHeader}), if known.
+     */
+    default Optional<Principal> getSessionOwner(String sessionId) {
+        return Optional.empty();
+    }
 
     /**
      * Dual-case head discovery and atomic session-lease + turn claim (RFC-028 §4.2):
@@ -81,6 +131,8 @@ public interface TurnStore {
     );
 
     /**
+     * If cancellation has already won, releases ownership and queues immediate cancellation
+     * cleanup instead. The same precedence applies on yield, retry, reclaim and finalization.
      * Transitions a {@code RUNNING} turn to {@link TurnStatus#SUSPENDED_WAITING_APPROVAL} or
      * {@link TurnStatus#SUSPENDED_UNKNOWN_EFFECT}, retains {@code active_turn_id}, and atomically
      * releases the session lease advancing {@code fencing_token = fencing_token + 1}.
@@ -142,7 +194,7 @@ public interface TurnStore {
 
     /**
      * Fail-closed session quarantine (e.g., {@code SESSION_BRANCH_DIVERGED}): marks the session
-     * queue {@code quarantined = TRUE}, fails the active turn, clears {@code active_turn_id = NULL},
+     * queue {@code quarantined = TRUE}, fails the active turn, preserves {@code active_turn_id} for inspection,
      * and advances {@code fencing_token = fencing_token + 1}.
      */
     TurnRecord quarantineSessionAndFailTurn(
@@ -176,8 +228,15 @@ public interface TurnStore {
      *       atomically cancels any undecided active approval.</li>
      * </ul>
      */
+    default TurnRecord requestCancel(String turnId, String actorPrincipalId, String reason, Instant nowOverride) {
+        var current = getTurn(turnId).orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+        return requestCancel(turnId, current.executionIncarnation(), actorPrincipalId, reason, nowOverride);
+    }
+
+    /** Verify the authorized incarnation under the same lock as the mutation. */
     TurnRecord requestCancel(
             String turnId,
+            String expectedIncarnation,
             String actorPrincipalId,
             String reason,
             Instant nowOverride
@@ -189,8 +248,17 @@ public interface TurnStore {
      * ({@link ContinuationPhase#APPROVAL_DECISION_READY}, retaining {@code active_turn_id}),
      * serialized strictly against {@link #requestCancel} (RFC-028 §6.3).
      */
+    default TurnRecord recordApprovalAndResume(String turnId, String approvalId, ApprovalDecision decision,
+                                               String actorPrincipalId, String policyFingerprint, Instant nowOverride) {
+        var current = getTurn(turnId).orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+        return recordApprovalAndResume(turnId, current.executionIncarnation(), approvalId, decision,
+                actorPrincipalId, policyFingerprint, nowOverride);
+    }
+
+    /** Verify the authorized incarnation before reading or recording the approval under the turn lock. */
     TurnRecord recordApprovalAndResume(
             String turnId,
+            String expectedIncarnation,
             String approvalId,
             ApprovalDecision decision,
             String actorPrincipalId,
@@ -209,5 +277,12 @@ public interface TurnStore {
      * {@code CANCELLED}) with {@code completed_at < cutoff} on non-quarantined sessions, cascading
      * journal, approval, and reconciliation audit rows.
      */
-    int purgeTerminalBefore(Instant cutoff, int maxBatchSize);
+    default int purgeTerminalBefore(Instant cutoff, int maxBatchSize) {
+        return purgeTerminalTurns(cutoff, maxBatchSize).size();
+    }
+
+    record PurgedTurn(String turnId, String executionIncarnation) {}
+
+    /** Return only identities actually deleted by this committed batch. */
+    List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize);
 }

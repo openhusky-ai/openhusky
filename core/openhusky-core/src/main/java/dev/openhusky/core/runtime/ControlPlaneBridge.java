@@ -3,13 +3,17 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.session.SessionEntry;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -23,6 +27,7 @@ final class ControlPlaneBridge {
     static final String META_INJECTED = "openhusky.injected";
     static final String META_INJECT_SOURCE = "openhusky.injectSource";
     static final String META_INJECT_COUNT = "openhusky.injectCount";
+    static final String META_CONSUMED_COMMAND_IDS = DurableTurnExecutor.META_CONSUMED_COMMAND_IDS;
 
     private static final int PREVIEW_MAX_CHARS = 240;
 
@@ -44,14 +49,92 @@ final class ControlPlaneBridge {
     private final AgentRuntime runtime;
     private final String sessionId;
     private final AtomicReference<String> pendingSteeringBuffer = new AtomicReference<>();
+    private final List<String> pendingSteerCommandIds = Collections.synchronizedList(new ArrayList<>());
+    private volatile long activeGeneration = 0L;
 
     ControlPlaneBridge(AgentRuntime runtime, String sessionId) {
         this.runtime = runtime;
         this.sessionId = sessionId;
     }
 
+    void bindGeneration(long generation) {
+        this.activeGeneration = Math.max(1L, generation);
+    }
+
+    long activeGeneration() {
+        return activeGeneration;
+    }
+
+    void releaseStaleInFlight(RunWindowState windowState, long generation) {
+        long effectiveGen = Math.max(1L, generation);
+        Set<String> committedIds = collectCommittedCommandIds(windowState.snapshotBranchAndProjection().branch());
+        runtime.controlPlane().releaseInFlightForStaleGeneration(sessionId, null, effectiveGen, committedIds);
+    }
+
+    static Set<String> collectCommittedCommandIds(List<SessionEntry> branch) {
+        if (branch == null || branch.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (SessionEntry entry : branch) {
+            if (entry instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.UserMessage um) {
+                addConsumedCommandIds(um.metadata(), ids);
+            }
+        }
+        return ids;
+    }
+
+    static List<String> extractConsumedCommandIds(Message message) {
+        if (message instanceof Message.UserMessage um) {
+            Set<String> ids = new LinkedHashSet<>();
+            addConsumedCommandIds(um.metadata(), ids);
+            return ids.isEmpty() ? List.of() : List.copyOf(ids);
+        }
+        return List.of();
+    }
+
+    private static void addConsumedCommandIds(Map<String, Object> meta, Set<String> target) {
+        if (meta == null || meta.isEmpty()) {
+            return;
+        }
+        Object raw = meta.get(META_CONSUMED_COMMAND_IDS);
+        if (raw instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (item != null) {
+                    target.add(String.valueOf(item));
+                }
+            }
+        }
+    }
+
+    void commitClaimedCommands(Collection<String> commandIds) {
+        long gen = activeGeneration;
+        if (gen > 0L && commandIds != null && !commandIds.isEmpty()) {
+            runtime.controlPlane().commitInFlightCommands(sessionId, commandIds, gen);
+        }
+    }
+
+    void commitConsumedIdsFromMessage(Message message) {
+        List<String> ids = extractConsumedCommandIds(message);
+        if (!ids.isEmpty()) {
+            commitClaimedCommands(ids);
+        }
+    }
+
+    List<String> consumeClaimedSteerCommandIds() {
+        synchronized (pendingSteerCommandIds) {
+            if (pendingSteerCommandIds.isEmpty()) {
+                return List.of();
+            }
+            List<String> copy = List.copyOf(pendingSteerCommandIds);
+            pendingSteerCommandIds.clear();
+            return copy;
+        }
+    }
+
     void resetSteeringBuffer() {
         pendingSteeringBuffer.set(null);
+        pendingSteerCommandIds.clear();
     }
 
     void pollAbort(String runId, AbortSignal.Controller controller) {
@@ -67,6 +150,10 @@ final class ControlPlaneBridge {
 
     void clearQueuedCommandsOnAbort(String runId) {
         pendingSteeringBuffer.set(null);
+        List<String> claimedSteers = consumeClaimedSteerCommandIds();
+        if (!claimedSteers.isEmpty()) {
+            commitClaimedCommands(claimedSteers);
+        }
         runtime.controlPlane().drainSteer(sessionId);
         while (runtime.controlPlane().pollFollowUp(sessionId).isPresent()) {
             // Discard stale follow-ups queued before abort so they never leak into the next run
@@ -93,12 +180,32 @@ final class ControlPlaneBridge {
     }
 
     InjectedBatch drainInjectMerged() {
-        return mergeInjects(runtime.controlPlane().drainInject(sessionId));
+        long gen = activeGeneration;
+        List<RunControlPlane.Command.Inject> claimed = gen > 0L
+                ? runtime.controlPlane().claimInjectInFlight(sessionId, null, gen)
+                : runtime.controlPlane().drainInject(sessionId);
+        InjectedBatch batch = mergeInjects(claimed);
+        if (batch == null && gen > 0L && claimed != null && !claimed.isEmpty()) {
+            List<String> blankIds = new ArrayList<>(claimed.size());
+            for (RunControlPlane.Command.Inject cmd : claimed) {
+                if (cmd != null && cmd.commandId() != null) {
+                    blankIds.add(cmd.commandId());
+                }
+            }
+            commitClaimedCommands(blankIds);
+        }
+        return batch;
     }
 
     static InjectedBatch mergeInjects(List<RunControlPlane.Command.Inject> drained) {
         if (drained == null || drained.isEmpty()) {
             return null;
+        }
+        List<String> allCommandIds = new ArrayList<>(drained.size());
+        for (RunControlPlane.Command.Inject cmd : drained) {
+            if (cmd != null && cmd.commandId() != null) {
+                allCommandIds.add(cmd.commandId());
+            }
         }
         List<RunControlPlane.Command.Inject> effective = deduplicateScheduleRetries(drained);
         List<String> texts = new ArrayList<>(effective.size());
@@ -129,6 +236,9 @@ final class ControlPlaneBridge {
         mergedMeta.put(META_INJECTED, Boolean.TRUE);
         mergedMeta.put(META_INJECT_SOURCE, effectiveSource);
         mergedMeta.put(META_INJECT_COUNT, count);
+        if (!allCommandIds.isEmpty()) {
+            mergedMeta.put(META_CONSUMED_COMMAND_IDS, List.copyOf(allCommandIds));
+        }
         return new InjectedBatch(
                 String.join("\n\n", texts),
                 effectiveSource,
@@ -217,15 +327,33 @@ final class ControlPlaneBridge {
     }
 
     private String drainControlPlaneSteeringOnly() {
-        List<RunControlPlane.Command.Steer> drained = runtime.controlPlane().drainSteer(sessionId);
-        if (drained.isEmpty()) {
+        long gen = activeGeneration;
+        List<RunControlPlane.Command.Steer> drained = gen > 0L
+                ? runtime.controlPlane().claimSteerInFlight(sessionId, null, gen)
+                : runtime.controlPlane().drainSteer(sessionId);
+        if (drained == null || drained.isEmpty()) {
             return null;
         }
         List<String> texts = new ArrayList<>(drained.size());
+        List<String> blankIds = null;
         for (RunControlPlane.Command.Steer cmd : drained) {
+            if (cmd == null) {
+                continue;
+            }
             if (cmd.text() != null && !cmd.text().isBlank()) {
                 texts.add(cmd.text());
+                if (gen > 0L && cmd.commandId() != null) {
+                    pendingSteerCommandIds.add(cmd.commandId());
+                }
+            } else if (gen > 0L && cmd.commandId() != null) {
+                if (blankIds == null) {
+                    blankIds = new ArrayList<>();
+                }
+                blankIds.add(cmd.commandId());
             }
+        }
+        if (blankIds != null) {
+            commitClaimedCommands(blankIds);
         }
         return texts.isEmpty() ? null : String.join("\n", texts);
     }

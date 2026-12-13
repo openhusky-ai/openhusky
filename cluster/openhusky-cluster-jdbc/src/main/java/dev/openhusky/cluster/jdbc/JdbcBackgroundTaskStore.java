@@ -233,12 +233,9 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markTerminalIfRunning(String taskId,
-                                         BackgroundTaskStatus status,
-                                         String resultText,
-                                         String errorMessage,
-                                         Map<String, Object> details,
-                                         Instant completedAt) {
+    public boolean markTerminalIfRunningAndBound(String taskId, String expectedDurableTurnId,
+                                                  BackgroundTaskStatus status, String resultText, String errorMessage,
+                                                  Map<String, Object> details, Instant completedAt) {
         Objects.requireNonNull(status, "status");
         if (!status.isTerminal()) {
             throw new IllegalArgumentException("Status must be terminal: " + status);
@@ -263,6 +260,9 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
                     }
                     currentStatus = BackgroundTaskStatus.valueOf(rs.getString(1));
                     currentDetails = decodeDetails(rs.getString(2));
+                    if (expectedDurableTurnId != null && !expectedDurableTurnId.equals(currentDetails.get("durableTurnId"))) {
+                        return false;
+                    }
                 }
             }
 
@@ -293,7 +293,8 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markSuspendedIfRunning(String taskId, String approvalId, String toolName, Instant updatedAt) {
+    public boolean markSuspendedIfRunningAndBound(String taskId, String expectedDurableTurnId,
+                                                   String approvalId, String toolName, Instant updatedAt) {
         if (taskId == null || taskId.isBlank()) {
             return false;
         }
@@ -314,6 +315,9 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
                     }
                     currentStatus = BackgroundTaskStatus.valueOf(rs.getString(1));
                     currentDetails = decodeDetails(rs.getString(2));
+                    if (expectedDurableTurnId != null && !expectedDurableTurnId.equals(currentDetails.get("durableTurnId"))) {
+                        return false;
+                    }
                 }
             }
             if (currentStatus != BackgroundTaskStatus.RUNNING) {
@@ -344,7 +348,7 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
     }
 
     @Override
-    public boolean markResumedRunning(String taskId, String ownerInstanceId, Instant heartbeatAt) {
+    public boolean markResumedRunning(String taskId, String ownerInstanceId, Instant heartbeatAt, Map<String, Object> details) {
         if (taskId == null || taskId.isBlank()) {
             return false;
         }
@@ -352,6 +356,7 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
         String sql = "UPDATE " + tasksTable
                 + " SET status = ?, error_message = NULL, owner_instance_id = ?,"
                 + " heartbeat_at = ?, updated_at = ?, completed_at = NULL"
+                + (details == null ? "" : ", details_json = ?")
                 + " WHERE task_id = ? AND status <> ?";
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -359,8 +364,12 @@ public final class JdbcBackgroundTaskStore implements BackgroundTaskStore {
             ps.setString(2, ownerInstanceId);
             JdbcSupport.setTimestampUtc(ps, 3, effective);
             JdbcSupport.setTimestampUtc(ps, 4, effective);
-            ps.setString(5, taskId);
-            ps.setString(6, BackgroundTaskStatus.RUNNING.name());
+            int index = 5;
+            if (details != null) {
+                ps.setString(index++, encodeDetails(details));
+            }
+            ps.setString(index++, taskId);
+            ps.setString(index, BackgroundTaskStatus.RUNNING.name());
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error resuming background task " + taskId, e);

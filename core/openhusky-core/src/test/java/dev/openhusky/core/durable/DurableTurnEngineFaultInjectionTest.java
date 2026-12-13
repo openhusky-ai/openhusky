@@ -652,7 +652,7 @@ class DurableTurnEngineFaultInjectionTest {
                                                ContinuationCheckpoint cp, Instant nowOverride) {
                 TurnRecord saved = super.updateCheckpoint(turnId, ownership, cp, nowOverride);
                 if (cp.guardrailDecision() == GuardrailDecision.BLOCK_REDACTED
-                        && cp.phase() == ContinuationPhase.INITIAL_INPUT_PENDING
+                        && cp.phase() == ContinuationPhase.FINALIZATION_PENDING
                         && crashAfterDecision.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Crash right after persisting BLOCK_REDACTED decision");
                 }
@@ -671,6 +671,7 @@ class DurableTurnEngineFaultInjectionTest {
 
             TurnRecord tRedacted = durable.submit(ALICE, TurnSubmission.text("s-gr-red", "My SSN is 123"));
             durable.processNextTurnOnce(); // crashes right after persisting guardrailDecision
+            assertFalse(crashAfterDecision.get());
             durable.processNextTurnOnce(); // recovers and writes redacted + refusal idempotently
 
             TurnRecord doneRed = durable.getTurn(ALICE, tRedacted.turnId()).orElseThrow();
@@ -1581,9 +1582,12 @@ class DurableTurnEngineFaultInjectionTest {
         private final TurnStore delegate;
         InterceptingTurnStore(TurnStore delegate) { this.delegate = delegate; }
 
+        @Override public TurnRecord submit(Principal p, SessionAccessPolicy ap, TurnSubmission s, TurnQuotas q, Instant n) { return delegate.submit(p, ap, s, q, n); }
         @Override public TurnRecord submit(Principal p, TurnSubmission s, TurnQuotas q, Instant n) { return delegate.submit(p, s, q, n); }
         @Override public Optional<TurnRecord> getTurn(String turnId) { return delegate.getTurn(turnId); }
         @Override public List<TurnRecord> listTurnsBySession(String sessionId, int limit) { return delegate.listTurnsBySession(sessionId, limit); }
+        @Override public Optional<TurnRecord> findActiveTurn(String sessionId) { return delegate.findActiveTurn(sessionId); }
+        @Override public Optional<Principal> getSessionOwner(String sessionId) { return delegate.getSessionOwner(sessionId); }
         @Override public Optional<ClaimedTurn> claimNextRunnable(String owner, Duration ttl, Instant n) { return delegate.claimNextRunnable(owner, ttl, n); }
         @Override public boolean renewHeartbeat(String turnId, DurableOwnership o, Duration ttl, Instant n) { return delegate.renewHeartbeat(turnId, o, ttl, n); }
         @Override public TurnRecord updateCheckpoint(String turnId, DurableOwnership o, ContinuationCheckpoint cp, Instant n) { return delegate.updateCheckpoint(turnId, o, cp, n); }
@@ -1593,12 +1597,12 @@ class DurableTurnEngineFaultInjectionTest {
         @Override public TurnRecord markTerminal(String turnId, DurableOwnership o, TurnStatus s, ContinuationCheckpoint cp, RunTerminationReason r, String fo, String ec, String em, Instant n) { return delegate.markTerminal(turnId, o, s, cp, r, fo, ec, em, n); }
         @Override public TurnRecord quarantineSessionAndFailTurn(String turnId, DurableOwnership o, String qr, String ec, String em, Instant n) { return delegate.quarantineSessionAndFailTurn(turnId, o, qr, ec, em, n); }
         @Override public List<TurnRecord> reclaimStaleRunning(int maxBatch, Duration backoff, Instant n) { return delegate.reclaimStaleRunning(maxBatch, backoff, n); }
-        @Override public TurnRecord requestCancel(String turnId, String actor, String reason, Instant n) { return delegate.requestCancel(turnId, actor, reason, n); }
-        @Override public TurnRecord recordApprovalAndResume(String turnId, String apprId, ApprovalDecision dec, String actor, String fp, Instant n) { return delegate.recordApprovalAndResume(turnId, apprId, dec, actor, fp, n); }
+        @Override public TurnRecord requestCancel(String turnId, String incarnation, String actor, String reason, Instant n) { return delegate.requestCancel(turnId, incarnation, actor, reason, n); }
+        @Override public TurnRecord recordApprovalAndResume(String turnId, String incarnation, String apprId, ApprovalDecision dec, String actor, String fp, Instant n) { return delegate.recordApprovalAndResume(turnId, incarnation, apprId, dec, actor, fp, n); }
         @Override public boolean isDurableMode(String sessionId) { return delegate.isDurableMode(sessionId); }
         @Override public boolean isQuarantined(String sessionId) { return delegate.isQuarantined(sessionId); }
         @Override public Optional<String> getQuarantineReason(String sessionId) { return delegate.getQuarantineReason(sessionId); }
-        @Override public int purgeTerminalBefore(Instant cutoff, int maxBatchSize) { return delegate.purgeTerminalBefore(cutoff, maxBatchSize); }
+        @Override public List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize) { return delegate.purgeTerminalTurns(cutoff, maxBatchSize); }
     }
 
     private static class InterceptingJournal implements ToolExecutionJournal {
@@ -1608,9 +1612,13 @@ class DurableTurnEngineFaultInjectionTest {
         @Override public JournalEntry recordDispatched(String s, DurableOwnership o, ToolInvocationId id, int step, String tn, String a, String args, String dig, ToolRecoveryPolicy p, Instant n) { return delegate.recordDispatched(s, o, id, step, tn, a, args, dig, p, n); }
         @Override public JournalCommitResult recordFinishedAtomic(String s, DurableOwnership o, ToolInvocationId id, int step, String tn, String a, String args, String dig, ToolRecoveryPolicy p, JournalEntryStatus st, JournalResultPayload pay, HandoffCommitSpec ho, Instant n) { return delegate.recordFinishedAtomic(s, o, id, step, tn, a, args, dig, p, st, pay, ho, n); }
         @Override public boolean casRetryApprovedToDispatched(String s, DurableOwnership o, ToolInvocationId id, String tn, String dig, Instant n) { return delegate.casRetryApprovedToDispatched(s, o, id, tn, dig, n); }
+        @Override public boolean recordOrMarkUnknown(DurableOwnership o, UnknownEffectInfo info, Instant n) {
+            return delegate.recordOrMarkUnknown(o, info, n);
+        }
         @Override public boolean markUnknown(String s, DurableOwnership o, ToolInvocationId id, Instant n) { return delegate.markUnknown(s, o, id, n); }
         @Override public List<SessionEntry.StatePatchEntry> flushPendingReconciledStatePatches(String s, DurableOwnership o, String tid, String aid, Instant n) { return delegate.flushPendingReconciledStatePatches(s, o, tid, aid, n); }
         @Override public ReconciliationOutcome reconcile(String tid, ToolInvocationId id, ReconciliationResolution res, String op, Instant n) { return delegate.reconcile(tid, id, res, op, n); }
+        @Override public ReconciliationOutcome reconcile(String tid, String incarnation, ToolInvocationId id, ReconciliationResolution res, String op, Instant n) { return delegate.reconcile(tid, incarnation, id, res, op, n); }
         @Override public Optional<JournalEntry> get(ToolInvocationId id) { return delegate.get(id); }
         @Override public List<JournalEntry> listByAssistantEntry(String tid, String aid) { return delegate.listByAssistantEntry(tid, aid); }
         @Override public List<JournalEntry> listByTurn(String tid) { return delegate.listByTurn(tid); }

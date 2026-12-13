@@ -3,6 +3,7 @@ package dev.openhusky.core.durable;
 import dev.openhusky.core.runtime.RunTerminationReason;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -32,10 +33,13 @@ public record ContinuationCheckpoint(
         String pendingFinalOutputText,
         String pendingErrorCode,
         String pendingErrorMessage,
-        String activeHandoffTargetProfileId
+        String activeHandoffTargetProfileId,
+        int cleanupAttempts,
+        List<String> blockedCommandIds
 ) {
     public ContinuationCheckpoint {
         phase = Objects.requireNonNull(phase, "phase");
+        blockedCommandIds = List.copyOf(blockedCommandIds);
         if (turnIndex <= 0) {
             turnIndex = 1;
         }
@@ -49,6 +53,78 @@ public record ContinuationCheckpoint(
             handoffCount = 0;
         }
         guardrailDecision = guardrailDecision == null ? GuardrailDecision.NONE : guardrailDecision;
+        if (cleanupAttempts < 0) {
+            cleanupAttempts = 0;
+        }
+    }
+
+    public ContinuationCheckpoint(
+            ContinuationPhase phase,
+            int turnIndex,
+            int totalSteps,
+            int stepInTurn,
+            boolean activeStepInProgress,
+            int handoffCount,
+            String activeProfileId,
+            String effectiveModelId,
+            String effectiveProviderId,
+            String lastCommittedEntryId,
+            String activeAssistantEntryId,
+            String activeApprovalId,
+            String unknownToolCallId,
+            long inputTokens,
+            long outputTokens,
+            long totalTokens,
+            double totalCostUsd,
+            Instant deadlineAt,
+            GuardrailDecision guardrailDecision,
+            RunTerminationReason pendingTerminationReason,
+            String pendingFinalOutputText,
+            String pendingErrorCode,
+            String pendingErrorMessage,
+            String activeHandoffTargetProfileId
+    ) {
+        this(phase, turnIndex, totalSteps, stepInTurn, activeStepInProgress, handoffCount,
+                activeProfileId, effectiveModelId, effectiveProviderId,
+                lastCommittedEntryId, activeAssistantEntryId, activeApprovalId, unknownToolCallId,
+                inputTokens, outputTokens, totalTokens, totalCostUsd, deadlineAt,
+                guardrailDecision, pendingTerminationReason, pendingFinalOutputText,
+                pendingErrorCode, pendingErrorMessage, activeHandoffTargetProfileId, 0);
+    }
+
+    public ContinuationCheckpoint(
+            ContinuationPhase phase,
+            int turnIndex,
+            int totalSteps,
+            int stepInTurn,
+            boolean activeStepInProgress,
+            int handoffCount,
+            String activeProfileId,
+            String effectiveModelId,
+            String effectiveProviderId,
+            String lastCommittedEntryId,
+            String activeAssistantEntryId,
+            String activeApprovalId,
+            String unknownToolCallId,
+            long inputTokens,
+            long outputTokens,
+            long totalTokens,
+            double totalCostUsd,
+            Instant deadlineAt,
+            GuardrailDecision guardrailDecision,
+            RunTerminationReason pendingTerminationReason,
+            String pendingFinalOutputText,
+            String pendingErrorCode,
+            String pendingErrorMessage,
+            String activeHandoffTargetProfileId,
+            int cleanupAttempts
+    ) {
+        this(phase, turnIndex, totalSteps, stepInTurn, activeStepInProgress, handoffCount,
+                activeProfileId, effectiveModelId, effectiveProviderId,
+                lastCommittedEntryId, activeAssistantEntryId, activeApprovalId, unknownToolCallId,
+                inputTokens, outputTokens, totalTokens, totalCostUsd, deadlineAt,
+                guardrailDecision, pendingTerminationReason, pendingFinalOutputText,
+                pendingErrorCode, pendingErrorMessage, activeHandoffTargetProfileId, cleanupAttempts, List.of());
     }
 
     public static ContinuationCheckpoint initial(String profileId, String modelId, String providerId) {
@@ -76,7 +152,8 @@ public record ContinuationCheckpoint(
                 null,
                 null,
                 null,
-                null
+                null,
+                0
         );
     }
 
@@ -109,6 +186,8 @@ public record ContinuationCheckpoint(
         private String pendingErrorCode;
         private String pendingErrorMessage;
         private String activeHandoffTargetProfileId;
+        private int cleanupAttempts;
+        private List<String> blockedCommandIds;
 
         private Builder(ContinuationCheckpoint src) {
             this.phase = src.phase;
@@ -135,6 +214,8 @@ public record ContinuationCheckpoint(
             this.pendingErrorCode = src.pendingErrorCode;
             this.pendingErrorMessage = src.pendingErrorMessage;
             this.activeHandoffTargetProfileId = src.activeHandoffTargetProfileId;
+            this.cleanupAttempts = src.cleanupAttempts;
+            this.blockedCommandIds = src.blockedCommandIds;
         }
 
         public Builder phase(ContinuationPhase phase) { this.phase = phase; return this; }
@@ -161,6 +242,9 @@ public record ContinuationCheckpoint(
         public Builder pendingErrorCode(String pendingErrorCode) { this.pendingErrorCode = pendingErrorCode; return this; }
         public Builder pendingErrorMessage(String pendingErrorMessage) { this.pendingErrorMessage = pendingErrorMessage; return this; }
         public Builder activeHandoffTargetProfileId(String activeHandoffTargetProfileId) { this.activeHandoffTargetProfileId = activeHandoffTargetProfileId; return this; }
+        public Builder cleanupAttempts(int cleanupAttempts) { this.cleanupAttempts = cleanupAttempts; return this; }
+
+        public Builder blockedCommandIds(List<String> ids) { this.blockedCommandIds = ids; return this; }
 
         public ContinuationCheckpoint build() {
             return new ContinuationCheckpoint(
@@ -169,7 +253,7 @@ public record ContinuationCheckpoint(
                     lastCommittedEntryId, activeAssistantEntryId, activeApprovalId, unknownToolCallId,
                     inputTokens, outputTokens, totalTokens, totalCostUsd, deadlineAt,
                     guardrailDecision, pendingTerminationReason, pendingFinalOutputText,
-                    pendingErrorCode, pendingErrorMessage, activeHandoffTargetProfileId
+                    pendingErrorCode, pendingErrorMessage, activeHandoffTargetProfileId, cleanupAttempts, blockedCommandIds
             );
         }
     }

@@ -12,6 +12,7 @@ import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -118,11 +119,21 @@ final class ConcurrentRunAdmission {
                     handoffMessage = Message.UserMessage.of(lateFollowUp.get().text());
                     handoffTriggerSource = "HANDOFF_FOLLOW_UP";
                 } else {
-                    ControlPlaneBridge.InjectedBatch lateInject =
-                            ControlPlaneBridge.mergeInjects(runtime.controlPlane().drainInject(sessionId));
+                    long leaseEpoch = Math.max(1L, reacquired.get().fencingToken());
+                    List<RunControlPlane.Command.Inject> claimed =
+                            runtime.controlPlane().claimInjectInFlight(sessionId, null, leaseEpoch);
+                    ControlPlaneBridge.InjectedBatch lateInject = ControlPlaneBridge.mergeInjects(claimed);
                     if (lateInject != null) {
                         handoffMessage = lateInject.toUserMessage();
                         handoffTriggerSource = "INJECT_WAKEUP";
+                    } else if (claimed != null && !claimed.isEmpty()) {
+                        List<String> blankIds = new ArrayList<>(claimed.size());
+                        for (RunControlPlane.Command.Inject c : claimed) {
+                            if (c != null && c.commandId() != null) {
+                                blankIds.add(c.commandId());
+                            }
+                        }
+                        runtime.controlPlane().commitInFlightCommands(sessionId, blankIds, leaseEpoch);
                     }
                 }
             } catch (Throwable ex) {
@@ -163,10 +174,22 @@ final class ConcurrentRunAdmission {
         if (!runtime.leaseManager().isLeased(sessionId)) {
             Optional<SessionLease> handedOff = leaseRunner.tryAcquireLease("prompt");
             if (handedOff.isPresent()) {
-                List<RunControlPlane.Command.Steer> drained = runtime.controlPlane().drainSteer(sessionId);
+                long leaseEpoch = Math.max(1L, handedOff.get().fencingToken());
+                List<RunControlPlane.Command.Steer> drained =
+                        runtime.controlPlane().claimSteerInFlight(sessionId, null, leaseEpoch);
                 String merged = mergeSteerTexts(drained);
                 if (merged != null) {
-                    return executePromptUnderLease(handedOff.get(), Message.UserMessage.of(merged),
+                    List<String> steerCmdIds = new ArrayList<>();
+                    for (RunControlPlane.Command.Steer s : drained) {
+                        if (s != null && s.commandId() != null) {
+                            steerCmdIds.add(s.commandId());
+                        }
+                    }
+                    Map<String, Object> steerMeta = steerCmdIds.isEmpty()
+                            ? Map.of("steering", Boolean.TRUE)
+                            : Map.of("steering", Boolean.TRUE,
+                                    ControlPlaneBridge.META_CONSUMED_COMMAND_IDS, List.copyOf(steerCmdIds));
+                    return executePromptUnderLease(handedOff.get(), Message.UserMessage.of(merged, steerMeta),
                             runConfig, effectiveParent, inheritedAttributes, perRunListener);
                 }
                 handedOff.get().close();

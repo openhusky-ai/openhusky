@@ -33,7 +33,8 @@ public record JournalResultPayload(
         }
         content = content == null ? List.of() : List.copyOf(content);
         stateDelta = DurableJsonCodec.nullPreservingUnmodifiableCopy(stateDelta);
-        details = DurableJsonCodec.nullPreservingUnmodifiableCopy(details);
+        details = DurableJsonCodec.nullPreservingUnmodifiableCopy(
+                isError ? DurableErrorSanitizer.sanitizeDetails(details) : details);
         approvalModification = (approvalModification == null || approvalModification.isBlank())
                 ? null : approvalModification;
         skippedReason = (skippedReason == null || skippedReason.isBlank()) ? null : skippedReason;

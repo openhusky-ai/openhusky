@@ -2,12 +2,15 @@ package dev.openhusky.spring;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.openhusky.agui.AgUiEvent;
 import dev.openhusky.agui.AgUiRunner;
 import dev.openhusky.agui.DurableAgUiStreamBridge;
 import dev.openhusky.agui.EventStreamLog;
+import dev.openhusky.agui.InMemoryEventStreamLog;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.StopReason;
+import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
 import dev.openhusky.ai.provider.LlmProvider;
 import dev.openhusky.ai.transport.ProviderConfig;
@@ -15,18 +18,26 @@ import dev.openhusky.cluster.jdbc.JdbcApprovalStore;
 import dev.openhusky.cluster.jdbc.JdbcToolExecutionJournal;
 import dev.openhusky.cluster.jdbc.JdbcTurnStore;
 import dev.openhusky.cluster.jdbc.agui.JdbcEventStreamLog;
+import dev.openhusky.core.durable.AdmissionInputSanitizer;
 import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.durable.InMemoryApprovalStore;
 import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
 import dev.openhusky.core.durable.InMemoryTurnStore;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
+import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.otel.OtelDurableTurnObserver;
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
@@ -38,6 +49,8 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import javax.sql.DataSource;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -98,9 +111,11 @@ class OpenHuskyDurableAutoConfigurationTest {
 
     @Test
     void enabledInMemoryWiresDurableBeansOtelObserverAndAgUiRunner() {
+        var reader = InMemoryMetricReader.create();
         contextRunner
                 .withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
-                .withBean(OpenTelemetry.class, OpenTelemetry::noop)
+                .withBean(OpenTelemetry.class, () -> OpenTelemetrySdk.builder()
+                        .setMeterProvider(SdkMeterProvider.builder().registerMetricReader(reader).build()).build())
                 .withPropertyValues(
                         "openhusky.durable.enabled=true",
                         "openhusky.durable.worker-enabled=false",
@@ -116,8 +131,116 @@ class OpenHuskyDurableAutoConfigurationTest {
                     assertThat(context).hasSingleBean(OtelDurableTurnObserver.class);
                     DurableTurnRuntime durable = context.getBean(DurableTurnRuntime.class);
                     assertThat(durable.isWorkerEnabled()).isFalse();
+                    var turn = durable.submit(Principal.anonymous(), TurnSubmission.builder("legacy", "hello").build());
+                    assertThat(turn.maxYields()).isEqualTo(7);
+                    assertThat(reader.collectAllMetrics()).anyMatch(m ->
+                            m.getName().equals("openhusky.durable.turns.cleanup_backlog")
+                                    && m.getLongGaugeData().getPoints().size() == 1);
                     assertThat(context.getBean(AgUiRunner.class).durableTurnRuntime()).isSameAs(durable);
                 });
+    }
+
+    @Test
+    void durableDefaultsPersistWhenSubmissionOmitsOverrides() {
+        contextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false",
+                        "openhusky.durable.default-max-attempts=8", "openhusky.durable.default-max-yields=12")
+                .run(context -> {
+                    var durable = context.getBean(DurableTurnRuntime.class);
+                    var turn = durable.submit(Principal.anonymous(), TurnSubmission.builder("s", "hello").build());
+                    var persisted = context.getBean(TurnStore.class).getTurn(turn.turnId()).orElseThrow();
+                    assertThat(persisted.maxAttempts()).isEqualTo(8);
+                    assertThat(persisted.maxYields()).isEqualTo(12);
+                });
+    }
+
+    @Test
+    void mvcEnforcesPersistedStreamOwnershipAndAdmissionRules() {
+        webContextRunner.withBean(LlmProvider.class, OpenHuskyDurableAutoConfigurationTest::simpleProvider)
+                .withBean(SpringAgUiPrincipalResolver.class, () -> request ->
+                        Principal.of("user", request.getHeader("X-Tenant")))
+                .withBean(AdmissionInputSanitizer.class, () -> (principal, session, input) -> {
+                    if (session.endsWith("_QUOTA_EXCEEDED")) {
+                        throw new DurableException(session, "Bearer exampleSecret jdbc:h2:mem:privateDb");
+                    }
+                    return input;
+                })
+                .withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false",
+                        "openhusky.runtime.session-access-policy=PRINCIPAL_ISOLATED")
+                .run(context -> {
+                    MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    var durable = context.getBean(DurableTurnRuntime.class);
+                    durable.submit(Principal.of("user", "a"), TurnSubmission.builder("a", "hi").turnId("t").build());
+                    durable.submit(Principal.of("user", "b"), TurnSubmission.builder("b", "hi").build());
+                    for (String route : List.of("/steer", "/follow-up", "/abort")) {
+                        mvc.perform(post("/agui" + route).header("X-Tenant", "b").contentType(MediaType.APPLICATION_JSON)
+                                .content("{\"threadId\":\"a\",\"message\":\"stop\"}")).andExpect(status().isForbidden());
+                    }
+                    for (String path : List.of("/threads/a/status", "/turns/t", "/turns/t/events", "/turns/t/stream",
+                            "/runs/t/stream", "/runs/t/stream?threadId=b")) {
+                        mvc.perform(get("/agui" + path).header("X-Tenant", "b")).andExpect(status().isForbidden());
+                    }
+                    for (String path : List.of("/turns/t/events", "/turns/t/stream", "/runs/t/stream")) {
+                        mvc.perform(get("/agui" + path).param("threadId", "b").header("X-Tenant", "a"))
+                                .andExpect(status().isForbidden());
+                    }
+                    for (String field : List.of("\"source\":\"SUBAGENT\"", "\"source\":\"SCHEDULE\"",
+                            "\"metadata\":{\"openhusky.subagent.taskId\":\"x\"}")) {
+                        mvc.perform(post("/agui/turns").header("X-Tenant", "b").contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"sessionId\":\"b\",\"prompt\":\"hi\"," + field + "}"))
+                                .andExpect(status().isBadRequest());
+                    }
+                    for (String code : List.of("SESSION_QUEUE_QUOTA_EXCEEDED", "TENANT_QUEUE_QUOTA_EXCEEDED",
+                            "TURN_QUOTA_EXCEEDED")) {
+                        var result = mvc.perform(post("/agui/turns").header("X-Tenant", "b")
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"sessionId\":\"" + code + "\",\"prompt\":\"hi\"}"))
+                                .andExpect(status().isTooManyRequests()).andReturn();
+                        assertThat(result.getResponse().getContentAsString()).doesNotContain("exampleSecret", "privateDb");
+                    }
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void delayedCompletionAfterPurgeCannotResurrectSpringStream(boolean jdbc) {
+        var config = contextRunner.withBean(LlmProvider.class, () -> (req, signal, sink) -> {
+            sink.accept(new StreamEvent.TextDelta("durable-spring-ok"));
+            return simpleProvider().stream(req, signal, sink);
+        }).withPropertyValues("openhusky.durable.enabled=true", "openhusky.durable.worker-enabled=false");
+        if (jdbc) {
+            var ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1");
+            config = config.withBean(DataSource.class, () -> ds).withPropertyValues("openhusky.session.store=jdbc",
+                    "openhusky.session.jdbc.schema-auto-init=true", "openhusky.cluster.mode=jdbc",
+                    "openhusky.cluster.schema-auto-init=true");
+        } else {
+            config = config.withBean(EventStreamLog.class, InMemoryEventStreamLog::new);
+        }
+        config.run(context -> {
+            var worker = context.getBean(DurableTurnRuntime.class);
+            var bridge = context.getBean(DurableAgUiStreamBridge.class);
+            var log = context.getBean(EventStreamLog.class);
+            var caller = Principal.of("alice", "tenant");
+            var submission = TurnSubmission.builder("s", "hello").turnId("t").build();
+            worker.submit(caller, submission);
+            assertThat(worker.processNextTurnOnce()).isTrue();
+            var old = worker.getTurn(caller, "t").orElseThrow();
+            assertThat(log.isTerminal("t")).isTrue();
+            assertThat(worker.turnStore().purgeTerminalBefore(Instant.now().plusSeconds(60), 1)).isOne();
+            bridge.onTurnPurged("t", old.executionIncarnation());
+            assertThat(log.streamMetadata("t")).isEmpty();
+            bridge.onTurnCompleted(old, null);
+            assertThat(log.streamMetadata("t")).isEmpty();
+            bridge.onTurnSubmitted(old);
+            assertThat(log.streamMetadata("t")).isEmpty();
+            var next = worker.submit(caller, submission);
+            assertThat(worker.processNextTurnOnce()).isTrue();
+            assertThat(log.streamMetadata("t").orElseThrow().incarnation()).isEqualTo(next.executionIncarnation());
+            assertThat(log.readAfter("t", 0, 100)).anyMatch(frame -> frame.event() instanceof AgUiEvent.TextMessageContent text
+                    && "durable-spring-ok".equals(text.delta()));
+            assertThat(log.isTerminal("t")).isTrue();
+        });
     }
 
     @Test

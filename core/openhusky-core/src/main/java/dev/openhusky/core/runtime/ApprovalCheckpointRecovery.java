@@ -5,6 +5,7 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.durable.ApprovalDecisionKind;
 import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.JournalEntryStatus;
 import dev.openhusky.core.durable.JournalResultPayload;
 import dev.openhusky.core.durable.ToolInvocationId;
@@ -203,9 +204,7 @@ final class ApprovalCheckpointRecovery {
             if (tool instanceof HandoffTool && handoffCount >= runtime.maxHandoffsPerRun()) {
                 String limitMsg = "Handoff limit reached (" + runtime.maxHandoffsPerRun()
                         + " handoffs in this run). Continue answering directly without transferring.";
-                SessionEntry resolvedEntry = appendPendingApprovalTransition(
-                        windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
-                markAppliedIfPresent(effectiveApprovalStore, pending.approvalId(), resolvedEntry.id());
+                ensureResolvedTransitionIdempotent(windowState, pending, effectiveApprovalStore, fencingToken);
                 AgentLoop.emit(emitter, new AgentEvent.ApprovalResolved(
                         sessionId, runId, pending.approvalId(), pending.pendingToolName(),
                         true, decision.reason(), false, null, Instant.now()));
@@ -364,9 +363,8 @@ final class ApprovalCheckpointRecovery {
                                                  String eventReason,
                                                  String toolErrorMessage) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
-        SessionEntry resolvedEntry = appendPendingApprovalTransition(
-                invocation.windowState(), pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
-        markAppliedIfPresent(invocation.approvalStore(), pending.approvalId(), resolvedEntry.id());
+        ensureResolvedTransitionIdempotent(
+                invocation.windowState(), pending, invocation.approvalStore(), invocation.fencingToken());
         AgentLoop.emit(invocation.emitter(), new AgentEvent.ApprovalResolved(
                 sessionId, invocation.runId(), pending.approvalId(), pending.pendingToolName(),
                 false, eventReason, false, null, Instant.now()));
@@ -426,7 +424,7 @@ final class ApprovalCheckpointRecovery {
             } catch (Exception ex) {
                 return new ParsedResumedArguments(
                         null, null,
-                        "Invalid modified JSON arguments for tool '" + pending.pendingToolName() + "': " + ex.getMessage());
+                        "Invalid modified JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
             }
         }
         try {
@@ -435,7 +433,7 @@ final class ApprovalCheckpointRecovery {
         } catch (Exception ex) {
             return new ParsedResumedArguments(
                     null, null,
-                    "Invalid JSON arguments for tool '" + pending.pendingToolName() + "': " + ex.getMessage());
+                    "Invalid JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
         }
     }
 
@@ -453,13 +451,31 @@ final class ApprovalCheckpointRecovery {
             return;
         }
         String fp = currentPolicy.policy().fingerprint();
-        windowState.appendFenced(fencingToken, parentId ->
-                new SessionEntry.ApprovalGrantEntry(
-                        UUID.randomUUID().toString(), parentId, Instant.now(),
-                        pending.pendingToolName(), fp, false));
+        java.util.Set<String> alreadyGranted = windowState.projection().approvedToolsByPolicy().get(fp);
+        if (alreadyGranted == null || !alreadyGranted.contains(pending.pendingToolName())) {
+            windowState.appendFenced(fencingToken, parentId ->
+                    new SessionEntry.ApprovalGrantEntry(
+                            UUID.randomUUID().toString(), parentId, Instant.now(),
+                            pending.pendingToolName(), fp, false));
+        }
         if (ledger != null) {
             ledger.recordStepSessionApproval(pending.pendingToolName(), currentPolicy.generation());
         }
+    }
+
+    private SessionEntry ensureResolvedTransitionIdempotent(RunWindowState windowState,
+                                                            SessionEntry.PendingApprovalEntry pending,
+                                                            ApprovalStore approvalStore,
+                                                            long fencingToken) {
+        Optional<SessionEntry.PendingApprovalEntry> active = windowState.projection().activePendingApproval();
+        if (active.isPresent() && pending.approvalId().equals(active.get().approvalId())) {
+            SessionEntry resolvedEntry = appendPendingApprovalTransition(
+                    windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
+            markAppliedIfPresent(approvalStore, pending.approvalId(), resolvedEntry.id());
+            return resolvedEntry;
+        }
+        markAppliedIfPresent(approvalStore, pending.approvalId(), pending.id());
+        return pending;
     }
 
     private ToolInvocationRunner.SingleToolOutcome executeApprovedResumedTool(ResumedApprovalInvocation invocation,
@@ -473,9 +489,8 @@ final class ApprovalCheckpointRecovery {
                                                                               String activeProfileId,
                                                                               int handoffCount) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
-        SessionEntry resolvedEntry = appendPendingApprovalTransition(
-                invocation.windowState(), pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, invocation.fencingToken());
-        markAppliedIfPresent(invocation.approvalStore(), pending.approvalId(), resolvedEntry.id());
+        ensureResolvedTransitionIdempotent(
+                invocation.windowState(), pending, invocation.approvalStore(), invocation.fencingToken());
         grantSessionApprovalIfRequested(
                 invocation.windowState(), pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
 

@@ -32,8 +32,6 @@ public record TurnView(
         Instant startedAt,
         Instant completedAt
 ) {
-    private static final int MAX_SANITIZED_ERROR_LENGTH = 512;
-
     public static TurnView from(TurnRecord record) {
         Objects.requireNonNull(record, "record");
         ContinuationCheckpoint cp = record.checkpoint();
@@ -49,8 +47,8 @@ public record TurnView(
                 record.cancelRequested(),
                 record.terminationReason(),
                 record.finalOutputText(),
-                record.errorCode(),
-                sanitizeMessage(record.errorMessage()),
+                DurableErrorSanitizer.sanitizeMessage(record.errorCode()),
+                DurableErrorSanitizer.sanitizeMessage(record.errorMessage()),
                 cp.inputTokens(),
                 cp.outputTokens(),
                 cp.totalTokens(),
@@ -60,16 +58,5 @@ public record TurnView(
                 record.startedAt(),
                 record.completedAt()
         );
-    }
-
-    private static String sanitizeMessage(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String singleLine = raw.replace('\r', ' ').replace('\n', ' ').trim();
-        if (singleLine.length() > MAX_SANITIZED_ERROR_LENGTH) {
-            return singleLine.substring(0, MAX_SANITIZED_ERROR_LENGTH) + "...";
-        }
-        return singleLine;
     }
 }

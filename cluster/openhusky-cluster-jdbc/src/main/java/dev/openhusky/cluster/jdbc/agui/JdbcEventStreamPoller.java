@@ -1,6 +1,7 @@
 package dev.openhusky.cluster.jdbc.agui;
 
 import dev.openhusky.agui.EventStreamLog.SequencedEvent;
+import dev.openhusky.agui.EventStreamLog.StreamIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.ToLongFunction;
 
 /**
  * Cross-pod background poller and ordered local subscriber dispatcher for {@link JdbcEventStreamLog}.
@@ -27,10 +29,18 @@ final class JdbcEventStreamPoller implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcEventStreamLog.class);
     private static final int POLL_BATCH_SIZE = 500;
+    private static final int READINESS_CAUGHT_UP = 0;
+    private static final int READINESS_IN_FLIGHT = 1;
+    private static final int READINESS_NEEDS_POLL = 2;
 
     @FunctionalInterface
     interface EventBatchReader {
-        JdbcEventStreamLog.PollResult readAfterWithTerminal(String runId, long afterSequenceId, int limit);
+        JdbcEventStreamLog.PollResult readAfterWithTerminal(
+                String runId,
+                long afterSequenceId,
+                int limit,
+                ToLongFunction<StreamIdentity> cursorResolver
+        );
     }
 
     private final Duration pollInterval;
@@ -41,6 +51,7 @@ final class JdbcEventStreamPoller implements AutoCloseable {
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<TerminalSubscription>> terminalSubscriptions =
             new ConcurrentHashMap<>();
     private final Set<String> pendingImmediatePolls = ConcurrentHashMap.newKeySet();
+    private final Set<String> deferredTerminalRuns = ConcurrentHashMap.newKeySet();
     private final ReentrantLock pollerLock = new ReentrantLock();
     private volatile ScheduledExecutorService poller;
     private volatile boolean closed;
@@ -55,31 +66,46 @@ final class JdbcEventStreamPoller implements AutoCloseable {
     }
 
     AutoCloseable subscribe(String runId, long initialSeq, Consumer<SequencedEvent> listener) {
-        EventSubscription sub = new EventSubscription(listener, initialSeq);
-        CopyOnWriteArrayList<EventSubscription> list = eventSubscriptions.computeIfAbsent(
-                runId, ignored -> new CopyOnWriteArrayList<>());
-        list.add(sub);
+        return subscribe(runId, null, initialSeq, listener);
+    }
+
+    AutoCloseable subscribe(String runId, StreamIdentity expected, long initialSeq, Consumer<SequencedEvent> listener) {
+        EventSubscription sub = new EventSubscription(expected, listener, initialSeq);
+        eventSubscriptions.compute(runId, (ignored, existing) -> {
+            CopyOnWriteArrayList<EventSubscription> list =
+                    existing != null ? existing : new CopyOnWriteArrayList<>();
+            list.add(sub);
+            return list;
+        });
         ensurePollerRunning();
         return () -> {
-            list.remove(sub);
-            if (list.isEmpty()) {
-                eventSubscriptions.remove(runId, list);
+            eventSubscriptions.computeIfPresent(runId, (ignored, existing) -> {
+                existing.remove(sub);
+                return existing.isEmpty() ? null : existing;
+            });
+            if (deferredTerminalRuns.remove(runId)) {
+                requestPoll(runId);
             }
         };
     }
 
     AutoCloseable onTerminal(String runId, Runnable listener) {
-        TerminalSubscription sub = new TerminalSubscription(listener);
-        CopyOnWriteArrayList<TerminalSubscription> list = terminalSubscriptions.computeIfAbsent(
-                runId, ignored -> new CopyOnWriteArrayList<>());
-        list.add(sub);
+        return onTerminal(runId, null, listener);
+    }
+
+    AutoCloseable onTerminal(String runId, StreamIdentity expected, Runnable listener) {
+        TerminalSubscription sub = new TerminalSubscription(expected, listener);
+        terminalSubscriptions.compute(runId, (ignored, existing) -> {
+            CopyOnWriteArrayList<TerminalSubscription> list =
+                    existing != null ? existing : new CopyOnWriteArrayList<>();
+            list.add(sub);
+            return list;
+        });
         ensurePollerRunning();
-        return () -> {
-            list.remove(sub);
-            if (list.isEmpty()) {
-                terminalSubscriptions.remove(runId, list);
-            }
-        };
+        return () -> terminalSubscriptions.computeIfPresent(runId, (ignored, existing) -> {
+            existing.remove(sub);
+            return existing.isEmpty() ? null : existing;
+        });
     }
 
     void deliverToLocalSubscribers(String runId, SequencedEvent se) {
@@ -98,28 +124,72 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         }
     }
 
-    void onLocalTerminal(String runId, long finalLastSeq) {
+    void onLocalTerminal(String runId, long finalLastSeq, StreamIdentity terminalIdentity) {
+        tryNotifyTerminalOrDefer(runId, terminalIdentity, finalLastSeq);
+    }
+
+    private void tryNotifyTerminalOrDefer(String runId, StreamIdentity terminalIdentity, long finalLastSeq) {
         CopyOnWriteArrayList<TerminalSubscription> termSubs = terminalSubscriptions.get(runId);
         if (termSubs == null || termSubs.isEmpty()) {
             return;
         }
-        CopyOnWriteArrayList<EventSubscription> eventSubs = eventSubscriptions.get(runId);
-        if (eventSubs == null || eventSubs.isEmpty()) {
-            notifyLocalTerminalSubscribers(runId);
-            return;
-        }
-        boolean allCaughtUp = true;
-        for (EventSubscription sub : eventSubs) {
-            if (sub.lastDeliveredSeq < finalLastSeq) {
-                allCaughtUp = false;
+        boolean hasMatchingTermSub = false;
+        for (TerminalSubscription sub : termSubs) {
+            if (sub.matches(terminalIdentity)) {
+                hasMatchingTermSub = true;
                 break;
             }
         }
-        if (allCaughtUp) {
-            notifyLocalTerminalSubscribers(runId);
-        } else {
-            requestPoll(runId);
+        if (!hasMatchingTermSub) {
+            return;
         }
+        CopyOnWriteArrayList<EventSubscription> eventSubs = eventSubscriptions.get(runId);
+        if (eventSubs == null || eventSubs.isEmpty()) {
+            notifyLocalTerminalSubscribers(runId, terminalIdentity);
+            return;
+        }
+        int readiness = checkEventSubscribersReadiness(eventSubs, terminalIdentity, finalLastSeq);
+        if (readiness == READINESS_NEEDS_POLL) {
+            requestPoll(runId);
+            return;
+        }
+        if (readiness == READINESS_IN_FLIGHT) {
+            deferredTerminalRuns.add(runId);
+            int recheck = checkEventSubscribersReadiness(eventSubscriptions.get(runId), terminalIdentity, finalLastSeq);
+            if (recheck == READINESS_NEEDS_POLL) {
+                deferredTerminalRuns.remove(runId);
+                requestPoll(runId);
+                return;
+            }
+            if (recheck == READINESS_IN_FLIGHT) {
+                return;
+            }
+            deferredTerminalRuns.remove(runId);
+        }
+        notifyLocalTerminalSubscribers(runId, terminalIdentity);
+    }
+
+    private static int checkEventSubscribersReadiness(
+            CopyOnWriteArrayList<EventSubscription> eventSubs,
+            StreamIdentity terminalIdentity,
+            long finalLastSeq
+    ) {
+        if (eventSubs == null || eventSubs.isEmpty()) {
+            return READINESS_CAUGHT_UP;
+        }
+        boolean inFlight = false;
+        for (EventSubscription sub : eventSubs) {
+            if (!sub.matches(terminalIdentity)) {
+                continue;
+            }
+            if (sub.lastDeliveredSeq < finalLastSeq) {
+                return READINESS_NEEDS_POLL;
+            }
+            if (!sub.isCaughtUp(finalLastSeq)) {
+                inFlight = true;
+            }
+        }
+        return inFlight ? READINESS_IN_FLIGHT : READINESS_CAUGHT_UP;
     }
 
     void requestPoll(String runId) {
@@ -181,13 +251,15 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         }
     }
 
-    void notifyLocalTerminalSubscribers(String runId) {
+    void notifyLocalTerminalSubscribers(String runId, StreamIdentity terminalIdentity) {
         CopyOnWriteArrayList<TerminalSubscription> subs = terminalSubscriptions.get(runId);
         if (subs == null || subs.isEmpty()) {
             return;
         }
         for (TerminalSubscription sub : subs) {
-            sub.fireOnce(runId);
+            if (sub.matches(terminalIdentity)) {
+                sub.fireOnce(runId);
+            }
         }
     }
 
@@ -205,6 +277,7 @@ final class JdbcEventStreamPoller implements AutoCloseable {
             pollerLock.unlock();
         }
         pendingImmediatePolls.clear();
+        deferredTerminalRuns.clear();
         eventSubscriptions.clear();
         terminalSubscriptions.clear();
     }
@@ -266,57 +339,143 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         }
 
         boolean terminal = false;
+        StreamIdentity terminalIdentity = null;
+        long terminalLastSeq = 0L;
+        boolean hasGap = false;
         if (hasEventSubs) {
-            long minSeq = Long.MAX_VALUE;
-            for (EventSubscription sub : subs) {
+            long cursor = 0L;
+            StreamIdentity passIdentity = null;
+            int identityRestarts = 0;
+            while (!closed) {
+                StreamIdentity expectedPass = passIdentity;
+                long queryCursor = cursor;
+                boolean[] skippedQuery = new boolean[1];
+                ToLongFunction<StreamIdentity> cursorResolver = id -> {
+                    long matchingMin = minSeqForIdentity(eventSubscriptions.get(runId), id);
+                    if (matchingMin == Long.MAX_VALUE) {
+                        skippedQuery[0] = true;
+                        return Long.MAX_VALUE;
+                    }
+                    if (expectedPass != null && expectedPass.equals(id)) {
+                        return queryCursor;
+                    }
+                    return matchingMin;
+                };
+                JdbcEventStreamLog.PollResult pollResult =
+                        batchReader.readAfterWithTerminal(runId, queryCursor, POLL_BATCH_SIZE, cursorResolver);
+                StreamIdentity resultIdentity = pollResult.identity();
+                if (resultIdentity == null) {
+                    terminal = false;
+                    terminalIdentity = null;
+                    terminalLastSeq = 0L;
+                    break;
+                }
+                CopyOnWriteArrayList<EventSubscription> liveSubs = eventSubscriptions.get(runId);
+                if (skippedQuery[0]) {
+                    long matchingMin = minSeqForIdentity(liveSubs, resultIdentity);
+                    if (matchingMin == Long.MAX_VALUE) {
+                        terminal = pollResult.terminal();
+                        terminalIdentity = resultIdentity;
+                        terminalLastSeq = pollResult.lastSeq();
+                        break;
+                    }
+                    if (++identityRestarts > 4) {
+                        requestPoll(runId);
+                        return;
+                    }
+                    passIdentity = resultIdentity;
+                    cursor = matchingMin;
+                    continue;
+                }
+                if (passIdentity == null) {
+                    passIdentity = resultIdentity;
+                } else if (!passIdentity.equals(resultIdentity)) {
+                    if (++identityRestarts > 4) {
+                        requestPoll(runId);
+                        return;
+                    }
+                    passIdentity = resultIdentity;
+                }
+                terminal = pollResult.terminal();
+                terminalIdentity = resultIdentity;
+                terminalLastSeq = pollResult.lastSeq();
+                List<SequencedEvent> batch = pollResult.events();
+                if (batch.isEmpty()) {
+                    break;
+                }
+                CopyOnWriteArrayList<EventSubscription> deliverySubs = liveSubs != null ? liveSubs : subs;
+                long trimmedThrough = pollResult.trimmedThroughSeq();
+                for (SequencedEvent se : batch) {
+                    for (EventSubscription sub : deliverySubs) {
+                        if (!sub.deliverFromPoller(runId, se, trimmedThrough)) {
+                            hasGap = true;
+                        }
+                    }
+                    cursor = se.sequenceId();
+                }
+                if (batch.size() < POLL_BATCH_SIZE) {
+                    break;
+                }
+            }
+        } else {
+            JdbcEventStreamLog.PollResult pollResult =
+                    batchReader.readAfterWithTerminal(runId, Long.MAX_VALUE, 1, null);
+            terminal = pollResult.terminal();
+            terminalIdentity = pollResult.identity();
+            terminalLastSeq = pollResult.lastSeq();
+        }
+
+        if (hasGap) {
+            requestPoll(runId);
+        } else if (terminal && terminalIdentity != null) {
+            tryNotifyTerminalOrDefer(runId, terminalIdentity, terminalLastSeq);
+        }
+    }
+
+    private static long minSeqForIdentity(CopyOnWriteArrayList<EventSubscription> subs, StreamIdentity identity) {
+        if (subs == null || subs.isEmpty()) {
+            return Long.MAX_VALUE;
+        }
+        long minSeq = Long.MAX_VALUE;
+        for (EventSubscription sub : subs) {
+            if (sub.matches(identity)) {
                 long s = sub.lastDeliveredSeq;
                 if (s < minSeq) {
                     minSeq = s;
                 }
             }
-            if (minSeq != Long.MAX_VALUE) {
-                long cursor = minSeq;
-                while (!closed) {
-                    JdbcEventStreamLog.PollResult pollResult =
-                            batchReader.readAfterWithTerminal(runId, cursor, POLL_BATCH_SIZE);
-                    terminal = pollResult.terminal();
-                    List<SequencedEvent> batch = pollResult.events();
-                    if (batch.isEmpty()) {
-                        break;
-                    }
-                    for (SequencedEvent se : batch) {
-                        for (EventSubscription sub : subs) {
-                            sub.deliverFromPoller(runId, se);
-                        }
-                        cursor = se.sequenceId();
-                    }
-                    if (batch.size() < POLL_BATCH_SIZE) {
-                        break;
-                    }
-                }
-            } else if (hasTermSubs) {
-                terminal = batchReader.readAfterWithTerminal(runId, Long.MAX_VALUE, 1).terminal();
-            }
-        } else {
-            terminal = batchReader.readAfterWithTerminal(runId, Long.MAX_VALUE, 1).terminal();
         }
-
-        if (terminal && hasTermSubs) {
-            notifyLocalTerminalSubscribers(runId);
-        }
+        return minSeq;
     }
 
-    private static final class EventSubscription {
+    private final class EventSubscription {
         private final ReentrantLock deliveryLock = new ReentrantLock();
+        private final StreamIdentity expected;
         private final Consumer<SequencedEvent> listener;
         private volatile long lastDeliveredSeq;
+        private volatile long completedDeliveredSeq;
+        private volatile int activeDeliveries;
 
-        EventSubscription(Consumer<SequencedEvent> listener, long initialSeq) {
+        EventSubscription(StreamIdentity expected, Consumer<SequencedEvent> listener, long initialSeq) {
+            this.expected = expected;
             this.listener = listener;
             this.lastDeliveredSeq = initialSeq;
+            this.completedDeliveredSeq = initialSeq;
+        }
+
+        boolean matches(StreamIdentity identity) {
+            return expected == null || expected.equals(identity);
+        }
+
+        boolean isCaughtUp(long requiredLastSeq) {
+            return activeDeliveries == 0 && completedDeliveredSeq >= requiredLastSeq;
         }
 
         boolean deliverLocalIfContiguous(String runId, SequencedEvent se) {
+            if (!matches(se.identity())) {
+                return true;
+            }
+            boolean finishedTopLevel = false;
             deliveryLock.lock();
             try {
                 long seq = se.sequenceId();
@@ -326,44 +485,82 @@ final class JdbcEventStreamPoller implements AutoCloseable {
                 if (seq != lastDeliveredSeq + 1L) {
                     return false;
                 }
+                activeDeliveries = activeDeliveries + 1;
                 lastDeliveredSeq = seq;
                 try {
                     listener.accept(se);
                 } catch (RuntimeException ex) {
                     LOG.warn("JdbcEventStreamLog listener threw exception for runId={}: {}",
                             runId, ex.getMessage(), ex);
+                } finally {
+                    if (seq > completedDeliveredSeq) {
+                        completedDeliveredSeq = seq;
+                    }
+                    int remaining = activeDeliveries - 1;
+                    activeDeliveries = remaining;
+                    finishedTopLevel = (remaining == 0);
                 }
                 return true;
             } finally {
                 deliveryLock.unlock();
+                if (finishedTopLevel && deferredTerminalRuns.remove(runId)) {
+                    requestPoll(runId);
+                }
             }
         }
 
-        void deliverFromPoller(String runId, SequencedEvent se) {
+        boolean deliverFromPoller(String runId, SequencedEvent se, long trimmedThroughSeq) {
+            if (!matches(se.identity())) {
+                return true;
+            }
+            boolean finishedTopLevel = false;
             deliveryLock.lock();
             try {
-                if (se.sequenceId() <= lastDeliveredSeq) {
-                    return;
+                long seq = se.sequenceId();
+                if (seq <= lastDeliveredSeq) {
+                    return true;
                 }
-                lastDeliveredSeq = se.sequenceId();
+                long expectedNextSeq = Math.max(lastDeliveredSeq, trimmedThroughSeq) + 1L;
+                if (seq != expectedNextSeq) {
+                    return false;
+                }
+                activeDeliveries = activeDeliveries + 1;
+                lastDeliveredSeq = seq;
                 try {
                     listener.accept(se);
                 } catch (RuntimeException ex) {
                     LOG.warn("JdbcEventStreamLog listener threw exception for runId={}: {}",
                             runId, ex.getMessage(), ex);
+                } finally {
+                    if (seq > completedDeliveredSeq) {
+                        completedDeliveredSeq = seq;
+                    }
+                    int remaining = activeDeliveries - 1;
+                    activeDeliveries = remaining;
+                    finishedTopLevel = (remaining == 0);
                 }
+                return true;
             } finally {
                 deliveryLock.unlock();
+                if (finishedTopLevel && deferredTerminalRuns.remove(runId)) {
+                    requestPoll(runId);
+                }
             }
         }
     }
 
     private static final class TerminalSubscription {
+        private final StreamIdentity expected;
         private final Runnable listener;
         private final AtomicBoolean fired = new AtomicBoolean(false);
 
-        TerminalSubscription(Runnable listener) {
+        TerminalSubscription(StreamIdentity expected, Runnable listener) {
+            this.expected = expected;
             this.listener = listener;
+        }
+
+        boolean matches(StreamIdentity terminalIdentity) {
+            return expected == null || expected.equals(terminalIdentity);
         }
 
         void fireOnce(String runId) {

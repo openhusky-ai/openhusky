@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.transport.ProviderConfig;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
@@ -201,7 +202,7 @@ public final class MemoryToolkit {
                 }
                 return ToolResult.okWithDetails("Remembered memory '" + saved.key() + "' (id=" + saved.id() + ").", details);
             } catch (IllegalArgumentException e) {
-                return ToolResult.error("Invalid memory entry: " + e.getMessage());
+                return ToolResult.error("Invalid memory entry: " + DurableErrorSanitizer.toolFailureMessage(e));
             }
         }
     }

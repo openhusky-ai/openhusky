@@ -18,6 +18,7 @@ import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.context.ContextPipeline;
 import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.durable.ApprovalStore;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
@@ -547,9 +548,11 @@ public final class AgentRuntime implements AutoCloseable {
             return WakeupOutcome.deliveredToActive();
         }
         SessionLease lease = leaseOpt.get();
+        long leaseEpoch = Math.max(1L, lease.fencingToken());
         boolean leaseTransferred = false;
         boolean triggerDrained = false;
         List<RunControlPlane.Command.Inject> piggybackedInjects = List.of();
+        List<String> claimedInjectIds = List.of();
         AtomicBoolean stepStarted = new AtomicBoolean(false);
         try {
             // Double-check session-mode isolation under the acquired session lease lock (RFC-028 §3.2).
@@ -562,12 +565,23 @@ public final class AgentRuntime implements AutoCloseable {
             if (headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent()) {
                 return WakeupOutcome.deferredSuspendedHitl();
             }
-            List<RunControlPlane.Command.Inject> drainedInjects = controlPlane.drainInject(sessionId);
+            // P1-11: Release any stale IN_FLIGHT commands from crashed older inline leases before two-phase claim.
+            Set<String> committedCmdIds = sessionStore.loadActiveWindow(sessionId)
+                    .map(w -> ControlPlaneBridge.collectCommittedCommandIds(w.entries()))
+                    .orElse(Set.of());
+            controlPlane.releaseInFlightForStaleGeneration(sessionId, null, leaseEpoch, committedCmdIds);
+
+            List<RunControlPlane.Command.Inject> drainedInjects =
+                    controlPlane.claimInjectInFlight(sessionId, null, leaseEpoch);
             if (drainedInjects != null && !drainedInjects.isEmpty()) {
                 List<RunControlPlane.Command.Inject> others = new ArrayList<>();
+                List<String> ids = new ArrayList<>(drainedInjects.size());
                 for (RunControlPlane.Command.Inject cmd : drainedInjects) {
                     if (cmd == null) {
                         continue;
+                    }
+                    if (cmd.commandId() != null) {
+                        ids.add(cmd.commandId());
                     }
                     if (triggerCommandId != null && triggerCommandId.equals(cmd.commandId())) {
                         triggerDrained = true;
@@ -576,9 +590,13 @@ public final class AgentRuntime implements AutoCloseable {
                     }
                 }
                 piggybackedInjects = others;
+                claimedInjectIds = List.copyOf(ids);
             }
             ControlPlaneBridge.InjectedBatch batch = ControlPlaneBridge.mergeInjects(drainedInjects);
             if (batch == null) {
+                if (!claimedInjectIds.isEmpty()) {
+                    controlPlane.commitInFlightCommands(sessionId, claimedInjectIds, leaseEpoch);
+                }
                 return WakeupOutcome.deliveredToActive();
             }
             RunOptions runOptions = RunOptions.empty();
@@ -594,9 +612,14 @@ public final class AgentRuntime implements AutoCloseable {
                     LOG.warn("RunOptionsResolver failed for session '{}': {}", sessionId, ex.getMessage(), ex);
                     WakeupOutcome resolverOutcome = classifyWakeupFailure(ex, true);
                     if (resolverOutcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
-                        rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
-                    } else if (!piggybackedInjects.isEmpty()) {
-                        unclaimInjectsQuietly(sessionId, piggybackedInjects);
+                        rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
+                    } else {
+                        if (triggerDrained && triggerCommandId != null) {
+                            controlPlane.commitInFlightCommands(sessionId, List.of(triggerCommandId), leaseEpoch);
+                        }
+                        if (!piggybackedInjects.isEmpty()) {
+                            releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
+                        }
                     }
                     return resolverOutcome;
                 }
@@ -621,7 +644,7 @@ public final class AgentRuntime implements AutoCloseable {
                 if (reason == RunTerminationReason.QUOTA_EXCEEDED
                         || reason == RunTerminationReason.ABORTED
                         || reason == RunTerminationReason.DURATION_BUDGET_EXHAUSTED) {
-                    rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
+                    rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
                     return WakeupOutcome.failedTransient(
                             "Idle wakeup terminated before step 1: " + reason);
                 }
@@ -629,6 +652,9 @@ public final class AgentRuntime implements AutoCloseable {
                 LOG.warn("Idle wakeup hit QUOTA_EXCEEDED after {} step(s) on session '{}'; "
                         + "skipping retry to avoid duplicate side effects",
                         result.stepsExecuted(), sessionId);
+            }
+            if (!claimedInjectIds.isEmpty()) {
+                controlPlane.commitInFlightCommands(sessionId, claimedInjectIds, leaseEpoch);
             }
             boolean quietOnNoAction = Boolean.TRUE.equals(batch.metadata().get("quietOnNoAction"))
                     || Boolean.TRUE.equals(triggeringInject.metadata().get("quietOnNoAction"));
@@ -639,9 +665,14 @@ public final class AgentRuntime implements AutoCloseable {
             WakeupOutcome outcome = classifyWakeupFailure(ex, false);
             if (!stepStarted.get()) {
                 if (outcome.status() == WakeupOutcome.Status.FAILED_TRANSIENT) {
-                    rollbackPreStep1WakeupInjects(sessionId, triggerCommandId, triggerDrained, piggybackedInjects);
-                } else if (!piggybackedInjects.isEmpty()) {
-                    unclaimInjectsQuietly(sessionId, piggybackedInjects);
+                    rollbackPreStep1WakeupInjects(sessionId, leaseEpoch, triggerCommandId, triggerDrained, piggybackedInjects);
+                } else {
+                    if (triggerDrained && triggerCommandId != null) {
+                        controlPlane.commitInFlightCommands(sessionId, List.of(triggerCommandId), leaseEpoch);
+                    }
+                    if (!piggybackedInjects.isEmpty()) {
+                        releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
+                    }
                 }
             }
             return outcome;
@@ -653,6 +684,7 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     private void rollbackPreStep1WakeupInjects(String sessionId,
+                                               long leaseEpoch,
                                                String triggerCommandId,
                                                boolean triggerDrained,
                                                List<RunControlPlane.Command.Inject> piggybackedInjects) {
@@ -660,8 +692,24 @@ public final class AgentRuntime implements AutoCloseable {
             releaseConsumedInjectQuietly(sessionId, triggerCommandId);
         }
         if (piggybackedInjects != null && !piggybackedInjects.isEmpty()) {
-            unclaimInjectsQuietly(sessionId, piggybackedInjects);
+            releaseOrUnclaimPiggybackedInjects(sessionId, leaseEpoch, piggybackedInjects);
         }
+    }
+
+    private void releaseOrUnclaimPiggybackedInjects(String sessionId,
+                                                    long leaseEpoch,
+                                                    List<RunControlPlane.Command.Inject> piggybackedInjects) {
+        try {
+            int released = controlPlane.releaseInFlightForStaleGeneration(
+                    sessionId, null, leaseEpoch + 1L, Set.of());
+            if (released > 0) {
+                return;
+            }
+        } catch (RuntimeException ex) {
+            LOG.error("Failed to release IN_FLIGHT piggybacked inject(s) for session '{}': {}",
+                    sessionId, DurableErrorSanitizer.sanitizeMessage(ex.getMessage()));
+        }
+        unclaimInjectsQuietly(sessionId, piggybackedInjects);
     }
 
     private void releaseConsumedInjectQuietly(String sessionId, String commandId) {

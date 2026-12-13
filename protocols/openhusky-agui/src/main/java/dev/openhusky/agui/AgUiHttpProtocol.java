@@ -3,9 +3,12 @@ package dev.openhusky.agui;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.openhusky.ai.model.ContentBlock;
+import dev.openhusky.core.durable.DurableInfrastructureException;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.ReconciliationDeniedException;
 import dev.openhusky.core.durable.ReconciliationOutcome;
 import dev.openhusky.core.durable.ReconciliationResolution;
 import dev.openhusky.core.durable.ReconciliationResolutionType;
@@ -15,7 +18,6 @@ import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.TurnIdempotencyConflictException;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.TurnView;
-import dev.openhusky.core.durable.ReconciliationDeniedException;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
@@ -35,6 +37,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Container-agnostic AG-UI HTTP protocol helpers shared across standalone JDK HTTP handlers
@@ -43,6 +46,9 @@ import java.util.Optional;
  * <p>Pure JDK + Jackson: never depends on {@code jakarta.servlet} or {@code com.sun.net.httpserver}.</p>
  */
 public final class AgUiHttpProtocol {
+
+    private static final Set<String> PUBLIC_TURN_SOURCES = Set.of(
+            TurnSubmission.DEFAULT_SOURCE, "EXTERNAL", "FOLLOW_UP", "AG_UI");
 
     private AgUiHttpProtocol() {}
 
@@ -184,7 +190,11 @@ public final class AgUiHttpProtocol {
      */
     public static SubmitTurnRequest parseSubmitTurnRequest(JsonNode node) {
         requireJsonObject(node);
-        String sessionId = firstNonBlank(textOrNull(node, "sessionId"), textOrNull(node, "threadId"));
+        String threadId = textOrNull(node, "threadId");
+        String sessionId = firstNonBlank(textOrNull(node, "sessionId"), threadId);
+        if (threadId != null && !threadId.isBlank() && !threadId.equals(sessionId)) {
+            throw new IllegalArgumentException("Fields 'threadId' and 'sessionId' must match");
+        }
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("Field 'sessionId' (or 'threadId') is required");
         }
@@ -219,9 +229,16 @@ public final class AgUiHttpProtocol {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             builder.idempotencyKey(idempotencyKey);
         }
+        if (node.hasNonNull("source") && !node.get("source").isTextual()) {
+            throw new IllegalArgumentException("Field 'source' must be a string");
+        }
         String source = textOrNull(node, "source");
         if (source != null && !source.isBlank()) {
-            builder.source(source);
+            String trigger = source.trim().toUpperCase(Locale.ROOT);
+            if (!PUBLIC_TURN_SOURCES.contains(trigger)) {
+                throw new IllegalArgumentException("Unsupported public turn source");
+            }
+            builder.source(trigger);
         }
         String modelId = textOrNull(node, "modelId");
         if (modelId != null && !modelId.isBlank()) {
@@ -247,6 +264,9 @@ public final class AgUiHttpProtocol {
             }
             Map<String, Object> metadata = AgUiSseCodec.objectMapper().convertValue(
                     node.get("metadata"), new TypeReference<Map<String, Object>>() {});
+            if (metadata.keySet().stream().anyMatch(key -> key.strip().toLowerCase(Locale.ROOT).startsWith("openhusky."))) {
+                throw new IllegalArgumentException("The openhusky.* metadata namespace is reserved");
+            }
             builder.metadata(metadata);
         }
         return new SubmitTurnRequest(builder.build());
@@ -545,12 +565,17 @@ public final class AgUiHttpProtocol {
                 || ex instanceof ReconciliationDeniedException) {
             return new HttpError(403, messageOrDefault(ex, "Forbidden"));
         }
+        if (ex instanceof DurableInfrastructureException) {
+            return new HttpError(503, DurableErrorSanitizer.sanitize(ex).errorMessage());
+        }
         if (ex instanceof DurableException durableEx) {
             String code = durableEx.errorCode();
-            if ("TURN_NOT_FOUND".equals(code) || "JOURNAL_ENTRY_NOT_FOUND".equals(code)) {
+            if ("TURN_NOT_FOUND".equals(code) || "RUN_NOT_FOUND".equals(code)
+                    || "JOURNAL_ENTRY_NOT_FOUND".equals(code)) {
                 return new HttpError(404, messageOrDefault(durableEx, "Not Found"));
             }
-            if ("TURN_QUOTA_EXCEEDED".equals(code)) {
+            if ("TURN_QUOTA_EXCEEDED".equals(code) || "SESSION_QUEUE_QUOTA_EXCEEDED".equals(code)
+                    || "TENANT_QUEUE_QUOTA_EXCEEDED".equals(code)) {
                 return new HttpError(429, messageOrDefault(durableEx, "Too Many Requests"));
             }
             if ("APPROVAL_CONFLICT".equals(code) || "INVALID_TURN_STATE".equals(code)) {
@@ -568,13 +593,13 @@ public final class AgUiHttpProtocol {
     }
 
     /**
-     * Returns {@code ex.getMessage()} when non-blank, otherwise {@code fallback}.
+     * Returns a redacted public message or the supplied fallback.
      */
     public static String messageOrDefault(Throwable ex, String fallback) {
         if (ex == null) {
             return fallback;
         }
-        String msg = ex.getMessage();
+        String msg = DurableErrorSanitizer.sanitizeMessage(ex.getMessage());
         return (msg != null && !msg.isBlank()) ? msg : fallback;
     }
 
@@ -597,8 +622,7 @@ public final class AgUiHttpProtocol {
     }
 
     /**
-     * Resolves {@code threadId} for {@code runId} and enforces session access policy when
-     * {@code principal} is non-null.
+     * Resolves {@code threadId} for {@code runId} and enforces session access policy against persisted ownership.
      */
     public static String verifyStreamAccess(
             AgUiRunner runner,

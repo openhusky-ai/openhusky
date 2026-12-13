@@ -6,8 +6,14 @@ package dev.openhusky.core.durable;
 public record DurableOwnership(
         String ownerInstanceId,
         long executionGeneration,
-        long leaseFencingToken
+        long leaseFencingToken,
+        String executionIncarnation
 ) {
+    /** Legacy observer fixtures only. Unbound ownership cannot authorize writes. */
+    public DurableOwnership(String ownerInstanceId, long executionGeneration, long leaseFencingToken) {
+        this(ownerInstanceId, executionGeneration, leaseFencingToken, null);
+    }
+
     public DurableOwnership {
         if (ownerInstanceId == null || ownerInstanceId.isBlank()) {
             throw new IllegalArgumentException("ownerInstanceId must not be blank");

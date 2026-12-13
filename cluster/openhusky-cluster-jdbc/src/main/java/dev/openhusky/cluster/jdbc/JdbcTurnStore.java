@@ -21,10 +21,14 @@ import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStatus;
 import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.durable.TurnStoreMetrics;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
+import dev.openhusky.core.runtime.SessionAccessDeniedException;
+import dev.openhusky.core.runtime.SessionAccessPolicy;
 import dev.openhusky.core.tool.Principal;
-import dev.openhusky.session.SessionStore;
+import dev.openhusky.session.ActiveSessionWindow;
+import dev.openhusky.session.jdbc.JdbcSessionStore;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
 import dev.openhusky.session.jdbc.SqlDialect;
@@ -47,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -55,14 +60,14 @@ import java.util.concurrent.ThreadLocalRandom;
  *
  * <p>Enforces strict per-session FIFO ordering via the reserved logical head anchor, atomic
  * lease + turn claiming under canonical lock order
- * ({@code leases -> queues -> turns -> sessions -> tool_executions -> approvals}), DB-server
+ * ({@code tenant_quotas -> leases -> queues -> turns -> sessions -> tool_executions -> approvals}), DB-server
  * {@code CURRENT_TIMESTAMP} time authority (when {@code clock == null}), immediate fencing
  * epoch advancement on every release/yield/reclaim, and safe durable adoption checks.</p>
  */
 public final class JdbcTurnStore implements TurnStore {
 
+    static final String LEASE_OPERATION = "durable-turn";
     private static final int CANDIDATE_SCAN_LIMIT = 64;
-    private static final int MAX_QUEUE_ADOPTION_RETRIES = 5;
 
     static final String TURN_SELECT_COLUMNS =
             "turn_id, session_id, seq_no, tenant_id, principal_id, idempotency_key, payload_digest, "
@@ -73,7 +78,11 @@ public final class JdbcTurnStore implements TurnStore {
                     + "active_approval_id, unknown_tool_call_id, input_tokens, output_tokens, total_tokens, "
                     + "total_cost_usd, deadline_at, owner_instance_id, lease_fencing_token, lease_heartbeat_at, "
                     + "next_attempt_at, cancel_requested, cancel_reason, termination_reason, final_output_text, "
-                    + "error_code, error_message, created_at, updated_at, started_at, completed_at";
+                    + "error_code, error_message, created_at, updated_at, started_at, completed_at, execution_incarnation";
+
+    private static final String RUNNING_OWNERSHIP_WHERE =
+            "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
+                    + "AND lease_fencing_token = ? AND status = ? AND execution_incarnation = ?";
 
     private final DataSource dataSource;
     private final SqlDialect dialect;
@@ -85,7 +94,7 @@ public final class JdbcTurnStore implements TurnStore {
     private final String leasesTable;
     private final JdbcSessionLeaseManager leaseManager;
     private final JdbcApprovalStore approvalStore;
-    private final SessionStore sessionStore;
+    private final JdbcSessionStore sessionStore;
     private final Clock clock;
 
     private JdbcTurnStore(Builder builder) {
@@ -98,11 +107,17 @@ public final class JdbcTurnStore implements TurnStore {
         this.auditTable = this.tablePrefix + "turn_reconciliation_audit";
         this.leasesTable = this.tablePrefix + "session_leases";
         this.clock = builder.clock;
-        this.sessionStore = builder.sessionStore;
+
+        if (builder.leaseManager != null && (builder.leaseManager.dataSource() != dataSource
+                || !builder.leaseManager.sqlDialect().equals(dialect)
+                || !builder.leaseManager.tablePrefix().equals(tablePrefix))) {
+            throw new IllegalArgumentException("Lease manager must match the turn store data source, dialect and table prefix");
+        }
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initLeaseTable(this.dataSource, this.dialect, this.tablePrefix);
             JdbcClusterSchema.initDurableTurnTables(this.dataSource, this.dialect, this.tablePrefix);
+            JdbcClusterSchema.initEventStreamTables(this.dataSource, this.dialect, this.tablePrefix);
         }
 
         if (builder.leaseManager != null) {
@@ -116,6 +131,16 @@ public final class JdbcTurnStore implements TurnStore {
                 lb.clock(this.clock);
             }
             this.leaseManager = lb.build();
+        }
+
+        this.sessionStore = builder.sessionStore != null ? builder.sessionStore
+                : JdbcSessionStore.builder(dataSource).dialect(dialect)
+                        .tablePrefix(leaseManager.sessionTablePrefix())
+                        .fencingGuard(leaseManager.fencingGuard()).schemaAutoInit(builder.schemaAutoInit).build();
+        if (!sessionStore.usesDataSource(dataSource)
+                || !sessionStore.tablePrefix().equals(leaseManager.sessionTablePrefix())
+                || !sessionStore.sqlDialect().name().equals(dialect.name())) {
+            throw new IllegalArgumentException("Session store and lease manager must match the turn store data source and schema");
         }
 
         if (builder.approvalStore != null) {
@@ -159,12 +184,14 @@ public final class JdbcTurnStore implements TurnStore {
     @Override
     public TurnRecord submit(
             Principal principal,
+            SessionAccessPolicy accessPolicy,
             TurnSubmission submission,
             TurnQuotas quotas,
             Instant nowOverride
     ) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(submission, "submission");
+        SessionAccessPolicy effectivePolicy = accessPolicy != null ? accessPolicy : SessionAccessPolicy.TENANT_ISOLATED;
         TurnQuotas effectiveQuotas = quotas != null ? quotas : TurnQuotas.unlimited();
         String sessionId = submission.sessionId();
         String inputJson = submission.encodeInputJson();
@@ -172,7 +199,10 @@ public final class JdbcTurnStore implements TurnStore {
 
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            QueueRow queue = lockOrAdoptSessionQueue(conn, sessionId, now);
+            if (effectiveQuotas.hasTenantLimit() && principal.tenantId() != null) {
+                lockTenantQuota(conn, principal.tenantId(), now);
+            }
+            QueueRow queue = lockOrAdoptSessionQueue(conn, sessionId, principal, effectivePolicy, now);
             if (queue.quarantined()) {
                 throw new SessionQuarantinedException(sessionId, queue.quarantineReason());
             }
@@ -183,6 +213,10 @@ public final class JdbcTurnStore implements TurnStore {
                         conn, sessionId, submission.idempotencyKey());
                 if (existingOpt.isPresent()) {
                     TurnRecord existing = existingOpt.get();
+                    Principal existingOwner = Principal.of(existing.principalId(), existing.tenantId());
+                    if (!effectivePolicy.permits(existingOwner, principal)) {
+                        throw new SessionAccessDeniedException(sessionId, effectivePolicy);
+                    }
                     if (existing.payloadDigest().equals(payloadDigest)) {
                         return existing;
                     }
@@ -224,6 +258,9 @@ public final class JdbcTurnStore implements TurnStore {
                     : now;
             ContinuationCheckpoint initialCp = ContinuationCheckpoint.initial(
                     submission.profileId(), submission.modelId(), submission.providerId());
+            int effectiveMaxAttempts = submission.effectiveMaxAttempts(TurnSubmission.DEFAULT_MAX_ATTEMPTS);
+            int effectiveMaxYields = submission.effectiveMaxYields(TurnSubmission.DEFAULT_MAX_YIELDS);
+            String executionIncarnation = UUID.randomUUID().toString();
 
             TurnRecord record = new TurnRecord(
                     submission.turnId(),
@@ -243,9 +280,9 @@ public final class JdbcTurnStore implements TurnStore {
                     submission.metadata(),
                     0L,
                     0,
-                    submission.maxAttempts(),
+                    effectiveMaxAttempts,
                     0,
-                    submission.maxYields(),
+                    effectiveMaxYields,
                     null,
                     0L,
                     null,
@@ -259,23 +296,13 @@ public final class JdbcTurnStore implements TurnStore {
                     now,
                     now,
                     null,
-                    null
+                    null,
+                    executionIncarnation
             );
 
             try {
                 insertTurn(conn, record);
             } catch (SQLException e) {
-                if (dialect.isDuplicateKeyException(e) && submission.idempotencyKey() != null) {
-                    Optional<TurnRecord> raced = findByIdempotencyKeyInTx(
-                            conn, sessionId, submission.idempotencyKey());
-                    if (raced.isPresent()) {
-                        if (raced.get().payloadDigest().equals(payloadDigest)) {
-                            return raced.get();
-                        }
-                        throw new TurnIdempotencyConflictException(
-                                sessionId, submission.idempotencyKey(), raced.get().turnId());
-                    }
-                }
                 if (dialect.isDuplicateKeyException(e)) {
                     throw new DurableException("DUPLICATE_TURN_ID",
                             "Duplicate turnId '" + submission.turnId() + "'", e);
@@ -284,6 +311,42 @@ public final class JdbcTurnStore implements TurnStore {
             }
             return record;
         }, "Failed to submit durable turn for session " + sessionId);
+    }
+
+    JdbcSessionStore sessionStore() {
+        return sessionStore;
+    }
+
+    @Override
+    public Optional<Principal> getSessionOwner(String sessionId) {
+        String sql = "SELECT owner_principal_id, owner_tenant_id FROM " + queuesTable + " WHERE session_id = ?";
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(Principal.of(rs.getString(1), rs.getString(2))) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("Failed to read session owner for " + sessionId, e);
+        }
+    }
+
+    @Override
+    public TurnStoreMetrics queryMetrics(Instant now) {
+        String sql = "SELECT COUNT(CASE WHEN status = 'SUSPENDED_UNKNOWN_EFFECT' THEN 1 END), "
+                + "COUNT(CASE WHEN status = 'SUSPENDED_WAITING_APPROVAL' THEN 1 END), "
+                + "COUNT(CASE WHEN continuation_phase IN ('CANCEL_CLEANUP_PENDING','FAILURE_CLEANUP_PENDING') THEN 1 END), "
+                + "MIN(CASE WHEN status IN ('SUSPENDED_UNKNOWN_EFFECT','SUSPENDED_WAITING_APPROVAL') THEN next_attempt_at END), "
+                + dialect.currentTimestampSql() + " FROM " + turnsTable + " WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')";
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                Instant current = now != null ? now : clock != null ? clock.instant() : rs.getTimestamp(5).toInstant();
+                return TurnStoreMetrics.of(rs.getLong(1), rs.getLong(2), rs.getLong(3),
+                        JdbcSupport.getInstantUtc(rs, 4), current);
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("Failed to query turn metrics", e);
+        }
     }
 
     @Override
@@ -321,6 +384,31 @@ public final class JdbcTurnStore implements TurnStore {
             return List.copyOf(results);
         } catch (SQLException e) {
             throw new DurableInfrastructureException("JDBC error listing turns for session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public Optional<TurnRecord> findActiveTurn(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        StringBuilder sql = new StringBuilder("SELECT ").append(TURN_SELECT_COLUMNS)
+                .append(" FROM ").append(turnsTable)
+                .append(" WHERE session_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')")
+                .append(" ORDER BY seq_no ASC");
+        dialect.appendLimitOffset(sql, false);
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            ps.setString(1, sessionId);
+            ps.setInt(2, 1);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(mapTurnRow(rs));
+                }
+            }
+            return Optional.empty();
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error finding active turn for session " + sessionId, e);
         }
     }
 
@@ -426,13 +514,7 @@ public final class JdbcTurnStore implements TurnStore {
             Instant now = resolveNow(conn, nowOverride);
 
             // Canonical lock order: leases -> queues -> turns
-            Optional<SessionLease> leaseOpt = leaseManager.tryAcquireInTransaction(
-                    conn, sessionId, ownerInstanceId, "durable-turn", leaseTtl, now);
-            if (leaseOpt.isEmpty()) {
-                conn.rollback();
-                return Optional.empty();
-            }
-
+            leaseManager.lockOrCreateLeaseRow(conn, sessionId, now);
             QueueRow queue = lockQueueRow(conn, sessionId);
             if (queue == null || queue.quarantined()) {
                 conn.rollback();
@@ -469,6 +551,13 @@ public final class JdbcTurnStore implements TurnStore {
                     conn.rollback();
                     return Optional.empty();
                 }
+            }
+
+            Optional<SessionLease> leaseOpt = leaseManager.tryAcquireInTransaction(
+                    conn, sessionId, ownerInstanceId, LEASE_OPERATION, leaseTtl, now);
+            if (leaseOpt.isEmpty()) {
+                conn.rollback();
+                return Optional.empty();
             }
 
             SessionLease lease = leaseOpt.get();
@@ -520,28 +609,22 @@ public final class JdbcTurnStore implements TurnStore {
         Objects.requireNonNull(leaseTtl, "leaseTtl");
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            Optional<TurnRecord> turnOpt = readTurnInTransaction(conn, turnId);
-            if (turnOpt.isEmpty()) {
-                return false;
-            }
-            String sessionId = turnOpt.get().sessionId();
+            TurnRecord turn = lockAndVerifyRunningOwnership(conn, turnId, ownership);
+            String sessionId = turn.sessionId();
             if (!leaseManager.renewInTransaction(
                     conn, sessionId, ownership.ownerInstanceId(), ownership.leaseFencingToken(), leaseTtl, now)) {
                 return false;
             }
             String sql = "UPDATE " + turnsTable
-                    + " SET lease_heartbeat_at = ?, updated_at = ?"
-                    + " WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ?"
-                    + " AND lease_fencing_token = ? AND status = ?";
+                    + " SET lease_heartbeat_at = ?, updated_at = ? " + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 JdbcSupport.setTimestampUtc(ps, 1, Timestamp.from(now));
                 JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
-                ps.setString(3, turnId);
-                ps.setString(4, ownership.ownerInstanceId());
-                ps.setLong(5, ownership.executionGeneration());
-                ps.setLong(6, ownership.leaseFencingToken());
-                ps.setString(7, TurnStatus.RUNNING.name());
-                return ps.executeUpdate() == 1;
+                bindOwnershipWhere(ps, 3, turnId, ownership);
+                if (ps.executeUpdate() != 1) {
+                    throw new StaleTurnOwnershipException(turnId, ownership, "Heartbeat rejected: " + turnId);
+                }
+                return true;
             }
         }, "Failed to renew heartbeat for turn " + turnId);
     }
@@ -565,8 +648,7 @@ public final class JdbcTurnStore implements TurnStore {
                     + "last_committed_entry_id = ?, active_assistant_entry_id = ?, active_approval_id = ?, "
                     + "unknown_tool_call_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, "
                     + "total_cost_usd = ?, deadline_at = ?, updated_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
+                    + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 int idx = bindCheckpointColumns(ps, 1, checkpoint);
                 JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
@@ -605,27 +687,39 @@ public final class JdbcTurnStore implements TurnStore {
                         "Lease ownership lost while suspending turn " + turnId);
             }
 
-            String sql = "UPDATE " + turnsTable + " SET "
-                    + "status = ?, continuation_phase = ?, checkpoint_json = ?, turn_index = ?, total_steps = ?, "
-                    + "step_in_turn = ?, active_step_in_progress = ?, handoff_count = ?, active_profile_id = ?, "
-                    + "last_committed_entry_id = ?, active_assistant_entry_id = ?, active_approval_id = ?, "
-                    + "unknown_tool_call_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, "
-                    + "total_cost_usd = ?, deadline_at = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
-                    + "lease_heartbeat_at = NULL, updated_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, suspendedStatus.name());
-                int idx = bindCheckpointColumns(ps, 2, checkpoint);
-                JdbcSupport.setTimestampUtc(ps, idx++, Timestamp.from(now));
-                bindOwnershipWhere(ps, idx, turnId, ownership);
-                if (ps.executeUpdate() != 1) {
-                    throw new StaleTurnOwnershipException(turnId, ownership,
-                            "Ownership predicate failed suspending turn " + turnId);
-                }
-            }
-            return readTurnInTransaction(conn, turnId).orElseThrow();
+            return parkTurn(conn, current, suspendedStatus, checkpoint, now);
         }, "Failed to suspend turn " + turnId);
+    }
+
+    private TurnRecord parkTurn(Connection conn, TurnRecord turn, TurnStatus status,
+                                ContinuationCheckpoint checkpoint, Instant now) throws SQLException {
+        String turnId = turn.turnId();
+        var ownership = turn.ownership().orElseThrow();
+        if (turn.cancelRequested()) {
+            status = TurnStatus.QUEUED;
+            checkpoint = checkpoint.toBuilder().phase(ContinuationPhase.CANCEL_CLEANUP_PENDING).build();
+        }
+        String sql = "UPDATE " + turnsTable + " SET "
+                + "status = ?, continuation_phase = ?, checkpoint_json = ?, turn_index = ?, total_steps = ?, "
+                + "step_in_turn = ?, active_step_in_progress = ?, handoff_count = ?, active_profile_id = ?, "
+                + "last_committed_entry_id = ?, active_assistant_entry_id = ?, active_approval_id = ?, "
+                + "unknown_tool_call_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, "
+                + "total_cost_usd = ?, deadline_at = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
+                + "lease_heartbeat_at = NULL, next_attempt_at = ?, updated_at = ? "
+                + RUNNING_OWNERSHIP_WHERE;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, status.name());
+            int idx = bindCheckpointColumns(ps, 2, checkpoint);
+            // 挂起期间没有定时重试，使用此时间保留挂起起点，部分核对只更新 updated_at。
+            JdbcSupport.setTimestampUtc(ps, idx++, now);
+            JdbcSupport.setTimestampUtc(ps, idx++, now);
+            bindOwnershipWhere(ps, idx, turnId, ownership);
+            if (ps.executeUpdate() != 1) {
+                throw new StaleTurnOwnershipException(turnId, ownership,
+                        "Ownership predicate failed parking turn " + turnId);
+            }
+        }
+        return readTurnInTransaction(conn, turnId).orElseThrow();
     }
 
     @Override
@@ -650,16 +744,21 @@ public final class JdbcTurnStore implements TurnStore {
                 throw new StaleTurnOwnershipException(turnId, ownership,
                         "Lease ownership lost while yielding turn " + turnId);
             }
+            if (current.cancelRequested()) {
+                return parkTurn(conn, current, TurnStatus.QUEUED, checkpoint, now);
+            }
 
             int nextYield = current.yieldCount();
             int nextRecovery = current.recoveryAttempts();
             ContinuationCheckpoint nextCp = checkpoint;
             Instant nextAttemptAt = now;
+            boolean alreadyInCleanup = checkpoint.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || checkpoint.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
             if (current.yieldCount() < current.maxYields()) {
                 nextYield = current.yieldCount() + 1;
             } else {
                 nextRecovery = current.recoveryAttempts() + 1;
-                if (nextRecovery >= current.maxAttempts()) {
+                if (!alreadyInCleanup && nextRecovery >= current.maxAttempts()) {
                     nextCp = checkpoint.toBuilder()
                             .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                             .pendingErrorCode("YIELD_AND_RECOVERY_EXHAUSTED")
@@ -678,8 +777,7 @@ public final class JdbcTurnStore implements TurnStore {
                     + "total_cost_usd = ?, deadline_at = ?, yield_count = ?, recovery_attempts = ?, "
                     + "next_attempt_at = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
                     + "lease_heartbeat_at = NULL, updated_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
+                    + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, TurnStatus.QUEUED.name());
                 int idx = bindCheckpointColumns(ps, 2, nextCp);
@@ -721,11 +819,16 @@ public final class JdbcTurnStore implements TurnStore {
                 throw new StaleTurnOwnershipException(turnId, ownership,
                         "Lease ownership lost while requeueing turn " + turnId);
             }
+            if (current.cancelRequested() && checkpoint.phase() != ContinuationPhase.CANCEL_CLEANUP_PENDING) {
+                return parkTurn(conn, current, TurnStatus.QUEUED, checkpoint, now);
+            }
 
             int nextRecovery = current.recoveryAttempts() + 1;
             ContinuationCheckpoint nextCp = checkpoint;
             Instant nextAttemptAt = JdbcDurableSupport.truncateMicros(now.plus(delay));
-            if (nextRecovery >= current.maxAttempts()) {
+            boolean alreadyInCleanup = checkpoint.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || checkpoint.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+            if (!alreadyInCleanup && nextRecovery >= current.maxAttempts()) {
                 nextCp = checkpoint.toBuilder()
                         .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                         .pendingErrorCode(errorCode != null ? errorCode : "RETRY_BUDGET_EXHAUSTED")
@@ -742,8 +845,7 @@ public final class JdbcTurnStore implements TurnStore {
                     + "total_cost_usd = ?, deadline_at = ?, recovery_attempts = ?, next_attempt_at = ?, "
                     + "error_code = ?, error_message = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
                     + "lease_heartbeat_at = NULL, updated_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
+                    + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, TurnStatus.QUEUED.name());
                 int idx = bindCheckpointColumns(ps, 2, nextCp);
@@ -791,6 +893,9 @@ public final class JdbcTurnStore implements TurnStore {
                 throw new StaleTurnOwnershipException(turnId, ownership,
                         "Lease ownership lost while finalizing turn " + turnId);
             }
+            if (current.cancelRequested() && terminalStatus != TurnStatus.CANCELLED) {
+                return parkTurn(conn, current, TurnStatus.QUEUED, checkpoint, now);
+            }
 
             ContinuationCheckpoint terminalCp = checkpoint.toBuilder()
                     .phase(ContinuationPhase.TERMINAL)
@@ -805,8 +910,7 @@ public final class JdbcTurnStore implements TurnStore {
                     + "total_cost_usd = ?, deadline_at = ?, termination_reason = ?, final_output_text = ?, "
                     + "error_code = ?, error_message = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
                     + "lease_heartbeat_at = NULL, updated_at = ?, completed_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
+                    + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, terminalStatus.name());
                 int idx = bindCheckpointColumns(ps, 2, terminalCp);
@@ -860,7 +964,7 @@ public final class JdbcTurnStore implements TurnStore {
             try (PreparedStatement ps = conn.prepareStatement(
                     "UPDATE " + queuesTable
                             + " SET quarantined = " + dialect.booleanTrueLiteral()
-                            + ", quarantine_reason = ?, active_turn_id = NULL, updated_at = ?"
+                            + ", quarantine_reason = ?, updated_at = ?"
                             + " WHERE session_id = ?")) {
                 ps.setString(1, quarantineReason);
                 JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
@@ -880,8 +984,7 @@ public final class JdbcTurnStore implements TurnStore {
                     + "total_cost_usd = ?, deadline_at = ?, termination_reason = ?, error_code = ?, "
                     + "error_message = ?, owner_instance_id = NULL, lease_fencing_token = 0, "
                     + "lease_heartbeat_at = NULL, updated_at = ?, completed_at = ? "
-                    + "WHERE turn_id = ? AND owner_instance_id = ? AND execution_generation = ? "
-                    + "AND lease_fencing_token = ? AND status = ?";
+                    + RUNNING_OWNERSHIP_WHERE;
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, TurnStatus.FAILED.name());
                 int idx = bindCheckpointColumns(ps, 2, terminalCp);
@@ -921,7 +1024,7 @@ public final class JdbcTurnStore implements TurnStore {
         try (Connection conn = dataSource.getConnection()) {
             Instant now = resolveNow(conn, nowOverride);
             StringBuilder sql = new StringBuilder(
-                    "SELECT t.turn_id, t.session_id, t.lease_fencing_token FROM ")
+                    "SELECT t.turn_id, t.session_id, t.lease_fencing_token, t.execution_generation FROM ")
                     .append(turnsTable).append(" t LEFT JOIN ").append(leasesTable)
                     .append(" l ON l.session_id = t.session_id")
                     .append(" WHERE t.status = ? AND (l.session_id IS NULL OR l.expires_at <= ?)")
@@ -934,7 +1037,7 @@ public final class JdbcTurnStore implements TurnStore {
                 ps.setInt(3, limit);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        list.add(new StaleCandidate(rs.getString(1), rs.getString(2), rs.getLong(3)));
+                        list.add(new StaleCandidate(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getLong(4)));
                     }
                 }
             }
@@ -951,29 +1054,35 @@ public final class JdbcTurnStore implements TurnStore {
     ) {
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            // Canonical lock order: leases -> queues -> turns
-            long advanced = leaseManager.advanceFencingEpochInTransaction(
-                    conn, candidate.sessionId(), null, candidate.fencingToken(), true, now);
-            if (advanced < 0L) {
-                conn.rollback();
+            var lease = leaseManager.lockOrCreateLeaseRow(conn, candidate.sessionId(), now, candidate.fencingToken());
+            if (lease.expiresAt().isAfter(now) || lease.token() < candidate.fencingToken()) {
                 return Optional.empty();
             }
-            lockQueueRow(conn, candidate.sessionId());
-            Optional<TurnRecord> turnOpt = lockAndReadTurnInTransaction(conn, candidate.turnId());
-            if (turnOpt.isEmpty()) {
-                conn.rollback();
+            QueueRow queue = lockQueueRow(conn, candidate.sessionId());
+            if (queue == null || !candidate.turnId().equals(queue.activeTurnId())) {
                 return Optional.empty();
             }
-            TurnRecord turn = turnOpt.get();
-            if (turn.status() != TurnStatus.RUNNING || turn.leaseFencingToken() != candidate.fencingToken()) {
-                conn.rollback();
+            TurnRecord turn = lockAndReadTurnInTransaction(conn, candidate.turnId()).orElse(null);
+            if (turn == null || !turn.sessionId().equals(candidate.sessionId()) || turn.status() != TurnStatus.RUNNING
+                    || turn.executionGeneration() != candidate.generation()
+                    || turn.leaseFencingToken() != candidate.fencingToken()) {
                 return Optional.empty();
+            }
+            if (leaseManager.advanceFencingEpochInTransaction(
+                    conn, candidate.sessionId(), null, lease.token(), true, now) < 0L) {
+                return Optional.empty();
+            }
+            leaseManager.revokeRunningWriter(conn, turn.sessionId(), turn.leaseFencingToken(), now);
+            if (turn.cancelRequested()) {
+                return Optional.of(parkTurn(conn, turn, TurnStatus.QUEUED, turn.checkpoint(), now));
             }
 
             int nextRecovery = turn.recoveryAttempts() + 1;
             ContinuationCheckpoint nextCp = turn.checkpoint();
             Instant nextAttemptAt = JdbcDurableSupport.truncateMicros(now.plus(retryBackoff));
-            if (nextRecovery >= turn.maxAttempts()) {
+            boolean alreadyInCleanup = nextCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                    || nextCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING;
+            if (!alreadyInCleanup && nextRecovery >= turn.maxAttempts()) {
                 nextCp = nextCp.toBuilder()
                         .phase(ContinuationPhase.FAILURE_CLEANUP_PENDING)
                         .pendingErrorCode("RECOVERY_ATTEMPTS_EXHAUSTED")
@@ -1009,6 +1118,7 @@ public final class JdbcTurnStore implements TurnStore {
     @Override
     public TurnRecord requestCancel(
             String turnId,
+            String expectedIncarnation,
             String actorPrincipalId,
             String reason,
             Instant nowOverride
@@ -1024,6 +1134,9 @@ public final class JdbcTurnStore implements TurnStore {
             lockQueueRow(conn, peek.get().sessionId());
             TurnRecord turn = lockAndReadTurnInTransaction(conn, turnId)
                     .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
             if (turn.status().isTerminal()) {
                 return turn;
             }
@@ -1096,6 +1209,7 @@ public final class JdbcTurnStore implements TurnStore {
     @Override
     public TurnRecord recordApprovalAndResume(
             String turnId,
+            String expectedIncarnation,
             String approvalId,
             ApprovalDecision decision,
             String actorPrincipalId,
@@ -1117,6 +1231,9 @@ public final class JdbcTurnStore implements TurnStore {
             TurnRecord turn = lockAndReadTurnInTransaction(conn, turnId)
                     .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
 
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
             DurableApprovalRecord incoming = DurableApprovalRecord.fromDecision(
                     approvalId, turn.sessionId(), turnId, decision, actorPrincipalId, policyFingerprint, now);
 
@@ -1209,13 +1326,13 @@ public final class JdbcTurnStore implements TurnStore {
     }
 
     @Override
-    public int purgeTerminalBefore(Instant cutoff, int maxBatchSize) {
+    public List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize) {
         Objects.requireNonNull(cutoff, "cutoff");
         int limit = maxBatchSize <= 0 ? 500 : maxBatchSize;
         Timestamp cutoffTs = Timestamp.from(JdbcDurableSupport.truncateMicros(cutoff));
 
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
-            StringBuilder selectSql = new StringBuilder("SELECT t.turn_id FROM ")
+            StringBuilder selectSql = new StringBuilder("SELECT t.turn_id, t.execution_incarnation FROM ")
                     .append(turnsTable).append(" t JOIN ").append(queuesTable)
                     .append(" q ON q.session_id = t.session_id")
                     .append(" WHERE q.quarantined = ").append(dialect.booleanFalseLiteral())
@@ -1224,7 +1341,9 @@ public final class JdbcTurnStore implements TurnStore {
                     .append(" AND t.completed_at IS NOT NULL AND t.completed_at < ?")
                     .append(" ORDER BY t.completed_at ASC");
             dialect.appendLimitOffset(selectSql, false);
+            dialect.appendForUpdate(selectSql);
 
+            List<PurgedTurn> purged = new ArrayList<>();
             List<String> turnIds = new ArrayList<>();
             try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, TurnStatus.COMPLETED.name());
@@ -1235,16 +1354,20 @@ public final class JdbcTurnStore implements TurnStore {
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         turnIds.add(rs.getString(1));
+                        purged.add(new PurgedTurn(rs.getString(1), rs.getString(2)));
                     }
                 }
             }
             if (turnIds.isEmpty()) {
-                return 0;
+                return List.of();
             }
             deleteByTurnIdsInTable(conn, auditTable, turnIds);
             deleteByTurnIdsInTable(conn, toolExecTable, turnIds);
             approvalStore.deleteByTurnIdsInTransaction(conn, turnIds);
-            return deleteByTurnIdsInTable(conn, turnsTable, turnIds);
+            purgeTargetedCommands(conn, turnIds);
+            purgeTerminalStreams(conn, turnIds);
+            deleteByTurnIdsInTable(conn, turnsTable, turnIds);
+            return purged;
         }, "Failed to purge terminal turns before " + cutoff);
     }
 
@@ -1256,7 +1379,8 @@ public final class JdbcTurnStore implements TurnStore {
 
     QueueRow lockQueueRow(Connection conn, String sessionId) throws SQLException {
         StringBuilder sql = new StringBuilder(
-                "SELECT active_turn_id, next_seq_no, durable_mode, quarantined, quarantine_reason FROM ")
+                "SELECT active_turn_id, next_seq_no, durable_mode, quarantined, quarantine_reason, "
+                        + "owner_principal_id, owner_tenant_id FROM ")
                 .append(SqlDialect.formatTableWithLockHint(queuesTable, dialect))
                 .append(" WHERE session_id = ?");
         dialect.appendForUpdate(sql);
@@ -1272,7 +1396,8 @@ public final class JdbcTurnStore implements TurnStore {
                         rs.getLong(2),
                         rs.getBoolean(3),
                         rs.getBoolean(4),
-                        rs.getString(5)
+                        rs.getString(5),
+                        Principal.of(rs.getString(6), rs.getString(7))
                 );
             }
         }
@@ -1310,15 +1435,17 @@ public final class JdbcTurnStore implements TurnStore {
         String sessionId = peek.get().sessionId();
         // Canonical lock order: leases -> queues -> turns
         long currentLeaseToken = leaseManager.lockAndReadFencingTokenInTransaction(conn, sessionId);
-        if (currentLeaseToken > ownership.leaseFencingToken()) {
+        if (currentLeaseToken != ownership.leaseFencingToken()) {
             throw new StaleTurnOwnershipException(turnId, ownership,
                     "Lease fencing token advanced for session '" + sessionId
                             + "' (expected=" + ownership.leaseFencingToken() + ", current=" + currentLeaseToken + ")");
         }
-        lockQueueRow(conn, sessionId);
+        QueueRow queue = lockQueueRow(conn, sessionId);
         TurnRecord turn = lockAndReadTurnInTransaction(conn, turnId)
                 .orElseThrow(() -> new StaleTurnOwnershipException(turnId, ownership, "Turn not found: " + turnId));
-        if (turn.status() != TurnStatus.RUNNING
+        if (queue == null || !turnId.equals(queue.activeTurnId()) || !sessionId.equals(turn.sessionId())
+                || turn.status() != TurnStatus.RUNNING
+                || !turn.executionIncarnation().equals(ownership.executionIncarnation())
                 || !Objects.equals(turn.ownerInstanceId(), ownership.ownerInstanceId())
                 || turn.executionGeneration() != ownership.executionGeneration()
                 || turn.leaseFencingToken() != ownership.leaseFencingToken()) {
@@ -1330,45 +1457,79 @@ public final class JdbcTurnStore implements TurnStore {
         return turn;
     }
 
-    private QueueRow lockOrAdoptSessionQueue(Connection conn, String sessionId, Instant now) throws SQLException {
+    private void lockTenantQuota(Connection conn, String tenantId, Instant now) throws SQLException {
+        String table = tablePrefix + "tenant_quotas";
+        if (dialect == JdbcDialect.MYSQL) {
+            // InnoDB 在空键上先 SELECT FOR UPDATE 会对并发首次插入持有间隙锁。
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO " + table
+                    + " (tenant_id, updated_at) VALUES (?, ?) ON DUPLICATE KEY UPDATE updated_at = ?")) {
+                ps.setString(1, tenantId);
+                JdbcSupport.setTimestampUtc(ps, 2, now);
+                JdbcSupport.setTimestampUtc(ps, 3, now);
+                ps.executeUpdate();
+            }
+            return;
+        }
+        StringBuilder lock = new StringBuilder("SELECT tenant_id FROM ")
+                .append(SqlDialect.formatTableWithLockHint(table, dialect)).append(" WHERE tenant_id = ?");
+        dialect.appendForUpdate(lock);
+        try (PreparedStatement ps = conn.prepareStatement(lock.toString())) {
+            ps.setString(1, tenantId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return;
+                }
+            }
+            Savepoint sp = conn.setSavepoint();
+            try (PreparedStatement insert = conn.prepareStatement(
+                    "INSERT INTO " + table + " (tenant_id, updated_at) VALUES (?, ?)")) {
+                insert.setString(1, tenantId);
+                JdbcSupport.setTimestampUtc(insert, 2, now);
+                insert.executeUpdate();
+            } catch (SQLException e) {
+                if (!dialect.isDuplicateKeyException(e)) {
+                    throw e;
+                }
+                conn.rollback(sp);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        throw e;
+                    }
+                }
+            } finally {
+                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
+            }
+        }
+    }
+
+    private QueueRow lockOrAdoptSessionQueue(Connection conn, String sessionId, Principal principal,
+                                              SessionAccessPolicy policy, Instant now) throws SQLException {
+        leaseManager.lockOrCreateLeaseRow(conn, sessionId, now);
         QueueRow existing = lockQueueRow(conn, sessionId);
         if (existing != null) {
+            if (!policy.permits(existing.owner(), principal)) {
+                throw new SessionAccessDeniedException(sessionId, policy);
+            }
             return existing;
         }
-        // First durable adoption: acquire exclusive lease lock (leases -> queues) without creating an active lease
-        for (int attempt = 0; attempt < MAX_QUEUE_ADOPTION_RETRIES; attempt++) {
-            leaseManager.lockForDurableAdoptionInTransaction(conn, sessionId, now);
-            QueueRow rechecked = lockQueueRow(conn, sessionId);
-            if (rechecked != null) {
-                return rechecked;
-            }
-            DurableSessionAdoptionGuard.verifySafeForDurableAdoption(sessionStore, sessionId);
-
-            String insertSql = "INSERT INTO " + queuesTable
-                    + " (session_id, active_turn_id, next_seq_no, durable_mode, quarantined, quarantine_reason, updated_at)"
-                    + " VALUES (?, NULL, 1, " + dialect.booleanTrueLiteral() + ", "
-                    + dialect.booleanFalseLiteral() + ", NULL, ?)";
-            Savepoint sp = conn.setSavepoint();
-            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                ps.setString(1, sessionId);
-                JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
-                ps.executeUpdate();
-                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                return lockQueueRow(conn, sessionId);
-            } catch (SQLException e) {
-                if (dialect.isDuplicateKeyException(e)) {
-                    JdbcDurableSupport.rollbackToSavepointQuietly(conn, sp);
-                    JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                    QueueRow raced = lockQueueRow(conn, sessionId);
-                    if (raced != null) {
-                        return raced;
-                    }
-                    continue;
-                }
-                throw e;
-            }
+        leaseManager.lockForDurableAdoptionInTransaction(conn, sessionId, now);
+        Optional<ActiveSessionWindow> window = sessionStore.loadActiveWindowInTransaction(conn, sessionId);
+        Principal owner = window.map(w -> Principal.of(w.header().principalId(), w.header().tenantId()))
+                .orElse(principal);
+        if (!policy.permits(owner, principal)) {
+            throw new SessionAccessDeniedException(sessionId, policy);
         }
-        throw new DurableInfrastructureException("Failed to initialize durable session queue for " + sessionId);
+        window.ifPresent(DurableSessionAdoptionGuard::verifySafeForDurableAdoption);
+        String insertSql = "INSERT INTO " + queuesTable
+                + " (session_id, owner_principal_id, owner_tenant_id, updated_at) VALUES (?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, owner.id());
+            ps.setString(3, owner.tenantId());
+            JdbcSupport.setTimestampUtc(ps, 4, now);
+            ps.executeUpdate();
+        }
+        return new QueueRow(sessionId, null, 1, true, false, null, owner);
     }
 
     private Optional<TurnRecord> findByIdempotencyKeyInTx(
@@ -1421,19 +1582,8 @@ public final class JdbcTurnStore implements TurnStore {
 
     private void insertTurn(Connection conn, TurnRecord r) throws SQLException {
         ContinuationCheckpoint cp = r.checkpoint();
-        String sql = "INSERT INTO " + turnsTable + " ("
-                + "turn_id, session_id, seq_no, tenant_id, principal_id, idempotency_key, payload_digest, "
-                + "status, continuation_phase, input_json, source, model_id, provider_id, profile_id, "
-                + "metadata_json, checkpoint_json, execution_generation, recovery_attempts, max_attempts, "
-                + "yield_count, max_yields, turn_index, total_steps, step_in_turn, active_step_in_progress, "
-                + "handoff_count, active_profile_id, last_committed_entry_id, active_assistant_entry_id, "
-                + "active_approval_id, unknown_tool_call_id, input_tokens, output_tokens, total_tokens, "
-                + "total_cost_usd, deadline_at, owner_instance_id, lease_fencing_token, lease_heartbeat_at, "
-                + "next_attempt_at, cancel_requested, cancel_reason, termination_reason, final_output_text, "
-                + "error_code, error_message, created_at, updated_at, started_at, completed_at"
-                + ") VALUES ("
-                + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        String sql = "INSERT INTO " + turnsTable + " (" + TURN_SELECT_COLUMNS
+                + ") VALUES (" + "?, ".repeat(50) + "?)";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             int i = 1;
             ps.setString(i++, r.turnId());
@@ -1486,6 +1636,7 @@ public final class JdbcTurnStore implements TurnStore {
             JdbcSupport.setTimestampUtc(ps, i++, r.updatedAt());
             JdbcSupport.setTimestampUtc(ps, i++, r.startedAt());
             JdbcSupport.setTimestampUtc(ps, i++, r.completedAt());
+            ps.setString(i, r.executionIncarnation());
             ps.executeUpdate();
         }
     }
@@ -1520,6 +1671,65 @@ public final class JdbcTurnStore implements TurnStore {
         ps.setLong(startIdx + 2, ownership.executionGeneration());
         ps.setLong(startIdx + 3, ownership.leaseFencingToken());
         ps.setString(startIdx + 4, TurnStatus.RUNNING.name());
+        ps.setString(startIdx + 5, ownership.executionIncarnation());
+    }
+
+    private void purgeTargetedCommands(Connection conn, List<String> ids) throws SQLException {
+        String commands = tablePrefix + "control_commands";
+        String sql = "DELETE FROM " + commands + " WHERE target_turn_id IN ("
+                + String.join(",", Collections.nCopies(ids.size(), "?")) + ") AND EXISTS (SELECT 1 FROM "
+                + turnsTable + " t WHERE t.turn_id = " + commands + ".target_turn_id"
+                + " AND t.session_id = " + commands + ".session_id AND t.execution_incarnation = "
+                + commands + ".target_incarnation)";
+        Savepoint savepoint = conn.setSavepoint();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < ids.size(); i++) ps.setString(i + 1, ids.get(i));
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            if (!"42P01".equals(ex.getSQLState()) && !"42S02".equals(ex.getSQLState())) throw ex;
+            conn.rollback(savepoint);
+        } finally {
+            JdbcDurableSupport.releaseSavepointQuietly(conn, savepoint);
+        }
+    }
+
+    private void purgeTerminalStreams(Connection conn, List<String> ids) throws SQLException {
+        String streams = tablePrefix + "run_streams";
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        StringBuilder select = new StringBuilder("SELECT run_id FROM ")
+                .append(SqlDialect.formatTableWithLockHint(streams, dialect))
+                .append(" WHERE run_id IN (").append(placeholders).append(") AND EXISTS (SELECT 1 FROM ")
+                .append(turnsTable).append(" t WHERE t.turn_id = ").append(streams).append(".run_id")
+                .append(" AND t.session_id = ").append(streams).append(".thread_id AND (")
+                .append(streams).append(".incarnation = t.execution_incarnation OR (")
+                .append(streams).append(".incarnation IS NULL AND ")
+                .append(streams).append(".writer_generation > 0)))");
+        dialect.appendForUpdate(select);
+        Savepoint savepoint = conn.setSavepoint();
+        try (PreparedStatement candidates = conn.prepareStatement(select.toString());
+             PreparedStatement events = conn.prepareStatement("DELETE FROM " + tablePrefix + "run_events WHERE run_id = ?");
+             PreparedStatement rows = conn.prepareStatement("DELETE FROM " + streams + " WHERE run_id = ?")) {
+            for (int i = 0; i < ids.size(); i++) candidates.setString(i + 1, ids.get(i));
+            // 只删除已加锁的流，不能在删除事件后重新匹配并删掉刚注册的新流。
+            try (ResultSet rs = candidates.executeQuery()) {
+                while (rs.next()) {
+                    events.setString(1, rs.getString(1));
+                    events.addBatch();
+                    rows.setString(1, rs.getString(1));
+                    rows.addBatch();
+                }
+            }
+            events.executeBatch();
+            rows.executeBatch();
+        } catch (SQLException ex) {
+            if (!"42P01".equals(ex.getSQLState()) && !"42S02".equals(ex.getSQLState())) {
+                throw ex;
+            }
+            // 独立部署的回合存储可以没有 AG-UI 表。
+            conn.rollback(savepoint);
+        } finally {
+            JdbcDurableSupport.releaseSavepointQuietly(conn, savepoint);
+        }
     }
 
     private static int deleteByTurnIdsInTable(Connection conn, String tableName, List<String> turnIds)
@@ -1605,6 +1815,7 @@ public final class JdbcTurnStore implements TurnStore {
         String activeHandoffTarget = cpExtra.get("activeHandoffTargetProfileId") instanceof String s ? s : null;
         String effectiveModelId = cpExtra.get("effectiveModelId") instanceof String s ? s : modelId;
         String effectiveProviderId = cpExtra.get("effectiveProviderId") instanceof String s ? s : providerId;
+        int cleanupAttempts = cpExtra.get("cleanupAttempts") instanceof Number n ? Math.max(0, n.intValue()) : 0;
 
         ContinuationCheckpoint checkpoint = new ContinuationCheckpoint(
                 phase,
@@ -1630,7 +1841,10 @@ public final class JdbcTurnStore implements TurnStore {
                 pendingFinalOutput,
                 pendingErrorCode,
                 pendingErrorMessage,
-                activeHandoffTarget
+                activeHandoffTarget,
+                cleanupAttempts,
+                cpExtra.get("blockedCommandIds") instanceof List<?> ids
+                        ? ids.stream().map(String.class::cast).toList() : List.of()
         );
 
         return new TurnRecord(
@@ -1667,7 +1881,8 @@ public final class JdbcTurnStore implements TurnStore {
                 createdAt,
                 updatedAt,
                 startedAt,
-                completedAt
+                completedAt,
+                rs.getString(51)
         );
     }
 
@@ -1677,7 +1892,8 @@ public final class JdbcTurnStore implements TurnStore {
             long nextSeqNo,
             boolean durableMode,
             boolean quarantined,
-            String quarantineReason
+            String quarantineReason,
+            Principal owner
     ) {}
 
     private record CandidateHead(
@@ -1690,7 +1906,8 @@ public final class JdbcTurnStore implements TurnStore {
     private record StaleCandidate(
             String turnId,
             String sessionId,
-            long fencingToken
+            long fencingToken,
+            long generation
     ) {}
 
     public static final class Builder {
@@ -1700,7 +1917,7 @@ public final class JdbcTurnStore implements TurnStore {
         private boolean schemaAutoInit = false;
         private JdbcSessionLeaseManager leaseManager;
         private JdbcApprovalStore approvalStore;
-        private SessionStore sessionStore;
+        private JdbcSessionStore sessionStore;
         private Clock clock;
 
         private Builder(DataSource dataSource) {
@@ -1736,7 +1953,7 @@ public final class JdbcTurnStore implements TurnStore {
             return this;
         }
 
-        public Builder sessionStore(SessionStore sessionStore) {
+        public Builder sessionStore(JdbcSessionStore sessionStore) {
             this.sessionStore = sessionStore;
             return this;
         }

@@ -2,6 +2,7 @@ package dev.openhusky.agui;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -98,7 +99,8 @@ public sealed interface AgUiEvent permits
             @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, Object> metadata
     ) implements AgUiEvent {
         public RunError {
-            message = message == null ? "Unknown error" : message;
+            message = Objects.requireNonNullElse(DurableErrorSanitizer.sanitizeMessage(message), "Unknown error");
+            code = DurableErrorSanitizer.sanitizeMessage(code);
             metadata = normalizeMap(metadata);
         }
 

@@ -5,6 +5,7 @@ import dev.openhusky.session.SessionStore;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -62,6 +63,9 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
             if (current != null && !current.released && current.expiresAt.isAfter(now)) {
                 return Optional.empty();
             }
+            if (current != null) {
+                current.revoke();
+            }
             long prev = fencingTokens.getOrDefault(sessionId, 0L);
             long token = sessionStore != null
                     ? sessionStore.advanceFencingEpoch(sessionId, prev)
@@ -95,13 +99,35 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
             try {
                 InMemoryLease current = activeLeases.get(sid);
                 if (current != null && ownerId.equals(current.ownerId)) {
-                    current.released = true;
+                    current.revoke();
                     activeLeases.remove(sid);
                     advanceEpochLocked(sid);
                 }
             } finally {
                 lock.unlock();
             }
+        }
+    }
+
+    /**
+     * Registers a nonblocking in-memory fence for forced release or expiry takeover of this lease.
+     * Normal durable state transitions retain the writer until the attempt observer closes its spans.
+     */
+    public void onForcedRelease(String sessionId, long token, Runnable fence) {
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            InMemoryLease current = activeLeases.get(sessionId);
+            if (current == null || current.fencingToken != token) {
+                fence.run();
+                return;
+            }
+            if (current.fences == null) {
+                current.fences = new ArrayList<>();
+            }
+            current.fences.add(fence);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -173,7 +199,11 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
                 return -1L;
             }
             if (current != null) {
-                current.released = true;
+                if (requireExpired) {
+                    current.revoke();
+                } else {
+                    current.released = true;
+                }
                 activeLeases.remove(sessionId);
             }
             return advanceEpochLocked(sessionId);
@@ -222,7 +252,7 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
         try {
             InMemoryLease current = activeLeases.get(lease.sessionId);
             if (current == lease && !lease.released) {
-                lease.released = true;
+                lease.revoke();
                 activeLeases.remove(lease.sessionId);
                 advanceEpochLocked(lease.sessionId);
             } else {
@@ -241,6 +271,15 @@ public final class InMemorySessionLeaseManager implements SessionLeaseManager {
         private final long fencingToken;
         private volatile Instant expiresAt;
         private volatile boolean released;
+        private ArrayList<Runnable> fences;
+
+        private void revoke() {
+            released = true;
+            if (fences != null) {
+                fences.forEach(Runnable::run);
+                fences = null;
+            }
+        }
 
         private InMemoryLease(InMemorySessionLeaseManager manager,
                               String sessionId,

@@ -35,6 +35,7 @@ import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.SessionHead;
 import dev.openhusky.session.StaleSessionWriteException;
@@ -356,6 +357,8 @@ class JdbcDurableTurnFoundationTest {
 
             // 1. Active inline PendingApprovalEntry -> DurableSessionConflictException
             String sidApproval = "s-inline-apr";
+            cluster.sessionStore().create(SessionHeader.builder(sidApproval)
+                    .principalId(CALLER.id()).tenantId(CALLER.tenantId()).build());
             cluster.sessionStore().appendToLeaf(sidApproval, p -> new SessionEntry.PendingApprovalEntry(
                     "pa-inline-1", p, t0, "apr-1", "run-1", 1, 1,
                     SessionEntry.PendingApprovalEntry.STATUS_PENDING, "asst-1",
@@ -378,6 +381,8 @@ class JdbcDurableTurnFoundationTest {
 
             // 2. Unclosed inline AssistantMessage(tool_calls) -> DurableSessionConflictException
             String sidDangling = "s-inline-dangling";
+            cluster.sessionStore().create(SessionHeader.builder(sidDangling)
+                    .principalId(CALLER.id()).tenantId(CALLER.tenantId()).build());
             cluster.sessionStore().appendToLeaf(sidDangling, p -> new SessionEntry.MessageEntry(
                     "asst-dangling", p, t0,
                     new Message.AssistantMessage(
@@ -422,6 +427,8 @@ class JdbcDurableTurnFoundationTest {
             String sid = "sess-journal";
 
             // Seed initial state so we can verify null-valued deletion key in StatePatchEntry
+            cluster.sessionStore().create(SessionHeader.builder(sid)
+                    .principalId(CALLER.id()).tenantId(CALLER.tenantId()).build());
             cluster.sessionStore().appendToLeaf(sid, p -> new SessionEntry.StatePatchEntry(
                     "sp-seed", p, t0, "cart", Map.of("coupon", "SAVE10", "qty", 1)));
 
@@ -464,6 +471,7 @@ class JdbcDurableTurnFoundationTest {
             assertTrue(commitResult.journalEntry().statePatchApplied());
             assertNotNull(commitResult.committedStatePatch());
             assertEquals("turn-j1", commitResult.committedStatePatch().turnId());
+            assertEquals(claimed.turn().executionIncarnation(), commitResult.committedStatePatch().executionIncarnation());
             assertEquals(handoffInv.canonicalKey(), commitResult.committedStatePatch().invocationId());
             assertNotNull(commitResult.committedProfileChange());
             assertEquals("billing", commitResult.committedProfileChange().profileId());
@@ -489,7 +497,7 @@ class JdbcDurableTurnFoundationTest {
             DurableOwnership wrongTokenOwn = new DurableOwnership(
                     claimed.ownership().ownerInstanceId(),
                     claimed.ownership().executionGeneration(),
-                    claimed.ownership().leaseFencingToken() + 99L);
+                    claimed.ownership().leaseFencingToken() + 99L, claimed.turn().executionIncarnation());
             assertThrows(StaleTurnOwnershipException.class, () ->
                     journal.recordFinishedAtomic(
                             sid, wrongTokenOwn, staleInv, 2, "mutate", null, "{}",
@@ -532,6 +540,7 @@ class JdbcDurableTurnFoundationTest {
                     "ops-admin-1", t0.plusSeconds(6));
             assertFalse(out1.turnResumed(), "Turn must stay suspended while tc-2 is still UNKNOWN");
             assertEquals(TurnStatus.SUSPENDED_UNKNOWN_EFFECT, out1.turn().status());
+            assertEquals(2000, turnStore.queryMetrics(t0.plusSeconds(7)).oldestSuspensionAgeMillis());
             assertEquals("tc-2", out1.turn().checkpoint().unknownToolCallId());
             assertEquals(JournalEntryStatus.RECONCILED, out1.journalEntry().status());
             assertFalse(out1.journalEntry().statePatchApplied(), "State patch must wait for worker lease");
@@ -555,6 +564,7 @@ class JdbcDurableTurnFoundationTest {
                     sid, resumed.ownership(), "turn-j1", "asst-3", t0.plusSeconds(9));
             assertEquals(1, flushed.size());
             assertEquals("turn-j1", flushed.get(0).turnId());
+            assertEquals(claimed.turn().executionIncarnation(), flushed.get(0).executionIncarnation());
             assertEquals(unk1.canonicalKey(), flushed.get(0).invocationId());
             assertTrue(journal.get(unk1).orElseThrow().statePatchApplied());
             assertEquals(flushed.get(0).id(), journal.get(unk1).orElseThrow().statePatchEntryId());
@@ -731,10 +741,12 @@ class JdbcDurableTurnFoundationTest {
             assertEquals(1, approvalWins.get() + cancelWins.get(),
                     "Strictly one winner between approval and cancel");
 
-            // Complete t-idem-1
+            // 无论审批与取消的提交顺序如何，已接受的取消都需要先清理。
             ClaimedTurn finishClaim = turnStore.claimNextRunnable("pod-2", Duration.ofSeconds(30), t0).orElseThrow();
-            turnStore.markTerminal("t-idem-1", finishClaim.ownership(), TurnStatus.COMPLETED,
-                    finishClaim.turn().checkpoint(), RunTerminationReason.COMPLETED, "done", null, null, t0);
+            assertEquals(ContinuationPhase.CANCEL_CLEANUP_PENDING, finishClaim.turn().continuationPhase());
+            TurnRecord cancelled = turnStore.markTerminal("t-idem-1", finishClaim.ownership(), TurnStatus.CANCELLED,
+                    finishClaim.turn().checkpoint(), RunTerminationReason.ABORTED, null, null, null, t0);
+            assertEquals(TurnStatus.CANCELLED, cancelled.status());
 
             // 3. Quarantine session -> rejects new submits & exempt from retention purge
             String qSid = "sess-quarantined";

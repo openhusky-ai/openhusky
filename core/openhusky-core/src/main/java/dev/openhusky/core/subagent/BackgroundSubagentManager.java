@@ -7,6 +7,7 @@ import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.cluster.RunControlPlane;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableOwnership;
 import dev.openhusky.core.durable.DurableTurnObserver;
 import dev.openhusky.core.durable.DurableTurnRuntime;
@@ -49,7 +50,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -93,8 +93,6 @@ public final class BackgroundSubagentManager implements AutoCloseable {
     private final ConcurrentHashMap<String, DurableTurnRuntime> childDurableRuntimes = new ConcurrentHashMap<>();
     private final Set<DurableTurnRuntime> observedDurableRuntimes = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<AutoCloseable> durableObserverSubscriptions = new CopyOnWriteArrayList<>();
-    private final ConcurrentHashMap<String, String> taskToDurableTurnId = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, AtomicInteger> taskSubmissionSeq = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LocalExecution> localExecutions = new ConcurrentHashMap<>();
     private final ReentrantLock admissionLock = new ReentrantLock();
     private final ReentrantLock collectLock = new ReentrantLock();
@@ -263,6 +261,11 @@ public final class BackgroundSubagentManager implements AutoCloseable {
 
         String taskId = "task-" + UUID.randomUUID().toString().substring(0, 12);
         Instant now = clock.instant();
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("resumed", requestedSessionId != null);
+        if (resolveDurableRuntime(subagentName) != null) {
+            details.put("durableTurnId", UUID.randomUUID().toString());
+        }
         BackgroundTaskRecord record = new BackgroundTaskRecord(
                 taskId,
                 parentSessionId,
@@ -276,7 +279,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 effectivePolicy,
                 null,
                 null,
-                Map.of("resumed", requestedSessionId != null),
+                details,
                 parentRuntime.instanceId(),
                 now,
                 now,
@@ -342,7 +345,13 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 return ToolResult.error("Global concurrent background subagent limit ("
                         + globalMaxConcurrent + ") reached");
             }
-            if (!taskStore.markResumedRunning(taskId, parentRuntime.instanceId(), now)) {
+            Map<String, Object> details = new LinkedHashMap<>(record.details());
+            if (resolveDurableRuntime(record.subagentName()) != null) {
+                details.put("durableTurnId", UUID.randomUUID().toString());
+            } else {
+                details.remove("durableTurnId");
+            }
+            if (!taskStore.markResumedRunning(taskId, parentRuntime.instanceId(), now, details)) {
                 return ToolResult.error("Subagent task '" + taskId + "' could not be resumed (already RUNNING)");
             }
         } finally {
@@ -379,23 +388,17 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         }
 
         DurableTurnRuntime childDtr = resolveDurableRuntime(record.subagentName());
-        if (childDtr != null) {
-            String durableTurnId = taskToDurableTurnId.get(taskId);
-            if (durableTurnId == null) {
-                durableTurnId = findDurableTurnIdForTask(childDtr, record.childSessionId(), taskId).orElse(null);
-            }
-            if (durableTurnId != null) {
-                try {
-                    childDtr.cancelTurn(effectivePrincipal, durableTurnId, effectiveReason);
-                } catch (RuntimeException ex) {
-                    LOG.warn("Failed to cancel durable turn '{}' for child task '{}': {}",
-                            durableTurnId, taskId, ex.getMessage(), ex);
-                }
+        String durableTurnId = record.details().get("durableTurnId") instanceof String id ? id : null;
+        if (childDtr != null && durableTurnId != null) {
+            try {
+                childDtr.cancelTurn(effectivePrincipal, durableTurnId, effectiveReason);
+            } catch (RuntimeException ex) {
+                LOG.error("Failed to cancel durable turn " + durableTurnId + " for task " + taskId, ex);
             }
         }
 
         AgentRuntime childRuntime = childRuntimes.get(record.subagentName());
-        if (childRuntime != null) {
+        if (childRuntime != null && durableTurnId == null) {
             try {
                 childRuntime.controlPlane().publish(new RunControlPlane.Command.Abort(
                         UUID.randomUUID().toString(),
@@ -412,8 +415,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         }
 
         Instant now = clock.instant();
-        boolean marked = taskStore.markTerminalIfRunning(
-                taskId,
+        boolean marked = taskStore.markTerminalIfRunningAndBound(
+                taskId, durableTurnId,
                 BackgroundTaskStatus.CANCELLED,
                 null,
                 effectiveReason,
@@ -476,8 +479,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 continue;
             }
             DurableTurnRuntime childDtr = resolveDurableRuntime(record.subagentName());
-            if (childDtr != null) {
-                Optional<TurnRecord> durableTurn = findDurableTurnForTask(childDtr, record.childSessionId(), record.taskId());
+            if (childDtr != null && record.details().get("durableTurnId") instanceof String durableTurnId) {
+                Optional<TurnRecord> durableTurn = childDtr.turnStore().getTurn(durableTurnId);
                 if (durableTurn.isPresent()) {
                     TurnRecord turn = durableTurn.get();
                     if (!turn.status().isTerminal() && turn.status() != TurnStatus.SUSPENDED_WAITING_APPROVAL) {
@@ -490,8 +493,8 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 }
             }
             String errMsg = "Background subagent worker heartbeat expired (orphaned)";
-            boolean marked = taskStore.markTerminalIfRunning(
-                    record.taskId(),
+            boolean marked = taskStore.markTerminalIfRunningAndBound(
+                    record.taskId(), record.details().get("durableTurnId") instanceof String id ? id : null,
                     BackgroundTaskStatus.ORPHANED,
                     null,
                     errMsg,
@@ -597,7 +600,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 );
                 handleChildCompleted(exec, record, result, null);
             } catch (AbortSignal.AbortedException aborted) {
-                handleChildAborted(exec, record, aborted.getMessage());
+                handleChildAborted(exec, record, DurableErrorSanitizer.toolFailureMessage(aborted));
             } catch (Throwable ex) {
                 handleChildCompleted(exec, record, null, ex);
             } finally {
@@ -656,9 +659,6 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                                                        String message,
                                                        String parentRunId) {
         observeDurableRuntime(childDtr);
-        int submissionSeq = taskSubmissionSeq
-                .computeIfAbsent(record.taskId(), ignored -> new AtomicInteger())
-                .incrementAndGet();
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put(META_SUBAGENT_TASK_ID, record.taskId());
         metadata.put(META_SUBAGENT_PARENT_SESSION_ID, record.parentSessionId());
@@ -669,15 +669,19 @@ public final class BackgroundSubagentManager implements AutoCloseable {
             metadata.put("openhusky.subagent.parentRunId", parentRunId);
         }
 
+        String expectedTurnId = (String) record.details().get("durableTurnId");
+        exec.durableTurnId = expectedTurnId;
         TurnSubmission submission = TurnSubmission.builder(record.childSessionId(), message)
-                .idempotencyKey("subagent:" + record.taskId() + ":" + submissionSeq)
+                .turnId(expectedTurnId)
+                .idempotencyKey("subagent:" + record.taskId() + ":" + expectedTurnId)
                 .source(SOURCE_SUBAGENT)
                 .metadata(metadata)
                 .build();
         try {
             TurnRecord submitted = childDtr.submit(principal, submission);
-            exec.durableTurnId = submitted.turnId();
-            taskToDurableTurnId.put(record.taskId(), submitted.turnId());
+            if (!expectedTurnId.equals(submitted.turnId())) {
+                throw new IllegalStateException("Unexpected durable turn for task " + record.taskId());
+            }
             if (!childTimeout.isZero() && !childTimeout.isNegative()) {
                 exec.timeoutHandle = maintenanceScheduler.schedule(() -> {
                     exec.timedOut.set(true);
@@ -685,8 +689,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                         childDtr.cancelTurn(principal, submitted.turnId(),
                                 "Background subagent timed out after " + childTimeout);
                     } catch (RuntimeException ex) {
-                        LOG.warn("Failed to cancel timed-out durable subagent turn '{}': {}",
-                                submitted.turnId(), ex.getMessage());
+                        LOG.error("Failed to cancel timed-out durable subagent turn " + submitted.turnId(), ex);
                     }
                 }, childTimeout.toMillis(), TimeUnit.MILLISECONDS);
             }
@@ -711,7 +714,43 @@ public final class BackgroundSubagentManager implements AutoCloseable {
             return;
         }
         BackgroundTaskRecord record = recordOpt.get();
-        LocalExecution exec = localExecutions.remove(taskId);
+
+        // P0-6: Strictly verify authoritative task binding BEFORE mutating localExecutions or taskStore!
+        if (!Objects.equals(record.childSessionId(), turn.sessionId())) {
+            LOG.warn("Ignoring forged/mismatched durable subagent notification for task '{}': expected childSessionId='{}', got '{}'",
+                    taskId, record.childSessionId(), turn.sessionId());
+            return;
+        }
+        if (!Objects.equals(record.tenantId(), turn.tenantId())
+                || !Objects.equals(record.principalId(), turn.principalId())) {
+            LOG.warn("Ignoring forged/mismatched durable subagent notification for task '{}': tenant/principal mismatch (turnId='{}')",
+                    taskId, turn.turnId());
+            return;
+        }
+        Object parentSessionMeta = turn.metadata().get(META_SUBAGENT_PARENT_SESSION_ID);
+        if (parentSessionMeta != null && !Objects.equals(record.parentSessionId(), String.valueOf(parentSessionMeta))) {
+            LOG.warn("Ignoring forged/mismatched durable subagent notification for task '{}': parentSessionId mismatch (turnId='{}')",
+                    taskId, turn.turnId());
+            return;
+        }
+        if (!turn.turnId().equals(record.details().get("durableTurnId"))) {
+            return;
+        }
+        LocalExecution existingExec = localExecutions.get(taskId);
+        if (existingExec != null && !turn.turnId().equals(existingExec.durableTurnId)) {
+            existingExec = null;
+        }
+
+        if (turn.status() != TurnStatus.COMPLETED
+                && turn.status() != TurnStatus.SUSPENDED_WAITING_APPROVAL
+                && turn.status() != TurnStatus.CANCELLED
+                && turn.status() != TurnStatus.FAILED) {
+            return;
+        }
+
+        LocalExecution exec = (existingExec != null && localExecutions.remove(taskId, existingExec))
+                ? existingExec
+                : null;
         if (exec != null) {
             ScheduledFuture<?> th = exec.timeoutHandle;
             if (th != null) {
@@ -719,7 +758,6 @@ public final class BackgroundSubagentManager implements AutoCloseable {
             }
             exec.controller.close();
         }
-        taskToDurableTurnId.remove(taskId, turn.turnId());
 
         Instant now = clock.instant();
         Map<String, Object> details = new LinkedHashMap<>();
@@ -736,15 +774,15 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         boolean transitioned;
         if (turn.status() == TurnStatus.COMPLETED) {
             String finalText = turn.finalOutputText() != null ? turn.finalOutputText() : "";
-            transitioned = taskStore.markTerminalIfRunning(
-                    taskId, BackgroundTaskStatus.COMPLETED, finalText, null, details, now);
+            transitioned = taskStore.markTerminalIfRunningAndBound(
+                    taskId, turn.turnId(), BackgroundTaskStatus.COMPLETED, finalText, null, details, now);
             outcome = new ChildOutcome(BackgroundTaskStatus.COMPLETED, finalText, null, details, null, null, true);
         } else if (turn.status() == TurnStatus.SUSPENDED_WAITING_APPROVAL) {
             String approvalId = turn.checkpoint().activeApprovalId();
             if (approvalId != null) {
                 details.put("approvalId", approvalId);
             }
-            transitioned = taskStore.markSuspendedIfRunning(taskId, approvalId, null, now);
+            transitioned = taskStore.markSuspendedIfRunningAndBound(taskId, turn.turnId(), approvalId, null, now);
             outcome = new ChildOutcome(
                     BackgroundTaskStatus.SUSPENDED_WAITING_APPROVAL,
                     null,
@@ -758,34 +796,36 @@ public final class BackgroundSubagentManager implements AutoCloseable {
             boolean timedOut = exec != null && exec.timedOut.get();
             if (timedOut) {
                 String errMsg = turn.cancelReason() != null ? turn.cancelReason() : "Background subagent timed out";
-                transitioned = taskStore.markTerminalIfRunning(
-                        taskId, BackgroundTaskStatus.FAILED, null, errMsg, details, now);
+                transitioned = taskStore.markTerminalIfRunningAndBound(
+                        taskId, turn.turnId(), BackgroundTaskStatus.FAILED, null, errMsg, details, now);
                 outcome = new ChildOutcome(BackgroundTaskStatus.FAILED, null, errMsg, details, null, null, true);
             } else {
                 String cancelMsg = turn.cancelReason() != null ? turn.cancelReason() : "Subagent cancelled";
-                transitioned = taskStore.markTerminalIfRunning(
-                        taskId, BackgroundTaskStatus.CANCELLED, null, cancelMsg, details, now);
+                transitioned = taskStore.markTerminalIfRunningAndBound(
+                        taskId, turn.turnId(), BackgroundTaskStatus.CANCELLED, null, cancelMsg, details, now);
                 outcome = new ChildOutcome(BackgroundTaskStatus.CANCELLED, null, cancelMsg, details, null, null, false);
             }
         } else if (turn.status() == TurnStatus.FAILED) {
             String errMsg = turn.errorMessage() != null ? turn.errorMessage() : "Durable subagent turn failed";
-            transitioned = taskStore.markTerminalIfRunning(
-                    taskId, BackgroundTaskStatus.FAILED, null, errMsg, details, now);
+            transitioned = taskStore.markTerminalIfRunningAndBound(
+                    taskId, turn.turnId(), BackgroundTaskStatus.FAILED, null, errMsg, details, now);
             outcome = new ChildOutcome(BackgroundTaskStatus.FAILED, null, errMsg, details, null, null, true);
         } else {
             return;
         }
 
+        if (!transitioned) {
+            if (exec != null) {
+                exec.notificationSent.set(true);
+                exec.outcomeFuture.complete(outcome);
+            }
+            return;
+        }
         if (exec != null) {
             finishChildOutcome(exec, record, outcome, now);
             return;
         }
 
-        // Cross-pod / post-crash recovery path: launching pod is gone, so this recovering pod
-        // emits the task update and delivers the completion Command.Inject back to the parent!
-        if (!transitioned) {
-            return;
-        }
         Principal principal = reconstructPrincipal(record);
         BackgroundTaskRecord latest = taskStore.get(taskId).orElse(record);
         String summary = outcome.resultText != null
@@ -811,25 +851,6 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         }
     }
 
-    private static Optional<TurnRecord> findDurableTurnForTask(DurableTurnRuntime dtr,
-                                                               String childSessionId,
-                                                               String taskId) {
-        List<TurnRecord> turns = dtr.turnStore().listTurnsBySession(childSessionId, 20);
-        for (int i = turns.size() - 1; i >= 0; i--) {
-            TurnRecord t = turns.get(i);
-            if (taskId.equals(t.metadata().get(META_SUBAGENT_TASK_ID))) {
-                return Optional.of(t);
-            }
-        }
-        return Optional.empty();
-    }
-
-    private static Optional<String> findDurableTurnIdForTask(DurableTurnRuntime dtr,
-                                                             String childSessionId,
-                                                             String taskId) {
-        return findDurableTurnForTask(dtr, childSessionId, taskId).map(TurnRecord::turnId);
-    }
-
     private void handleChildCompleted(LocalExecution exec,
                                       BackgroundTaskRecord record,
                                       RunResult result,
@@ -837,7 +858,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
         Instant now = clock.instant();
         ChildOutcome outcome;
         if (failure != null) {
-            String errMsg = failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
+            String errMsg = DurableErrorSanitizer.sanitizeOrFallback(failure.getMessage(), "Subagent failed");
             Map<String, Object> details = Map.of("childSessionId", record.childSessionId(), "taskId", record.taskId());
             taskStore.markTerminalIfRunning(
                     record.taskId(), BackgroundTaskStatus.FAILED, null, errMsg, details, now);
@@ -990,7 +1011,7 @@ public final class BackgroundSubagentManager implements AutoCloseable {
                 throw aborted;
             }
             return ToolResult.error("Subagent '" + record.subagentName() + "' failed: "
-                    + (ee.getCause() != null ? ee.getCause().getMessage() : ee.getMessage()));
+                    + DurableErrorSanitizer.toolFailureMessage(ee.getCause() != null ? ee.getCause() : ee));
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             if (exec.parentClosePolicy == ParentClosePolicy.CANCEL_ON_PARENT_ABORT) {

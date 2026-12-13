@@ -132,7 +132,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             Iterator<TrackedCommand<Command.Steer>> it = list.iterator();
             while (it.hasNext()) {
                 TrackedCommand<Command.Steer> tc = it.next();
-                if (tc.state == ClaimState.PENDING) {
+                if (tc.state == ClaimState.PENDING && tc.command.targetTurnId() == null) {
                     tc.state = ClaimState.COMMITTED;
                     drained.add(tc.command);
                     it.remove();
@@ -163,7 +163,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             Iterator<TrackedCommand<Command.Inject>> it = list.iterator();
             while (it.hasNext()) {
                 TrackedCommand<Command.Inject> tc = it.next();
-                if (tc.state == ClaimState.PENDING) {
+                if (tc.state == ClaimState.PENDING && tc.command.targetTurnId() == null) {
                     tc.state = ClaimState.COMMITTED;
                     drained.add(tc.command);
                     it.remove();
@@ -177,6 +177,11 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     @Override
     public List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, long generation) {
+        return claimSteerInFlight(sessionId, targetTurnId, null, generation);
+    }
+
+    @Override
+    public List<Command.Steer> claimSteerInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
         if (sessionId == null) {
             return List.of();
         }
@@ -192,7 +197,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             }
             List<Command.Steer> claimed = new ArrayList<>();
             for (TrackedCommand<Command.Steer> tc : list) {
-                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command.targetTurnId(), targetTurnId)) {
+                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command, targetTurnId, incarnation)) {
                     tc.state = ClaimState.IN_FLIGHT;
                     tc.claimedGeneration = generation;
                     claimed.add(tc.command);
@@ -206,6 +211,11 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     @Override
     public List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, long generation) {
+        return claimInjectInFlight(sessionId, targetTurnId, null, generation);
+    }
+
+    @Override
+    public List<Command.Inject> claimInjectInFlight(String sessionId, String targetTurnId, String incarnation, long generation) {
         if (sessionId == null) {
             return List.of();
         }
@@ -221,7 +231,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             }
             List<Command.Inject> claimed = new ArrayList<>();
             for (TrackedCommand<Command.Inject> tc : list) {
-                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command.targetTurnId(), targetTurnId)) {
+                if (tc.state == ClaimState.PENDING && matchesTurnTarget(tc.command, targetTurnId, incarnation)) {
                     tc.state = ClaimState.IN_FLIGHT;
                     tc.claimedGeneration = generation;
                     claimed.add(tc.command);
@@ -276,9 +286,16 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
     }
 
     @Override
+    public int releaseInFlightForStaleGeneration(String sessionId, String targetTurnId, long generation,
+                                                 Collection<String> committed) {
+        return releaseInFlightForStaleGeneration(sessionId, targetTurnId, null, generation, committed);
+    }
+
+    @Override
     public int releaseInFlightForStaleGeneration(
             String sessionId,
             String targetTurnId,
+            String incarnation,
             long currentGeneration,
             Collection<String> alreadyCommittedCommandIds
     ) {
@@ -290,9 +307,9 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                 : new HashSet<>(alreadyCommittedCommandIds);
         int released = 0;
         released += releaseStaleInList(
-                steerLocks.get(sessionId), steerLists.get(sessionId), targetTurnId, currentGeneration, committedIds);
+                steerLocks.get(sessionId), steerLists.get(sessionId), targetTurnId, incarnation, currentGeneration, committedIds);
         released += releaseStaleInList(
-                injectLocks.get(sessionId), injectLists.get(sessionId), targetTurnId, currentGeneration, committedIds);
+                injectLocks.get(sessionId), injectLists.get(sessionId), targetTurnId, incarnation, currentGeneration, committedIds);
         return released;
     }
 
@@ -300,6 +317,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             ReentrantLock lock,
             List<TrackedCommand<C>> list,
             String targetTurnId,
+            String incarnation,
             long currentGeneration,
             Set<String> committedIds
     ) {
@@ -316,8 +334,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                         || tc.claimedGeneration >= currentGeneration) {
                     continue;
                 }
-                String cmdTarget = extractTargetTurnId(tc.command);
-                if (targetTurnId != null && cmdTarget != null && !targetTurnId.equals(cmdTarget)) {
+                if (!matchesTurnTarget(tc.command, targetTurnId, incarnation)) {
                     continue;
                 }
                 if (committedIds.contains(tc.command.commandId())) {
@@ -337,9 +354,22 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     @Override
     public int cancelTargetedForTurn(String sessionId, String targetTurnId) {
+        return cancelTargetedForTurn(sessionId, targetTurnId, null);
+    }
+
+    @Override
+    public int cancelTargetedForTurn(String sessionId, String targetTurnId, String incarnation) {
         if (sessionId == null || targetTurnId == null || targetTurnId.isBlank()) {
             return 0;
         }
+        return removeTargeted(sessionId, targetTurnId, incarnation, true);
+    }
+
+    public void purgeTargeted(String sessionId, String targetTurnId, String incarnation) {
+        removeTargeted(sessionId, targetTurnId, incarnation, false);
+    }
+
+    private int removeTargeted(String sessionId, String targetTurnId, String incarnation, boolean cancelInFlight) {
         int cancelled = 0;
         ReentrantLock steerLock = steerLocks.get(sessionId);
         if (steerLock != null) {
@@ -350,7 +380,8 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                     Iterator<TrackedCommand<Command.Steer>> it = list.iterator();
                     while (it.hasNext()) {
                         TrackedCommand<Command.Steer> tc = it.next();
-                        if (targetTurnId.equals(tc.command.targetTurnId())) {
+                        if (targetTurnId.equals(tc.command.targetTurnId())
+                                && Objects.equals(incarnation, tc.command.targetIncarnation())) {
                             tc.state = ClaimState.COMMITTED;
                             it.remove();
                             cancelled++;
@@ -370,12 +401,17 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                     Iterator<TrackedCommand<Command.Inject>> it = list.iterator();
                     while (it.hasNext()) {
                         TrackedCommand<Command.Inject> tc = it.next();
-                        if (targetTurnId.equals(tc.command.targetTurnId())) {
+                        if (targetTurnId.equals(tc.command.targetTurnId())
+                                && Objects.equals(incarnation, tc.command.targetIncarnation())) {
                             tc.state = ClaimState.COMMITTED;
                             it.remove();
                             cancelled++;
-                        } else if (tc.command.targetTurnId() == null && !tc.command.discardOnAbort()
-                                && tc.state == ClaimState.IN_FLIGHT) {
+                        } else if (cancelInFlight && tc.command.targetTurnId() == null && tc.state == ClaimState.IN_FLIGHT) {
+                            if (tc.command.discardOnAbort()) {
+                                it.remove();
+                                cancelled++;
+                                continue;
+                            }
                             // Preserve unconsumed session-scoped non-abortable notifications for the next turn
                             tc.state = ClaimState.PENDING;
                             tc.claimedGeneration = null;
@@ -384,6 +420,19 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
                 }
             } finally {
                 injectLock.unlock();
+            }
+        }
+        ReentrantLock abortLock = abortLocks.get(sessionId);
+        if (abortLock != null) {
+            abortLock.lock();
+            try {
+                var aborts = abortLists.get(sessionId);
+                int size = aborts.size();
+                aborts.removeIf(cmd -> targetTurnId.equals(cmd.runId()) && incarnation != null
+                        && incarnation.equals(cmd.targetIncarnation()));
+                cancelled += size - aborts.size();
+            } finally {
+                abortLock.unlock();
             }
         }
         return cancelled;
@@ -404,7 +453,7 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             if (list == null || list.isEmpty()) {
                 return;
             }
-            list.removeIf(tc -> tc.state == ClaimState.PENDING && tc.command.discardOnAbort());
+            list.removeIf(tc -> tc.state == ClaimState.PENDING && tc.command.targetTurnId() == null && tc.command.discardOnAbort());
         } finally {
             lock.unlock();
         }
@@ -473,6 +522,11 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
 
     @Override
     public Optional<Command.Abort> pollAbort(String sessionId, String runId) {
+        return pollAbort(sessionId, runId, null);
+    }
+
+    @Override
+    public Optional<Command.Abort> pollAbort(String sessionId, String runId, String incarnation) {
         if (sessionId == null) {
             return Optional.empty();
         }
@@ -489,7 +543,8 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
             Iterator<Command.Abort> it = list.iterator();
             while (it.hasNext()) {
                 Command.Abort candidate = it.next();
-                if (candidate.runId() == null || Objects.equals(candidate.runId(), runId)) {
+                if (candidate.runId() == null || (Objects.equals(candidate.runId(), runId)
+                        && Objects.equals(candidate.targetIncarnation(), incarnation))) {
                     it.remove();
                     return Optional.of(candidate);
                 }
@@ -544,21 +599,10 @@ public final class InMemoryRunControlPlane implements RunControlPlane {
         };
     }
 
-    private static boolean matchesTurnTarget(String cmdTargetTurnId, String activeTurnId) {
-        if (cmdTargetTurnId == null) {
-            return true;
-        }
-        return Objects.equals(cmdTargetTurnId, activeTurnId);
-    }
-
-    private static String extractTargetTurnId(Command command) {
-        if (command instanceof Command.Steer s) {
-            return s.targetTurnId();
-        }
-        if (command instanceof Command.Inject i) {
-            return i.targetTurnId();
-        }
-        return null;
+    private static boolean matchesTurnTarget(Command command, String turnId, String incarnation) {
+        String target = command instanceof Command.Steer steer ? steer.targetTurnId()
+                : ((Command.Inject) command).targetTurnId();
+        return target == null || (target.equals(turnId) && Objects.equals(command.targetIncarnation(), incarnation));
     }
 
     private void fireNudges(String sessionId) {

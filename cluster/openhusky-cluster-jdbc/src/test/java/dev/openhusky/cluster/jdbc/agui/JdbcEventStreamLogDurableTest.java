@@ -135,10 +135,12 @@ class JdbcEventStreamLogDurableTest {
             assertFalse(pod2Log.loadOpenSpans("turn-jdbc-1").hasOpenSpans());
 
             // Verify purgeStaleUnterminated deletes only old non-terminal streams
+            pod1Log.claimWriterGeneration("turn-abandoned", "sess-stale", 1L);
             pod1Log.appendFenced("turn-abandoned", 1L,
                     new AgUiEvent.RunStarted("sess-stale", "turn-abandoned", 400L, Map.of()),
                     new EventStreamLog.OpenSpansSnapshot("msg-stale", null, List.of(), 1));
             clock.advance(Duration.ofMinutes(2));
+            pod2Log.claimWriterGeneration("turn-active", "sess-active", 1L);
             pod2Log.appendFenced("turn-active", 1L,
                     new AgUiEvent.RunStarted("sess-active", "turn-active", 500L, Map.of()),
                     EventStreamLog.OpenSpansSnapshot.EMPTY);
@@ -175,7 +177,7 @@ class JdbcEventStreamLogDurableTest {
                     1L, 0, 3, 0, 5, "pod-1", 1L, now, now, false, null,
                     null, null, null, null, now, now, now, null);
 
-            DurableOwnership gen1 = new DurableOwnership("pod-1", 1L, 1L);
+            DurableOwnership gen1 = new DurableOwnership("pod-1", 1L, 1L, turn.executionIncarnation());
             pod1Bridge.onTurnSubmitted(turn);
             pod1Bridge.onTurnAttemptStarted(turn, gen1);
             pod1Bridge.onTurnEvent(turn, gen1, new AgentEvent.RunStarted("sess-takeover", "turn-takeover-1", now, Map.of()));
@@ -188,7 +190,7 @@ class JdbcEventStreamLogDurableTest {
             assertEquals(1, persistedSpans.openStepIndex());
 
             // Pod 2 claims generation 2 and finishes cleanly
-            DurableOwnership gen2 = new DurableOwnership("pod-2", 2L, 2L);
+            DurableOwnership gen2 = new DurableOwnership("pod-2", 2L, 2L, turn.executionIncarnation());
             pod2Bridge.onTurnAttemptStarted(turn, gen2);
             pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.RunStarted("sess-takeover", "turn-takeover-1", now, Map.of()));
             pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.TurnRecovered("sess-takeover", "turn-takeover-1", 2L, 1, "TOOL_BATCH_PENDING", now));
@@ -201,7 +203,7 @@ class JdbcEventStreamLogDurableTest {
                     turn.source(), null, null, null, Map.of(),
                     2L, 1, 3, 0, 5, "pod-2", 2L, now, now, false, null,
                     RunTerminationReason.COMPLETED, "recovered!", null, null,
-                    now, now, now, now);
+                    now, now, now, now, turn.executionIncarnation());
             pod2Bridge.onTurnCompleted(done, gen2);
 
             List<AgUiEvent> all = pod2Log.readAfter("turn-takeover-1", 0L, 100).stream()

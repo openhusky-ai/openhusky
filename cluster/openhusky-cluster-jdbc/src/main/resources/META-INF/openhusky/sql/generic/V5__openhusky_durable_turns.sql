@@ -2,9 +2,16 @@
 -- Standard SQL compatible with PostgreSQL 13+ and H2 (PostgreSQL/MySQL modes).
 -- For MySQL 8+, see mysql/V5__openhusky_durable_turns.sql.
 
+CREATE TABLE IF NOT EXISTS openhusky_tenant_quotas (
+    tenant_id         VARCHAR(255) PRIMARY KEY,
+    updated_at        TIMESTAMP NOT NULL
+);
+
 -- 1. Per-Session Durable Queue Anchor (reserved logical head, FIFO seq_no, session mode, quarantine)
 CREATE TABLE IF NOT EXISTS openhusky_durable_session_queues (
     session_id        VARCHAR(128) PRIMARY KEY,
+    owner_tenant_id   VARCHAR(255),
+    owner_principal_id VARCHAR(255),
     active_turn_id    VARCHAR(96),
     next_seq_no       BIGINT       NOT NULL DEFAULT 1,
     durable_mode      BOOLEAN      NOT NULL DEFAULT TRUE,
@@ -19,6 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_openhusky_durable_queues_active
 -- 2. Durable Turn Queue, Ownership & Continuation Checkpoints
 CREATE TABLE IF NOT EXISTS openhusky_turns (
     turn_id                   VARCHAR(96)      PRIMARY KEY,
+    execution_incarnation     VARCHAR(64)      NOT NULL,
     session_id                VARCHAR(128)     NOT NULL,
     seq_no                    BIGINT           NOT NULL,
     tenant_id                 VARCHAR(128),
@@ -146,11 +154,15 @@ CREATE INDEX IF NOT EXISTS idx_openhusky_turn_recon_audit_turn
 -- 6. Single-Sequence V5 Upgrades to V2 Tables
 DROP TABLE IF EXISTS openhusky_approval_claims;
 
+ALTER TABLE openhusky_schedules ADD COLUMN occurrence_at TIMESTAMP;
+
 ALTER TABLE openhusky_control_commands ADD COLUMN target_turn_id     VARCHAR(96);
+ALTER TABLE openhusky_control_commands ADD COLUMN target_incarnation VARCHAR(64);
 ALTER TABLE openhusky_control_commands ADD COLUMN claim_state        VARCHAR(16) NOT NULL DEFAULT 'PENDING';
 ALTER TABLE openhusky_control_commands ADD COLUMN claimed_generation BIGINT;
 UPDATE openhusky_control_commands SET claim_state = 'COMMITTED' WHERE claimed_at IS NOT NULL;
 
+ALTER TABLE openhusky_run_streams ADD COLUMN incarnation       VARCHAR(64);
 ALTER TABLE openhusky_run_streams ADD COLUMN writer_generation BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE openhusky_run_streams ADD COLUMN open_spans_json   TEXT;
 

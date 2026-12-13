@@ -213,7 +213,7 @@ class JdbcEventStreamLogTest {
         AtomicInteger connectionCheckouts = new AtomicInteger();
         AtomicInteger streamMetaSelects = new AtomicInteger();
         AtomicInteger runEventsSelects = new AtomicInteger();
-        DataSource countingDs = wrapCountingDataSource(rawDs, connectionCheckouts, streamMetaSelects, runEventsSelects);
+        DataSource countingDs = wrapCountingDataSource(rawDs, connectionCheckouts, streamMetaSelects, runEventsSelects, () -> {});
 
         try (JdbcEventStreamLog log = JdbcEventStreamLog.builder(countingDs)
                 .dialect(mode)
@@ -257,6 +257,93 @@ class JdbcEventStreamLogTest {
             assertEquals(1, connectionCheckouts.get(), "Must fetch events + terminal in 1 connection checkout");
             assertEquals(1, streamMetaSelects.get());
             assertEquals(1, runEventsSelects.get());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void pollCannotPairOldMetadataWithReusedRunPayload(JdbcDialect mode) {
+        var ds = createDataSource(mode, "poll_reuse");
+        try (var writer = JdbcEventStreamLog.builder(ds).dialect(mode).schemaAutoInit(true).build()) {
+            writer.claimWriterGeneration("t", "s", 1, "old");
+            writer.appendFenced("t", 1, "old", new AgUiEvent.TextMessageContent("m", "old", 1, Map.of()), null);
+            var readerDs = wrapCountingDataSource(ds, new AtomicInteger(), new AtomicInteger(), new AtomicInteger(), () -> {
+                writer.purgeIncarnation("t", "old");
+                writer.claimWriterGeneration("t", "s", 1, "new");
+                writer.appendFenced("t", 1, "new", new AgUiEvent.TextMessageContent("m", "private", 2, Map.of()), null);
+            });
+            try (var reader = JdbcEventStreamLog.builder(readerDs).dialect(mode).build()) {
+                assertTrue(reader.readAfterWithTerminal("t", 0, 10).events().isEmpty());
+                assertEquals("new", writer.streamMetadata("t").orElseThrow().incarnation());
+                assertTrue(writer.readAfter("t", new EventStreamLog.StreamIdentity("s", "old"), 0, 10).isEmpty());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void newStreamsRemoveOrphanFramesBeforeAllocatingSequenceOne(JdbcDialect mode) throws SQLException {
+        var ds = createDataSource(mode, "orphan");
+        try (var log = JdbcEventStreamLog.builder(ds).dialect(mode).schemaAutoInit(true).build();
+             var conn = ds.getConnection();
+             var sql = conn.createStatement()) {
+            for (String id : List.of("register", "claim", "append")) {
+                log.append(id, new AgUiEvent.RunStarted("alice", id, 1, Map.of()));
+            }
+            sql.executeUpdate("DELETE FROM openhusky_run_streams");
+            log.registerRunThread("register", "bob", "new");
+            log.claimWriterGeneration("claim", "bob", 1, "new");
+            assertAll(
+                    () -> assertEquals(1, log.append("append", new AgUiEvent.RunStarted("bob", "append", 2, Map.of()))),
+                    () -> assertEquals(1, log.appendFenced("claim", 1, "new",
+                            new AgUiEvent.RunStarted("bob", "claim", 2, Map.of()), null)),
+                    () -> {
+                        try (var rows = sql.executeQuery("SELECT 1 FROM openhusky_run_events WHERE run_id = 'register'")) {
+                            assertFalse(rows.next());
+                        }
+                    });
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void replayExcludesRowsOutsideStreamSequenceRange(JdbcDialect mode) throws SQLException {
+        var ds = createDataSource(mode, "replay_bounds");
+        try (var log = JdbcEventStreamLog.builder(ds).dialect(mode).schemaAutoInit(true).build();
+             var conn = ds.getConnection();
+             var sql = conn.createStatement()) {
+            for (int seq = 1; seq <= 3; seq++) {
+                log.append("t", new AgUiEvent.TextMessageContent("m", "text-" + seq, seq, Map.of()));
+            }
+            sql.executeUpdate("UPDATE openhusky_run_streams SET trimmed_through_seq = 1, last_seq = 2");
+            assertEquals(List.of(2L), log.readAfter("t", 0, 10).stream().map(EventStreamLog.SequencedEvent::sequenceId).toList());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void retentionRequiresExactIncarnationAndPreservesInlineAndReplacementStreams(JdbcDialect mode) {
+        var ds = createDataSource(mode, "retire");
+        try (var log = JdbcEventStreamLog.builder(ds).dialect(mode).schemaAutoInit(true).build()) {
+            // Newly registered inline stream (null incarnation) must NOT be deleted by a delayed durable purge.
+            log.registerRunThread("t-inline", "other-session");
+            log.append("t-inline", new AgUiEvent.RunStarted("other-session", "t-inline", 1, Map.of()));
+            log.purgeIfIncarnationMatches("t-inline", "old");
+            assertTrue(log.streamMetadata("t-inline").isPresent());
+            assertEquals("other-session", log.streamMetadata("t-inline").orElseThrow().sessionId());
+            assertEquals(1, log.readAfter("t-inline", 0, 10).size());
+
+            // Exact incarnation match deletes old durable stream and preserves replacement incarnation.
+            log.claimWriterGeneration("t", "alice", 1, "old");
+            log.appendFenced("t", 1, "old", new AgUiEvent.RunStarted("alice", "t", 1, Map.of()), null);
+            log.purgeIfIncarnationMatches("t", "old");
+            assertTrue(log.streamMetadata("t").isEmpty());
+            log.purgeIfIncarnationMatches("t", "old");
+            log.claimWriterGeneration("t", "bob", 1, "new");
+            log.appendFenced("t", 1, "new", new AgUiEvent.RunStarted("bob", "t", 2, Map.of()), null);
+            log.purgeIfIncarnationMatches("t", "old");
+            assertEquals("new", log.streamMetadata("t").orElseThrow().incarnation());
+            assertEquals(1, log.readAfter("t", 0, 10).size());
         }
     }
 
@@ -354,19 +441,20 @@ class JdbcEventStreamLogTest {
             DataSource delegate,
             AtomicInteger connectionCheckouts,
             AtomicInteger streamMetaSelects,
-            AtomicInteger runEventsSelects
+            AtomicInteger runEventsSelects,
+            Runnable beforeEventRead
     ) {
         return new DataSource() {
             @Override
             public Connection getConnection() throws SQLException {
                 connectionCheckouts.incrementAndGet();
-                return wrapConnection(delegate.getConnection(), streamMetaSelects, runEventsSelects);
+                return wrapConnection(delegate.getConnection(), streamMetaSelects, runEventsSelects, beforeEventRead);
             }
 
             @Override
             public Connection getConnection(String username, String password) throws SQLException {
                 connectionCheckouts.incrementAndGet();
-                return wrapConnection(delegate.getConnection(username, password), streamMetaSelects, runEventsSelects);
+                return wrapConnection(delegate.getConnection(username, password), streamMetaSelects, runEventsSelects, beforeEventRead);
             }
 
             @Override public PrintWriter getLogWriter() throws SQLException { return delegate.getLogWriter(); }
@@ -382,7 +470,8 @@ class JdbcEventStreamLogTest {
     private static Connection wrapConnection(
             Connection delegate,
             AtomicInteger streamMetaSelects,
-            AtomicInteger runEventsSelects
+            AtomicInteger runEventsSelects,
+            Runnable beforeEventRead
     ) {
         return (Connection) Proxy.newProxyInstance(
                 Connection.class.getClassLoader(),
@@ -390,10 +479,11 @@ class JdbcEventStreamLogTest {
                 (proxy, method, args) -> {
                     if ("prepareStatement".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String sql) {
                         String lower = sql.toLowerCase(Locale.ROOT);
-                        if (lower.startsWith("select") && lower.contains("run_streams")) {
-                            streamMetaSelects.incrementAndGet();
-                        } else if (lower.startsWith("select") && lower.contains("run_events")) {
+                        if (lower.startsWith("select") && lower.contains("run_events")) {
                             runEventsSelects.incrementAndGet();
+                            beforeEventRead.run();
+                        } else if (lower.startsWith("select") && lower.contains("run_streams")) {
+                            streamMetaSelects.incrementAndGet();
                         }
                     }
                     try {

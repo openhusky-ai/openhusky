@@ -1,7 +1,7 @@
 package dev.openhusky.core.durable;
 
 /**
- * Irreversible input guardrail decision recorded inside {@link ContinuationCheckpoint} (RFC-028 §5.1).
+ * Irreversible guardrail decision recorded inside {@link ContinuationCheckpoint} (RFC-028 §5.1).
  */
 public enum GuardrailDecision {
     NONE,

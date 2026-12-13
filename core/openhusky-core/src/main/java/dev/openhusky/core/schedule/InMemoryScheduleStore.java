@@ -24,6 +24,7 @@ public final class InMemoryScheduleStore implements ScheduleStore {
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<String, ScheduleRecord> records = new LinkedHashMap<>();
     private final Map<String, String> dedupIndex = new LinkedHashMap<>();
+    private final Map<String, Instant> reservedOccurrences = new LinkedHashMap<>();
     private final Map<String, Integer> autonomousWakeupCounts = new LinkedHashMap<>();
 
     public InMemoryScheduleStore() {
@@ -379,6 +380,7 @@ public final class InMemoryScheduleStore implements ScheduleStore {
                     effectiveNow
             );
             records.put(scheduleId, updated);
+            reservedOccurrences.remove(scheduleId);
             evictDedupIfTerminal(updated);
             return true;
         } finally {
@@ -533,6 +535,34 @@ public final class InMemoryScheduleStore implements ScheduleStore {
     }
 
     @Override
+    public Optional<Instant> reservedDurableWakeup(ScheduleRecord claimed) {
+        return durableWakeup(claimed, false, 0, null);
+    }
+
+    @Override
+    public Optional<Instant> reserveDurableWakeup(ScheduleRecord claimed, int maxAllowed, Instant now) {
+        return durableWakeup(claimed, true, maxAllowed, now);
+    }
+
+    private Optional<Instant> durableWakeup(ScheduleRecord claimed, boolean reserve, int maxAllowed, Instant now) {
+        lock.lock();
+        try {
+            ScheduleRecord current = records.get(claimed.scheduleId());
+            if (current == null || current.fireCount() != claimed.fireCount() || current.claimedBy() == null
+                    || !current.claimedBy().equals(claimed.claimedBy())) {
+                throw new IllegalStateException("Schedule claim no longer owns this occurrence");
+            }
+            Instant reserved = reservedOccurrences.get(current.scheduleId());
+            if (!reserve || reserved != null) return Optional.ofNullable(reserved);
+            if (!tryIncrementAutonomousWakeup(current.sessionId(), maxAllowed, now)) return Optional.empty();
+            reservedOccurrences.put(current.scheduleId(), current.nextRunAt());
+            return Optional.of(current.nextRunAt());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public boolean tryIncrementAutonomousWakeup(String sessionId, int maxAllowed, Instant now) {
         if (sessionId == null || sessionId.isBlank()) {
             return false;
@@ -638,6 +668,7 @@ public final class InMemoryScheduleStore implements ScheduleStore {
     }
 
     private void evictDedupIfTerminal(ScheduleRecord record) {
+        if (record.status().isTerminal()) reservedOccurrences.remove(record.scheduleId());
         if (record.status().isTerminal() && record.dedupKey() != null && !record.dedupKey().isBlank()) {
             String key = dedupCompositeKey(record.sessionId(), record.dedupKey());
             dedupIndex.remove(key, record.scheduleId());

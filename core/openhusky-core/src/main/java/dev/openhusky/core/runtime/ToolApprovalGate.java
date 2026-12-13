@@ -3,6 +3,7 @@ package dev.openhusky.core.runtime;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.ai.util.HuskyExecutors;
+import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
@@ -236,7 +237,7 @@ final class ToolApprovalGate {
         } catch (Exception ex) {
             return new ParsedModifiedArguments(
                     originalArgs, null,
-                    "Invalid modified JSON arguments for tool '" + toolName + "': " + ex.getMessage());
+                    "Invalid modified JSON arguments for tool '" + toolName + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
         }
     }
 
@@ -317,14 +318,14 @@ final class ToolApprovalGate {
                     throw ae;
                 } catch (Exception ex) {
                     rethrowIfParentAborted(parentSignal);
-                    return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
+                    return ApprovalDecision.reject("Approval handler failed: " + DurableErrorSanitizer.toolFailureMessage(ex));
                 }
             });
         } catch (AbortSignal.AbortedException ae) {
             throw ae;
         } catch (Exception ex) {
             rethrowIfParentAborted(parentSignal);
-            return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
+            return ApprovalDecision.reject("Approval handler failed: " + DurableErrorSanitizer.toolFailureMessage(ex));
         }
     }
 
@@ -381,17 +382,17 @@ final class ToolApprovalGate {
                     if (parentSignal.isAborted()) {
                         throw ae;
                     }
-                    return ApprovalDecision.reject("Approval aborted: " + ae.getMessage());
+                    return ApprovalDecision.reject("Approval aborted: " + DurableErrorSanitizer.toolFailureMessage(ae));
                 }
                 rethrowIfParentAborted(parentSignal);
                 return ApprovalDecision.reject("Approval handler failed: "
-                        + (cause != null ? cause.getMessage() : ee.getMessage()));
+                        + DurableErrorSanitizer.toolFailureMessage(cause != null ? cause : ee));
             }
         } catch (AbortSignal.AbortedException ae) {
             throw ae;
         } catch (Exception ex) {
             rethrowIfParentAborted(parentSignal);
-            return ApprovalDecision.reject("Approval handler failed: " + ex.getMessage());
+            return ApprovalDecision.reject("Approval handler failed: " + DurableErrorSanitizer.toolFailureMessage(ex));
         }
     }
 

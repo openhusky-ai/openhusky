@@ -658,7 +658,11 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
-        if (record.overlapPolicy() == OverlapPolicy.SKIP_IF_BUSY && isSessionBusyOrSuspended(record.sessionId())) {
+        boolean durableWakeup = durableTurnRuntime != null && record.deliveryMode() == ScheduleDeliveryMode.WAKEUP;
+        boolean skipIfBusy = record.overlapPolicy() == OverlapPolicy.SKIP_IF_BUSY;
+        // 已提交的回合本身也会使会话繁忙，重试必须先恢复原触发时间。
+        Instant reserved = durableWakeup && skipIfBusy ? scheduleStore.reservedDurableWakeup(record).orElse(null) : null;
+        if (reserved == null && skipIfBusy && isSessionBusyOrSuspended(record.sessionId())) {
             NextScheduleState next = computeNextState(record, record.fireCount(), now);
             scheduleStore.completeFire(
                     record.scheduleId(),
@@ -675,8 +679,17 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
-        if (!scheduleStore.tryIncrementAutonomousWakeup(
-                record.sessionId(), maxAutonomousWakeupsWithoutHumanInput, now)) {
+        Instant occurrenceFireTime = record.nextRunAt();
+        boolean admitted;
+        if (durableWakeup) {
+            occurrenceFireTime = reserved != null ? reserved
+                    : scheduleStore.reserveDurableWakeup(record, maxAutonomousWakeupsWithoutHumanInput, now)
+                    .orElse(null);
+            admitted = occurrenceFireTime != null;
+        } else {
+            admitted = scheduleStore.tryIncrementAutonomousWakeup(record.sessionId(), maxAutonomousWakeupsWithoutHumanInput, now);
+        }
+        if (!admitted) {
             String capError = "Autonomous wakeup limit (" + maxAutonomousWakeupsWithoutHumanInput
                     + ") reached without human input";
             scheduleStore.recordFailure(
@@ -692,7 +705,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
         String deterministicCommandId = "sched:" + record.scheduleId() + ":" + newFireCount
                 + ":a" + record.consecutiveFailures();
         try {
-            String wakeupText = formatWakeupMessage(record, newFireCount, now);
+            String wakeupText = formatWakeupMessage(record, newFireCount, occurrenceFireTime);
             Map<String, Object> injectMeta = new LinkedHashMap<>();
             injectMeta.put("scheduleId", record.scheduleId());
             injectMeta.put("scheduleKind", record.kind().name());
@@ -708,7 +721,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
                 }
             }
             boolean wakeOnIdle = record.deliveryMode() == ScheduleDeliveryMode.WAKEUP;
-            if (durableTurnRuntime != null && wakeOnIdle) {
+            if (durableWakeup) {
                 return fireAsDurableTurn(record, principal, newFireCount, now, wakeupText, injectMeta);
             }
             RunControlPlane.Command.Inject inject = new RunControlPlane.Command.Inject(
@@ -761,16 +774,25 @@ public final class ScheduleDispatcher implements AutoCloseable {
                 .build();
         try {
             durableTurnRuntime.submit(principal, submission);
-            handleWakeupOutcome(record, principal, newFireCount, fireTime, WakeupOutcome.wokenAndCompleted(false));
         } catch (SessionQuarantinedException | SessionAccessDeniedException perm) {
             handleWakeupOutcome(record, principal, newFireCount, fireTime,
                     WakeupOutcome.failedPermanent(errorMessageOf(perm)));
+            return CompletableFuture.completedFuture(null);
         } catch (DurableSessionConflictException conflict) {
             handleWakeupOutcome(record, principal, newFireCount, fireTime,
                     WakeupOutcome.failedTransient(errorMessageOf(conflict)));
+            return CompletableFuture.completedFuture(null);
         } catch (RuntimeException ex) {
             handleWakeupOutcome(record, principal, newFireCount, fireTime,
                     WakeupOutcome.failedTransient(errorMessageOf(ex)));
+            return CompletableFuture.completedFuture(null);
+        }
+        // 提交已成功，回写失败时让租约过期，重试沿用同一触发时间和配额。
+        try {
+            handleWakeupOutcome(record, principal, newFireCount, fireTime, WakeupOutcome.wokenAndCompleted(false));
+        } catch (RuntimeException completeEx) {
+            LOG.error("Failed to complete admitted schedule " + record.scheduleId()
+                    + " for session " + record.sessionId() + ", retrying after claim expiry", completeEx);
         }
         return CompletableFuture.completedFuture(null);
     }
@@ -810,7 +832,10 @@ public final class ScheduleDispatcher implements AutoCloseable {
             return;
         }
         if (status == WakeupOutcome.Status.FAILED_TRANSIENT) {
-            safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
+            if (durableTurnRuntime == null || record.deliveryMode() != ScheduleDeliveryMode.WAKEUP
+                    || record.consecutiveFailures() + 1 >= record.maxFailures()) {
+                safeDecrementAutonomousWakeup(record.sessionId(), completedAt);
+            }
             recordDeliveryFailure(record, false, effective.errorMessage(), completedAt);
             return;
         }
@@ -860,13 +885,8 @@ public final class ScheduleDispatcher implements AutoCloseable {
         if (runtime.leaseManager().isLeased(sessionId)) {
             return true;
         }
-        if (durableTurnRuntime != null) {
-            List<TurnRecord> recent = durableTurnRuntime.turnStore().listTurnsBySession(sessionId, 5);
-            for (TurnRecord turn : recent) {
-                if (!turn.status().isTerminal()) {
-                    return true;
-                }
-            }
+        if (durableTurnRuntime != null && durableTurnRuntime.turnStore().hasActiveTurn(sessionId)) {
+            return true;
         }
         Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(sessionId);
         return headOpt.isPresent() && headOpt.get().snapshot().activePendingApproval().isPresent();

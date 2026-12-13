@@ -21,6 +21,7 @@ import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStatus;
+import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.StaleSessionWriteException;
 import dev.openhusky.session.jdbc.JdbcDialect;
@@ -79,7 +80,13 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         this.toolExecTable = this.tablePrefix + "turn_tool_executions";
         this.auditTable = this.tablePrefix + "turn_reconciliation_audit";
         this.turnStore = Objects.requireNonNull(builder.turnStore, "turnStore");
-        this.sessionStore = builder.sessionStore;
+        this.sessionStore = builder.sessionStore != null ? builder.sessionStore : turnStore.sessionStore();
+        if (!turnStore.sessionStore().usesDataSource(dataSource) || !sessionStore.usesDataSource(dataSource)
+                || !tablePrefix.equals(turnStore.tablePrefix()) || !dialect.name().equals(turnStore.sqlDialect().name())
+                || !sessionStore.tablePrefix().equals(turnStore.sessionStore().tablePrefix())
+                || !sessionStore.sqlDialect().name().equals(dialect.name())) {
+            throw new IllegalArgumentException("Journal and stores must share the same data source and compatible schemas");
+        }
         this.clock = builder.clock;
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initDurableTurnTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -124,7 +131,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
 
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            turnStore.lockAndVerifyRunningOwnership(conn, invocationId.turnId(), ownership);
+            requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
 
             Optional<JournalEntry> existingOpt = lockAndReadJournalEntry(conn, invocationId);
             if (existingOpt.isPresent()) {
@@ -201,7 +208,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
             // Canonical lock order: leases -> queues -> turns -> sessions -> tool_executions
-            turnStore.lockAndVerifyRunningOwnership(conn, invocationId.turnId(), ownership);
+            TurnRecord turn = requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
 
             // Check existing journal state BEFORE appending to SessionStore
             Optional<JournalEntry> existingOpt = readJournalEntry(conn, invocationId);
@@ -219,31 +226,11 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                 }
             }
 
-            SessionEntry.StatePatchEntry committedPatch = null;
-            String statePatchEntryId = null;
-            if (resultPayload != null && resultPayload.hasStateDelta() && sessionStore != null) {
-                try {
-                    SessionEntry appended = sessionStore.appendToLeafFencedInTransaction(
-                            conn,
-                            sessionId,
-                            ownership.leaseFencingToken(),
-                            parentId -> new SessionEntry.StatePatchEntry(
-                                    UUID.randomUUID().toString(),
-                                    parentId,
-                                    now,
-                                    resultPayload.stateNamespace(),
-                                    resultPayload.stateDelta(),
-                                    invocationId.turnId(),
-                                    invocationId.canonicalKey()));
-                    committedPatch = (SessionEntry.StatePatchEntry) appended;
-                    statePatchEntryId = committedPatch.id();
-                } catch (StaleSessionWriteException e) {
-                    throw new StaleTurnOwnershipException(invocationId.turnId(), ownership, e.getMessage(), e);
-                }
-            }
+            SessionEntry.StatePatchEntry committedPatch = appendPatch(conn, turn, invocationId, resultPayload, now);
+            String statePatchEntryId = committedPatch == null ? null : committedPatch.id();
 
             SessionEntry.ProfileChangeEntry committedProfile = null;
-            if (handoffSpec != null && sessionStore != null) {
+            if (handoffSpec != null) {
                 try {
                     SessionEntry appended = sessionStore.appendToLeafFencedInTransaction(
                             conn,
@@ -267,7 +254,8 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
             if (existingOpt.isPresent()) {
                 String updateSql = "UPDATE " + toolExecTable + " SET "
                         + "status = ?, execution_generation = ?, lease_fencing_token = ?, "
-                        + "state_patch_entry_id = ?, state_patch_applied = " + dialect.booleanTrueLiteral() + ", "
+                        + "state_patch_entry_id = ?, state_patch_applied = "
+                        + (committedPatch != null ? dialect.booleanTrueLiteral() : dialect.booleanFalseLiteral()) + ", "
                         + "result_payload_json = ?, updated_at = ? "
                         + "WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ? "
                         + "AND status = ? AND execution_generation = ? AND lease_fencing_token = ?";
@@ -303,7 +291,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                         ownership.executionGeneration(),
                         ownership.leaseFencingToken(),
                         statePatchEntryId,
-                        true,
+                        committedPatch != null,
                         resultPayload,
                         now,
                         now
@@ -327,7 +315,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                             ownership.executionGeneration(),
                             ownership.leaseFencingToken(),
                             null,
-                            true,
+                            false,
                             JournalResultPayload.skipped(skip.skippedReason()),
                             now,
                             now
@@ -359,7 +347,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
 
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            turnStore.lockAndVerifyRunningOwnership(conn, invocationId.turnId(), ownership);
+            requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
 
             String sql = "UPDATE " + toolExecTable
                     + " SET status = ?, execution_generation = ?, lease_fencing_token = ?, updated_at = ?"
@@ -382,20 +370,36 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
     }
 
     @Override
-    public boolean markUnknown(
-            String sessionId,
-            DurableOwnership ownership,
-            ToolInvocationId invocationId,
-            Instant nowOverride
-    ) {
+    public boolean recordOrMarkUnknown(DurableOwnership ownership, UnknownEffectInfo effect, Instant nowOverride) {
+        return markUnknown(effect.sessionId(), ownership, effect.invocationId(), nowOverride, effect);
+    }
+
+    @Override
+    public boolean markUnknown(String sessionId, DurableOwnership ownership, ToolInvocationId invocationId,
+                               Instant nowOverride) {
+        return markUnknown(sessionId, ownership, invocationId, nowOverride, null);
+    }
+
+    private boolean markUnknown(String sessionId, DurableOwnership ownership, ToolInvocationId invocationId,
+                                Instant nowOverride, UnknownEffectInfo effect) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(ownership, "ownership");
         Objects.requireNonNull(invocationId, "invocationId");
 
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
-            turnStore.lockAndVerifyRunningOwnership(conn, invocationId.turnId(), ownership);
+            requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
 
+            if (effect != null) {
+                var existing = lockAndReadJournalEntry(conn, invocationId);
+                if (existing.isEmpty()) {
+                    insertJournalEntry(conn, JournalEntry.unknown(effect, ownership, now));
+                    return true;
+                }
+                if (existing.get().status() == JournalEntryStatus.UNKNOWN) {
+                    return true;
+                }
+            }
             String sql = "UPDATE " + toolExecTable
                     + " SET status = ?, execution_generation = ?, lease_fencing_token = ?, updated_at = ?"
                     + " WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ?"
@@ -415,6 +419,24 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         }, "Failed to mark UNKNOWN for " + invocationId);
     }
 
+    private SessionEntry.StatePatchEntry appendPatch(Connection conn, TurnRecord turn, ToolInvocationId invocation,
+                                                      JournalResultPayload payload, Instant now) {
+        if (payload == null || !payload.hasStateDelta()) {
+            return null;
+        }
+        try {
+            return (SessionEntry.StatePatchEntry) sessionStore.appendToLeafFencedInTransaction(
+                    conn, turn.sessionId(), turn.leaseFencingToken(),
+                    parent -> new SessionEntry.StatePatchEntry(UUID.randomUUID().toString(), parent, now,
+                            payload.stateNamespace(), payload.stateDelta(), turn.turnId(), invocation.canonicalKey(),
+                            turn.executionIncarnation()));
+        } catch (StaleSessionWriteException e) {
+            throw new StaleTurnOwnershipException(turn.turnId(),
+                    turn.ownership().orElseThrow(),
+                    e.getMessage(), e);
+        }
+    }
+
     @Override
     public List<SessionEntry.StatePatchEntry> flushPendingReconciledStatePatches(
             String sessionId,
@@ -431,7 +453,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
             Instant now = resolveNow(conn, nowOverride);
             // Canonical lock order: leases -> queues -> turns -> sessions -> tool_executions
-            turnStore.lockAndVerifyRunningOwnership(conn, turnId, ownership);
+            TurnRecord turn = requireOwnedTurn(conn, sessionId, turnId, ownership);
 
             // Read pending reconciled rows first (without locking tool_executions before sessions)
             String selectSql = "SELECT " + SELECT_COLUMNS + " FROM " + toolExecTable
@@ -461,36 +483,21 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                     + " AND status = ? AND state_patch_applied = " + dialect.booleanFalseLiteral();
 
             for (JournalEntry row : pending) {
-                String patchEntryId = row.statePatchEntryId();
-                if (row.resultPayload() != null && row.resultPayload().hasStateDelta() && sessionStore != null) {
-                    try {
-                        SessionEntry appended = sessionStore.appendToLeafFencedInTransaction(
-                                conn,
-                                sessionId,
-                                ownership.leaseFencingToken(),
-                                parentId -> new SessionEntry.StatePatchEntry(
-                                        UUID.randomUUID().toString(),
-                                        parentId,
-                                        now,
-                                        row.resultPayload().stateNamespace(),
-                                        row.resultPayload().stateDelta(),
-                                        row.invocationId().turnId(),
-                                        row.invocationId().canonicalKey()));
-                        SessionEntry.StatePatchEntry patch = (SessionEntry.StatePatchEntry) appended;
-                        patchEntryId = patch.id();
-                        committed.add(patch);
-                    } catch (StaleSessionWriteException e) {
-                        throw new StaleTurnOwnershipException(turnId, ownership, e.getMessage(), e);
-                    }
+                var patch = appendPatch(conn, turn, row.invocationId(), row.resultPayload(), now);
+                if (patch == null) {
+                    continue;
                 }
+                committed.add(patch);
                 try (PreparedStatement ps = conn.prepareStatement(markAppliedSql)) {
-                    ps.setString(1, patchEntryId);
+                    ps.setString(1, patch.id());
                     JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
                     ps.setString(3, row.invocationId().turnId());
                     ps.setString(4, row.invocationId().assistantMessageEntryId());
                     ps.setString(5, row.invocationId().toolCallId());
                     ps.setString(6, JournalEntryStatus.RECONCILED.name());
-                    ps.executeUpdate();
+                    if (ps.executeUpdate() != 1) {
+                        throw new DurableInfrastructureException("Could not link reconciled patch " + patch.id());
+                    }
                 }
             }
             return List.copyOf(committed);
@@ -498,8 +505,18 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
     }
 
     @Override
+    public ReconciliationOutcome reconcile(String turnId, ToolInvocationId invocationId,
+                                            ReconciliationResolution resolution, String operatorPrincipalId,
+                                            Instant nowOverride) {
+        var current = turnStore.getTurn(turnId)
+                .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+        return reconcile(turnId, current.executionIncarnation(), invocationId, resolution, operatorPrincipalId, nowOverride);
+    }
+
+    @Override
     public ReconciliationOutcome reconcile(
             String turnId,
+            String expectedIncarnation,
             ToolInvocationId invocationId,
             ReconciliationResolution resolution,
             String operatorPrincipalId,
@@ -522,6 +539,9 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
             turnStore.lockQueueRow(conn, peek.sessionId());
             TurnRecord turn = turnStore.lockAndReadTurnInTransaction(conn, turnId)
                     .orElseThrow(() -> new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId));
+            if (!turn.executionIncarnation().equals(expectedIncarnation)) {
+                throw new DurableException("TURN_NOT_FOUND", "Turn not found: " + turnId);
+            }
             if (turn.status() != TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
                 throw new DurableSessionConflictException(turn.sessionId(),
                         "Turn '" + turnId + "' is not suspended for reconciliation (status=" + turn.status() + ")");
@@ -548,13 +568,13 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
             if (resolution.type() == ReconciliationResolutionType.SUPPLY_RESULT) {
                 nextStatus = JournalEntryStatus.RECONCILED;
                 nextPayload = resolution.suppliedResult();
-                nextStatePatchApplied = !nextPayload.hasStateDelta();
+                nextStatePatchApplied = false;
             } else if (resolution.type() == ReconciliationResolutionType.ALLOW_RETRY) {
                 nextStatus = JournalEntryStatus.RETRY_APPROVED;
             } else if (resolution.type() == ReconciliationResolutionType.FAIL_TO_MODEL) {
                 nextStatus = JournalEntryStatus.FAILED;
                 nextPayload = JournalResultPayload.errorText(resolution.failureMessage());
-                nextStatePatchApplied = true;
+                nextStatePatchApplied = false;
             } else if (resolution.type() == ReconciliationResolutionType.CANCEL_TURN) {
                 nextStatus = JournalEntryStatus.UNKNOWN;
             } else {
@@ -727,6 +747,14 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         }, "Failed to delete tool journal rows by turnIds");
     }
 
+    private TurnRecord requireOwnedTurn(Connection conn, String sessionId, String turnId, DurableOwnership ownership) throws SQLException {
+        TurnRecord turn = turnStore.lockAndVerifyRunningOwnership(conn, turnId, ownership);
+        if (!turn.sessionId().equals(sessionId)) {
+            throw new DurableSessionConflictException(sessionId, "Journal session does not match the turn");
+        }
+        return turn;
+    }
+
     private Instant resolveNow(Connection conn, Instant nowOverride) throws SQLException {
         return JdbcDurableSupport.resolveNow(conn, dialect, clock, nowOverride);
     }
@@ -794,7 +822,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         if (existing.isPresent()) {
             String sql = "UPDATE " + toolExecTable
                     + " SET status = ?, execution_generation = ?, lease_fencing_token = ?, "
-                    + "state_patch_applied = " + dialect.booleanTrueLiteral() + ", result_payload_json = ?, updated_at = ?"
+                    + "result_payload_json = ?, updated_at = ?"
                     + " WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, JournalEntryStatus.SKIPPED.name());
@@ -913,6 +941,8 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
         private Builder(DataSource dataSource, JdbcTurnStore turnStore) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
             this.turnStore = Objects.requireNonNull(turnStore, "turnStore");
+            this.dialect = turnStore.sqlDialect();
+            this.tablePrefix = turnStore.tablePrefix();
         }
 
         public Builder dialect(JdbcDialect dialect) {

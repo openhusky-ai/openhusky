@@ -101,6 +101,9 @@ class AgUiStreamTailerAndOptimizationTest {
             @Override public void registerRunThread(String runId, String threadId) {
                 delegate.registerRunThread(runId, threadId);
             }
+            @Override public Optional<StreamMetadata> streamMetadata(String runId) {
+                return delegate.streamMetadata(runId);
+            }
             @Override public Optional<String> threadIdForRun(String runId) {
                 return delegate.threadIdForRun(runId);
             }
@@ -121,6 +124,7 @@ class AgUiStreamTailerAndOptimizationTest {
             AgUiRunStreamTailer tailer = new AgUiRunStreamTailer(runner, 32, Duration.ofSeconds(30));
 
             String runId = "run-idle-wake";
+            runtime.sessionStore().create(SessionHeader.defaults("t-idle"));
             delegate.append(runId, new AgUiEvent.RunStarted("t-idle", runId, 1L, Map.of()));
 
             CountDownLatch sawFirstEvent = new CountDownLatch(1);
@@ -171,6 +175,7 @@ class AgUiStreamTailerAndOptimizationTest {
             AgUiRunStreamTailer tailer = new AgUiRunStreamTailer(runner, 4, Duration.ofSeconds(30));
 
             String runId = "run-overflow-recovery";
+            runtime.sessionStore().create(SessionHeader.defaults("t-ovf"));
             streamLog.append(runId, new AgUiEvent.RunStarted("t-ovf", runId, 1L, Map.of()));
 
             CountDownLatch consumerBlockedOnFirst = new CountDownLatch(1);
@@ -232,6 +237,7 @@ class AgUiStreamTailerAndOptimizationTest {
             AgUiRunStreamTailer tailer = new AgUiRunStreamTailer(runner, 2, Duration.ofSeconds(30));
 
             String runId = "run-overflow-abort";
+            runtime.sessionStore().create(SessionHeader.defaults("t-abort"));
             streamLog.append(runId, new AgUiEvent.RunStarted("t-abort", runId, 1L, Map.of()));
 
             CountDownLatch consumerBlocked = new CountDownLatch(1);

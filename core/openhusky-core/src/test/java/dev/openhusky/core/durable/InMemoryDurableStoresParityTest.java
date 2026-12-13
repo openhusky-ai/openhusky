@@ -13,6 +13,7 @@ import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.session.InMemorySessionStore;
+import dev.openhusky.session.SessionHeader;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.StaleSessionWriteException;
 import org.junit.jupiter.api.Test;
@@ -89,6 +90,8 @@ class InMemoryDurableStoresParityTest {
 
         // 1. Adoption gate rejects existing session with active inline PendingApprovalEntry
         String sidPending = "sess-inline-approval";
+        sessionStore.create(SessionHeader.builder(sidPending)
+                .principalId(CALLER.id()).tenantId(CALLER.tenantId()).build());
         sessionStore.appendToLeaf(sidPending, p -> new SessionEntry.PendingApprovalEntry(
                 "pa-1", p, t0, "apr-inline", "run-inline", 1, 1,
                 SessionEntry.PendingApprovalEntry.STATUS_PENDING, "asst-inline",
@@ -100,6 +103,8 @@ class InMemoryDurableStoresParityTest {
 
         // 2. Adoption gate rejects existing session with unclosed inline AssistantMessage(tool_calls)
         String sidDangling = "sess-inline-dangling";
+        sessionStore.create(SessionHeader.builder(sidDangling)
+                .principalId(CALLER.id()).tenantId(CALLER.tenantId()).build());
         sessionStore.appendToLeaf(sidDangling, p -> new SessionEntry.MessageEntry(
                 "asst-dangling", p, t0,
                 new Message.AssistantMessage(

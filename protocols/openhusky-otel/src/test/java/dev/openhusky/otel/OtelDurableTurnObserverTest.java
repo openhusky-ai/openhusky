@@ -1,11 +1,21 @@
 package dev.openhusky.otel;
 
+import dev.openhusky.core.cluster.InMemorySessionLeaseManager;
 import dev.openhusky.core.durable.ContinuationCheckpoint;
 import dev.openhusky.core.durable.DurableOwnership;
+import dev.openhusky.core.durable.InMemoryApprovalStore;
+import dev.openhusky.core.durable.InMemoryToolExecutionJournal;
+import dev.openhusky.core.durable.InMemoryTurnStore;
+import dev.openhusky.core.durable.ReconciliationResolution;
 import dev.openhusky.core.durable.ReconciliationResolutionType;
+import dev.openhusky.core.durable.ToolInvocationId;
+import dev.openhusky.core.durable.ToolRecoveryPolicy;
+import dev.openhusky.core.durable.TurnQuotas;
 import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStatus;
 import dev.openhusky.core.durable.TurnSubmission;
+import dev.openhusky.core.tool.Principal;
+import dev.openhusky.session.InMemorySessionStore;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
@@ -20,7 +30,10 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -146,6 +159,53 @@ class OtelDurableTurnObserverTest {
         } finally {
             sdk.close();
         }
+    }
+
+    @Test
+    void gaugesReadTheSharedStoreAfterRestartAndExternalChanges() {
+        Instant now = Instant.parse("2026-06-01T10:00:00Z");
+        var store = new InMemoryTurnStore(new InMemorySessionLeaseManager(), new InMemorySessionStore(),
+                new InMemoryApprovalStore(), Clock.fixed(now, ZoneOffset.UTC));
+        var journal = new InMemoryToolExecutionJournal(store, store.sessionStore());
+        var invocation = new ToolInvocationId(TurnStatus.SUSPENDED_UNKNOWN_EFFECT.name(), "assistant", "call");
+        for (TurnStatus status : List.of(TurnStatus.SUSPENDED_UNKNOWN_EFFECT, TurnStatus.SUSPENDED_WAITING_APPROVAL)) {
+            var submitted = store.submit(Principal.anonymous(), TurnSubmission.builder(status.name(), "test")
+                    .turnId(status.name()).build(), TurnQuotas.unlimited(), now.minusSeconds(10));
+            var claim = store.claimNextRunnable("worker", Duration.ofMinutes(1), now.minusSeconds(10)).orElseThrow();
+            if (status == TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
+                journal.recordDispatched(submitted.sessionId(), claim.ownership(), invocation, 1, "tool", null,
+                        "{}", "digest", ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION, now.minusSeconds(6));
+                journal.markUnknown(submitted.sessionId(), claim.ownership(), invocation, now.minusSeconds(5));
+            }
+            store.suspend(submitted.turnId(), claim.ownership(), status, claim.turn().checkpoint(),
+                    now.minusSeconds(status == TurnStatus.SUSPENDED_UNKNOWN_EFFECT ? 5 : 2));
+        }
+        var reader = InMemoryMetricReader.create();
+        try (var sdk = OpenTelemetrySdk.builder().setMeterProvider(SdkMeterProvider.builder()
+                .registerMetricReader(reader).build()).build();
+             var observer = OpenHuskyOtel.durableTurnObserver(sdk, OpenHuskyOtelConfig.defaults(), store)) {
+            assertGauges(reader, 1, 1, 0, 5000);
+            journal.reconcile(invocation.turnId(), invocation,
+                    ReconciliationResolution.cancelTurn("cancel after review"), "ops", now);
+            assertGauges(reader, 0, 1, 1, 2000);
+            store.requestCancel(TurnStatus.SUSPENDED_WAITING_APPROVAL.name(), "ops", "cancel", now);
+            assertGauges(reader, 0, 0, 2, 0);
+        }
+    }
+
+    private static void assertGauges(InMemoryMetricReader reader, long unknown, long approvals, long cleanup, long age) {
+        var metrics = reader.collectAllMetrics();
+        Map.of("unknown_effects.active", unknown, "approvals.suspended", approvals,
+                "cleanup_backlog", cleanup, "oldest_suspension_age_ms", age).forEach((name, value) -> {
+            var metric = metrics.stream().filter(m -> m.getName().equals("openhusky.durable.turns." + name))
+                    .findFirst().orElseThrow();
+            var points = metric.getLongGaugeData().getPoints();
+            assertEquals(1, points.size());
+            var point = points.iterator().next();
+            assertEquals(value, point.getValue(), name);
+            assertTrue(point.getAttributes().isEmpty());
+            assertEquals(name.endsWith("_ms") ? "ms" : "{turn}", metric.getUnit());
+        });
     }
 
     private static long longSum(Collection<MetricData> metrics, String name) {

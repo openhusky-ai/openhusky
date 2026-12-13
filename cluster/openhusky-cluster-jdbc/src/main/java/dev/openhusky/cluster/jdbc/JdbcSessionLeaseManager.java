@@ -71,6 +71,10 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         return new Builder(dataSource);
     }
 
+    DataSource dataSource() {
+        return dataSource;
+    }
+
     public JdbcDialect dialect() {
         return dialect instanceof JdbcDialect jd ? jd : null;
     }
@@ -177,85 +181,31 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         Timestamp nowTs = Timestamp.from(now);
         Timestamp newExpiresTs = Timestamp.from(newExpiresAt);
 
-        boolean rowExists = false;
-        long currentToken = 0L;
-        Instant currentExpiresAt = null;
-
-        StringBuilder selectSql = new StringBuilder("SELECT fencing_token, expires_at FROM ")
-                .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
-                .append(" WHERE session_id = ?");
-        dialect.appendForUpdate(selectSql);
-        try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
-            ps.setString(1, sessionId);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    rowExists = true;
-                    currentToken = rs.getLong(1);
-                    currentExpiresAt = JdbcSupport.getInstantUtc(rs, 2);
-                }
-            }
+        LeaseRow row = lockOrCreateLeaseRow(conn, sessionId, now);
+        if (row.expiresAt().isAfter(now)) {
+            return Optional.empty();
         }
-
-        if (rowExists) {
-            if (currentExpiresAt != null && currentExpiresAt.isAfter(now)) {
+        SessionEpochProbe session = probeAndLockSessionEpoch(conn, sessionId);
+        long nextToken = Math.max(row.token(), session.fencingEpoch()) + 1L;
+        String updateSql = "UPDATE " + leasesTable
+                + " SET owner_id = ?, operation = ?, fencing_token = ?, expires_at = ?, updated_at = ?"
+                + " WHERE session_id = ? AND fencing_token = ?";
+        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+            ps.setString(1, ownerId);
+            ps.setString(2, operation);
+            ps.setLong(3, nextToken);
+            JdbcSupport.setTimestampUtc(ps, 4, newExpiresTs);
+            JdbcSupport.setTimestampUtc(ps, 5, nowTs);
+            ps.setString(6, sessionId);
+            ps.setLong(7, row.token());
+            if (ps.executeUpdate() != 1) {
                 return Optional.empty();
             }
-            SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
-            long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
-            long nextToken = Math.max(currentToken, currentSessionEpoch) + 1L;
-            String updateSql = "UPDATE " + leasesTable
-                    + " SET owner_id = ?, operation = ?, fencing_token = ?, expires_at = ?, updated_at = ?"
-                    + " WHERE session_id = ? AND fencing_token = ?";
-            int updated;
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                ps.setString(1, ownerId);
-                ps.setString(2, operation);
-                ps.setLong(3, nextToken);
-                JdbcSupport.setTimestampUtc(ps, 4, newExpiresTs);
-                JdbcSupport.setTimestampUtc(ps, 5, nowTs);
-                ps.setString(6, sessionId);
-                ps.setLong(7, currentToken);
-                updated = ps.executeUpdate();
-            }
-            if (updated == 1) {
-                if (sessionProbe.rowExists()) {
-                    advanceSessionFencingEpoch(conn, sessionId, nextToken);
-                }
-                return Optional.of(new JdbcSessionLease(
-                        this, sessionId, ownerId, operation, nextToken, newExpiresAt));
-            }
-            return Optional.empty();
-        } else {
-            SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
-            long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
-            long nextToken = Math.max(0L, currentSessionEpoch) + 1L;
-            String insertSql = "INSERT INTO " + leasesTable
-                    + " (session_id, owner_id, operation, fencing_token, expires_at, updated_at)"
-                    + " VALUES (?, ?, ?, ?, ?, ?)";
-            Savepoint sp = conn.setSavepoint();
-            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                ps.setString(1, sessionId);
-                ps.setString(2, ownerId);
-                ps.setString(3, operation);
-                ps.setLong(4, nextToken);
-                JdbcSupport.setTimestampUtc(ps, 5, newExpiresTs);
-                JdbcSupport.setTimestampUtc(ps, 6, nowTs);
-                ps.executeUpdate();
-                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-            } catch (SQLException e) {
-                if (dialect.isDuplicateKeyException(e)) {
-                    JdbcDurableSupport.rollbackToSavepointQuietly(conn, sp);
-                    JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                    return Optional.empty();
-                }
-                throw e;
-            }
-            if (sessionProbe.rowExists()) {
-                advanceSessionFencingEpoch(conn, sessionId, nextToken);
-            }
-            return Optional.of(new JdbcSessionLease(
-                    this, sessionId, ownerId, operation, nextToken, newExpiresAt));
         }
+        if (session.rowExists()) {
+            advanceSessionFencingEpoch(conn, sessionId, nextToken);
+        }
+        return Optional.of(new JdbcSessionLease(this, sessionId, ownerId, operation, nextToken, newExpiresAt));
     }
 
     /**
@@ -281,92 +231,35 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         Timestamp nowTs = Timestamp.from(now);
         Timestamp releasedTs = Timestamp.from(releasedTimestampFor(now));
 
-        StringBuilder selectSql = new StringBuilder("SELECT owner_id, fencing_token, expires_at FROM ")
-                .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
-                .append(" WHERE session_id = ?");
-        dialect.appendForUpdate(selectSql);
-
-        boolean rowExists = false;
-        String currentOwner = null;
-        long currentToken = 0L;
-        Instant currentExpiresAt = null;
-        try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
-            ps.setString(1, sessionId);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    rowExists = true;
-                    currentOwner = rs.getString(1);
-                    currentToken = rs.getLong(2);
-                    currentExpiresAt = JdbcSupport.getInstantUtc(rs, 3);
-                }
+        LeaseRow row = lockOrCreateLeaseRow(conn, sessionId, now, requireExpired ? expectedFencingToken : 0);
+        if (expectedOwnerId != null && !expectedOwnerId.equals(row.owner())) {
+            return -1L;
+        }
+        if (expectedFencingToken > 0 && row.token() != expectedFencingToken) {
+            return -1L;
+        }
+        if (requireExpired && row.expiresAt().isAfter(now)) {
+            return -1L;
+        }
+        SessionEpochProbe session = probeAndLockSessionEpoch(conn, sessionId);
+        long nextToken = Math.max(row.token(), session.fencingEpoch()) + 1L;
+        String updateSql = "UPDATE " + leasesTable
+                + " SET fencing_token = ?, expires_at = ?, updated_at = ?"
+                + " WHERE session_id = ? AND fencing_token = ?";
+        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+            ps.setLong(1, nextToken);
+            JdbcSupport.setTimestampUtc(ps, 2, releasedTs);
+            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+            ps.setString(4, sessionId);
+            ps.setLong(5, row.token());
+            if (ps.executeUpdate() != 1) {
+                return -1L;
             }
         }
-
-        if (rowExists) {
-            if (expectedOwnerId != null && !expectedOwnerId.equals(currentOwner)) {
-                return -1L;
-            }
-            if (expectedFencingToken > 0L && currentToken != expectedFencingToken) {
-                return -1L;
-            }
-            if (requireExpired && currentExpiresAt != null && currentExpiresAt.isAfter(now)) {
-                return -1L;
-            }
-            SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
-            long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
-            long nextToken = Math.max(currentToken, currentSessionEpoch) + 1L;
-            String updateSql = "UPDATE " + leasesTable
-                    + " SET fencing_token = ?, expires_at = ?, updated_at = ?"
-                    + " WHERE session_id = ? AND fencing_token = ?";
-            int updated;
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                ps.setLong(1, nextToken);
-                JdbcSupport.setTimestampUtc(ps, 2, releasedTs);
-                JdbcSupport.setTimestampUtc(ps, 3, nowTs);
-                ps.setString(4, sessionId);
-                ps.setLong(5, currentToken);
-                updated = ps.executeUpdate();
-            }
-            if (updated != 1) {
-                return -1L;
-            }
-            if (sessionProbe.rowExists()) {
-                advanceSessionFencingEpoch(conn, sessionId, nextToken);
-            }
-            return nextToken;
-        } else {
-            if (expectedOwnerId != null || (expectedFencingToken > 0L && !requireExpired)) {
-                return -1L;
-            }
-            SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
-            long currentSessionEpoch = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
-            long nextToken = Math.max(Math.max(0L, expectedFencingToken), currentSessionEpoch) + 1L;
-            String insertSql = "INSERT INTO " + leasesTable
-                    + " (session_id, owner_id, operation, fencing_token, expires_at, updated_at)"
-                    + " VALUES (?, ?, ?, ?, ?, ?)";
-            Savepoint sp = conn.setSavepoint();
-            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                ps.setString(1, sessionId);
-                ps.setString(2, "fenced");
-                ps.setString(3, "fence");
-                ps.setLong(4, nextToken);
-                JdbcSupport.setTimestampUtc(ps, 5, releasedTs);
-                JdbcSupport.setTimestampUtc(ps, 6, nowTs);
-                ps.executeUpdate();
-                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-            } catch (SQLException e) {
-                if (dialect.isDuplicateKeyException(e)) {
-                    JdbcDurableSupport.rollbackToSavepointQuietly(conn, sp);
-                    JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                    return -1L;
-                }
-                throw e;
-            }
-            if (sessionProbe.rowExists()) {
-                advanceSessionFencingEpoch(conn, sessionId, nextToken);
-            }
-            return nextToken;
+        if (session.rowExists()) {
+            advanceSessionFencingEpoch(conn, sessionId, nextToken);
         }
+        return nextToken;
     }
 
     /**
@@ -412,73 +305,57 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         }
     }
 
-    /**
-     * Locks {@code openhusky_session_leases} for {@code sessionId} during first-time durable
-     * adoption (RFC-028 §3.2) without leaving an active lease after commit:
-     * <ul>
-     *   <li>If an unexpired lease row exists, throws {@link SessionBusyException}.</li>
-     *   <li>If no lease row exists yet, inserts an already-expired sentinel row (seeded with the
-     *       session's current {@code fencing_epoch}) so concurrent inline acquisitions and concurrent
-     *       durable adoptions strictly serialize on this row lock.</li>
-     * </ul>
-     */
-    public void lockForDurableAdoptionInTransaction(
-            Connection conn,
-            String sessionId,
-            Instant nowOverride
-    ) throws SQLException {
-        Objects.requireNonNull(conn, "conn");
-        Objects.requireNonNull(sessionId, "sessionId");
-        Instant now = resolveNow(conn, nowOverride);
-        Timestamp nowTs = Timestamp.from(now);
-        Timestamp releasedTs = Timestamp.from(releasedTimestampFor(now));
+    /** Fences expired inline leases and the session before inspecting its active branch. */
+    public void lockForDurableAdoptionInTransaction(Connection conn, String sessionId, Instant nowOverride)
+            throws SQLException {
+        if (advanceFencingEpochInTransaction(conn, sessionId, null, 0L, true, nowOverride) < 0) {
+            throw new SessionBusyException(sessionId, "durable-adopt",
+                    "Session '" + sessionId + "' currently holds an active inline lease");
+        }
+    }
 
-        StringBuilder selectSql = new StringBuilder("SELECT expires_at FROM ")
+    record LeaseRow(String owner, long token, Instant expiresAt) {}
+
+    LeaseRow lockOrCreateLeaseRow(Connection conn, String sessionId, Instant now) throws SQLException {
+        return lockOrCreateLeaseRow(conn, sessionId, now, 0);
+    }
+
+    LeaseRow lockOrCreateLeaseRow(Connection conn, String sessionId, Instant now, long seed) throws SQLException {
+        StringBuilder selectSql = new StringBuilder("SELECT owner_id, fencing_token, expires_at FROM ")
                 .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
                 .append(" WHERE session_id = ?");
         dialect.appendForUpdate(selectSql);
-
         for (int attempt = 0; attempt < MAX_ADOPTION_LOCK_RETRIES; attempt++) {
             try (PreparedStatement ps = conn.prepareStatement(selectSql.toString())) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
-                        Instant expiresAt = JdbcSupport.getInstantUtc(rs, 1);
-                        if (expiresAt != null && expiresAt.isAfter(now)) {
-                            throw new SessionBusyException(sessionId, "durable-adopt",
-                                    "Session '" + sessionId + "' currently holds an active inline lease");
-                        }
-                        return; // Row exists, is expired, and is now exclusively locked by this TX
+                        return new LeaseRow(rs.getString(1), rs.getLong(2), JdbcSupport.getInstantUtc(rs, 3));
                     }
                 }
             }
-            SessionEpochProbe sessionProbe = probeAndLockSessionEpoch(conn, sessionId);
-            long initialToken = sessionProbe.rowExists() ? sessionProbe.fencingEpoch() : 0L;
+            // 先建立租约锁行，再读取会话纪元，避免首次申请与接管反向加锁。
             String insertSql = "INSERT INTO " + leasesTable
                     + " (session_id, owner_id, operation, fencing_token, expires_at, updated_at)"
-                    + " VALUES (?, ?, ?, ?, ?, ?)";
+                    + " VALUES (?, 'fenced', 'fence', ?, ?, ?)";
             Savepoint sp = conn.setSavepoint();
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 ps.setString(1, sessionId);
-                ps.setString(2, "durable-adopt");
-                ps.setString(3, "adopt");
-                ps.setLong(4, initialToken);
-                JdbcSupport.setTimestampUtc(ps, 5, releasedTs);
-                JdbcSupport.setTimestampUtc(ps, 6, nowTs);
+                ps.setLong(2, seed);
+                JdbcSupport.setTimestampUtc(ps, 3, releasedTimestampFor(now));
+                JdbcSupport.setTimestampUtc(ps, 4, now);
                 ps.executeUpdate();
-                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                return;
+                return new LeaseRow("fenced", seed, releasedTimestampFor(now));
             } catch (SQLException e) {
-                if (dialect.isDuplicateKeyException(e)) {
-                    JdbcDurableSupport.rollbackToSavepointQuietly(conn, sp);
-                    JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
-                    continue;
+                if (!dialect.isDuplicateKeyException(e)) {
+                    throw e;
                 }
-                throw e;
+                conn.rollback(sp);
+            } finally {
+                JdbcDurableSupport.releaseSavepointQuietly(conn, sp);
             }
         }
-        throw new SessionBusyException(sessionId, "durable-adopt",
-                "Concurrent lease contention while adopting session '" + sessionId + "'");
+        throw new SessionBusyException(sessionId, "lease", "Concurrent lease contention for " + sessionId);
     }
 
     /**
@@ -533,7 +410,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                 Timestamp nowTs = Timestamp.from(now);
                 Timestamp releasedTs = Timestamp.from(releasedTimestampFor(now));
 
-                StringBuilder selectSql = new StringBuilder("SELECT session_id, fencing_token FROM ")
+                StringBuilder selectSql = new StringBuilder("SELECT session_id, fencing_token, operation FROM ")
                         .append(SqlDialect.formatTableWithLockHint(leasesTable, dialect))
                         .append(" WHERE owner_id = ? AND expires_at > ? ORDER BY session_id ASC");
                 dialect.appendForUpdate(selectSql);
@@ -544,7 +421,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                     JdbcSupport.setTimestampUtc(ps, 2, nowTs);
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) {
-                            owned.add(new OwnedLeaseRow(rs.getString(1), rs.getLong(2)));
+                            owned.add(new OwnedLeaseRow(rs.getString(1), rs.getLong(2), rs.getString(3)));
                         }
                     }
                 }
@@ -567,6 +444,11 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
                         if (updated == 1 && sessionProbe.rowExists()) {
                             advanceSessionFencingEpoch(conn, row.sessionId(), nextToken);
                         }
+                    }
+                }
+                for (OwnedLeaseRow row : owned) {
+                    if (JdbcTurnStore.LEASE_OPERATION.equals(row.operation())) {
+                        revokeRunningWriter(conn, row.sessionId(), row.fencingToken(), now);
                     }
                 }
                 conn.commit();
@@ -653,8 +535,11 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
             }
             try {
                 Instant now = resolveNow(conn, null);
-                advanceFencingEpochInTransaction(
+                long advanced = advanceFencingEpochInTransaction(
                         conn, lease.sessionId, lease.ownerId, lease.fencingToken, false, now);
+                if (advanced > 0 && JdbcTurnStore.LEASE_OPERATION.equals(lease.operation)) {
+                    revokeRunningWriter(conn, lease.sessionId, lease.fencingToken, now);
+                }
                 conn.commit();
             } catch (Exception e) {
                 JdbcSupport.rollbackQuietly(conn);
@@ -669,6 +554,32 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error releasing lease for session " + lease.sessionId, e);
+        }
+    }
+
+    // 强制释放时没有正常的回合结束回调，必须在同一事务中撤销仍在运行的流写入者。
+    void revokeRunningWriter(Connection conn, String sessionId, long token, Instant now) throws SQLException {
+        String streams = tablePrefix + "run_streams";
+        String sql = "UPDATE " + streams + " SET writer_generation = writer_generation + 1, updated_at = ?"
+                + " WHERE thread_id = ? AND is_terminal = " + dialect.booleanFalseLiteral()
+                + " AND EXISTS (SELECT 1 FROM " + tablePrefix + "turns t WHERE t.turn_id = " + streams + ".run_id"
+                + " AND t.session_id = ? AND t.status = 'RUNNING' AND t.lease_fencing_token = ?"
+                + " AND (" + streams + ".incarnation IS NULL OR t.execution_incarnation = " + streams + ".incarnation)"
+                + " AND t.execution_generation = " + streams + ".writer_generation)";
+        Savepoint savepoint = conn.setSavepoint();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            JdbcSupport.setTimestampUtc(ps, 1, now);
+            ps.setString(2, sessionId);
+            ps.setString(3, sessionId);
+            ps.setLong(4, token);
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            if (!"42P01".equals(ex.getSQLState()) && !"42S02".equals(ex.getSQLState())) {
+                throw ex;
+            }
+            conn.rollback(savepoint);
+        } finally {
+            JdbcDurableSupport.releaseSavepointQuietly(conn, savepoint);
         }
     }
 
@@ -740,7 +651,7 @@ public final class JdbcSessionLeaseManager implements SessionLeaseManager {
         return false;
     }
 
-    private record OwnedLeaseRow(String sessionId, long fencingToken) {}
+    private record OwnedLeaseRow(String sessionId, long fencingToken, String operation) {}
 
     private record SessionEpochProbe(boolean tablePresent, boolean rowExists, long fencingEpoch) {
         static final SessionEpochProbe TABLE_ABSENT = new SessionEpochProbe(false, false, 0L);

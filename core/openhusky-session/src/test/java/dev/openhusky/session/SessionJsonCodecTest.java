@@ -285,8 +285,18 @@ class SessionJsonCodecTest {
         SessionEntry.StatePatchEntry decodedLegacy = (SessionEntry.StatePatchEntry) SessionJsonCodec.decodeEntry(legacyJson);
         assertNull(decodedLegacy.turnId());
         assertNull(decodedLegacy.invocationId());
+        assertNull(decodedLegacy.executionIncarnation());
         assertEquals(1, decodedLegacy.patch().get("count"));
         assertTrue(decodedLegacy.patch().containsKey("removed"));
         assertNull(decodedLegacy.patch().get("removed"));
+
+        // 8-arg constructor round-trips executionIncarnation cleanly
+        SessionEntry.StatePatchEntry withIncarnation = new SessionEntry.StatePatchEntry(
+                "sp-inc-1", "e-prev", t0, "billing", patch, "turn-123", "turn-123:asst-1:call_0", "inc-uuid-99");
+        String encodedInc = SessionJsonCodec.encodeEntry(withIncarnation);
+        assertTrue(encodedInc.contains("\"executionIncarnation\":\"inc-uuid-99\""));
+        SessionEntry.StatePatchEntry decodedInc = (SessionEntry.StatePatchEntry) SessionJsonCodec.decodeEntry(encodedInc);
+        assertEquals(withIncarnation, decodedInc);
+        assertEquals("inc-uuid-99", decodedInc.executionIncarnation());
     }
 }

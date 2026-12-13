@@ -449,6 +449,10 @@ class JdbcMigrationScriptsTest {
             assertEquals(expectedDialect, controlPlane.dialect());
             assertTrue(controlPlane.publishIdempotent(new RunControlPlane.Command.Steer("c1", "s1", "steer", "u1", now)));
             assertEquals(1, controlPlane.drainSteer("s1").size());
+            var targeted = new RunControlPlane.Command.Steer("c2", "s1", "steer", "u1", now, "turn", "first");
+            controlPlane.publish(targeted);
+            assertTrue(controlPlane.claimSteerInFlight("s1", "turn", "second", 1).isEmpty());
+            assertEquals("first", controlPlane.claimSteerInFlight("s1", "turn", "first", 1).get(0).targetIncarnation());
             assertTrue(controlPlane.tryClaimApproval("s1", "ap-1", "pod-1"));
             assertFalse(controlPlane.tryClaimApproval("s1", "ap-1", "pod-2"));
         }
@@ -464,6 +468,12 @@ class JdbcMigrationScriptsTest {
             assertEquals(1, eventLog.readAfter("r1", 0L, 10).size());
             eventLog.markTerminal("r1");
             assertTrue(eventLog.isTerminal("r1"));
+            eventLog.registerRunThread("r1", "t1", "fresh");
+            var reset = eventLog.streamMetadata("r1").orElseThrow();
+            assertEquals("fresh", reset.incarnation());
+            assertFalse(reset.isTerminal());
+            assertEquals(0, reset.lastSequenceId());
+            assertTrue(eventLog.readAfter("r1", 0, 10).isEmpty());
         }
 
         JdbcA2aTaskStore a2aStore = JdbcA2aTaskStore.builder(ds)
@@ -500,8 +510,16 @@ class JdbcMigrationScriptsTest {
                 null, null, "d1", Map.of(), now, now), new ScheduleQuotas(10, 10));
         List<ScheduleRecord> claimed = scheduleStore.claimDue(now, "pod-1", Duration.ofSeconds(30), 5);
         assertEquals(1, claimed.size());
-        assertTrue(scheduleStore.completeFire("sch-1", "pod-1", ScheduleStatus.COMPLETED, now, null, 1, now));
-        assertTrue(scheduleStore.tryIncrementAutonomousWakeup("s1", 2, now));
+        Instant occurrence = claimed.get(0).nextRunAt();
+        assertTrue(scheduleStore.reservedDurableWakeup(claimed.get(0)).isEmpty());
+        assertEquals(occurrence, scheduleStore.reserveDurableWakeup(claimed.get(0), 1, now).orElseThrow());
+        assertTrue(scheduleStore.recordFailure("sch-1", "pod-1", ScheduleStatus.ACTIVE, 1,
+                now.plusSeconds(5), "lost reply", now));
+        var retry = scheduleStore.claimDue(now.plusSeconds(6), "pod-2", Duration.ofSeconds(30), 5).get(0);
+        assertNotEquals(occurrence, retry.nextRunAt());
+        assertEquals(occurrence, scheduleStore.reservedDurableWakeup(retry).orElseThrow());
+        assertEquals(occurrence, scheduleStore.reserveDurableWakeup(retry, 1, now.plusSeconds(6)).orElseThrow());
+        assertTrue(scheduleStore.completeFire("sch-1", "pod-2", ScheduleStatus.COMPLETED, now, null, 1, now));
         assertEquals(1, scheduleStore.getAutonomousWakeupCount("s1"));
 
         JdbcArtifactStore artifactStore = JdbcArtifactStore.builder(ds)
@@ -544,8 +562,10 @@ class JdbcMigrationScriptsTest {
         TurnRecord submitted = turnStore.submit(
                 Principal.of("u1", "t1"),
                 TurnSubmission.builder("s-v5", "hello v5").turnId("v5-turn-1").idempotencyKey("v5-k1").build(),
-                TurnQuotas.unlimited(),
+                new TurnQuotas(1, 1),
                 now);
+        assertEquals(Principal.of("u1", "t1"), turnStore.getSessionOwner("s-v5").orElseThrow());
+        assertEquals(submitted.executionIncarnation(), turnStore.getTurn("v5-turn-1").orElseThrow().executionIncarnation());
         assertEquals(TurnStatus.QUEUED, submitted.status());
         ClaimedTurn claimedTurn = turnStore.claimNextRunnable("pod-1", Duration.ofSeconds(30), now).orElseThrow();
         assertEquals("v5-turn-1", claimedTurn.turn().turnId());
@@ -562,7 +582,10 @@ class JdbcMigrationScriptsTest {
         journal.recordFinishedAtomic("s-v5", claimedTurn.ownership(), invId, 1, "write_tool", null, "{}",
                 ToolInvocationId.sha256LowerHex("{}"), ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
                 JournalEntryStatus.COMPLETED, JournalResultPayload.okText("ok"), null, now);
-        assertEquals(JournalEntryStatus.COMPLETED, journal.get(invId).orElseThrow().status());
+        var entry = journal.get(invId).orElseThrow();
+        assertEquals(JournalEntryStatus.COMPLETED, entry.status());
+        assertNull(entry.statePatchEntryId());
+        assertFalse(entry.statePatchApplied());
 
         TurnRecord completed = turnStore.markTerminal(
                 "v5-turn-1", claimedTurn.ownership(), TurnStatus.COMPLETED,
