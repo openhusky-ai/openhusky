@@ -1,68 +1,88 @@
 # 会话、集群与协议 API 速查
 
-本页汇总 `openhusky-session`、JDBC/SQLite 存储与集群、AG-UI、MCP、A2A、Agent Skills、OTel、Sandbox 与 DevUI 的核心接口与 HTTP 端点，便于快速索引。
+本页汇总 OpenHusky `0.7.2` 中 `openhusky-session`、`openhusky-session-jdbc`、`openhusky-cluster-jdbc`、`openhusky-agui`、`openhusky-a2a`、`openhusky-mcp`、`openhusky-skills`、`openhusky-otel`、`openhusky-sandbox` 与 `openhusky-devui` 的核心接口与 HTTP 端点。
 
-## `openhusky-session`（事件溯源会话树）
+## 1. `openhusky-session`（事件溯源会话树）
 
 | 类型 | 关键方法 / 成员 | 说明 |
 | :--- | :--- | :--- |
-| **`SessionStore`** | `createSession(...)`, `append(...)`, `loadHead(id)`, `getActiveBranch(id)`, `query(SessionQuery)`, `deleteSession(id)` | 树状会话持久化 SPI（内置 `InMemorySessionStore`、`JsonlSessionStore`） |
-| **`SessionEntry`** | `MessageEntry`, `StatePatchEntry`, `CompactionEntry`, `ModelChangeEntry`, `ProfileChangeEntry`, `PermissionPolicyChangeEntry`, `PendingApprovalEntry`, `ApprovalResolutionEntry` | Append-Only 不可变节点（`sealed interface`） |
-| **`BranchSnapshot`** | `state()`, `activeProfileId()`, `modelBinding()`, `pendingApproval()` | 当前分支最新投影快照 |
-| **`ActiveSessionWindow`** | `messages()`, `compactionSummary()` | 截断后的模型上下文窗口 |
+| **`SessionStore`** | `createSession(header)`, `loadHeader(id)`, `loadHead(id)`, `append(sessionId, expectedLeafId, entry)`, `getActiveBranch(id)`, `list(SessionQuery)`, `rewind(id, targetEntryId)`, `fork(sourceId, fromEntryId, newHeader)`, `delete(sessionId)` | 树状会话持久化 SPI（内置 `InMemorySessionStore`、`JsonlSessionStore`、`SqliteSessionStore`） |
+| **`SessionEntry`** | `MessageEntry`, `CompactionEntry`, `StatePatchEntry`, `ModelChangeEntry`, `ProfileChangeEntry`, `SessionInfoEntry`, `CustomEntry`, `ApprovalGrantEntry`, `PendingApprovalEntry` | Append-Only 不可变节点（`sealed interface`） |
+| **`SessionHead` & `BranchSnapshot`** | `messages()`, `state()`（`Map<String, Map<String, Object>>`） | 当前叶指针与投影状态快照 |
 
-## JDBC 存储与多 Pod 集群（`openhusky-session-jdbc` / `openhusky-cluster-jdbc` / `openhusky-session-sqlite`）
+## 2. JDBC 存储与多 Pod 集群（`openhusky-session-jdbc` / `openhusky-cluster-jdbc`）
 
-| 类型 | 入口方法 | 说明 |
+### `JdbcCluster` 统一门面（`dev.openhusky.cluster.jdbc.JdbcCluster`）
+
+推荐通过单一 `DataSource` 构建 `JdbcCluster`，自动对齐 `SqlDialect`、表前缀、数据库权威时钟（`clock == null`）以及 `JdbcSessionLeaseManager.fencingGuard()`：
+
+| 访问器 / 构建方法 | 返回类型 | 对应迁移脚本 |
 | :--- | :--- | :--- |
-| **`SqliteSessionStore`** | `SqliteSessionStore.open(path)` | 单机嵌入式 SQLite 会话存储 |
-| **`JdbcSessionStore`** | `JdbcSessionStore.builder(dataSource).dialect(...).tablePrefix(...).fencingGuard(leaseManager.fencingGuard()).build()` | 生产级 JDBC 树状会话存储（多 Pod 集群需绑定 Lease `fencingGuard`） |
-| **`SqlDialect`** | `name()`, `matches(product, url)`, `priority()`, DDL/分页/锁钩子 | 可通过 `ServiceLoader` 扩展 Oracle/SQL Server/达梦/OceanBase |
-| **`JdbcSessionLeaseManager`** | `JdbcSessionLeaseManager.builder(dataSource).build()` | 独占会话 Fencing Lease 管理（先于 `JdbcSessionStore` 构建以提供 `fencingGuard()`） |
-| **`JdbcRunControlPlane`** | `JdbcRunControlPlane.builder(dataSource).build()` | 跨 Pod 控制指令与 Exactly-Once 审批认领 |
-| **`JdbcEventStreamLog`** | `JdbcEventStreamLog.builder(dataSource).build()` | 持久化有序 AG-UI 事件流（支撑 `Last-Event-ID` 断点续传） |
-| **`JdbcArtifactStore` / `JdbcMemoryStore`** | `builder(dataSource).build()` | 多 Pod 共享产物与长期记忆表存储（`V4` 迁移） |
-| **`JdbcScheduleStore` / `JdbcBackgroundTaskStore` / `JdbcA2aTaskStore`** | `builder(dataSource).build()` | 分布式定时唤醒、后台子代理与 A2A 任务表存储 |
+| `sessionStore()` | `JdbcSessionStore`（自动挂载 `leaseManager().fencingGuard()`） | `V1` |
+| `leaseManager()` | `JdbcSessionLeaseManager` | `V2` |
+| `controlPlane()` | `JdbcRunControlPlane`（支持 `controlPollInterval`、`pgNotifyChannel`） | `V2` / `V5` |
+| **`turnStore()`** | `JdbcTurnStore`（自动装配 `leaseManager`、`sessionStore`、`approvalStore`） | `V5` |
+| **`toolExecutionJournal()`** | `JdbcToolExecutionJournal`（自动装配 `turnStore`、`sessionStore`） | `V5` |
+| **`approvalStore()`** | `JdbcApprovalStore` | `V5` |
+| `scheduleStore()` / `backgroundTaskStore()` | `JdbcScheduleStore` / `JdbcBackgroundTaskStore` | `V3` / `V5` |
+| `artifactStore()` / `memoryStore()` | `JdbcArtifactStore` / `JdbcMemoryStore` | `V4` |
 
-## `openhusky-agui`（AG-UI v1.0 协议）
+### 独立 JDBC 组件与方言 SPI
+
+| 类型 | 所属包 | 说明 |
+| :--- | :--- | :--- |
+| **`JdbcSessionStore`** | `session.jdbc` | 生产级 JDBC 树状会话存储（手动装配时需传入 `.fencingGuard(leaseManager.fencingGuard())`） |
+| **`SqlDialect` / `JdbcDialect`** | `session.jdbc` | 通过 `ServiceLoader` 扩展 Oracle/SQL Server/达梦/OceanBase；内置 `POSTGRESQL`、`MYSQL`、`H2` |
+| **`JdbcEventStreamLog`** | `cluster.jdbc.agui` | 持久化有序 AG-UI 事件流（`Last-Event-ID`、`open_spans_json`、代际与 Incarnation 栅栏；`V2`/`V5`） |
+| **`JdbcA2aTaskStore`** | `cluster.jdbc.a2a` | 事务行锁保护的多 Pod A2A 任务存储（`V2`） |
+
+## 3. `openhusky-agui`（AG-UI v1.0 协议与持久流桥接）
 
 ### Java API
 
-- **`AgUiRunner.builder(runtime)`**：支持 `.eventStreamLog(...)`、`.approvalBroker(...)`，提供 `run(...)`、`runSequenced(...)`、`resumeApproval(...)`、`steer(...)`、`followUp(...)`、`abort(...)`、`approve(...)`、`getThreadStatus(...)`。
-- **`AgUiJdkHttpHandler.builder(runner)`**：纯 JDK HTTP + SSE 处理器，支持 `.principalResolver(...)`、`.runOptionsResolver(...)`。
+| 类型 | 关键方法 / 职责 |
+| :--- | :--- |
+| **`AgUiRunner`** | `builder(runtime)`（支持 `.approvalBroker(...)`、`.eventStreamLog(...)`、`.durableTurnRuntime(...)`、`.durableStreamBridge(...)`）；Direct API：`run`、`runSequenced`、`resumeApproval`、`steer`、`followUp`、`abort`、`approve`、`getThreadStatus`、`streamRun`；Durable API：`submitTurn`、`getTurn`、`listTurns`、`cancelTurn`、`reconcileTurn`、`resumeDurableApproval`、`streamTurn`、`findDurableTurnIdForApproval` |
+| **`DurableAgUiStreamBridge`** | 实现 `DurableTurnObserver`，将多轮尝试收敛为单一逻辑 AG-UI 流：`attach(durableRuntime, eventStreamLog, [emitInitialStateSnapshot])`、`create(eventStreamLog, [turnStore], emitInitialStateSnapshot)`、`ownsRunId(runId)`、`purgeStaleUnterminated(maxIdleAge)`。挂起/让出/重试时不提前发 `RUN_FINISHED`，接管崩溃流时依据 `open_spans_json` 自动补齐闭合帧 |
+| **`EventStreamLog`** | `StreamIdentity(sessionId, incarnation)`、`SequencedEvent`、`OpenSpansSnapshot`、`StreamMetadata`、`WriterClaimResult`；方法：`claimWriterGeneration`、`appendFenced`、`markTerminalFenced`、`revokeWriter`、`purgeIfIncarnationMatches`、`purgeStaleUnterminated`、`readAfter`、`subscribe`、`onTerminal`（过期写入抛出 `StaleStreamWriteException`） |
+| **`AgUiJdkHttpHandler`** | 纯 JDK HTTP + SSE 处理器，自动暴露 Direct 与 `/turns` 持久端点，支持 `.principalResolver(...)`、`.runOptionsResolver(...)`、`.disconnectPolicy(...)` |
 
-### HTTP 端点速查
+### HTTP 端点速查（纯 JDK 与 Spring MVC 一致）
 
-| 方法与路径 | 说明 | 关键响应码 |
+| 方法与路径 | 请求 / 请求头 | 响应与状态码 |
 | :--- | :--- | :--- |
-| `POST /agui/run`（或多 Agent `/agui/{agent}/run`） | 启动会话并输出 SSE 流 | `200` SSE / `401` / `403` / `409` / `413` / **`429`** (Quota) |
-| `GET /agui/runs/{runId}/events` | 携带 `Last-Event-ID` 断点续传/跨 Pod 追尾 | `200` SSE / `404` |
-| `GET /agui/threads/{threadId}/status` | 查询运行态、挂起审批与当前状态快照 | `200` JSON / `403` / `404` |
-| `POST /agui/steer` / `follow-up` / `abort` | 实时纠偏、追加追问与优雅中止 | `200` JSON / `403` / `404` |
-| `POST /agui/approve` | 提交审批（含参数改写）；`SUSPEND` 模式直接返回续跑 SSE | `200` SSE 或 JSON / `404` / `409` |
+| `POST {basePath}/run` | `AgUiRunInput` JSON | `200` SSE（或 `202` 排队 / `401` / `403` / `409` / `429` / `503`） |
+| `GET {basePath}/runs/{runId}/stream` | `Last-Event-ID` 或 `?afterSeq=` | `200` SSE（跨 Pod 断点续传/追尾）/ `404` |
+| `GET {basePath}/threads/{threadId}/status` | 认证头 | `200` JSON（`ThreadStatus` 与挂起审批信息）/ `403` / `404` |
+| `POST {basePath}/steer` / `follow-up` / `abort` | `threadId` + `instruction` / `message` / `reason` | `200`（或 `follow-up` 返回 `202`）JSON |
+| `POST {basePath}/approve` | `{"approvalId","decision":"APPROVE_ONCE\|APPROVE_SESSION\|REJECT","turnId?","threadId?","modifiedArguments?","reason?"}` | 若匹配持久轮次则路由至 `resumeDurableApproval`（返回 `202` JSON 或 `Accept: text/event-stream` 实时 SSE）；否则走 Direct `BLOCKING` / `SUSPEND` 恢复 |
+| **`POST {basePath}/turns`** *(持久执行)* | `TurnSubmission` JSON（`sessionId`/`threadId`、`prompt`/`messages`、`idempotencyKey?`、`source?`、`metadata?`） | `202 Accepted`（脱敏 `TurnView` JSON）或携带 `Accept: text/event-stream` 返回 `200` 实时 SSE（`403` / `409` / `429` / `503`） |
+| **`GET {basePath}/turns/{turnId}`** *(持久执行)* | 认证头 | `200` 脱敏 `TurnView` JSON（跨租户返回 `403`，不存在返回 `404`） |
+| **`GET {basePath}/turns/{turnId}/events`** *（别名 `/stream`）* | `Last-Event-ID`（优先）或 `?afterSeq=` | `200` `text/event-stream`（跨崩溃与跨挂起逻辑轮次续传 SSE） |
+| **`POST {basePath}/turns/{turnId}/cancel`** *(持久执行)* | 可选 `{"reason":"..."}` | `200 OK` 更新后的 `TurnView` JSON |
+| **`POST {basePath}/turns/{turnId}/reconcile`** *(持久执行)* | `{"assistantMessageEntryId","toolCallId","resolutionType","auditReason","resultText?","isError?","stateNamespace?","stateDelta?"}` | `200 OK`（`turn`、`turnResumed`、`journalStatus`、`auditId`）或 `403 Forbidden`（`ReconciliationDeniedException`） |
 
-## `openhusky-mcp`（MCP 双向协议）
+*（Spring Boot 多 Agent 部署会自动挂载 `{basePath}/{agent}/...` 命名路由。）*
+
+## 4. `openhusky-mcp`（MCP 2025-11-25 双向协议）
 
 | 方向 | 核心类 | 关键方法 |
 | :--- | :--- | :--- |
-| **客户端** | `StreamableHttpMcpTransport`、`StdioMcpTransport`、`McpClient`、`McpToolkit`、`McpResourceToolkit`、`McpPromptMapper`、`McpAuthProvider` | `SessionMode.{TENANT_SCOPED_STATEFUL, STATELESS, SHARED_STATEFUL}`、`toolkit.asToolProvider()`、`toolkit.resourceToolkit()`、`toolkit.serverInstructions()`、`McpPromptMapper.toMessages(...)`、`McpAuthProvider.perRequest(...)` |
+| **客户端** | `StreamableHttpMcpTransport`、`StdioMcpTransport`、`McpClient`、`McpToolkit`、`McpResourceToolkit`、`McpPromptMapper`、`McpAuthProvider`、`McpOAuthClient` | `SessionMode.{TENANT_SCOPED_STATEFUL, STATELESS, SHARED_STATEFUL}`、`toolkit.asToolProvider()`、`toolkit.resourceToolkit()`、`toolkit.serverInstructions()`、`McpPromptMapper.toMessages(...)`、`McpAuthProvider.perRequest(...)` |
 | **服务端** | `McpServer`、`McpHttpServer`、`StdioMcpServerTransport`、`McpServerResource`、`McpServerResourceTemplate`、`McpServerPrompt` | `McpServer.builder().toolsFrom(...).agentTool(...).resource(...).resourceTemplate(...).prompt(...).permissionPolicy(...).stateless(true)` |
 
-## `openhusky-a2a` & `openhusky-skills`
-
-- **A2A 服务端**：`A2aTaskRunner.builder(runtime).agentCard(...).build()`、`A2aJdkHttpHandler.builder(taskRunner).principalResolver(...).build()`（暴露 `/.well-known/agent-card.json` 与 `/a2a` JSON-RPC 2.0 + SSE）。
-- **A2A 客户端**：`A2aToolkit.builder().addAgent(A2aRemoteConfig.builder(alias, url).bearerToken(...).build()).build()`。
-- **Agent Skills**：`SkillRegistry.builder().source(new DirectorySkillSource(dir)).build()`、`SkillToolkit.tools(registry)`（`load_skill`、`read_skill_resource`）、`SkillContextComposer.builder().skillRegistry(registry).instructions(InstructionLoader.load(root, cwd)).build()`。
-
-## `openhusky-otel`、`openhusky-sandbox` & `openhusky-devui`
+## 5. `openhusky-a2a`、`openhusky-skills`、`openhusky-otel`、`openhusky-sandbox` & `openhusky-devui`
 
 | 模块 | 核心 API |
 | :--- | :--- |
-| **`openhusky-otel`** | `OpenHuskyOtel.install(runtimeBuilder, openTelemetry, config)`、`OpenHuskyOtelConfig.builder().agentName(...).contentCaptureMode(...).metricsEnabled(true)`、`OpenHuskyOtel.llmInterceptor(...)` |
-| **`openhusky-sandbox`** | `InMemorySandbox`（L0）、`LocalHostSandbox.of(dir)`（L1）、`LocalOsSandbox.of(dir)`（L2）、`DockerSandbox.builder(image)`（L3）、`RemoteSandboxProvider` / `InstaBoxSandboxProvider.builder()`（L4）、`SandboxToolkit.tools(sandbox)` / `readOnlyTools(sandbox)` |
-| **`openhusky-devui`** | `OpenHuskyDevUi.serve(runtime, 8089)`、`OpenHuskyDevUi.builder().agent(name, runtime).defaultAgent(...).host(...).port(...).readOnly(...).allowRemote(...).principalResolver(...).start()` |
+| **`openhusky-a2a`** | 服务端：`A2aTaskRunner.builder(runtime).agentCard(...).build()`、`A2aJdkHttpHandler`；客户端：`A2aToolkit.builder().addAgent(...)` |
+| **`openhusky-skills`** | `SkillRegistry.builder().source(new DirectorySkillSource(dir)).build()`、`SkillToolkit.tools(registry)`、`SkillContextComposer`、`InstructionLoader`（`AGENTS.md`） |
+| **`openhusky-otel`** | `OpenHuskyOtel.install(runtimeBuilder, openTelemetry, config)`、`OpenHuskyOtel.durableTurnObserver(openTelemetry, config, turnStore)`（`OtelDurableTurnObserver`）、`OpenHuskyOtel.install(durableBuilder, ...)`、`OpenHuskyOtelConfig`、`OpenHuskyOtel.llmInterceptor(...)` |
+| **`openhusky-sandbox`** | `InMemorySandbox`（L0）、`LocalHostSandbox`（L1）、`LocalOsSandbox`（L2）、`DockerSandbox`（L3）、`RemoteSandboxProvider` / `InstaBoxSandboxProvider`（L4）、`SandboxToolkit.tools(sandbox)` / `readOnlyTools(sandbox)` |
+| **`openhusky-devui`** | `OpenHuskyDevUi.serve(runtime, 8089)`、`OpenHuskyDevUi.builder().agent(...).readOnly(...).allowRemote(...).principalResolver(...).start()` |
 
 ## 下一步
 
 - [Spring Boot 配置参考](/zh/reference/configuration) — 通过 `application.yml` 声明式装配上述所有模块
-- [快速开始](/zh/guide/getting-started) — 回到快速入门或浏览 [端到端场景配方](/zh/manual/recipes)
+- [核心、模型与持久执行 API 速查](/zh/reference/api-core) — 查阅 `DurableTurnRuntime`、`DurableExecutionBridge` 与内核 API
+- [端到端场景配方](/zh/manual/recipes) — 直接复制可落地的生产架构代码模板

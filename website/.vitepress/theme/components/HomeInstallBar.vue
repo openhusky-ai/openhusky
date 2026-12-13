@@ -8,7 +8,7 @@ const props = withDefaults(
   { lang: 'en' }
 )
 
-const VERSION = '0.7.0'
+const VERSION = '0.7.2'
 
 const modules = [
   { id: 'openhusky-core', label: 'openhusky-core', isBom: false },

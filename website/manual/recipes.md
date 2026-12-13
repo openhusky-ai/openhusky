@@ -1,10 +1,104 @@
 # End-to-End Production Recipes
 
-Five verified, copy-paste architectural recipes built directly on OpenHusky `0.7.1` APIs. Each recipe solves a real production scenario cleanly without boilerplate.
+Six verified, copy-paste architectural recipes built directly on OpenHusky `0.7.2` APIs. Each recipe solves a real production scenario cleanly without boilerplate.
 
 ---
 
-## Recipe 1: Governed Enterprise SaaS Copilot
+## Recipe 1: Crash-Resilient Order Refund with Unknown-Effect Reconciliation
+
+Combines `JdbcCluster`, `DurableTurnRuntime`, `ToolContext.idempotencyKey()`, `ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION`, `ApprovalMode.SUSPEND`, and `TurnReconciliationPolicy` operator RBAC so mid-payment crashes (`kill -9`) **never** double-charge or double-refund (see [DurableOrderRefundDemoServer](/durable/demo) for the full HTTP/SSE service).
+
+```java
+import dev.openhusky.cluster.jdbc.JdbcCluster;
+import dev.openhusky.core.durable.*;
+import dev.openhusky.core.policy.*;
+import dev.openhusky.core.runtime.*;
+import dev.openhusky.core.tool.*;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+
+public final class BillingOpsTools {
+    @Tool(name = "lookup_order", description = "Fetch order details", readOnly = true)
+    public Map<String, Object> lookupOrder(@ToolParam(name = "orderId") String orderId) {
+        return orderGateway.find(orderId);
+    }
+
+    // Default recoveryPolicy for non-readOnly tools is SUSPEND_FOR_RECONCILIATION
+    @Tool(name = "charge_card", description = "Charge customer card idempotently", readOnly = false)
+    public ToolResult chargeCard(ToolContext ctx,
+                                 @ToolParam(name = "orderId") String orderId,
+                                 @ToolParam(name = "amountUsd") int amountUsd) {
+        // Stable 69-char key ("ohv1:<sha256>") shared across crash/recovery attempts
+        String receipt = paymentGateway.charge(orderId, amountUsd, ctx.idempotencyKey());
+        return ToolResult.ok("{\"charged\":true,\"receipt\":\"" + receipt + "\"}");
+    }
+
+    @Tool(name = "refund_order", description = "Issue refund after human approval", readOnly = false)
+    public ToolResult refundOrder(ToolContext ctx, @ToolParam(name = "orderId") String orderId) {
+        String refundRef = paymentGateway.refund(orderId, ctx.idempotencyKey());
+        return ToolResult.okWithState(
+                "{\"refunded\":true,\"refund_ref\":\"" + refundRef + "\"}",
+                "billing", Map.of("lastRefundRef", refundRef));
+    }
+}
+
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource).schemaAutoInit(false).build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(llmClient)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .turnStore(cluster.turnStore())
+             .toolExecutionJournal(cluster.toolExecutionJournal())
+             .approvalStore(cluster.approvalStore())
+             .sessionAccessPolicy(SessionAccessPolicy.TENANT_ISOLATED)
+             .approvalMode(ApprovalMode.SUSPEND)
+             .permissionPolicy(PermissionPolicy.failClosed()
+                     .allow("lookup_order", "charge_card")
+                     .requireApproval("refund_order")
+                     .build())
+             .toolsFrom(new BillingOpsTools())
+             .build();
+     DurableTurnRuntime durableRuntime = DurableTurnRuntime.builder(runtime)
+             .reconciliationPolicy((operator, turn, unknownEffect, resolution) ->
+                     operator.roles().contains("OPS_ADMIN")
+                             && operator.tenantId().equals(turn.tenantId()))
+             .maxConcurrentTurns(16)
+             .build()) {
+
+    Principal caller = Principal.of("alice", "acme-corp");
+    TurnRecord submitted = durableRuntime.submit(caller, TurnSubmission.builder("order-777", "Charge ORD-777 $45")
+            .idempotencyKey("charge-ord-777-v1")
+            .build());
+
+    // Suppose the worker crashes mid-charge_card -> turn parks in SUSPENDED_UNKNOWN_EFFECT
+    TurnRecord current = durableRuntime.getTurn(caller, submitted.turnId()).orElseThrow();
+    if (current.status() == TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
+        Principal opsAdmin = new Principal("sre-1", "acme-corp", java.util.Set.of("OPS_ADMIN"));
+        List<UnknownEffectInfo> effects = durableRuntime.listUnknownEffects(opsAdmin, current.turnId());
+        for (UnknownEffectInfo effect : effects) {
+            // Query paymentGateway ledger using effect.durableIdempotencyKey()
+            String verifiedReceipt = paymentGateway.findReceiptByIdempotencyKey(effect.durableIdempotencyKey());
+            ReconciliationResolution resolution = verifiedReceipt != null
+                    ? ReconciliationResolution.supplyResult(
+                            JournalResultPayload.fromToolResult(
+                                    ToolResult.ok("{\"charged\":true,\"receipt\":\"" + verifiedReceipt + "\"}"), null),
+                            "Verified existing ledger charge")
+                    : ReconciliationResolution.allowRetry("Confirmed absent in payment ledger");
+            durableRuntime.reconcileUnknownEffect(opsAdmin, current.turnId(), effect.invocationId(), resolution);
+        }
+    }
+
+    TurnRecord completed = durableRuntime.awaitCompletion(caller, submitted.turnId(), Duration.ofSeconds(30));
+}
+```
+
+---
+
+## Recipe 2: Governed Enterprise SaaS Copilot
 
 Combines `ToolContextKey`, dynamic `ToolProvider`, input PII redaction, streaming output secret masking, tenant quotas, artifact spill + slice reading, cross-session memory, RAG citations, and structured `PlanToolkit`.
 
@@ -78,7 +172,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
 
 ---
 
-## Recipe 2: Triage → Billing Handoff with Cross-Pod `SUSPEND` HITL
+## Recipe 3: Triage → Billing Handoff with Cross-Pod `SUSPEND` HITL
 
 Frontline `triage` transfers seamlessly to `billing` inside the **same session** (`ProfileChangeEntry`, 0 extra DDL). When `billing` invokes `issue_refund`, the runtime suspends on Pod A, releases its lease, and resumes cleanly on Pod B with edited approval arguments.
 
@@ -137,7 +231,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
 
 ---
 
-## Recipe 3: Isolated Parallel Research & Critique Loop (`openhusky-flow`)
+## Recipe 4: Isolated Parallel Research & Critique Loop (`openhusky-flow`)
 
 Fans out two analyst agents concurrently on isolated child sessions (`<=128` chars), routes by risk score, and runs a bounded 3-iteration refinement loop — with zero extra framework dependencies.
 
@@ -188,7 +282,7 @@ FlowResult result = Flows.run(pipeline, FlowContext.builder("dispute-88")
 
 ---
 
-## Recipe 4: Offline CI Regression Gate (`EvalSet` + `LlmJudgeGrader` + HTML Diff)
+## Recipe 5: Offline CI Regression Gate (`EvalSet` + `LlmJudgeGrader` + HTML Diff)
 
 Runs in JUnit 5 or GitHub Actions to catch tool-call regressions, state bugs, and quality drops before merging prompt or model changes:
 
@@ -221,7 +315,7 @@ void ciRegressionGateMustHaveZeroRegressions() {
 
 ---
 
-## Recipe 5: Expose Java `@Tool`s & `AgentRuntime` to Claude Code / Cursor via MCP
+## Recipe 6: Expose Java `@Tool`s & `AgentRuntime` to Claude Code / Cursor via MCP
 
 Turn your existing Java domain services and specialist agents into a compliant MCP `2025-11-25` server over Streamable HTTP or stdio in ~25 lines:
 
@@ -229,7 +323,7 @@ Turn your existing Java domain services and specialist agents into a compliant M
 import dev.openhusky.mcp.server.*;
 
 McpServer mcpServer = McpServer.builder()
-        .serverInfo("acme-platform-mcp", "0.7.1")
+        .serverInfo("acme-platform-mcp", "0.7.2")
         .instructions("Use catalog tools for SKU lookups and pricing_advisor for volume quotes.")
         .toolsFrom(new CatalogTools())
         .agentTool("pricing_advisor", "Consult Acme's enterprise pricing agent.", pricingRuntime)
@@ -270,6 +364,6 @@ Register in Claude Code / Cursor (`mcp.json`):
 
 ## Next Steps
 
-- [Production Handbook](/manual/production-handbook) — Deploy these recipes on Kubernetes with Flyway, graceful drain, and Prometheus alerts.
+- [Durable End-to-End Demo](/durable/demo) — Run `DurableOrderRefundDemoServer` to test crash recovery and reconciliation over HTTP/SSE.
+- [Production Handbook](/manual/production-handbook) — Deploy these recipes on Kubernetes with Flyway `V1–V5`, graceful drain, and Prometheus alerts.
 - [Testing & Troubleshooting Manual](/manual/testing-and-troubleshooting) — Offline test harnesses and full error taxonomy.
-- [Examples & Coding Harness](/manual/examples-and-harness) — Run working versions of all these recipes right inside `openhusky-examples`.

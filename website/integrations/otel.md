@@ -1,21 +1,52 @@
 # OpenTelemetry GenAI & Metrics (`openhusky-otel`)
 
-`openhusky-otel` provides native **OpenTelemetry GenAI Semantic Convention spans** and **13 low-cardinality production metrics** covering LLM latency, TTFT, token consumption, tool execution, HITL wait times, doom loops, guardrails, tenant quotas, LLM retries, and agent handoffs — with full Micrometer parity in Spring Boot.
+`openhusky-otel` instruments both **direct `AgentRuntime` runs** and **crash-resilient `DurableTurnRuntime` execution** with OpenTelemetry GenAI Semantic Convention spans and strictly low-cardinality metrics — with zero Spring dependencies in `openhusky-otel` itself and automatic Micrometer parity in `openhusky-spring-boot-starter`.
 
-## Maven Dependency
+## Dependencies
 
-```xml
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-otel</artifactId>
-</dependency>
+::: code-group
+
+```xml [Maven]
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-bom</artifactId>
+            <version>0.7.2</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+
+<dependencies>
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-otel</artifactId>
+    </dependency>
+</dependencies>
 ```
 
-## One-Line Installation
+```kotlin [Gradle (Kotlin DSL)]
+dependencies {
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.2"))
+    implementation("dev.openhusky:openhusky-otel")
+}
+```
+
+:::
+
+## Installing on Direct & Durable Runtimes
+
+Install `OpenHuskyOtel` on `LlmClient`, `AgentRuntime.Builder`, and `DurableTurnRuntime.Builder`:
 
 ```java
+import dev.openhusky.ai.provider.LlmClient;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.otel.OpenHuskyOtel;
 import dev.openhusky.otel.OpenHuskyOtelConfig;
+import dev.openhusky.otel.OtelDurableTurnObserver;
 import io.opentelemetry.api.OpenTelemetry;
 
 OpenHuskyOtelConfig otelConfig = OpenHuskyOtelConfig.builder()
@@ -33,29 +64,51 @@ AgentRuntime.Builder runtimeBuilder = AgentRuntime.builder()
         .llmClient(client)
         .model(model);
 
+// 1. Direct AgentRuntime tracing + 13 OTel metrics
 OpenHuskyOtel.install(runtimeBuilder, openTelemetry, otelConfig);
 AgentRuntime runtime = runtimeBuilder.build();
+
+// 2. DurableTurnRuntime observer (attempt spans + queue/recovery/shared-store gauges)
+try (OtelDurableTurnObserver durableObserver =
+        OpenHuskyOtel.durableTurnObserver(openTelemetry, otelConfig, turnStore)) {
+    DurableTurnRuntime durableRuntime = DurableTurnRuntime.builder(runtime)
+            .turnStore(turnStore)
+            .toolExecutionJournal(journal)
+            .approvalStore(approvalStore)
+            .observer(durableObserver)
+            .build();
+    // Close durableObserver on shutdown to unregister shared TurnStore batch gauges
+}
 ```
 
-## Span Hierarchy & Dynamic Handoff Attribution
+*(If you do not need shared `TurnStore` batch gauges, `OpenHuskyOtel.install(durableBuilder, openTelemetry, otelConfig)` registers `OtelDurableTurnObserver` in one call.)*
 
-Every agent turn emits a clean distributed trace tree:
-- **`invoke_agent <agentName>`** (root run span): Carries `gen_ai.agent.name` (dynamically updated on `AgentEvent.AgentHandoff`), `gen_ai.conversation.id`, token totals, termination reason, and optional lifecycle span events (`handoff`, `guardrail`, `compaction`, `approval`).
-- **`chat <model>`** (child LLM span): Records `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, cache read/creation tokens, finish reason, and TTFT.
-- **`execute_tool <toolName>`** (child tool span): Records tool arguments (only when `contentCaptureMode` opts in), execution duration (excluding HITL approval wait), eager flag, and error status.
+## Span Hierarchy & Durable Turn Spans
+
+```text
+durable_turn                       [DurableTurnRuntime attempt span: turn.id, attempt, generation, recovered]
+  └─ invoke_agent <agentName>      [Root AgentRuntime span: gen_ai.agent.name updated on handoffs]
+       ├─ chat <model>             [OtelLlmInterceptor span: tokens, TTFT, finish reason, cache tokens]
+       └─ execute_tool <toolName>  [Tool execution span: duration excluding HITL wait, eager flag]
+```
+
+- **`durable_turn`** (`OtelDurableTurnObserver`): Emitted per worker attempt with `openhusky.turn.id`, `openhusky.session.id`, `openhusky.turn.attempt`, `openhusky.turn.generation`, `openhusky.turn.recovered`, `openhusky.turn.phase`, `openhusky.turn.status`, and `openhusky.error.code`.
+- **`invoke_agent <agentName>`**: Records `gen_ai.agent.name` (dynamically updated on `AgentEvent.AgentHandoff`), `gen_ai.conversation.id`, token totals, termination reason, optional `openhusky.trajectory.uri`, and lifecycle span events (`handoff`, `guardrail`, `compaction`, `approval`).
+- **`chat <model>`**: Records `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, cache read/creation tokens, finish reason, and time to first chunk (TTFT).
+- **`execute_tool <toolName>`**: Records execution duration (strictly excluding HITL approval wait time), `openhusky.tool.eager`, and error status.
 
 ### Content Capture Modes (`ContentCaptureMode`)
 
 | Mode | Behavior |
 | --- | --- |
 | `NO_CONTENT` (default) | Zero prompt/response/tool-argument payloads recorded (GDPR/PII safe). |
-| `SPAN_ONLY` | Truncated content (`maxCapturedChars`, default `4096`) stored as span attributes. |
-| `EVENT_ONLY` | Content emitted as OTel span events only. |
+| `SPAN_ONLY` | Truncated content (`maxCapturedChars`, default `4096`) attached as span attributes. |
+| `EVENT_ONLY` | Bounded JSON content emitted as `gen_ai.client.inference.operation.details` span events only. |
 | `SPAN_AND_EVENT` | Emitted on both span attributes and span events. |
 
-## All 13 Low-Cardinality OTel Metrics
+## All 13 Low-Cardinality Core Metrics (`OtelMetrics`)
 
-Every metric strictly bounds label cardinality (never putting raw `sessionId`, `runId`, `userId`, or unbounded error messages in metric tags):
+`OtelMetrics` never places unbounded identifiers (`sessionId`, `runId`, `turnId`, `userId`, or raw exception strings) on metric attributes:
 
 | Metric Name | Instrument | Unit | Key Attributes |
 | --- | --- | --- | --- |
@@ -73,12 +126,20 @@ Every metric strictly bounds label cardinality (never putting raw `sessionId`, `
 | `openhusky.llm.retries` | `LongCounter` | `{retry}` | `gen_ai.provider.name`, `gen_ai.request.model`, `openhusky.retry.reason` |
 | `openhusky.agent.handoffs` | `LongCounter` | `{handoff}` | `openhusky.handoff.from_profile`, `openhusky.handoff.to_profile` |
 
+## Durable Turn Metrics (`OtelDurableTurnObserver`)
+
+When attached to `DurableTurnRuntime`, `OtelDurableTurnObserver` emits strictly low-cardinality durable execution metrics (keeping `turnId` and `sessionId` exclusively on `durable_turn` trace spans):
+
+- **Lifecycle counters & queue histogram**: `openhusky.durable.turns.submitted`, `openhusky.durable.turns.completed`, `openhusky.durable.turns.failed` (tagged with bounded `openhusky.error.code`), `openhusky.durable.turns.cancelled`, `openhusky.durable.turns.recovered`, `openhusky.durable.turns.yielded`, `openhusky.durable.turns.stale_writer_rejected`, `openhusky.durable.turns.claim_contention`, `openhusky.durable.turns.cleanup_deleted`, and `openhusky.durable.turns.queue_age_ms` (`LongHistogram`).
+- **Shared-store gauges (when `TurnStore` is supplied)**: `openhusky.durable.turns.unknown_effects.active`, `openhusky.durable.turns.approvals.suspended`, `openhusky.durable.turns.cleanup_backlog`, and `openhusky.durable.turns.oldest_suspension_age_ms`. Because these four gauges query the shared `TurnStore` directly, do **not** sum them across pod replicas in Prometheus/Grafana—use `max(...)` or scrape from a single leader.
+
 ## Micrometer Parity in Spring Boot
 
-If your Spring Boot service uses Micrometer + `/actuator/prometheus` without an OpenTelemetry Meter SDK, `openhusky-spring-boot-starter` automatically registers `OpenHuskyMicrometerAutoConfiguration` exposing the exact same 13 metric names and low-cardinality tags. When OTel metrics are active, the Micrometer bridge backs off automatically to prevent double counting (configurable via `openhusky.metrics.micrometer.enabled`).
+If your Spring Boot service uses Micrometer + `/actuator/prometheus` without an OpenTelemetry Meter SDK, `openhusky-spring-boot-starter` automatically registers `OpenHuskyMicrometerAutoConfiguration` exposing the exact same 13 core metric names and low-cardinality tags. When OTel metrics are active, the Micrometer bridge backs off automatically to prevent double counting (configurable via `openhusky.metrics.micrometer.enabled`). When `openhusky.durable.enabled=true` and `openhusky-otel` is on the classpath, `OtelDurableTurnObserver` is also wired automatically.
 
 ## Next Steps
 
-- [Production Handbook](/manual/production-handbook) — Ready-to-use PromQL queries and Grafana alerts for all 13 metrics.
+- [Multi-Pod Deployment & Custom SPI](/durable/deployment) — Combine `OtelDurableTurnObserver` with `SIGTERM` draining and HikariCP sizing.
+- [Production Handbook](/manual/production-handbook) — Ready-to-use PromQL queries and Grafana alerts for all 13 core metrics and durable turn health.
 - [Embedded DevUI](/integrations/devui) — Visual local Trace Waterfall Gantt requiring zero OTel collector setup.
 - [Spring Boot Integration](/manual/spring-boot-integration) — Configure `openhusky.otel.*` and `openhusky.metrics.micrometer.*`.

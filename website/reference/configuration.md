@@ -1,6 +1,6 @@
 # Spring Boot Configuration Reference (`openhusky.*`)
 
-Exhaustive reference for `OpenHuskyProperties` (`openhusky-spring-boot-starter`, version `0.7.1`). All `Duration` properties accept standard Spring Boot duration syntax (e.g., `200ms`, `30s`, `5m`, `24h`).
+Exhaustive reference for `OpenHuskyProperties` (`openhusky-spring-boot-starter`, version `0.7.2`), verified directly against Java source defaults. All `Duration` properties accept standard Spring Boot duration syntax (e.g., `200ms`, `30s`, `5m`, `24h`).
 
 ## Top-Level Properties
 
@@ -29,10 +29,10 @@ Use `openhusky.provider.*` for single-provider setups or `openhusky.providers.<n
 | `auth-bean` | `String` | `null` | Spring bean name of a `RequestAuth` bean for dynamic IAM/OAuth auth. |
 | `headers` | `Map<String,String>` | `{}` | Custom default HTTP headers sent on every request. |
 | `retry-enabled` | `boolean` | `true` | Wraps `LlmProvider` with `RetryInterceptor.defaults()`. |
-| `connect-timeout` | `Duration` | `30s` | Outbound TCP/TLS connect timeout. |
-| `read-timeout` | `Duration` | `120s` | Read / TTFB timeout before response headers arrive. |
-| `stream-idle-timeout` | `Duration` | `120s` | Max idle gap between SSE chunks (`0s` disables). |
-| `stream-total-timeout` | `Duration` | `10m` | Max total wall-clock duration for a stream (`0s` disables). |
+| `connect-timeout` | `Duration` | `30s` | Outbound TCP/TLS connect timeout (`ProviderConfig.DEFAULT_CONNECT_TIMEOUT`). |
+| `read-timeout` | `Duration` | `5m` | Read / TTFB timeout before response headers arrive (`ProviderConfig.DEFAULT_READ_TIMEOUT`). |
+| `stream-idle-timeout` | `Duration` | `120s` | Max idle gap between SSE chunks (`0s` disables; `ProviderConfig.DEFAULT_STREAM_IDLE_TIMEOUT`). |
+| `stream-total-timeout` | `Duration` | `30m` | Max total wall-clock duration for a stream (`0s` disables; `ProviderConfig.DEFAULT_STREAM_TOTAL_TIMEOUT`). |
 
 ## Models (`openhusky.models.<alias>.*`)
 
@@ -77,7 +77,7 @@ Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissi
 | `openhusky.runtime.approval-timeout` | `Duration` | `null` | Optional runtime-level HITL timeout. |
 | `openhusky.runtime.max-total-tokens-per-run` | `int` | `0` | Per-run token ceiling (`0` disables). |
 | `openhusky.runtime.max-run-duration` | `Duration` | `null` | Optional per-run wall-clock ceiling. |
-| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | `TENANT_ISOLATED`, `PRINCIPAL_ISOLATED`, `SHARED_TENANT`, `OPEN`. |
+| `openhusky.runtime.session-access-policy` | `SessionAccessPolicy` | `TENANT_ISOLATED` | `TENANT_ISOLATED`, `PRINCIPAL_ISOLATED`, `SHARED_TENANT`, `UNRESTRICTED`. |
 | `openhusky.runtime.doom-loop-guard-enabled` | `boolean` | `true` | Enables `DoomLoopGuardInterceptor.defaults()`. |
 | `openhusky.runtime.output-offload-max-bytes` | `int` | `32768` | Inline tool output spill threshold (`<= 0` disables). |
 | `openhusky.runtime.eager-tool-execution` | `boolean` | `false` | Starts `PARALLEL_SAFE` allowed tools during LLM streaming. |
@@ -87,6 +87,28 @@ Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissi
 | `openhusky.permissions.allow` / `require-approval` / `deny` | `List<String>` | `[]` | Exact tool names or `*` prefix wildcards. |
 | `openhusky.tools.auto-scan` | `boolean` | `true` | Auto-registers `@OpenHuskyTools` and `AgentTool` beans. |
 
+## Durable Turn Runtime (`openhusky.durable.*`)
+
+Opt-in properties backing `OpenHuskyDurableAutoConfiguration` and `DurableTurnRuntime`:
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `openhusky.durable.enabled` | `boolean` | **`false`** | Opt-in switch enabling `DurableTurnRuntime`, `SmartLifecycle` drain, `OtelDurableTurnObserver`, and `DurableAgUiStreamBridge` auto-configuration. |
+| `openhusky.durable.worker-enabled` | `boolean` | `true` | Whether this pod runs background worker pollers (`false` for API-only ingress pods). |
+| `openhusky.durable.max-concurrent-turns` | `int` | `8` | Maximum concurrent durable turns executed simultaneously on this pod (`DurableTurnRuntime.DEFAULT_MAX_CONCURRENT_TURNS`). |
+| `openhusky.durable.poll-interval` | `Duration` | `100ms` | Worker polling interval for runnable turns (`DEFAULT_POLL_INTERVAL`). |
+| `openhusky.durable.heartbeat-interval` | `Duration` | `null` | Unified lease + turn heartbeat renewal interval (defaults to `leaseTtl / 3` when unset). |
+| `openhusky.durable.default-max-attempts` | `int` | `3` | Default maximum crash/transient recovery attempts per turn (`TurnSubmission.DEFAULT_MAX_ATTEMPTS`). |
+| `openhusky.durable.default-max-yields` | `int` | `5` | Default maximum cooperative shutdown yields per turn before charging recovery budget (`TurnSubmission.DEFAULT_MAX_YIELDS`). |
+| `openhusky.durable.base-retry-backoff` | `Duration` | `1s` | Base backoff delay for transient retries and crash reclamation (`DEFAULT_BASE_RETRY_BACKOFF`). |
+| `openhusky.durable.max-retry-backoff` | `Duration` | `60s` | Maximum exponential retry backoff ceiling (`DEFAULT_MAX_RETRY_BACKOFF`). |
+| `openhusky.durable.max-queued-per-session` | `int` | `0` | Max queued/active turns per session (`<= 0` means unlimited). |
+| `openhusky.durable.max-queued-per-tenant` | `int` | `0` | Max queued/active turns per tenant (`<= 0` means unlimited). |
+| `openhusky.durable.turn-retention` | `Duration` | `7d` | Retention period for terminal turns (`COMPLETED`, `FAILED`, `CANCELLED`). |
+| `openhusky.durable.reaper-interval` | `Duration` | `5s` | Stale-running crash reaper interval (`DEFAULT_REAPER_INTERVAL`). |
+| `openhusky.durable.cleanup-interval` | `Duration` | `5m` | Terminal-turn retention cleanup interval (`DEFAULT_CLEANUP_INTERVAL`). |
+| `openhusky.durable.graceful-shutdown-timeout` | `Duration` | `15s` | Cooperative `SmartLifecycle` graceful drain timeout on Spring context shutdown (`COOPERATIVE_YIELD`). |
+
 ## Session (`openhusky.session.*`), Cluster (`openhusky.cluster.*`) & Wakeup (`openhusky.wakeup.*`)
 
 | Property | Type | Default | Description |
@@ -94,7 +116,7 @@ Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissi
 | `openhusky.session.store` | `StoreType` | `IN_MEMORY` | `IN_MEMORY`, `JSONL`, `SQLITE`, `JDBC`. |
 | `openhusky.session.path` | `String` | `null` | Directory (`JSONL`) or DB file (`SQLITE`). |
 | `openhusky.session.jdbc.{schema-auto-init,table-prefix}` | `Boolean` / `String` | inherits / `null` | Standalone JDBC session schema overrides. |
-| `openhusky.cluster.mode` | `Mode` | `IN_MEMORY` | `IN_MEMORY` or `JDBC` (stateless multi-Pod). |
+| `openhusky.cluster.mode` | `Mode` | `IN_MEMORY` | `IN_MEMORY` or `JDBC` (stateless multi-Pod; wires `JdbcTurnStore` / `JdbcToolExecutionJournal` / `JdbcApprovalStore` when `durable.enabled=true`). |
 | `openhusky.cluster.approval-mode` | `ApprovalMode` | `null` | `BLOCKING` or `SUSPEND`. |
 | `openhusky.cluster.concurrent-run-policy` | `ConcurrentRunPolicy` | `REJECT` | `REJECT`, `STEER`, `FOLLOW_UP`, `INTERRUPT`. |
 | `openhusky.cluster.pending-approval-policy` | `PendingApprovalPolicy` | `SUPERSEDE_AND_CONTINUE` | Behavior when a new prompt arrives during suspended HITL. |
@@ -136,7 +158,7 @@ Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissi
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `openhusky.otel.{enabled,agent-name,metrics-enabled}` | mixed | `true` / `"openhusky-agent"` / `true` | OTel spans + 13 low-cardinality metrics toggle & default agent name. |
+| `openhusky.otel.{enabled,agent-name,metrics-enabled}` | mixed | `true` / `"openhusky-agent"` / `true` | OTel spans + core/durable metrics toggle & default agent name. |
 | `openhusky.otel.{content-capture-mode,capture-content,max-captured-chars,record-lifecycle-span-events,emit-legacy-gen-ai-system}` | mixed | `NO_CONTENT` / `false` / `4096` / `true` / `true` | PII-safe content capture, truncation cap, lifecycle span events, and legacy `gen_ai.system` compatibility. |
 | `openhusky.metrics.micrometer.enabled` | `Boolean` | `null` (auto) | Auto-activates when `MeterRegistry` exists and OTel metrics are inactive. |
 | `openhusky.mcp.{enabled,resilient-startup,naming,session-mode}` | mixed | `true` / `false` / `MCP_PREFIXED` / `TENANT_SCOPED_STATEFUL` | MCP client defaults (`SHARED_STATEFUL`, `STATELESS`, `TENANT_SCOPED_STATEFUL`). |
@@ -161,5 +183,5 @@ Every agent inherits defaults from `openhusky.runtime.*` and `openhusky.permissi
 
 ## Next Steps
 
-- [Spring Boot Integration Manual](/manual/spring-boot-integration) — Practical YAML examples and Java bean customization patterns.
+- [Spring Boot Integration Manual](/manual/spring-boot-integration) — Practical YAML examples, `OpenHuskyDurableAutoConfiguration`, and Java bean customization patterns.
 - [Module Matrix](/reference/modules) — Check which modules activate each property group.

@@ -1,10 +1,10 @@
 # 工具与动态挂载
 
-工具（Tool）是 Agent 与业务系统交互的唯一桥梁。OpenHusky 提供零额外依赖的 `@Tool` / `@ToolParam` 声明式开发体验、预编译 JSON Schema 参数校验、按会话与租户动态裁剪的 `ToolProvider`、类型安全的上下文与状态读取，以及面向低延迟场景的流式提前执行与 0-RTT 展示工具。
+OpenHusky `0.7.2` 将工具视为强类型、Schema 严格校验、面向低延迟优化且内建持久契约的执行原语。你可以使用 `@Tool` 声明工具、通过 `ToolProvider` 按步动态解析可见工具、在流式期间提前并行执行只读工具（`eagerToolExecution`）、用 0-RTT 展示工具直接结束轮次（`endsTurnOnSuccess`）、通过 `promptStructured` 提取强类型 Java Record，并借助 `ToolContext.idempotencyKey()` 与 `ToolRecoveryPolicy` 保护写操作免受 `kill -9` 崩溃导致的重复副作用。
 
-## 声明式工具与零依赖 Schema 校验
+## 声明式 `@Tool` 与零依赖 Schema 校验
 
-在任意普通 Java Bean 的 `public` 方法上标注 `@Tool` 与 `@ToolParam`，通过 `runtime.toolsFrom(bean)` 即可自动扫描注册：
+在任意普通 Java Bean 的 `public` 方法上标注 `@Tool` 与 `@ToolParam`，通过 `AgentRuntime.Builder#toolsFrom(...)` 即可在扫描期自动生成 JSON Schema 并完成预编译参数校验：
 
 ```java
 import dev.openhusky.core.tool.Tool;
@@ -12,144 +12,217 @@ import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolParam;
 
-public final class BillingTools {
+import java.util.Optional;
+
+public final class InventoryTools {
 
     @Tool(
-        name = "issue_credit",
-        description = "为指定客户发放账单抵扣额度",
-        readOnly = false,
-        executionMode = ToolExecutionMode.SEQUENTIAL
+        name = "search_catalog",
+        description = "按类目与价格上限检索商品目录。",
+        mode = ToolExecutionMode.PARALLEL_SAFE,
+        readOnly = true,
+        timeoutSeconds = 15
     )
-    public CreditReceipt issueCredit(
-            ToolContext ctx, // 自动注入，不暴露给模型 Schema
-            @ToolParam(description = "客户订单编号") String orderId,
-            @ToolParam(description = "抵扣金额（美元）") double amountUsd,
-            @ToolParam(description = "备注说明", required = false) String note
+    public String searchCatalog(
+            ToolContext ctx,
+            @ToolParam(name = "category", description = "商品类目", notBlank = true)
+            String category,
+            @ToolParam(name = "maxPrice", description = "最高美元价格", minimum = 1, maximum = 10000)
+            double maxPrice,
+            @ToolParam(name = "skuPrefix", pattern = "^[A-Z]{2,5}-", defaultValue = "HK-")
+            String skuPrefix,
+            Optional<Integer> limit
     ) {
-        String tenantId = ctx.principal().tenantId();
-        return billingService.credit(tenantId, orderId, amountUsd, note);
+        ctx.emitProgress("正在检索 " + category + "（<= $" + maxPrice + "）");
+        return catalogService.search(ctx.principal().tenantId(), category, maxPrice, skuPrefix, limit.orElse(10));
     }
 }
 ```
 
 ### 零依赖元数据识别与预编译校验
 
-`JsonSchemaGenerator` 在不引入任何第三方校验框架依赖的前提下，通过反射安全识别以下标准注解与 Java 语言特性，自动生成精确的 JSON Schema，并在运行期执行**预编译校验**（不合法的参数直接作为模型可自纠的错误返回，不触发业务方法）：
+`JsonSchemaGenerator` 与 `OptionalAnnotationInspector` 通过反射安全识别以下标准注解与 Java 语言特性，**无需在编译期引入 Bean Validation 或 Swagger 依赖**：
 
-- **Java Records 与 `sealed interface`**：自动展开嵌套 Record 字段及 `sealed` 多态联合类型（`oneOf` / 判别字段）。
-- **Jakarta / Javax Bean Validation**：当类路径存在 `@NotBlank`、`@NotEmpty`、`@Min`、`@Max`、`@Size`、`@Pattern`、`@Email`、`@DecimalMin`、`@DecimalMax` 时自动映射为 Schema 约束与运行期校验规则。
-- **Swagger / OpenAPI 注解**：自动识别 `@Schema(description = ..., example = ..., defaultValue = ...)` 丰富字段说明。
-- **可选参数与默认值**：支持 `@ToolParam(required = false, defaultValue = "...")` 与 `Optional<T>` 参数。
+- **`@ToolParam` 约束**：`required`、`defaultValue`、`pattern`（遵循 JSON Schema 非锚定搜索语义）、`minimum`、`maximum`、`minLength`、`maxLength`、`notBlank`。
+- **Bean Validation（`jakarta.validation.constraints.*` / `javax.validation.constraints.*`）**：自动识别 `@NotNull`、`@NotBlank`、`@NotEmpty`、`@Size`、`@Min`、`@Max`、`@DecimalMin`、`@DecimalMax`、`@Pattern`。
+- **Swagger / OpenAPI（`@Schema`）与 Jackson `@JsonProperty`**：自动读取属性名称与字段描述。
+- **Java `record` 与 `sealed` 类型层次**：自动展开嵌套 Record 及 `sealed interface` / `sealed class` 的 `oneOf` 联合 Schema。
+
+若模型传入非法参数，运行时会在调用 Java 方法**之前**拦截，并将精确校验错误作为结构化工具结果返回给模型以便下一步自纠。
 
 ## 类型安全上下文与状态：`ToolContext` & `ToolContextKey<T>`
 
-`ToolContext` 作为隐式参数注入工具方法（不会出现在 LLM 的工具 Schema 中），提供三类核心信息：
+工具方法可声明隐式 `ToolContext` 参数（不会暴露在发往 LLM 的 JSON Schema 中）以读取：
 
-- **调用方身份**：`ctx.principal()`（`principalId`、`tenantId`、`roles`）与 `ctx.idempotencyKey()`（用于写操作幂等去重）。
-- **类型安全属性**：使用 `ToolContextKey<T>` 替代裸 `Map<String, Object>` 字符串键，避免拼写错误与类型转换隐患。
-- **只读会话状态**：使用 `ctx.state(namespace)` 或 `ctx.stateValue(namespace, key, Class)` 直接读取当前分支投影出的结构化状态，并通过 `ToolResult.withStateDelta(namespace, patch)` 写回增量补丁（`null` 值表示删除键）。
+- `ctx.principal()` — 调用方身份（`tenantId`、`id`、`roles`）。
+- `ctx.sessionId()`、`ctx.runId()`、`ctx.toolCallId()`、`ctx.idempotencyKey()` — 链路追踪与无冲突幂等键。
+- `ctx.abortSignal()` — 用户中止或实时纠偏时的协作式取消信号。
+- `ctx.emitProgress(String)` — 向 AG-UI / MCP 客户端实时推送 `AgentEvent.ToolCallProgress`。
+- `ctx.state(namespace)` / `ctx.stateValue(namespace, key, type)` — 零额外查询读取当前分支投影出的 `BranchSnapshot` 状态。
+- `ctx.get(key)` / `ctx.require(key)` / `ctx.getOrDefault(key, fallback)` — 通过 `ToolContextKey<T>` 类型安全读取 `RunOptions.Builder#toolAttribute(key, value)` 注入的运行期属性。
 
 ```java
-import dev.openhusky.core.tool.ToolContextKey;
-
-// 定义强类型上下文键（可带默认值）
 public static final ToolContextKey<String> DEPLOY_REGION =
         ToolContextKey.of("deployRegion", String.class, "us-east-1");
 
-// 运行时通过 RunOptions 传入
-RunOptions options = RunOptions.builder()
+// 调用方传入单次运行属性：
+RunOptions opts = RunOptions.builder()
         .toolAttribute(DEPLOY_REGION, "eu-central-1")
         .build();
 
-// 在工具或 ToolProvider 中类型安全读取
+// 在工具方法或 ToolProvider 中类型安全读取：
 String region = ctx.require(DEPLOY_REGION);
-int planRevision = ctx.stateValue("plan", "revision", Number.class)
+int planRevision = ctx.stateValue(PlanToolkit.STATE_NAMESPACE, "revision", Number.class)
         .map(Number::intValue)
         .orElse(0);
 ```
 
 ## 动态工具挂载：`ToolProvider` 与 `ResolvedToolCatalog`
 
-真实企业系统中，工具列表往往随租户套餐、用户角色、当前流程阶段或外部 MCP Server 状态动态变化。`ToolProvider` 允许在**每个 Agent Step 开始前**按当前 `ToolResolutionContext` 动态解析本步可见工具：
+当可用工具取决于租户套餐、当前流程阶段或实时刷新的 MCP Server 时，可在 `AgentRuntime` 注册一个或多个 `ToolProvider`：
 
 ```java
-import dev.openhusky.core.tool.ToolProvider;
-
-ToolProvider dynamicTools = ctx -> {
-    String region = ctx.require(DEPLOY_REGION);
-    boolean isEnterprise = "enterprise".equals(ctx.principal().tenantId());
-    if (!isEnterprise) {
+ToolProvider stageTools = (ToolResolutionContext ctx) -> {
+    int rev = ctx.stateValue("plan", "revision", Number.class).map(Number::intValue).orElse(0);
+    if (rev < 1) {
         return List.of();
     }
-    return List.of(createRegionFailoverTool(region));
+    return List.of(regionHealthCheckTool(ctx.require(DEPLOY_REGION)));
 };
 
 AgentRuntime runtime = AgentRuntime.builder()
-        .provider(provider)
+        .llmClient(client)
         .model(model)
-        .toolsFrom(new BaseTools())       // 静态工具
-        .toolProvider(dynamicTools)       // 动态工具提供器
+        .toolsFrom(new InventoryTools())
+        .toolProvider(stageTools)
         .build();
 ```
 
-内核在每一步开始时会冻结一份不可变的 `ResolvedToolCatalog`，提供三项关键保障：
+在每个 LLM 步骤开始前，内核将静态工具、当前激活 `AgentProfile` 工具与 `ToolProvider` 结果冻结为不可变 `ResolvedToolCatalog`，提供三项保障：
 
-1. **Prompt Cache 稳定前缀**：静态注册工具始终保持注册顺序排列在前，动态解析工具与 `RunOptions.extraTools()` 按字典序追加在后，最大限度保持前缀缓存命中率。
-2. **Fail-Closed 重名保护**：动态工具绝对不能覆盖（Shadow）静态工具；若多个动态来源返回不同实例的同名工具，内核立即抛出异常拒绝执行。
-3. **只缩不扩过滤**：`RunOptions.toolFilter()` 仅允许在已解析目录上进一步收窄工具集合。
+1. **Prompt Cache 稳定前缀**：静态工具保持确定性排序在先，动态工具与 `RunOptions.extraTools()` 排在后方，最大化缓存命中率。
+2. **Fail-Closed 重名保护**：动态工具禁止覆盖（Shadow）静态工具，跨来源同名工具冲突立即失败。
+3. **只缩不扩过滤**：`RunOptions.toolFilter()` 仅允许在已解析目录上收窄可见工具集。
 
-## 结构化输出（Structured Output）
+## 低延迟优化：流式提前执行与 0-RTT 展示工具
 
-当你需要 Agent 在经历多步工具调用后最终输出严格符合 Java Record 结构的强类型对象时，使用 `session.promptStructured(...)`：
+### 1. 流式提前执行（`eagerToolExecution(true)`）
+
+在直连模式（`AgentSession.prompt()`）下开启 `.eagerToolExecution(true)` 后，一旦模型流式吐出完整工具调用的 `ToolCallEnd` 事件，且该工具同时满足 **`ToolExecutionMode.PARALLEL_SAFE`**、**`PermissionPolicy` 直接返回 `ALLOW`** 且**未被并行输入护栏门控阻塞**，内核便会立即在虚拟线程上启动工具 I/O，与模型后续 Token 生成重叠执行。
+
+```java
+AgentRuntime runtime = AgentRuntime.builder()
+        .llmClient(client)
+        .model(model)
+        .eagerToolExecution(true)
+        .toolsFrom(new InventoryTools())
+        .build();
+```
+
+### 2. 0-RTT 展示工具（`endsTurnOnSuccess = true`）
+
+在导购或看板场景中，调用 `show_product_cards` 向前端发射结构化 `StateDelta` 后通常无需再让模型多花一次往返去复述卡片内容。设置 `endsTurnOnSuccess = true` 后，只要批次内全部工具执行成功且均声明了该标记，运行时便直接优雅结束当前 Turn。
+
+```java
+@Tool(
+    name = "show_product_cards",
+    description = "直接在购物前端渲染交互式商品卡片。",
+    mode = ToolExecutionMode.PARALLEL_SAFE,
+    readOnly = true,
+    endsTurnOnSuccess = true
+)
+public ToolResult showProductCards(ToolContext ctx, @ToolParam(name = "skus") List<String> skus) {
+    return ToolResult.okWithState(
+            "已展示 " + skus.size() + " 张商品卡片。",
+            "ui",
+            Map.of("cards", productRepo.findBySkus(skus))
+    );
+}
+```
+
+::: tip 保留 `null` 语义的状态补丁
+`ToolResult.okWithState(text, namespace, patch)` 将 Map 中的 `null` 值视为**删除对应状态键**（底层使用 `Collections.unmodifiableMap(new LinkedHashMap<>(...))`，而非丢弃 null 的 `Map.copyOf`）。
+:::
+
+## 强类型结构化输出（`promptStructured`）
+
+在直连模式下，当你需要 Agent 自由调用工具推理并在轮次结束时返回通过 JSON Schema 校验的 Java `record`、POJO 或泛型 `TypeReference<T>` 时，使用 `AgentSession#promptStructured(...)`：
 
 ```java
 import dev.openhusky.core.runtime.StructuredOutputOptions;
 import dev.openhusky.core.runtime.StructuredRunResult;
 
-public record OrderAuditReport(
+public record RefundDecision(
+        boolean approved,
         String orderId,
-        String riskLevel,
-        boolean refundRecommended,
-        String summary
+        double amountUsd,
+        String policyCitation
 ) {}
 
-StructuredRunResult<OrderAuditReport> structured = session.promptStructured(
-        "核查订单 ORD-901 的风险并给出审计结论",
-        OrderAuditReport.class,
+StructuredRunResult<RefundDecision> result = session.promptStructured(
+        "评估订单 ORD-901 的退款资格并引用对应 SLA 条款。",
+        RefundDecision.class,
         StructuredOutputOptions.builder()
-                .schemaName("order_audit_report")
+                .schemaName("refund_decision")
                 .strict(true)
                 .maxValidationRetries(2)
                 .build()
 );
 
-OrderAuditReport report = structured.data();
+RefundDecision decision = result.value();
 ```
 
-若模型返回的 JSON 未通过结构校验，运行时会自动将精确的校验错误反馈给模型进行自纠重试（默认最多 2 次），仍失败则抛出 `StructuredOutputException`。泛型集合可通过 Jackson `TypeReference<T>` 传入。
+若模型输出 JSON 格式或约束校验失败，OpenHusky 会将精确的校验错误信息反馈给模型重试，最多达 `maxValidationRetries` 次，仍不通过则抛出 `StructuredOutputException`。
 
-## 低延迟优化：流式提前执行与 0-RTT 展示工具
+::: info 直连模式与持久模式差异说明
+在 `DurableTurnRuntime`（`v1`）中，为保证每个阶段转换都具备跨 Pod 崩溃恢复的绝对确定性，`EagerToolDispatcher` 与 `submitStructured()` 暂不启用。所有 `@Tool` Bean、`ToolProvider`、`ToolContext` 与 `endsTurnOnSuccess` 在两种执行宿主下均可无缝运行。
+:::
 
-面向高并发导购、搜索问答等延迟敏感场景，OpenHusky 内置两项原生加速机制：
+## 持久模式工具幂等与故障恢复（`ToolContext.idempotencyKey()` 与 `ToolRecoveryPolicy`）
 
-### 1. 流式提前执行（`eagerToolExecution(true)`）
+运行在 `DurableTurnRuntime`（RFC-028/029）中时，OpenHusky 通过双重机制保护外部写操作免受网络重试与工作节点 `kill -9` 崩溃造成的重复副作用：
 
-常规 Agent 循环必须等整条 LLM 响应流结束后才开始执行工具调用。开启 `eagerToolExecution(true)` 后，一旦模型在流中吐出某个完整工具调用的 `ToolCallEnd` 事件，且该工具同时满足：
+### 1. 步级唯一 69 字符 `ToolContext.idempotencyKey()`
 
-- `executionMode() == ToolExecutionMode.PARALLEL_SAFE`
-- 当前 `PermissionPolicy` 直接返回 `ALLOW`（无需审批）
-- 未被并行输入护栏门控阻塞
+每次 LLM 流式调用开始前，内核会预先分配好 `assistantMessageEntryId`。每个 `ToolContext` 按如下规范计算幂等键：
 
-运行时会立即在虚拟线程上并发启动该工具，与模型后续 Token 生成重叠执行，显著压低端到端 TTFT 与总延迟。写操作工具应声明为 `ToolExecutionMode.SEQUENTIAL`，确保按序安全执行。
+```text
+"ohv1:" + lowerHex(SHA-256(utf8(sessionId + "\0" + logicalRunId + "\0" + assistantMessageEntryId + "\0" + toolCallId)))
+```
 
-### 2. 0-RTT 展示工具（`endsTurnOnSuccess()`）
+在持久模式下，`logicalRunId == turnId` 与 `assistantMessageEntryId` 在所有崩溃恢复尝试中保持不变——因此同一批崩溃重放会生成完全一致的 69 字符 `ohv1:...` 幂等键，而后续新步骤即使模型复用了 `call_0` 也会得到全新键。只需将 `ctx.idempotencyKey()` 作为 `Idempotency-Key` 透传给下游支付、订单或工单系统即可实现端到端去重。
 
-在电商导购或数据看板场景中，模型调用 `render_product_cards` 展示商品卡片后，往往不需要再额外发起一次 LLM 往返让模型把卡片内容复述一遍。
+### 2. Fail-Closed 恢复策略（`ToolRecoveryPolicy`）
 
-将展示型 `AgentTool` 的 `endsTurnOnSuccess()` 覆写为 `true`（或在 `@Tool` 中启用 `endsTurnOnSuccess = true`）：当该工具执行成功且同批次没有其他必须继续推理的工具时，运行时直接优雅结束本轮 Turn，省去一次完整的 LLM 往返耗时与 Token 开销。
+通过 `@Tool(recoveryPolicy = ...)`（或覆写 `AgentTool.recoveryPolicy()`）声明工具在执行中途崩溃时的恢复语义：
+
+| `ToolRecoveryPolicy` | 默认适用工具 | 预写 `DISPATCHED` WAL？ | 执行中途崩溃恢复行为 |
+| --- | --- | --- | --- |
+| `AUTO_RETRY` | 受信任的 `readOnly = true` 只读工具 | 跳过（提交后仍会记忆化结果） | 健康节点接管租约后使用相同 `ToolInvocationId` 自动重跑。 |
+| `SUSPEND_FOR_RECONCILIATION` | **所有非 `readOnly` 写工具（默认 Fail-Closed）** | **是**，调用前先持久化 | 日志行转入 `UNKNOWN`，整轮挂起为 `SUSPENDED_UNKNOWN_EFFECT` 等待人工核销对账。 |
+| `FAIL_TO_MODEL` | 显式选择用于低风险写操作 | **是** | 日志行标记 `UNKNOWN`，并将结构化错误 `ToolResult` 交回模型决策。 |
+
+```java
+@Tool(
+    name = "charge_card",
+    description = "使用持久幂等键对客户银行卡发起单次扣款。",
+    mode = ToolExecutionMode.SEQUENTIAL,
+    readOnly = false,
+    recoveryPolicy = { ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION }
+)
+public ToolResult chargeCard(
+        ToolContext ctx,
+        @ToolParam(name = "orderId", notBlank = true) String orderId,
+        @ToolParam(name = "amountUsd", minimum = 1) double amountUsd
+) {
+    String receipt = paymentGateway.charge(orderId, amountUsd, ctx.idempotencyKey());
+    return ToolResult.ok("{\"receipt\":\"" + receipt + "\"}");
+}
+```
 
 ## 下一步
 
-- [会话、状态与唤醒](/zh/guide/sessions-and-control) — 探索事件溯源会话树、实时纠偏与异步唤醒机制
-- [产物、记忆与检索](/zh/guide/memory-and-knowledge) — 处理超大工具输出溢出、跨会话记忆与带引用的 RAG
-- [安全护栏与治理](/zh/guide/security-and-multi-tenant) — 配置 Fail-Closed 权限策略、挂起审批与输入/输出护栏
+- [人工审批与副作用对账](/zh/durable/interactions) — 了解运维人员如何查看 `UnknownEffectInfo` 并安全核销 `SUSPENDED_UNKNOWN_EFFECT` 轮次。
+- [会话、状态树与控制面](/zh/guide/sessions-and-control) — 掌握树状会话、`steer`/`followUp`/`abort`、`SubagentTool` 与 `ScheduleDispatcher`。
+- [产物、记忆与知识检索](/zh/guide/memory-and-knowledge) — 处理大输出溢出卸载与带引用 RAG 检索。
+- [安全护栏、权限与配额](/zh/guide/security-and-multi-tenant) — 配置 Fail-Closed 权限、`ApprovalMode.SUSPEND` 与 `TurnReconciliationPolicy`。

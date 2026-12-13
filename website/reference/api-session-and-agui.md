@@ -1,6 +1,6 @@
 # Session, Cluster & Protocol API Reference
 
-Concise reference of the public SPIs, classes, and HTTP endpoints across `openhusky-session`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-a2a`, `openhusky-mcp`, `openhusky-devui`, `openhusky-otel`, and `openhusky-sandbox`.
+Concise, source-verified reference of the public SPIs, classes, and HTTP endpoints across `openhusky-session`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-a2a`, `openhusky-mcp`, `openhusky-skills`, `openhusky-devui`, `openhusky-otel`, and `openhusky-sandbox` in OpenHusky `0.7.2`.
 
 ## 1. `openhusky-session` (`dev.openhusky.session.*`)
 
@@ -14,35 +14,57 @@ Concise reference of the public SPIs, classes, and HTTP endpoints across `openhu
 
 ## 2. `openhusky-session-jdbc` & `openhusky-cluster-jdbc`
 
+### `JdbcCluster` Facade (`dev.openhusky.cluster.jdbc.JdbcCluster`)
+
+Unified `AutoCloseable` assembly facade creating all JDBC cluster stores from one `DataSource` with aligned `SqlDialect`, table prefixes, DB-clock authority (`clock == null`), and automatic `fencingGuard()`:
+
+| Accessor / Builder Option | Type Returned / Configured | Schema Version |
+| --- | --- | --- |
+| `sessionStore()` | `JdbcSessionStore` (auto-wired with `leaseManager().fencingGuard()`) | `V1` |
+| `leaseManager()` | `JdbcSessionLeaseManager` | `V2` |
+| `controlPlane()` | `JdbcRunControlPlane` (supports `controlPollInterval`, `pgNotifyChannel`, `pgListenConnectionSupplier`) | `V2` / `V5` |
+| `turnStore()` | `JdbcTurnStore` (auto-wired with `leaseManager`, `sessionStore`, `approvalStore`) | `V5` |
+| `toolExecutionJournal()` | `JdbcToolExecutionJournal` (auto-wired with `turnStore`, `sessionStore`) | `V5` |
+| `approvalStore()` | `JdbcApprovalStore` | `V5` |
+| `scheduleStore()` / `backgroundTaskStore()` | `JdbcScheduleStore` / `JdbcBackgroundTaskStore` | `V3` / `V5` |
+| `artifactStore()` / `memoryStore()` | `JdbcArtifactStore` / `JdbcMemoryStore` | `V4` |
+
+### Individual JDBC Stores & Dialect SPI
+
 | Type | Package | Purpose |
 | --- | --- | --- |
 | `JdbcSessionStore` | `session.jdbc` | Pure JDBC `SessionStore` (`builder(ds).dialect(...).tablePrefix(...).schemaAutoInit(false).fencingGuard(leaseManager.fencingGuard()).build()`). |
-| `SqlDialect` / `JdbcDialect` | `session.jdbc` | `ServiceLoader` SPI for custom SQL dialects (Oracle, SQL Server, DM, OceanBase); built-in PostgreSQL, MySQL, H2. |
-| `JdbcSessionLeaseManager` | `cluster.jdbc` | Distributed per-session exclusive fencing leases (`SessionLeaseManager`); construct before `JdbcSessionStore` to supply `fencingGuard()`. |
-| `JdbcRunControlPlane` | `cluster.jdbc` | Multi-Pod delivery of `Command.Abort`, `Steer`, `FollowUp`, `Inject`. |
-| `JdbcEventStreamLog` | `cluster.jdbc.agui` | Resumable monotonic AG-UI SSE event log (`Last-Event-ID`). |
-| `JdbcScheduleStore` / `JdbcBackgroundTaskStore` | `cluster.jdbc` | Durable claim-leased schedules & background subagent task records. |
-| `JdbcArtifactStore` / `JdbcMemoryStore` | `cluster.jdbc` | Multi-Pod `ArtifactStore` & `MemoryStore` (`V4` migration). |
-| `JdbcA2aTaskStore` | `cluster.jdbc.a2a` | Persistent multi-Pod A2A task store. |
+| `SqlDialect` / `JdbcDialect` | `session.jdbc` | `ServiceLoader` SPI for custom SQL dialects (Oracle, SQL Server, DM, OceanBase); built-in `POSTGRESQL`, `MYSQL`, `H2`. |
+| `JdbcEventStreamLog` | `cluster.jdbc.agui` | Resumable monotonic AG-UI SSE event log (`Last-Event-ID`, `open_spans_json`, writer-generation & incarnation fencing; `V2`/`V5`). |
+| `JdbcA2aTaskStore` | `cluster.jdbc.a2a` | Persistent multi-Pod A2A task store (`V2`). |
 
 ## 3. `openhusky-agui` (`dev.openhusky.agui.*`)
 
-### Primary Java Types
-- **`AgUiRunner`**: `builder(runtime).approvalBroker(...).eventStreamLog(...).emitInitialStateSnapshot(true).build()`; methods: `run`, `runSequenced`, `resumeApproval`, `steer`, `followUp`, `abort`, `approve`, `getThreadStatus`, `streamRun`.
-- **`AgUiJdkHttpHandler`**: `builder(runner).principalResolver(...).runOptionsResolver(...).disconnectPolicy(...).heartbeatInterval(...).build()`.
-- **`AgUiEvent`**: Sealed AG-UI v1.0 wire types (`RunStarted`, `RunFinished`, `RunError`, `TextMessageStart/Content/End`, `ToolCallStart/Args/End/Result`, `StateSnapshot`, `StateDelta`, `Custom`).
+### Primary Java Types & Durable Stream Bridge
 
-### HTTP Endpoints (Pure JDK & Spring MVC)
+| Type | Key Methods / Role |
+| --- | --- |
+| `AgUiRunner` | `builder(runtime).approvalBroker(...).eventStreamLog(...).durableTurnRuntime(...).durableStreamBridge(...).emitInitialStateSnapshot(true).build()`; Direct API: `run`, `runSequenced`, `resumeApproval`, `steer`, `followUp`, `abort`, `approve`, `getThreadStatus`, `streamRun`; Durable API: `submitTurn`, `getTurn`, `listTurns`, `cancelTurn`, `reconcileTurn`, `resumeDurableApproval`, `streamTurn`, `findDurableTurnIdForApproval`. |
+| `DurableAgUiStreamBridge` | Logical single-stream `DurableTurnObserver` bridging `DurableTurnRuntime` → `EventStreamLog`: `attach(durableRuntime, eventStreamLog, [emitInitialStateSnapshot])`, `create(eventStreamLog, [turnStore], emitInitialStateSnapshot)`, `ownsRunId(runId)`, `purgeStaleUnterminated(maxIdleAge)`. Suppresses attempt-level `RUN_FINISHED`/`RUN_ERROR` across crashes/yields/suspensions and synthesizes closing frames from `open_spans_json` on worker takeover. |
+| `EventStreamLog` | Resumable stream SPI: `StreamIdentity(sessionId, incarnation)`, `SequencedEvent(sequenceId, event, identity)`, `OpenSpansSnapshot`, `StreamMetadata`, `WriterClaimResult`; methods: `claimWriterGeneration`, `appendFenced`, `markTerminalFenced`, `revokeWriter`, `purgeIfIncarnationMatches`, `purgeStaleUnterminated`, `readAfter`, `subscribe`, `onTerminal`, `hasCursor`, `isTerminal`. *(Throws `StaleStreamWriteException` on stale writer writes.)* |
+| `AgUiRunStreamTailer` | Subscribe-before-replay SSE tailer with `Last-Event-ID` cursor replay and `SessionStore` snapshot fallback. |
+| `AgUiJdkHttpHandler` | `builder(runner).principalResolver(...).runOptionsResolver(...).disconnectPolicy(...).heartbeatInterval(...).build()`. |
+| `AgUiEvent` | Sealed AG-UI v1.0 wire types (`RunStarted`, `RunFinished`, `RunError`, `TextMessageStart/Content/End`, `ToolCallStart/Args/End/Result`, `StateSnapshot`, `StateDelta`, `Custom`). |
+
+### HTTP Endpoints (Pure JDK `AgUiJdkHttpHandler` & Spring MVC `OpenHuskyAgUiMvcController`)
 
 | Method & Route | Request / Headers | Response |
 | --- | --- | --- |
-| `POST {basePath}/run` | `AgUiRunInput` JSON; optional `Last-Event-ID` | `text/event-stream` (AG-UI SSE) or `401`/`403`/`409`/`429`/`503`. |
-| `GET {basePath}/runs/{runId}/events` | Optional `Last-Event-ID` | `text/event-stream` replaying missed events across Pods. |
-| `GET {basePath}/threads/{threadId}/status` | Auth headers | `application/json` (`ThreadStatus` + pending approval info). |
-| `POST {basePath}/steer` | `{"threadId":"...","text":"..."}` | `200 OK` JSON. |
-| `POST {basePath}/followup` | `{"threadId":"...","text":"..."}` | `200 OK` JSON. |
-| `POST {basePath}/abort` | `{"threadId":"...","runId":"...","reason":"..."}` | `200 OK` JSON. |
-| `POST {basePath}/approve` | `{"approvalId":"...","decision":"APPROVE_ONCE\|APPROVE_FOR_SESSION\|REJECT","modifiedArguments":{...},"reason":"..."}` | `200 OK` JSON or `text/event-stream` (when resuming `SUSPEND`). |
+| `POST {basePath}/run` | `AgUiRunInput` JSON; optional `Last-Event-ID` | `200` `text/event-stream` (or `202` queued JSON / `401`/`403`/`409`/`429`/`503`). |
+| `GET {basePath}/runs/{runId}/stream` | Optional `Last-Event-ID` or `?afterSeq=` | `200` `text/event-stream` replaying missed events across Pods. |
+| `GET {basePath}/threads/{threadId}/status` | Auth headers | `200` `application/json` (`ThreadStatus` + pending approval info). |
+| `POST {basePath}/steer` / `follow-up` / `abort` | `threadId` + `instruction` / `message` / `reason` | `200 OK` (or `202` for `follow-up`) JSON. |
+| `POST {basePath}/approve` | `{"approvalId","decision":"APPROVE_ONCE\|APPROVE_SESSION\|REJECT","turnId?","threadId?","modifiedArguments?","reason?"}` | Routes to `resumeDurableApproval` when durable turn matches (`202` JSON or `200` SSE when `Accept: text/event-stream`); otherwise `BLOCKING` / `SUSPEND` direct approval. |
+| **`POST {basePath}/turns`** *(Durable)* | `TurnSubmission` JSON (`sessionId`/`threadId`, `prompt`/`messages`, `idempotencyKey?`, `source?`, `metadata?`, `maxAttempts?`, `maxYields?`) | `202 Accepted` (`TurnView` JSON) or `200` live SSE if `Accept: text/event-stream` (`403`/`409`/`429`/`503`). |
+| **`GET {basePath}/turns/{turnId}`** *(Durable)* | Auth headers | `200` sanitized `TurnView` JSON (`403` cross-tenant, `404` missing). |
+| **`GET {basePath}/turns/{turnId}/events`** *(alias `/stream`, Durable)* | `Last-Event-ID` header (preferred) or `?afterSeq=` | `200` `text/event-stream` resumable logical turn SSE across crashes & suspensions. |
+| **`POST {basePath}/turns/{turnId}/cancel`** *(Durable)* | Optional `{"reason":"..."}` | `200 OK` updated `TurnView` JSON. |
+| **`POST {basePath}/turns/{turnId}/reconcile`** *(Durable)* | `{"assistantMessageEntryId","toolCallId","resolutionType":"SUPPLY_RESULT\|ALLOW_RETRY\|FAIL_TO_MODEL\|CANCEL_TURN","auditReason","resultText?","isError?","stateNamespace?","stateDelta?"}` | `200 OK` (`turn`, `turnResumed`, `journalStatus`, `auditId`) or `403 Forbidden` (`ReconciliationDeniedException`). |
 
 *(Multi-agent Spring Boot deployments expose named routes under `{basePath}/{agent}/...`.)*
 
@@ -63,17 +85,18 @@ Concise reference of the public SPIs, classes, and HTTP endpoints across `openhu
 | `McpOAuthClient`, `OAuthMcpAuthProvider` | `mcp.oauth` | Standards-compliant OAuth 2.0 / PKCE token acquisition for protected MCP servers. |
 | `McpServer`, `McpHttpServer`, `JdkHttpMcpServerHandler`, `StdioMcpServerTransport` | `mcp.server` | Pure-JDK stateless-first MCP server (`toolsFrom`, `toolProvider`, `agentTool`, `resource`, `resourceTemplate`, `prompt`, `permissionPolicy`). |
 
-## 6. `openhusky-devui`, `openhusky-otel` & `openhusky-sandbox`
+## 6. `openhusky-devui`, `openhusky-otel`, `openhusky-skills` & `openhusky-sandbox`
 
 | Module | Primary Types & Key Entry Points |
 | --- | --- |
 | `openhusky-devui` | `OpenHuskyDevUi.serve(runtime, port)`, `OpenHuskyDevUi.builder().agent(...).readOnly(...).allowRemote(...).start()`; REST API under `/api/meta`, `/api/agents/{agent}/sessions/{id}`, `/export/evalset`, `/export/cassette`. |
-| `openhusky-otel` | `OpenHuskyOtel.install(runtimeBuilder, otel, config)`, `OpenHuskyOtel.llmInterceptor(otel, config)`, `OpenHuskyOtelConfig` (`ContentCaptureMode`, `metricsEnabled`). |
+| `openhusky-otel` | `OpenHuskyOtel.install(runtimeBuilder, otel, config)`, `OpenHuskyOtel.durableTurnObserver(otel, config, turnStore)` (`OtelDurableTurnObserver`), `OpenHuskyOtel.install(durableBuilder, otel, config)`, `OpenHuskyOtel.llmInterceptor(otel, config)`, `OpenHuskyOtelConfig` (`ContentCaptureMode`, `metricsEnabled`). |
+| `openhusky-skills` | `SkillRegistry`, `DirectorySkillSource`, `SkillToolkit` (`load_skill`, `read_skill_resource`), `SkillContextComposer`, `InstructionLoader` (`AGENTS.md`). |
 | `openhusky-sandbox` | `AgentSandbox`, `InMemorySandbox`, `LocalHostSandbox`, `LocalOsSandbox`, `DockerSandbox`, `SandboxToolkit` (`tools`, `readOnlyTools`), `RemoteSandboxProvider`, `RemoteAgentSandbox`, `RemoteSandboxSpec`. |
 | `openhusky-sandbox-instabox` | `InstaBoxSandboxProvider.fromEnv()` / `builder()`, `InstaBoxSandbox`. |
 
 ## Next Steps
 
-- [Core Runtime, AI, Flow & Eval API](/reference/api-core) — Core `AgentRuntime`, `AgentSession`, `Flows`, and `openhusky-eval` types.
+- [Core Runtime, AI, Durable, Flow & Eval API](/reference/api-core) — Core `AgentRuntime`, `DurableTurnRuntime`, `DurableExecutionBridge`, `Flows`, and `openhusky-eval` types.
 - [Module Matrix](/reference/modules) — Full 21-module dependency map.
-- [Spring Boot Configuration Reference](/reference/configuration) — Exhaustive `openhusky.*` property tables.
+- [Spring Boot Configuration Reference](/reference/configuration) — Exhaustive `openhusky.*` and `openhusky.durable.*` property tables.

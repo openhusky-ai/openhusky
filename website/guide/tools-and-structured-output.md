@@ -1,10 +1,10 @@
 # Tools & Structured Output
 
-OpenHusky treats tools as strongly typed, schema-validated, latency-optimized execution primitives. You can declare tools via `@Tool` annotations, resolve them dynamically per step with `ToolProvider`, start safe tools early while the LLM is still streaming (`eagerToolExecution`), close UI turns in zero extra round-trips (`endsTurnOnSuccess`), and extract validated Java records with `promptStructured`.
+OpenHusky `0.7.2` treats tools as strongly typed, schema-validated, latency-optimized execution primitives with built-in durability contracts. Declare tools via `@Tool`, resolve them dynamically per step with `ToolProvider`, start safe tools early while streaming (`eagerToolExecution`), close UI turns in zero extra round-trips (`endsTurnOnSuccess`), extract typed records with `promptStructured`, and protect mutating tools against `kill -9` crashes via `ToolContext.idempotencyKey()` and `ToolRecoveryPolicy`.
 
 ## Declarative `@Tool` & `@ToolParam`
 
-Annotate methods on any plain Java object and register the bean with `AgentRuntime.Builder#toolsFrom(...)`. OpenHusky generates strict JSON Schema and pre-compiles parameter validation at scan time.
+Annotate `public` methods on any plain Java object and register the bean with `AgentRuntime.Builder#toolsFrom(...)`. OpenHusky generates strict JSON Schema and pre-compiles parameter validation at scan time.
 
 ```java
 import dev.openhusky.core.tool.Tool;
@@ -55,7 +55,7 @@ Invalid tool arguments from an LLM are rejected **before** your Java method runs
 Every tool can declare a `ToolContext` parameter (omitted from the LLM JSON Schema) to access:
 
 - `ctx.principal()` — Authenticated caller (`tenantId`, `id`, `roles`).
-- `ctx.sessionId()`, `ctx.runId()`, `ctx.toolCallId()`, `ctx.idempotencyKey()` — Tracing & safe idempotency.
+- `ctx.sessionId()`, `ctx.runId()`, `ctx.toolCallId()`, `ctx.idempotencyKey()` — Tracing & collision-free idempotency.
 - `ctx.abortSignal()` — Cooperative cancellation when the user aborts or steers.
 - `ctx.emitProgress(String)` — Streams `AgentEvent.ToolCallProgress` live to AG-UI / MCP clients.
 - `ctx.state(namespace)` / `ctx.stateValue(namespace, key, type)` — Reads the live projected `BranchSnapshot` session state without querying the database.
@@ -98,13 +98,17 @@ AgentRuntime runtime = AgentRuntime.builder()
         .build();
 ```
 
-Before each LLM step, the runtime resolves static tools, active `AgentProfile` tools, and `ToolProvider` outputs into an immutable `ResolvedToolCatalog`. Dynamic providers never mutate the runtime's static tool map, keeping multi-tenant runs completely isolated.
+Before each LLM step, the runtime freezes static tools, active `AgentProfile` tools, and `ToolProvider` outputs into an immutable `ResolvedToolCatalog` with three guarantees:
+
+1. **Prompt-cache stable prefix**: Static tools retain their deterministic ordering ahead of sorted dynamic and `RunOptions.extraTools()` entries.
+2. **Fail-closed shadowing guard**: Dynamic providers can never shadow static tools, and conflicting names across providers fail fast.
+3. **Monotonic narrowing**: `RunOptions.toolFilter()` can only narrow the resolved catalog, never expand privileges.
 
 ## Latency Optimization: Eager Execution & 0-RTT Presentation Tools
 
 ### 1. Streaming Eager Tool Execution (`eagerToolExecution(true)`)
 
-By default, tool calls wait until the entire LLM response finishes streaming. When `.eagerToolExecution(true)` is enabled, OpenHusky launches any tool that is **`ToolExecutionMode.PARALLEL_SAFE`**, **allowed by `PermissionPolicy`** (no approval required), and **not blocked by a parallel input guardrail** the instant its `ToolCallEnd` arrives in the SSE stream — overlapping tool I/O with remaining LLM token generation.
+In Direct Mode (`AgentSession.prompt()`), enabling `.eagerToolExecution(true)` launches any tool that is **`ToolExecutionMode.PARALLEL_SAFE`**, **directly `ALLOW`ed by `PermissionPolicy`**, and **not blocked by a parallel input guardrail** the instant its `ToolCallEnd` arrives in the SSE stream—overlapping tool I/O with remaining LLM token generation.
 
 ```java
 AgentRuntime runtime = AgentRuntime.builder()
@@ -117,7 +121,7 @@ AgentRuntime runtime = AgentRuntime.builder()
 
 ### 2. Zero-Round-Trip Presentation Tools (`endsTurnOnSuccess = true`)
 
-In consumer and e-commerce UIs, a tool like `render_product_cards` emits structured `StateDelta` or UI payloads directly to the frontend. Setting `endsTurnOnSuccess = true` tells the runtime: if every tool in the batch succeeds and declares `endsTurnOnSuccess = true`, **finish the turn immediately** without paying for a redundant LLM summarization call!
+In consumer and e-commerce UIs, a tool like `show_product_cards` emits structured `StateDelta` or UI payloads directly to the frontend. Setting `endsTurnOnSuccess = true` tells the runtime: if every tool in the batch succeeds and declares `endsTurnOnSuccess = true`, **finish the turn immediately** without paying for a redundant LLM summarization call.
 
 ```java
 @Tool(
@@ -142,7 +146,7 @@ public ToolResult showProductCards(ToolContext ctx, @ToolParam(name = "skus") Li
 
 ## Typed Structured Output (`promptStructured`)
 
-Use `AgentSession#promptStructured(...)` when you need the agent to use tools freely during reasoning and return a schema-validated Java `record`, POJO, or generic `TypeReference<T>` at the end of the turn:
+In Direct Mode, use `AgentSession#promptStructured(...)` when you need the agent to use tools freely during reasoning and return a schema-validated Java `record`, POJO, or generic `TypeReference<T>` at the end of the turn:
 
 ```java
 import dev.openhusky.core.runtime.StructuredOutputOptions;
@@ -170,8 +174,55 @@ RefundDecision decision = result.value();
 
 If the model returns malformed JSON or violates a constraint, OpenHusky feeds the exact validation error back into the loop up to `maxValidationRetries` times before throwing `StructuredOutputException`.
 
+::: info Direct Mode vs. Durable Mode Note
+In `DurableTurnRuntime` (`v1`), `EagerToolDispatcher` and `submitStructured()` are intentionally disabled so every phase transition stays deterministically checkpointable across pod crashes. All `@Tool` beans, `ToolProvider`s, `ToolContext`, and `endsTurnOnSuccess` work seamlessly across both hosts.
+:::
+
+## Durable Tool Idempotency & Recovery (`ToolContext.idempotencyKey()` & `ToolRecoveryPolicy`)
+
+When running inside `DurableTurnRuntime` (RFC-028/029), OpenHusky protects external mutations from duplicate execution across network retries and worker `kill -9` crashes:
+
+### 1. Canonical 69-Character `ToolContext.idempotencyKey()`
+
+Before each LLM stream starts, the runtime pre-allocates an `assistantMessageEntryId`. Every `ToolContext` computes a step-unique key:
+
+```text
+"ohv1:" + lowerHex(SHA-256(utf8(sessionId + "\0" + logicalRunId + "\0" + assistantMessageEntryId + "\0" + toolCallId)))
+```
+
+In durable mode, `logicalRunId == turnId` and `assistantMessageEntryId` remain constant across recovery attempts—so replayed or retried calls emit the exact same 69-character `ohv1:...` key, while subsequent steps always generate distinct keys even if the model reuses `call_0`. Forward `ctx.idempotencyKey()` as the `Idempotency-Key` header to downstream payment, order, or ticket APIs.
+
+### 2. Fail-Closed `ToolRecoveryPolicy`
+
+Declare `@Tool(recoveryPolicy = ...)` (or override `AgentTool.recoveryPolicy()`) to control what happens if a worker crashes mid-invocation:
+
+| `ToolRecoveryPolicy` | Default For | Write-Ahead `DISPATCHED` Row? | Recovery Behavior on Mid-Execution Crash |
+| --- | --- | --- | --- |
+| `AUTO_RETRY` | Trusted `readOnly = true` tools | Skipped (result still memoized on commit) | Automatically re-invoked on a healthy pod with the same `ToolInvocationId`. |
+| `SUSPEND_FOR_RECONCILIATION` | **All non-`readOnly` tools (fail-closed default)** | **Yes**, persisted before calling the tool | Transitions journal row to `UNKNOWN` and parks the turn in `SUSPENDED_UNKNOWN_EFFECT` for operator reconciliation. |
+| `FAIL_TO_MODEL` | Explicit opt-in for benign mutations | **Yes** | Marks journal row `UNKNOWN` and passes a structured error `ToolResult` back to the LLM. |
+
+```java
+@Tool(
+    name = "charge_card",
+    description = "Charge a customer card once using the durable idempotency key.",
+    mode = ToolExecutionMode.SEQUENTIAL,
+    readOnly = false,
+    recoveryPolicy = { ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION }
+)
+public ToolResult chargeCard(
+        ToolContext ctx,
+        @ToolParam(name = "orderId", notBlank = true) String orderId,
+        @ToolParam(name = "amountUsd", minimum = 1) double amountUsd
+) {
+    String receipt = paymentGateway.charge(orderId, amountUsd, ctx.idempotencyKey());
+    return ToolResult.ok("{\"receipt\":\"" + receipt + "\"}");
+}
+```
+
 ## Next Steps
 
+- [HITL & Unknown-Effect Reconciliation](/durable/interactions) — Learn how operators inspect `UnknownEffectInfo` and resolve `SUSPENDED_UNKNOWN_EFFECT` turns safely.
 - [Sessions, State & Live Control](/guide/sessions-and-control) — Understand tree sessions, `steer`/`followUp`/`abort`, `SubagentTool`, and `ScheduleDispatcher`.
 - [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge) — Spill large tool outputs to `ArtifactStore` and wire `KnowledgeRetriever` citations.
-- [Security & Multi-Tenant Isolation](/guide/security-and-multi-tenant) — Lock down tools with fail-closed `PermissionPolicy` and `SUSPEND` HITL approvals.
+- [Security & Multi-Tenant Isolation](/guide/security-and-multi-tenant) — Lock down tools with fail-closed `PermissionPolicy`, `ApprovalMode.SUSPEND`, and `TurnReconciliationPolicy`.

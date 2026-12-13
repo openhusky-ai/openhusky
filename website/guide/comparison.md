@@ -1,43 +1,59 @@
-# Framework Comparison
+# Architectural Design Trade-Offs
 
-OpenHusky `0.7.1` is built as an **embeddable Agent Runtime & Harness** rather than a prompt-chaining SDK or a Spring-coupled abstraction layer. This page compares OpenHusky honestly against the leading Java agent ecosystems so you can pick the right tool for your workload.
+OpenHusky `0.7.2` is built as an **embeddable Agent Runtime & Durable Harness** rather than a thin prompt-chaining library or an opinionated application framework. Every module boundary reflects deliberate engineering trade-offs aimed at long-lived, multi-tenant, crash-resilient Java backends.
 
-## Side-by-Side Capability Matrix
-
-| Capability | OpenHusky `0.7.1` | Spring AI | LangChain4j | Google ADK (Java) | AgentScope Java |
-| --- | --- | --- | --- | --- | --- |
-| **Core Framework Coupling** | Zero-framework core (JDK 17+, Jackson, SLF4J); optional Spring Boot 3.x starter | Tightly coupled to Spring Boot / Spring ecosystem | Zero-framework core + Spring Boot starter | RxJava 3 reactive core | Reactor / Netty oriented |
-| **Concurrency Model** | Native JDK 21+ Virtual Threads (JDK 17 fallback via `HuskyExecutors`) | Servlet / WebFlux (Reactor) | Blocking threads / optional async | RxJava `Flowable` / `Single` | Reactive streams |
-| **Session Model** | Event-sourced append-only tree (`fork`, `rewind`, `BranchSnapshot`, OCC) | Linear `ChatMemory` message list | Linear `ChatMemory` store | Linear `Session` + state map | MsgHub / linear memory |
-| **Live Turn Control** | First-class `steer`, `followUp`, `abort`, non-destructive `Command.Inject` | Manual cancel only | Manual cancel only | Limited mid-turn steering | Basic interruption |
-| **Tool Latency Optimizations** | `eagerToolExecution(true)` during LLM stream + 0-RTT `endsTurnOnSuccess()` | Batch after LLM step | Batch after LLM step | Batch after LLM step | Batch after LLM step |
-| **Stateless Multi-Pod Cluster** | Pure JDBC fencing leases, `RunControlPlane`, `EventStreamLog`, `SqlDialect` SPI | App-managed | App-managed | Cloud Run / Vertex managed | Custom deployment |
-| **HITL Approval Modes** | `BLOCKING` + stateless cross-Pod `SUSPEND` with arg editing & resume | Advisor / custom | Custom | Tool confirmation hooks | Custom |
-| **Guardrails & Tenant Quotas** | Built-in `InputGuardrail` (`BLOCKING` + `PARALLEL_TRIPWIRE`), streaming `OutputStreamGuardrail`, `QuotaPolicy` (HTTP `429`) | `CallAdvisor` / `StreamAdvisor` | `InputGuardrail` / `OutputGuardrail` | Callbacks / plugins | Hooks |
-| **Multi-Agent Orchestration** | `SubagentTool`, Same-Session `AgentProfile` Handoff, `openhusky-flow` DAGs, A2A | Manual orchestration | Agentic / workflow extensions | `SequentialAgent`, `ParallelAgent`, `LoopAgent`, transfer | MsgHub / Pipeline |
-| **Protocols** | AG-UI v1.0, Bidirectional MCP `2025-11-25` (Client + Pure-JDK Server), A2A, Agent Skills | MCP Client/Server | MCP Client, A2A extensions | MCP Client, A2A | MCP Client |
-| **Offline Eval & DevUI** | Fail-closed replay, `FaultInjector`, 3-vote `LlmJudgeGrader`, `EvalSetDiff`, offline HTML, 1-line `OpenHuskyDevUi` | `Evaluator` interfaces | Basic test helpers | ADK Web UI + Eval sets | Studio UI |
-| **Built-in Vector DB Ecosystem** | Thin `<300 LOC` `KnowledgeRetriever` SPI (bring your own ES/pgvector/Spring AI) | 20+ built-in `VectorStore` adapters | 20+ built-in `EmbeddingStore` adapters | Vertex AI Search / RAG | Custom retrievers |
-
-## Honest Trade-Offs
-
-### When OpenHusky Shines
-- **High-concurrency & low-TTFT user experiences**: Streaming eager execution starts safe read-only tools before the LLM finishes emitting its tool batch, and 0-RTT presentation tools return rich UI cards without paying for a second LLM round-trip.
-- **Stateless Kubernetes production operations**: OpenHusky ships a complete pure-JDBC cluster layer (PostgreSQL, MySQL, extensible `SqlDialect` SPI) with fencing leases, cross-Pod `steer`/`abort`/`inject`, resumable `Last-Event-ID` SSE streams, and durable suspended HITL checkpoints.
-- **Strict enterprise governance**: Fail-closed `PermissionPolicy`, `Principal`-scoped sessions/artifacts/memories/RAG, streaming PII/secret masking, and cross-run tenant rate/token/cost quotas are built into the kernel rather than bolted on.
-- **Zero-side-effect CI verification**: Record a real session in `OpenHuskyDevUi`, export an `EvalSet`, replay deterministically offline with `ReplayToolProvider`, inject chaos faults, and gate PRs with `EvalSetDiff`.
-
-### When Another Framework Fits Better
-- **You want 20+ turnkey VectorStore / DocumentReader integrations out of the box**: OpenHusky deliberately avoids bundling ETL parsers and vector-store drivers. Instead, implement the single-method `KnowledgeRetriever` interface to wrap Spring AI `VectorStore`, LangChain4j `EmbeddingStore`, Elasticsearch, or pgvector — see [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge).
-- **You are deeply standardized on Vertex AI Agent Engine / Google Cloud managed runtimes**: Google ADK integrates natively with Vertex-managed session and memory services. (OpenHusky still connects directly to Vertex AI Gemini via `Providers.vertexAiGemini(...)` + `RequestAuth`.)
-- **You only need simple single-shot prompt templates in an existing Spring AI app**: Spring AI's `ChatClient` is lightweight if you do not need stateful agent loops, tree sessions, HITL suspension, or multi-Pod coordination.
-
-::: info Using Spring AI or LangChain4j alongside OpenHusky
-Because OpenHusky's core modules are zero-framework and its RAG boundary is a single functional interface (`KnowledgeRetriever`), teams routinely keep their existing Spring AI `VectorStore` or Elasticsearch retrieval pipeline while running the agent loop, guardrails, HITL, AG-UI streaming, and multi-Pod clustering on OpenHusky.
+::: info Purpose of This Page
+Rather than trying to bundle every database driver or application container, OpenHusky draws sharp boundaries around what belongs in the runtime kernel and what stays behind narrow SPIs. This page explains the rationale behind those choices.
 :::
+
+## 1. Zero-Framework Microkernel vs. Heavy Container Coupling
+
+- **Choice**: `openhusky-core`, `openhusky-ai`, `openhusky-session`, all protocol modules, `openhusky-flow`, `openhusky-eval`, `openhusky-devui`, and `openhusky-cluster-jdbc` depend strictly on **Java 17+**, **Jackson**, and **SLF4J**—never on Spring, Project Reactor, Netty, JPA/Hibernate, or the Servlet API. Spring Boot 3.x auto-configuration lives strictly in the outer `openhusky-spring-boot-starter` adapter.
+- **Why**: Enterprise Java services run across plain JDK workers, embedded CLI tools, Quarkus/Micronaut services, and Spring Boot microservices. Keeping the kernel framework-free prevents dependency conflicts, keeps startup fast, and avoids forcing teams into reactive callback chains just to stream LLM responses.
+- **Trade-off**: Outside `openhusky-spring-boot-starter`, you wire `AgentRuntime` and `DurableTurnRuntime` explicitly using fluent Java builders rather than classpath magic.
+
+## 2. Java 17+ & Virtual Threads (`HuskyExecutors`) vs. Reactive Pipelines
+
+- **Choice**: Compile to **Java 17 LTS**, route all concurrency through `HuskyExecutors` (automatically enabling native Virtual Threads on **JDK 21+**), and guard critical sections exclusively with `ReentrantLock` rather than `synchronized` over blocking I/O.
+- **Why**: Agent execution combines long-lived HTTP/SSE streams, parallel tool calls, database lease heartbeats, and human-in-the-loop pauses. Imperative Java over JDK 21+ Virtual Threads delivers high concurrency while keeping stack traces, debugging, and interceptor chains straightforward—without sacrificing JDK 17 compatibility.
+- **Trade-off**: Callers running on JDK 17 get named daemon platform threads instead of virtual threads until they upgrade their runtime JVM to JDK 21+.
+
+## 3. Thin `KnowledgeRetriever` SPI vs. Bundled Vector-DB Drivers
+
+- **Choice**: OpenHusky's entire RAG contract (`KnowledgeRetriever`, `KnowledgeRequest`, `KnowledgeChunk`, `KnowledgeToolkit`, `Citation`) is under 300 lines of pure Java with zero embedded PDF parsers, embedding clients, or vector-DB SDKs.
+- **Why**: Production teams already standardize on PostgreSQL `pgvector`, Elasticsearch, OpenSearch, or internal hybrid search microservices. Bundling dozens of third-party vector drivers bloats transitive dependencies and forces version conflicts onto host applications.
+- **Trade-off**: Implementing a new vector backend takes a ~15-line `KnowledgeRetriever` adapter (see [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge)) instead of picking from a built-in driver list.
+
+## 4. Pure-JDBC Cluster + SPI vs. Mandatory External Brokers
+
+- **Choice**: `openhusky-cluster-jdbc` implements distributed session leases, strict per-session FIFO turn queues, two-phase control commands (`steer`/`abort`/`inject`), write-ahead tool journaling, cross-pod HITL approvals, and resumable `Last-Event-ID` SSE streams directly over PostgreSQL, MySQL, or H2—with **zero** required Redis, Kafka, or dedicated workflow servers. Meanwhile, `openhusky-core` contains zero `java.sql.*` imports; every durable seam is a pure-Java SPI.
+- **Why**: Almost every Java production service already runs an ACID relational database. Leveraging database-clock fencing (`CURRENT_TIMESTAMP` / `UTC_TIMESTAMP(6)`) eliminates an entire tier of split-brain infrastructure and keeps operational complexity low.
+- **Trade-off**: For workloads with massive multi-region event throughput beyond a single relational cluster, you implement the pure-Java SPIs (`TurnStore`, `ToolExecutionJournal`, `SessionLeaseManager`, `RunControlPlane`, `EventStreamLog`) or embed OpenHusky behind your existing scheduler via `DurableExecutionBridge`.
+
+## 5. Unified `AgentLoop` vs. Separate In-Process and Durable Engines
+
+- **Choice**: Both `AgentSession.prompt()` (`DirectTurnHost`) and `DurableTurnRuntime.submit()` (`DurableTurnHost`) execute the exact same `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)` state machine (RFC-029).
+- **Why**: Maintaining one loop for interactive chat and a separate workflow engine for durable background runs inevitably causes subtle behavioral drift in guardrails, quotas, handoffs, compaction, and event ordering.
+- **Trade-off**: Features that rely on single-JVM speculative state—specifically `EagerToolDispatcher` and `promptStructured()`—are disabled in v1 `DurableTurnHost` so every step transition stays deterministically checkpointable across pod crashes.
+
+## 6. Fail-Closed Unknown-Effect Recovery vs. Blind Automatic Retries
+
+- **Choice**: When a worker crashes (`kill -9`) or times out mid-execution of a non-`readOnly` tool, `ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION` (the fail-closed default) halts the turn in `SUSPENDED_UNKNOWN_EFFECT` rather than retrying automatically or feeding an error back to the LLM.
+- **Why**: Neither OpenHusky nor the LLM can know whether an external payment, refund, or state mutation succeeded before the process died. Blindly retrying—or letting the model re-issue the call with a new `toolCallId`—risks duplicate financial or operational side effects.
+- **Trade-off**: Write tools that truly lack idempotency protection require an operator workflow (`TurnReconciliationPolicy` + `reconcileUnknownEffect(...)`), unless explicitly opted into `AUTO_RETRY` or `FAIL_TO_MODEL` where downstream APIs are strictly idempotent or benign.
+
+## Summary of Design Boundaries
+
+| Area | OpenHusky Optimizes For | Explicit Non-Goal / Boundary |
+| --- | --- | --- |
+| **Runtime Coupling** | Embeddable, ArchUnit-enforced microkernel with optional Spring Boot 3.x starter | Taking over the host JVM's web server or DI container |
+| **RAG & Ingestion** | Tenant-scoped `KnowledgeRetriever` SPI + structured `Citation` extraction | Shipping document ETL parsers or 20+ vector-DB client SDKs |
+| **Distributed Durability** | Plain-JDBC ACID coordination (`V1`–`V5`) + pure-Java SPIs | Requiring proprietary external orchestrators or message brokers |
+| **Mutating Tool Crashes** | Zero duplicate side effects (`ohv1:` keys + `SUSPENDED_UNKNOWN_EFFECT`) | Silently retrying unverified write mutations after `kill -9` |
+| **Security Posture** | Fail-closed permissions, tenant isolation, and operator RBAC (`denyAll()`) | Implicit open tool execution or ambient `ThreadLocal` identity |
 
 ## Next Steps
 
-- [What is OpenHusky?](/guide/what-is-openhusky) — Review the microkernel architecture and ArchUnit boundaries.
-- [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge) — See ready-to-use `KnowledgeRetriever` bridges for Spring AI, LangChain4j, and Elasticsearch.
-- [Multi-Agent & Flow Orchestration](/guide/multi-agent-and-flow) — Compare `SubagentTool`, Same-Session Handoffs, `openhusky-flow`, and A2A.
+- [Architecture & Design](/guide/architecture) — Explore the Three-Layer Progressive Architecture and 21-module ArchUnit layout.
+- [Durable Execution Overview](/durable/) — See how `DurableTurnRuntime` and `DurableTurnHost` deliver crash-safe durability over plain JDBC.
+- [Memory, Artifacts & Knowledge](/guide/memory-and-knowledge) — Implement a tenant-isolated `KnowledgeRetriever` in 15 lines.

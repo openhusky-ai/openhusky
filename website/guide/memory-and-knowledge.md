@@ -1,6 +1,6 @@
-# Memory, Artifacts & Knowledge
+# Artifacts, Memory & Knowledge
 
-Production agents routinely handle oversized tool outputs, remember user preferences across sessions, and cite authoritative enterprise documents. OpenHusky `0.7.1` solves all three cleanly inside `openhusky-core` (with JDBC persistence in `openhusky-cluster-jdbc`) while preserving prompt caching and strict multi-tenant isolation.
+Production agents routinely handle oversized tool outputs, remember user preferences across sessions, and cite authoritative enterprise documents. OpenHusky `0.7.2` solves all three cleanly inside `openhusky-core` (with JDBC persistence in `openhusky-cluster-jdbc`) while preserving prompt caching and strict multi-tenant isolation across both Direct and Durable runs.
 
 ## 1. Artifacts & Large Output Offloading (`ArtifactStore`)
 
@@ -10,18 +10,22 @@ Large SQL query results, audit reports, or stack traces quickly bloat LLM contex
 | --- | --- | --- |
 | `InMemoryArtifactStore` | `openhusky-core` | Unit tests, ephemeral single-JVM runs. |
 | `LocalFileArtifactStore` | `openhusky-core` | Single-node / local CLI / Coding Harness (`Path` sharded storage). |
-| `JdbcArtifactStore` | `openhusky-cluster-jdbc` | Multi-Pod Kubernetes deployments sharing PostgreSQL / MySQL (`V4` migration). |
+| `JdbcArtifactStore` | `openhusky-cluster-jdbc` | Multi-Pod Kubernetes & `DurableTurnRuntime` deployments sharing PostgreSQL / MySQL (`V4` migration). |
 
 ### Automatic Tool Output Spill + Slice Reading
 
 Combine `OutputOffloadToolInterceptor.spillingTo(artifactStore, maxInlineChars)` with `ArtifactToolkit`:
+
 1. Any tool output larger than `maxInlineChars` is automatically stored in `ArtifactStore` (scoped to `ArtifactScope.forSession(principal, sessionId)`) and replaced inline with a compact head/tail preview plus `artifact_id="art_..."`.
-2. The agent inspects specific slices on demand using `read_artifact(artifact_id, offset, max_chars)` and `list_artifacts(scope, name_prefix)` without blowing up the prompt.
+2. The agent inspects specific slices on demand using `read_artifact(artifact_id, offset, max_chars)` and `list_artifacts(scope, name_prefix)` (with UTF-8-safe byte/character slicing) without blowing up the prompt.
 
 ```java
+import dev.openhusky.core.artifact.ArtifactStore;
 import dev.openhusky.core.artifact.ArtifactToolkit;
 import dev.openhusky.core.artifact.InMemoryArtifactStore;
 import dev.openhusky.core.interceptor.OutputOffloadToolInterceptor;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentRuntime;
 
 ArtifactStore artifactStore = InMemoryArtifactStore.create(); // or JdbcArtifactStore.builder(ds).build()
 
@@ -37,19 +41,19 @@ AgentRuntime runtime = AgentRuntime.builder()
 ```
 
 ::: warning Fail-Closed Scope Isolation
-`ArtifactScope.canAccess(ownerScope)` enforces strict tenant + principal + session checks on every read/list/delete. `ArtifactToolkit` disables tenant-wide scope (`allowTenantScope = false`) by default unless explicitly opted in.
+`ArtifactScope.canAccess(ownerScope)` enforces strict tenant + principal + session checks on every read, list, and delete. Cross-tenant reads return empty results without leaking existence, and `ArtifactToolkit` disables tenant-wide scope (`allowTenantScope = false`) by default unless explicitly opted in.
 :::
 
 ## 2. Cross-Session Memory (`MemoryStore` & `MemoryToolkit`)
 
-Many frameworks inject retrieved memories directly into the system prompt on every turn — **invalidating LLM prompt caches** and inflating latency/cost. OpenHusky uses **on-demand recall** via `MemoryToolkit` (`memory_remember`, `memory_recall`, `memory_forget`) so your system prompt stays 100% cache-stable.
+Injecting retrieved memories into the system prompt on every turn invalidates LLM prompt caches and inflates token cost. OpenHusky uses **on-demand recall** via `MemoryToolkit` (`memory_remember`, `memory_recall`, `memory_forget`) scoped by `(tenantId, principalId, agentId, namespace)` so your system prompt remains 100% cache-stable.
 
 ```java
-import dev.openhusky.core.memory.AsyncMemoryIngestionListener;
 import dev.openhusky.core.memory.InMemoryMemoryStore;
-import dev.openhusky.core.memory.MemoryExtractor;
-import dev.openhusky.core.memory.MemoryScope;
+import dev.openhusky.core.memory.MemoryStore;
 import dev.openhusky.core.memory.MemoryToolkit;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentRuntime;
 
 MemoryStore memoryStore = InMemoryMemoryStore.create(); // or JdbcMemoryStore.builder(ds).build()
 
@@ -59,9 +63,9 @@ AgentRuntime runtime = AgentRuntime.builder()
         .tools(MemoryToolkit.tools(memoryStore))
         .permissionPolicy(PermissionPolicy.failClosed()
                 .allow(
-                    MemoryToolkit.TOOL_REMEMBER,
-                    MemoryToolkit.TOOL_RECALL,
-                    MemoryToolkit.TOOL_FORGET
+                        MemoryToolkit.TOOL_REMEMBER,
+                        MemoryToolkit.TOOL_RECALL,
+                        MemoryToolkit.TOOL_FORGET
                 )
                 .build())
         .build();
@@ -69,8 +73,8 @@ AgentRuntime runtime = AgentRuntime.builder()
 
 ### Background Extraction & GDPR Erasure
 
-- **Async background ingestion**: Attach `AsyncMemoryIngestionListener` as a runtime event listener (`runtime.addEventListener(listener)`) with a custom `MemoryExtractor` to extract durable facts asynchronously after `RunFinished` or `CompactionApplied` without adding latency to user responses.
-- **GDPR / Right-to-Erasure**: Call `memoryStore.deleteByPrincipal(tenantId, principalId)` to atomically purge every memory record belonging to a user across all namespaces and agents.
+- **Async background ingestion**: Attach `AsyncMemoryIngestionListener` to `AgentRuntime` with a custom `MemoryExtractor` to extract durable facts asynchronously after `RunFinished` or `CompactionApplied` on virtual threads with bounded backpressure—adding zero latency to user replies.
+- **GDPR / Right-to-Erasure**: Call `memoryStore.deleteByPrincipal(tenantId, principalId)` to atomically purge every memory record belonging to a user across all namespaces and agents:
 
 ```java
 int purged = memoryStore.deleteByPrincipal("acme-corp", "user-42");
@@ -78,16 +82,19 @@ int purged = memoryStore.deleteByPrincipal("acme-corp", "user-42");
 
 ## 3. Thin RAG & Structured Citations (`KnowledgeRetriever` + `Citation`)
 
-OpenHusky intentionally refuses to bundle 20 heavy vector-DB clients or document ETL pipelines. Instead, its entire RAG contract is **`<300 LOC`**:
-- `KnowledgeRetriever` — Single-method functional interface receiving a tenant-scoped `KnowledgeRequest` (`query`, `principal`, `sessionId`, `topK`, `filters`) and returning `List<KnowledgeChunk>`.
-- `KnowledgeToolkit` — Exposes a ready-to-use `search_knowledge` tool with configurable `allowedFilterKeys` (fail-closed filter allowlist), snippet truncation, and automatic `Citation` attachment in `ToolResult.details()` under `Citation.DETAILS_KEY` (`"citations"`).
-- `Citation.extractFromDetails(toolCallFinished.details())` — Extracts typed citations directly from `AgentEvent.ToolCallFinished` or AG-UI `TOOL_CALL_RESULT` events for frontend footnote rendering.
+OpenHusky deliberately avoids bundling heavy document ETL parsers or dozens of vector-database SDKs. Instead, its entire RAG contract is **`<300 LOC`** in `openhusky-core`:
+
+- **`KnowledgeRetriever`** — Single-method functional SPI receiving a tenant-scoped `KnowledgeRequest` (`query`, `principal`, `sessionId`, `topK`, `filters`, `abortSignal`) and returning `List<KnowledgeChunk>`.
+- **`KnowledgeToolkit`** — Exposes a ready-to-use `search_knowledge` tool with fail-closed `allowedFilterKeys`, snippet truncation, and automatic `Citation` attachment in `ToolResult.details()` under `Citation.DETAILS_KEY` (`"citations"`).
+- **`Citation.extractFromDetails(toolCallFinished.details())`** — Extracts typed citations directly from `AgentEvent.ToolCallFinished` or AG-UI `TOOL_CALL_RESULT` events for frontend footnote rendering and offline eval grounding checks.
 
 ```java
-import dev.openhusky.core.knowledge.Citation;
 import dev.openhusky.core.knowledge.KnowledgeChunk;
 import dev.openhusky.core.knowledge.KnowledgeRetriever;
 import dev.openhusky.core.knowledge.KnowledgeToolkit;
+import dev.openhusky.core.tool.AgentTool;
+
+import java.util.Set;
 
 KnowledgeRetriever retriever = request -> {
     // ALWAYS enforce request.principal().tenantId() in your backing store query!
@@ -100,69 +107,89 @@ AgentTool searchTool = KnowledgeToolkit.builder(retriever)
         .defaultTopK(5)
         .maxTopK(20)
         .allowedFilterKeys(Set.of("product", "region", "version"))
-        .build()
-        .tool();
+        .build();
 ```
 
-### Bridging External Vector Stores in 10 Lines
+### Adapting Existing Search & Vector Backends in 15 Lines
+
+Because `KnowledgeRetriever` is a pure functional interface, wrapping PostgreSQL `pgvector`, Elasticsearch, or an internal HTTP/RPC search service takes ~15 lines with zero dependency lock-in:
 
 ::: code-group
 
-```java [Spring AI VectorStore]
-KnowledgeRetriever springAiRetriever = req -> {
-    var searchReq = org.springframework.ai.vectorstore.SearchRequest.builder()
-            .query(req.query())
-            .topK(req.topK())
-            .filterExpression("tenantId == '" + req.principal().tenantId() + "'")
-            .build();
-    return vectorStore.similaritySearch(searchReq).stream()
-            .map(doc -> new KnowledgeChunk(
-                    doc.getId(),
-                    doc.getText(),
-                    String.valueOf(doc.getMetadata().getOrDefault("source", "")),
-                    String.valueOf(doc.getMetadata().getOrDefault("title", doc.getId())),
-                    doc.getScore(),
-                    doc.getMetadata()))
-            .toList();
+```java [PostgreSQL pgvector (JDBC)]
+KnowledgeRetriever pgvectorRetriever = req -> {
+    String tenantId = req.principal().tenantId();
+    String queryVectorLiteral = embeddingService.embedAsPgVectorLiteral(req.query());
+    String sql = """
+            SELECT id, content, source_uri, title, 1 - (embedding <=> ?::vector) AS score
+            FROM kb_chunks
+            WHERE tenant_id = ?
+            ORDER BY embedding <=> ?::vector
+            LIMIT ?
+            """;
+    List<KnowledgeChunk> chunks = new ArrayList<>();
+    try (Connection conn = dataSource.getConnection();
+         PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, queryVectorLiteral);
+        ps.setString(2, tenantId);
+        ps.setString(3, queryVectorLiteral);
+        ps.setInt(4, req.topK());
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                chunks.add(new KnowledgeChunk(
+                        rs.getString("id"),
+                        rs.getString("content"),
+                        rs.getString("source_uri"),
+                        rs.getString("title"),
+                        rs.getDouble("score"),
+                        Map.of("tenant", tenantId)
+                ));
+            }
+        }
+    }
+    return chunks;
 };
 ```
 
-```java [LangChain4j EmbeddingStore]
-KnowledgeRetriever lc4jRetriever = req -> {
-    var embedding = embeddingModel.embed(req.query()).content();
-    var filter = dev.langchain4j.store.embedding.filter.MetadataFilterBuilder
-            .metadataKey("tenantId").isEqualTo(req.principal().tenantId());
-    var matches = embeddingStore.search(
-            dev.langchain4j.store.embedding.EmbeddingSearchRequest.builder()
-                    .queryEmbedding(embedding)
-                    .maxResults(req.topK())
-                    .filter(filter)
-                    .build()).matches();
-    return matches.stream()
-            .map(m -> new KnowledgeChunk(
-                    m.embeddingId(),
-                    m.embedded().text(),
-                    m.embedded().metadata().getString("sourceUri"),
-                    m.embedded().metadata().getString("title"),
-                    m.score(),
-                    m.embedded().metadata().toMap()))
-            .toList();
-};
-```
-
-```java [Elasticsearch Java Client]
+```java [Elasticsearch / OpenSearch]
 KnowledgeRetriever esRetriever = req -> {
-    var hits = esClient.search(s -> s
+    String tenantId = req.principal().tenantId();
+    var response = esClient.search(s -> s
             .index("kb_docs")
             .size(req.topK())
             .query(q -> q.bool(b -> b
-                    .filter(f -> f.term(t -> t.field("tenant_id").value(req.principal().tenantId())))
+                    .filter(f -> f.term(t -> t.field("tenant_id").value(tenantId)))
                     .must(m -> m.multiMatch(mm -> mm.query(req.query()).fields("title^2", "body"))))),
-            KbDoc.class).hits().hits();
+            KbDoc.class);
+    return response.hits().hits().stream()
+            .map(hit -> new KnowledgeChunk(
+                    hit.id(),
+                    hit.source().body(),
+                    hit.source().uri(),
+                    hit.source().title(),
+                    hit.score() != null ? hit.score() : 0.0,
+                    Map.of("index", hit.index(), "tenant", tenantId)))
+            .toList();
+};
+```
+
+```java [Internal Search API (JDK HttpClient)]
+KnowledgeRetriever httpSearchRetriever = req -> {
+    String tenantId = req.principal().tenantId();
+    List<InternalSearchHit> hits = searchGatewayClient.query(
+            tenantId,
+            req.query(),
+            req.topK(),
+            req.filters()
+    );
     return hits.stream()
-            .map(h -> new KnowledgeChunk(
-                    h.id(), h.source().body(), h.source().uri(), h.source().title(),
-                    h.score(), Map.of("index", h.index())))
+            .map(hit -> new KnowledgeChunk(
+                    hit.docId(),
+                    hit.snippet(),
+                    hit.url(),
+                    hit.title(),
+                    hit.score(),
+                    hit.metadata()))
             .toList();
 };
 ```

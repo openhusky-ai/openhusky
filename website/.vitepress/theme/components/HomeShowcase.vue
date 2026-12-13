@@ -11,9 +11,9 @@ const props = withDefaults(
 const copy = computed(() =>
   props.lang === 'zh'
     ? {
-        eyebrow: '在线参考应用',
-        heading: '开箱体验两个生产级场景',
-        sub: '基于纯 JDK HTTP 服务运行。无需 API Key 即可体验确定性演示模式，也支持在浏览器中配置 BYOK 直连生产模型。',
+        eyebrow: '在线参考应用 · 0.7.2',
+        heading: '开箱体验三大生产级场景',
+        sub: '基于纯 JDK HTTP 服务运行。无需 API Key 即可体验确定性演示模式，也支持直连真实模型网关或验证多节点持久执行恢复。',
         shop: {
           tag: 'Demo 01 · 消费级电商导购',
           title: 'HuskyGear 电商导购助手',
@@ -26,8 +26,16 @@ const copy = computed(() =>
           desc: '一键切换两个隔离租户，直观验证跨租户 403 拦截、按需加载业务规范、主管退款审批与链路追踪瀑布。',
           chips: ['多租户隔离', '渐进式 Skills', 'OTel 追踪瀑布'],
         },
+        durable: {
+          tag: 'Demo 03 · 抗崩溃持久执行',
+          title: 'DurableOrderRefundDemoServer',
+          desc: '面向多 Pod 故障场景的可运行持久执行服务：演示幂等 /agui/turns SSE、挂起式退款审批、扣款崩溃失败关闭与 ops-admin 对账恢复。',
+          chips: ['Tool WAL 防重', 'UNKNOWN_EFFECT 对账', 'Last-Event-ID 续传'],
+          link: '/zh/durable/demo',
+          linkText: '查看端到端示例 →',
+        },
         ctaTitle: '准备好在 Java 应用中嵌入生产级 Agent 了吗？',
-        ctaSub: '五分钟跑通首个本地智能体，或直接查阅 Spring Boot 与多租户生产实战手册。',
+        ctaSub: '五分钟跑通首个本地智能体，探索持久执行引擎，或直接查阅 Spring Boot 与多租户生产实战手册。',
         primaryText: '快速开始',
         primaryLink: '/zh/guide/getting-started',
         secondaryText: '生产实战手册',
@@ -35,9 +43,9 @@ const copy = computed(() =>
         demoText: '在线演示 ↗',
       }
     : {
-        eyebrow: 'Live Reference Apps',
+        eyebrow: 'Live Reference Apps · 0.7.2',
         heading: 'See OpenHusky Running Live',
-        sub: 'Served on a pure JDK HTTP server. Explore deterministic offline mode with zero API key, or bring your own key in the browser.',
+        sub: 'Served on a pure JDK HTTP server. Explore deterministic offline mode with zero API key, bring your own key, or verify durable crash recovery.',
         shop: {
           tag: 'Demo 01 · Storefront Copilot',
           title: 'HuskyGear E-Commerce Copilot',
@@ -50,8 +58,16 @@ const copy = computed(() =>
           desc: 'Switch between isolated tenants live to verify 403 boundaries, progressive Skills SOPs, refund approvals, and trace waterfalls.',
           chips: ['Tenant Isolation', 'Agent Skills', 'OTel Trace Waterfall'],
         },
+        durable: {
+          tag: 'Demo 03 · Durable Crash Recovery',
+          title: 'DurableOrderRefundDemoServer',
+          desc: 'Runnable durable service showcasing idempotent /agui/turns SSE, suspended refund approval, fail-closed charge crash recovery, and ops-admin reconciliation.',
+          chips: ['Tool WAL', 'UNKNOWN_EFFECT Reconcile', 'Last-Event-ID SSE'],
+          link: '/durable/demo',
+          linkText: 'Inspect Durable Demo →',
+        },
         ctaTitle: 'Ready to embed production agents in Java?',
-        ctaSub: 'Run your first agent in five minutes, or jump straight into the Spring Boot and multi-tenant production manual.',
+        ctaSub: 'Run your first agent in five minutes, explore Durable Execution, or jump into the Spring Boot and multi-tenant manual.',
         primaryText: 'Get Started',
         primaryLink: '/guide/getting-started',
         secondaryText: 'Production Manual',
@@ -140,6 +156,34 @@ const copy = computed(() =>
         <div class="oh-chip-list">
           <span v-for="c in copy.support.chips" :key="c" class="oh-chip">{{ c }}</span>
         </div>
+      </article>
+
+      <article class="oh-showcase-card">
+        <div class="oh-card-tag">{{ copy.durable.tag }}</div>
+        <h3 class="oh-card-title">{{ copy.durable.title }}</h3>
+        <p class="oh-card-desc">{{ copy.durable.desc }}</p>
+
+        <div class="oh-mini-ui">
+          <div class="oh-durable-steps">
+            <div class="oh-durable-step">
+              <span class="oh-step-pill ok">POST /agui/turns</span>
+              <code>202 · turnId · idempotencyKey</code>
+            </div>
+            <div class="oh-durable-step">
+              <span class="oh-step-pill warn">charge_card</span>
+              <code>crash → SUSPENDED_UNKNOWN_EFFECT</code>
+            </div>
+            <div class="oh-durable-step">
+              <span class="oh-step-pill info">ops-admin</span>
+              <code>reconcile → COMPLETED (0 dupes)</code>
+            </div>
+          </div>
+        </div>
+
+        <div class="oh-chip-list">
+          <span v-for="c in copy.durable.chips" :key="c" class="oh-chip">{{ c }}</span>
+        </div>
+        <a :href="copy.durable.link" class="oh-card-link">{{ copy.durable.linkText }}</a>
       </article>
     </div>
 
@@ -380,6 +424,67 @@ const copy = computed(() =>
   border-radius: 999px;
   border: 1px solid var(--oh-card-border);
   color: var(--vp-c-text-2);
+}
+
+.oh-card-link {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vp-c-brand-1) !important;
+  text-decoration: none !important;
+}
+
+.oh-card-link:hover {
+  text-decoration: underline !important;
+}
+
+.oh-durable-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.oh-durable-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--vp-c-text-2);
+}
+
+.oh-durable-step code {
+  font-size: 11px;
+}
+
+.oh-step-pill {
+  font-family: var(--vp-font-family-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.oh-step-pill.ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+
+.oh-step-pill.warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.dark .oh-step-pill.warn {
+  color: #fbbf24;
+}
+
+.oh-step-pill.info {
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--vp-c-brand-1);
 }
 
 /* Bottom CTA Strip */

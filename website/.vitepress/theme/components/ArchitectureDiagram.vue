@@ -49,7 +49,7 @@ const copy = computed(() =>
         ],
         core: {
           name: 'openhusky-core',
-          desc: '虚拟线程 AgentLoop · 声明式与动态工具 · 护栏与租户配额 · 专家交接与子代理 · 产物/记忆/RAG · 挂起式 HITL',
+          desc: '统一 AgentLoop + TurnExecutionHost · DurableTurnRuntime / DurableTurnHost · 工具与 WAL 日志 · 护栏与配额 · 交接与子代理 · 产物/记忆/RAG · 挂起式 HITL',
           anchor: '#openhusky-core',
         },
         foundation: [
@@ -57,7 +57,7 @@ const copy = computed(() =>
           { name: 'openhusky-session', desc: '只追加可分叉会话树与核心 SPI', anchor: '#openhusky-session' },
           { name: 'openhusky-session-sqlite', desc: '单机 SQLite WAL 与全文检索', anchor: '#openhusky-session-sqlite' },
           { name: 'openhusky-session-jdbc', desc: 'PostgreSQL / MySQL 分布式会话', anchor: '#openhusky-session-jdbc' },
-          { name: 'openhusky-cluster-jdbc', desc: '无状态多 Pod 租约与控制面', anchor: '#openhusky-cluster-jdbc' },
+          { name: 'openhusky-cluster-jdbc', desc: '持久轮次存储、Fencing 租约与事件日志', anchor: '#openhusky-cluster-jdbc' },
         ],
         bomNote: '全部 17 个库模块 + openhusky-bom = 18 个 Maven Central 发布构件',
       }
@@ -96,7 +96,7 @@ const copy = computed(() =>
         ],
         core: {
           name: 'openhusky-core',
-          desc: 'Virtual-Thread AgentLoop · Tools & Structured Output · Guardrails & Quotas · Handoffs · Artifacts, Memory & RAG · Suspend HITL',
+          desc: 'Unified AgentLoop + TurnExecutionHost · DurableTurnRuntime / DurableTurnHost · Tools & WAL · Guardrails & Quotas · Handoffs · Artifacts, Memory & RAG',
           anchor: '#openhusky-core',
         },
         foundation: [
@@ -104,7 +104,7 @@ const copy = computed(() =>
           { name: 'openhusky-session', desc: 'Append-Only Tree Sessions', anchor: '#openhusky-session' },
           { name: 'openhusky-session-sqlite', desc: 'SQLite WAL + FTS5 Store', anchor: '#openhusky-session-sqlite' },
           { name: 'openhusky-session-jdbc', desc: 'PostgreSQL / MySQL Store', anchor: '#openhusky-session-jdbc' },
-          { name: 'openhusky-cluster-jdbc', desc: 'Multi-Pod Leases & Control', anchor: '#openhusky-cluster-jdbc' },
+          { name: 'openhusky-cluster-jdbc', desc: 'Durable Turn Store, Fencing Leases & Event Log', anchor: '#openhusky-cluster-jdbc' },
         ],
         bomNote: '17 library modules + openhusky-bom = 18 Maven Central artifacts',
       }

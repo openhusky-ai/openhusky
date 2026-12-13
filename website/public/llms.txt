@@ -1,0 +1,129 @@
+# OpenHusky (v0.7.2)
+
+> OpenHusky is a zero-framework Java 17+ microkernel (with native JDK 21+ Virtual Threads via `HuskyExecutors`) that unifies an embeddable Agent Loop, Coding Agent Harness governance, and a crash-resilient Durable Execution runtime over plain JDBC.
+> It provides event-sourced tree sessions, strict per-session FIFO turn queues, write-ahead tool journaling with fail-closed unknown-effect reconciliation, cross-pod suspended HITL approvals, and resumable `Last-Event-ID` AG-UI SSE streaming across 21 ArchUnit-enforced modules.
+> Full bilingual documentation (English and Simplified Chinese) is published at https://openhusky.dev.
+
+## English Documentation
+
+### Home & Guide
+
+- [Home](https://openhusky.dev/): Overview of OpenHusky v0.7.2, layered architecture, and key runtime capabilities.
+- [Introduction](https://openhusky.dev/guide/what-is-openhusky): Why OpenHusky uses a zero-framework Java 17+ microkernel with native JDK 21+ Virtual Threads.
+- [Quickstart](https://openhusky.dev/guide/getting-started): Build a streaming tool-calling agent and inspect runs in embedded DevUI in under five minutes.
+- [Architecture & Design](https://openhusky.dev/guide/architecture): Three-Layer Progressive Architecture and 4-layer ArchUnit-enforced dependency graph across 21 modules.
+- [Architectural Design Trade-Offs](https://openhusky.dev/guide/comparison): Engineering trade-offs behind OpenHusky's embeddable microkernel, pure JDBC cluster, and unified loop.
+- [Models & Gateways](https://openhusky.dev/guide/providers): `openhusky-ai` streaming providers, `RequestAuth`, `DocumentBlock`, `ServerTool`, `ModelCatalog`, and `FallbackProvider`.
+- [Tools & Schemas](https://openhusky.dev/guide/tools-and-structured-output): `@Tool`, `@ToolParam`, dynamic `ToolProvider`, `eagerToolExecution`, `endsTurnOnSuccess`, `ToolRecoveryPolicy`, and structured outputs.
+- [Sessions, Tree & Control](https://openhusky.dev/guide/sessions-and-control): Event-sourced tree `SessionStore`, `rewindTo`, `fork`, compaction, `steer`/`followUp`/`abort`, subagents, and schedules.
+- [Artifacts, Memory & Knowledge](https://openhusky.dev/guide/memory-and-knowledge): Tool output spill (`OutputOffloadToolInterceptor`), tenant-scoped long-term memory, and `KnowledgeRetriever` RAG citations.
+- [Multi-Agent & Flow](https://openhusky.dev/guide/multi-agent-and-flow): Same-session `AgentProfile` handoffs, isolated subagents, A2A agents, and `openhusky-flow` pipelines.
+- [Guardrails, Permissions & Quotas](https://openhusky.dev/guide/security-and-multi-tenant): Fail-closed `PermissionPolicy`, `InputGuardrail`, `OutputStreamGuardrail`, `SessionAccessPolicy`, and `QuotaPolicy`.
+- [Protocols & Extensions](https://openhusky.dev/guide/protocols-and-extensions): Modular tour of AG-UI, MCP, A2A, Agent Skills, JDBC cluster, L0–L4 sandboxes, OTel, Flow, DevUI, and Eval.
+- [Examples & Coding Harness](https://openhusky.dev/guide/examples-and-harness): Overview of the seven runnable apps in `openhusky-examples` and the `openhusky-harness` workbench.
+
+### Durable Execution (RFC-028 / RFC-029)
+
+- [Durable Execution Overview](https://openhusky.dev/durable/): Direct vs. Durable mode comparison, L3 architecture over unified `AgentLoop`, and six core guarantees.
+- [Durable Quickstart](https://openhusky.dev/durable/quickstart): Stand up `DurableTurnRuntime` with `JdbcCluster` (H2/PG/MySQL) or Spring Boot `openhusky.durable.enabled=true`.
+- [Execution Model & Unified Loop](https://openhusky.dev/durable/execution-model): Five-level entity hierarchy, `TurnExecutionHost` (`DirectTurnHost` vs. `DurableTurnHost`), and `TurnStatus` state machine.
+- [Queue, Steering & Turn Controls](https://openhusky.dev/durable/turn-controls): Strict per-session FIFO queues, `(session_id, idempotency_key)` deduplication, two-phase `steer`/`inject`, and cooperative cancellation.
+- [HITL & Unknown-Effect Reconciliation](https://openhusky.dev/durable/interactions): Zero-secret `ApprovalMode.SUSPEND`, 69-char `ohv1:` idempotency keys, `ToolRecoveryPolicy`, and `TurnReconciliationPolicy`.
+- [Resumable SSE & Events](https://openhusky.dev/durable/events): `DurableAgUiStreamBridge`, `EventStreamLog`, `open_spans_json` span closing on takeover, and `Last-Event-ID` resume.
+- [Checkpoints, Replay & Branching](https://openhusky.dev/durable/checkpoints): 11-phase `ContinuationPhase` state machine, deterministic tool memoization, and branch ancestry validation.
+- [Crash Recovery Matrix](https://openhusky.dev/durable/recovery): Automated recovery guarantees across crash windows W0–W5, suspended turns, and infrastructure outages.
+- [Multi-Pod Deployment & SPI](https://openhusky.dev/durable/deployment): Three deployment tiers, `V1–V5` SQL migrations, DB UTC clock / MySQL settings, and pure-Java SPIs.
+- [Durable End-to-End Demo](https://openhusky.dev/durable/demo): Walkthrough of `DurableOrderRefundDemoServer` covering SSE resume, `SUSPENDED_UNKNOWN_EFFECT`, and HITL refunds.
+
+### Integrations & Protocols
+
+- [AG-UI Streaming](https://openhusky.dev/integrations/ag-ui): `openhusky-agui` v1.0 SSE server/runner, `StateDelta`, `ApprovalMode.SUSPEND`, and durable `/agui/turns` routes.
+- [MCP Client & Server](https://openhusky.dev/integrations/mcp): Bidirectional MCP `2025-11-25` multi-tenant client, OAuth 2.0/PKCE, and pure-JDK stateless server.
+- [Agent2Agent (A2A)](https://openhusky.dev/integrations/a2a): `openhusky-a2a` JSON-RPC 2.0 + SSE client (`A2aToolkit`) and server (`A2aTaskRunner`, `AgentCard`).
+- [Agent Skills](https://openhusky.dev/integrations/skills): `openhusky-skills` progressive `SKILL.md` registry and hierarchical `AGENTS.md` loader.
+- [JDBC Multi-Pod Cluster](https://openhusky.dev/integrations/cluster): `JdbcCluster` pure-JDBC coordination, `V1–V5` PostgreSQL/MySQL/Generic DDL, and `SqlDialect` SPI.
+- [Execution Sandboxes](https://openhusky.dev/integrations/sandbox): `openhusky-sandbox` L0–L3 local/Docker isolation and L4 `RemoteSandboxProvider` (`openhusky-sandbox-instabox`).
+- [OpenTelemetry & Metrics](https://openhusky.dev/integrations/otel): GenAI semantic convention spans, `OtelDurableTurnObserver`, and low-cardinality Prometheus metrics.
+- [Flow Orchestration](https://openhusky.dev/integrations/flow): Zero-dependency deterministic `sequential`, `parallel`, `route`, `loop`, and `whileLoop` orchestrator.
+- [Embedded DevUI](https://openhusky.dev/integrations/devui): One-line pure-JDK `OpenHuskyDevUi` trace waterfall, state diff, branch fork/rewind, and eval export.
+- [Evaluation & Replay](https://openhusky.dev/integrations/eval): Fail-closed cassette replay, `FaultInjector`, majority-vote `LlmJudgeGrader`, `EvalSetDiff`, and HTML reports.
+
+### Production Manual
+
+- [Spring Boot Integration](https://openhusky.dev/manual/spring-boot-integration): `openhusky-spring-boot-starter` multi-provider, multi-agent, `OpenHuskyDurableAutoConfiguration`, and `SmartLifecycle` drain.
+- [Multi-Tenant SaaS](https://openhusky.dev/manual/multi-tenant-saas): JWT `Principal` resolution, BYOK `RunOptionsResolver`, durable `TurnReconciliationPolicy` RBAC, quotas, and GDPR erasure.
+- [End-to-End Recipes](https://openhusky.dev/manual/recipes): Six verified Java 17+ recipes including crash-resilient order refund reconciliation, SaaS copilot, handoffs, Flow, Eval, and MCP.
+- [Production Operations](https://openhusky.dev/manual/production-handbook): SQLite vs. multi-pod PG/MySQL, `V1–V5` migrations, MySQL Connector/J UTC config, rolling cutover, K8s drain, and PromQL alerts.
+- [Testing & Troubleshooting](https://openhusky.dev/manual/testing-and-troubleshooting): Offline stubs, durable fault injection with H2 PG/MySQL modes, HTTP/exception taxonomy, and runbooks.
+- [Examples & Harness](https://openhusky.dev/manual/examples-and-harness): Launch commands for all seven `openhusky-examples` apps and `openhusky-harness`.
+- [FAQ](https://openhusky.dev/manual/faq): Comprehensive Q&A on architecture, virtual threads, Direct vs. Durable execution, crash recovery, storage SPIs, and operations.
+
+### Reference
+
+- [Module Matrix](https://openhusky.dev/reference/modules): Complete 21-module reactor matrix, 18 BOM-managed artifacts, and ArchUnit invariants for v0.7.2.
+- [Configuration](https://openhusky.dev/reference/configuration): Exhaustive Spring Boot `openhusky.*` property table including `openhusky.durable.*` defaults.
+- [Core, AI & Durable API](https://openhusky.dev/reference/api-core): Verified API reference for `openhusky-ai`, `AgentLoop`/`TurnExecutionHost`, `DurableTurnRuntime`, `openhusky-flow`, and `openhusky-eval`.
+- [Session & Protocol API](https://openhusky.dev/reference/api-session-and-agui): Verified SPIs and HTTP routes for `SessionStore`, `JdbcCluster`, `DurableAgUiStreamBridge`, `EventStreamLog`, `/agui/turns`, MCP, A2A, OTel, and Sandbox.
+
+---
+
+## 简体中文文档 (Simplified Chinese Documentation)
+
+### 首页与核心指南
+
+- [首页](https://openhusky.dev/zh/): OpenHusky v0.7.2 总体概览、三层渐进架构与核心特性。
+- [什么是 OpenHusky](https://openhusky.dev/zh/guide/what-is-openhusky): 零框架 Java 17+ 微内核与 JDK 21+ 原生虚拟线程的设计定位。
+- [快速开始](https://openhusky.dev/zh/guide/getting-started): 五分钟构建流式工具调用 Agent 并启动嵌入式 DevUI 调试台。
+- [架构与设计原则](https://openhusky.dev/zh/guide/architecture): 三层渐进式架构与由 15 套 ArchUnit 守卫的 21 模块依赖边界。
+- [架构权衡与设计取舍](https://openhusky.dev/zh/guide/comparison): 可嵌入微内核、纯 JDBC 集群与统一循环背后的工程取舍。
+- [模型与云网关](https://openhusky.dev/zh/guide/providers): `openhusky-ai` 流式协议适配、`RequestAuth`、`DocumentBlock`、`ServerTool`、`ModelCatalog` 与故障转移。
+- [工具与动态挂载](https://openhusky.dev/zh/guide/tools-and-structured-output): `@Tool` 注解、动态 `ToolProvider`、`eagerToolExecution`、0-RTT 结束、`ToolRecoveryPolicy` 与结构化输出。
+- [会话、状态树与控制面](https://openhusky.dev/zh/guide/sessions-and-control): 事件溯源树状会话、`rewindTo`/`fork`、压缩、实时纠偏与定时唤醒。
+- [产物、记忆与知识检索](https://openhusky.dev/zh/guide/memory-and-knowledge): 大输出溢出存储、租户隔离长期记忆与带引用溯源的轻量 RAG。
+- [多 Agent 与编排](https://openhusky.dev/zh/guide/multi-agent-and-flow): 同会话专家交接、后台子代理、A2A 协作与 `openhusky-flow` 确定性编排。
+- [安全护栏、权限与配额](https://openhusky.dev/zh/guide/security-and-multi-tenant): Fail-Closed 权限策略、输入/流式输出护栏、会话隔离与租户配额。
+- [协议与扩展总览](https://openhusky.dev/zh/guide/protocols-and-extensions): AG-UI、MCP、A2A、Agent Skills、JDBC 集群、L0–L4 沙箱、OTel、Flow、DevUI 与评测模块全景。
+- [示例与编程工作台](https://openhusky.dev/zh/guide/examples-and-harness): 7 套可运行离线/在线示例与 `openhusky-harness` 编程工作台导览。
+
+### 持久执行（RFC-028 / RFC-029）
+
+- [持久执行总览](https://openhusky.dev/zh/durable/): Direct 与 Durable 模式对比、基于统一 `AgentLoop` 的 L3 分层架构与六大核心保障。
+- [快速上手](https://openhusky.dev/zh/durable/quickstart): 使用 `JdbcCluster`（H2/PG/MySQL）或 Spring Boot `openhusky.durable.enabled=true` 快速启动持久执行。
+- [执行模型与统一循环](https://openhusky.dev/zh/durable/execution-model): 五层持久实体模型、`TurnExecutionHost`（`DirectTurnHost` vs `DurableTurnHost`）与 `TurnStatus` 状态机。
+- [队列、纠偏与轮次控制](https://openhusky.dev/zh/durable/turn-controls): 按会话严格 FIFO 排队、`(session_id, idempotency_key)` 去重、两阶段 `steer`/`inject` 与协作取消。
+- [人工审批与副作用对账](https://openhusky.dev/zh/durable/interactions): 零密钥跨 Pod `ApprovalMode.SUSPEND`、69 字符 `ohv1:` 幂等键、`ToolRecoveryPolicy` 与 `TurnReconciliationPolicy`。
+- [可续传 SSE 与事件流](https://openhusky.dev/zh/durable/events): `DurableAgUiStreamBridge`、`EventStreamLog`、`open_spans_json` 断线闭合与 `Last-Event-ID` 断点续传。
+- [检查点、回放与分支](https://openhusky.dev/zh/durable/checkpoints): 11 阶段 `ContinuationPhase` 状态机、工具结果记忆化与分支血缘校验。
+- [崩溃恢复矩阵](https://openhusky.dev/zh/durable/recovery): 覆盖 W0–W5 写入窗口、挂起态与基础设施故障的完整自动恢复对照表。
+- [多节点部署与 SPI](https://openhusky.dev/zh/durable/deployment): 三层部署形态、`V1–V5` 数据库迁移、DB UTC 时钟与纯 Java 可插拔 SPI。
+- [端到端示例](https://openhusky.dev/zh/durable/demo): `DurableOrderRefundDemoServer` 完整操作演练（SSE 续传、`SUSPENDED_UNKNOWN_EFFECT` 对账与退款审批）。
+
+### 生态集成与开放协议
+
+- [AG-UI 流式协议](https://openhusky.dev/zh/integrations/ag-ui): `openhusky-agui` v1.0 SSE 服务端、状态增量同步、`ApprovalMode.SUSPEND` 与 `/agui/turns` 持久端点。
+- [MCP 双向协议](https://openhusky.dev/zh/integrations/mcp): MCP `2025-11-25` 多租户客户端、OAuth 2.0/PKCE 与纯 JDK 无状态服务端。
+- [A2A 多代理协作](https://openhusky.dev/zh/integrations/a2a): `openhusky-a2a` JSON-RPC 2.0 + SSE 客户端（`A2aToolkit`）与服务端（`A2aTaskRunner`）。
+- [Agent Skills](https://openhusky.dev/zh/integrations/skills): `openhusky-skills` 渐进式 `SKILL.md` 注册表与层级 `AGENTS.md` 加载器。
+- [多 Pod JDBC 集群](https://openhusky.dev/zh/integrations/cluster): `JdbcCluster` 纯 JDBC 分布式协调、`V1–V5` 迁移脚本与 `SqlDialect` SPI。
+- [L0–L4 执行沙箱](https://openhusky.dev/zh/integrations/sandbox): `openhusky-sandbox` L0–L3 本地/Docker 隔离与 L4 `RemoteSandboxProvider`（`openhusky-sandbox-instabox`）。
+- [OTel 链路与指标](https://openhusky.dev/zh/integrations/otel): OpenTelemetry GenAI 规范追踪、`OtelDurableTurnObserver` 与低基数指标。
+- [轻量编排 Flow](https://openhusky.dev/zh/integrations/flow): 零外部依赖的 `sequential`、`parallel`、`route`、`loop` 与 `whileLoop` 编排器。
+- [嵌入式 DevUI](https://openhusky.dev/zh/integrations/devui): 一行启动的纯 JDK `OpenHuskyDevUi` 瀑布流、State Diff、分支 Fork/Rewind 与评测导出。
+- [离线回放与评测](https://openhusky.dev/zh/integrations/eval): Fail-Closed 轨迹回放、`FaultInjector`、多数投票 `LlmJudgeGrader` 与离线 HTML Diff 报告。
+
+### 生产实战手册
+
+- [Spring Boot 集成手册](https://openhusky.dev/zh/manual/spring-boot-integration): `openhusky-spring-boot-starter` 多模型/多 Agent 装配、`OpenHuskyDurableAutoConfiguration` 与 `SmartLifecycle` 排空。
+- [多租户 SaaS 架构](https://openhusky.dev/zh/manual/multi-tenant-saas): JWT `Principal` 解析、零密钥 BYOK `RunOptionsResolver`、持久对账 RBAC、配额与 GDPR 擦除。
+- [端到端场景配方](https://openhusky.dev/zh/manual/recipes): 6 套经过验证的 Java 17+ 配方（含抗崩溃订单退款对账、企业 SaaS 助手、Handoff、Flow、Eval 与 MCP）。
+- [部署与运维手册](https://openhusky.dev/zh/manual/production-handbook): SQLite vs PG/MySQL、`V1–V5` 迁移、MySQL 时区参数、滚动切流、K8s 停机排空与 PromQL 告警。
+- [测试与故障排查](https://openhusky.dev/zh/manual/testing-and-troubleshooting): 离线桩测试、H2 PG/MySQL 持久故障注入、异常与 HTTP 状态码映射及排查手册。
+- [示例项目与工作台](https://openhusky.dev/zh/manual/examples-and-harness): 7 套 `openhusky-examples` 示例与 `openhusky-harness` 启动指南。
+- [常见问题](https://openhusky.dev/zh/manual/faq): 涵盖架构、虚拟线程、Direct vs Durable、崩溃恢复、存储 SPI 与生产运维的高频问答。
+
+### 参考手册
+
+- [模块与 BOM 矩阵](https://openhusky.dev/zh/reference/modules): v0.7.2 全部 21 个 Reactor 模块、18 个 BOM 发布制品与 ArchUnit 依赖约束。
+- [Spring Boot 配置全览](https://openhusky.dev/zh/reference/configuration): `openhusky.*` 与 `openhusky.durable.*` 全量属性类型与默认值参考表。
+- [核心、模型与持久执行 API](https://openhusky.dev/zh/reference/api-core): `openhusky-ai`、`AgentLoop`/`TurnExecutionHost`、`DurableTurnRuntime`、`openhusky-flow` 与 `openhusky-eval` API 速查。
+- [会话与协议 API](https://openhusky.dev/zh/reference/api-session-and-agui): `SessionStore`、`JdbcCluster`、`DurableAgUiStreamBridge`、`EventStreamLog`、`/agui/turns`、MCP、A2A、OTel 与沙箱 API 速查。

@@ -1,89 +1,137 @@
-# 会话、状态与唤醒
+# 会话、状态树与控制面
 
-生产级 Agent 不是一次性脚本，而是可能跨越数天、多次用户追问、工具失败重试甚至跨 Pod 迁移的长生命周期状态机。OpenHusky 将会话设计为**事件溯源（Event-Sourced）的不可变树结构**，原生支持分支回退、上下文压缩、实时干预、非破坏性注入、异步子代理与持久化定时唤醒。
+OpenHusky `0.7.2` 将每一次会话建模为持久化在 `SessionStore` 中的**事件溯源只追加树（Event-Sourced Append-Only Tree）**。这原生解锁了时间旅行调试（`rewindTo`、`fork`）、无损状态投影（`BranchSnapshot`）、切点安全上下文压缩、具备 3 阶段 `CancelTiming` 遥测的实时控制（`steer`、`followUp`、`abort`、`Command.Inject`）、统一异步子代理与持久化定时唤醒。
 
-## 事件溯源树状会话与状态投影
+## 事件溯源树状会话
 
-`openhusky-session` 采用 Append-Only 树模型存储每一条会话记录（`SessionEntry`），每个节点通过 `parentId` 串联，永不原地覆盖历史：
+OpenHusky 永不原地覆写可变的 `List<Message>`，而是通过 `parentId` 串联追加强类型 `SessionEntry` 记录：
 
-- **`MessageEntry`**：用户、助手与工具结果消息。
-- **`StatePatchEntry`**：按命名空间组织的增量状态补丁（例如 `cart`、`plan`、`billing`），支持 `null` 值语义删除键。
-- **`CompactionEntry`**：记录上下文压缩后的摘要与截断锚点，原始历史仍保留在日志中可供审计。
-- **`ModelChangeEntry` / `ProfileChangeEntry` / `PermissionPolicyChangeEntry`**：记录会话运行期模型切换、同会话 Handoff 与权限策略变更。
-- **`PendingApprovalEntry` / `ApprovalResolutionEntry`**：持久化挂起审批与审批结果，实现无状态跨 Pod 恢复。
+| 条目类型 | 职责说明 |
+| --- | --- |
+| `MessageEntry` | 持久化的 `UserMessage`、`AssistantMessage` 与 `ToolMessage`。 |
+| `StatePatchEntry` | 由工具（`ToolResult.okWithState`）发出的命名空间增量补丁（`null` 值表示删除键）。 |
+| `CompactionEntry` | 在保留完整历史的前提下，以结构化摘要截断替代早期消息的压缩检查点。 |
+| `ModelChangeEntry` | 记录会话运行期切换模型或推理强度（Reasoning Effort）。 |
+| `ProfileChangeEntry` | 零额外 DDL 记录同会话 `AgentProfile` 专家交接。 |
+| `PendingApprovalEntry` | 持久化 HITL 审批检查点（`PENDING` / `RESOLVED` / `SUPERSEDED` / `CANCELLED`）。 |
+| `ApprovalGrantEntry` | 会话级审批授权记录（`approveForSession()`）。 |
+| `SessionInfoEntry` / `CustomEntry` | 元数据、标签或业务自定义审计标记。 |
 
-### `BranchSnapshot` 与 `ActiveSessionWindow`
+### `BranchSnapshot`、`ActiveSessionWindow` 与切点安全压缩
 
-每次加载会话时，内核通过 `SessionProjector` 从当前分支叶子节点回溯投影出两份不可变视图：
+运行开始时，`SessionStore` 从当前分支叶子节点回溯投影出 `BranchSnapshot`（包含物化后的 `Map<String, Map<String, Object>>` 状态、当前激活 `AgentProfile` 与挂起审批）以及从最近有效 `CompactionEntry` 截断出的 `ActiveSessionWindow`。
 
-- **`BranchSnapshot`**：包含当前分支的完整结构化状态（`Map<String, Map<String, Object>>`）、最新活跃 `activeProfileId`、模型绑定与挂起审批信息。
-- **`ActiveSessionWindow`**：从最近一个有效 `CompactionEntry` 截断出的当前活跃消息窗口，直接作为发往 LLM 的上下文输入。
+在每次 LLM 调用前，`ContextPipeline` 调用 `ContextStrategy`（默认基于 Token 预算的 `StructuredCompactor` + `ToolPairSanitizer`）确保：
 
-::: tip 零丢失状态语义
-`StatePatchEntry.patch` 与 `ToolResult.stateDelta` 均严格保留 `null` 值语义（底层使用 `LinkedHashMap` 而非 `Map.copyOf`），以便精确表达"删除某个状态键"而非忽略它。
-:::
+1. 压缩切点（`CompactionCutPoint`）绝不把工具调用与对应结果消息拆散成孤立节点。
+2. 活跃上下文稳定控制在 `ModelSpec.contextWindow()` 以内；即便上游抛出 `ContextOverflowException`，运行时也能触发紧急压缩并透明重试。
 
-## 上下文压缩策略：`ContextStrategy`
+### 分支与时间旅行（`rewindTo`、`fork`、`compactNow`）
 
-随着对话轮次增长，消息窗口会逼近模型上下文上限。`AgentRuntime` 内置基于 Token 预算触发的上下文管理机制：
+```java
+AgentSession session = runtime.openSession("support-101", caller);
+session.prompt("核查订单 ORD-901");
 
-- **预防性压缩**：在单步请求前估算上下文占用，达到阈值时自动调用 `ContextStrategy` 生成摘要并追加 `CompactionEntry`。
-- **溢出自愈重试**：即便上游模型返回 `ContextOverflowException`，运行时也能触发紧急压缩并自动重试当前步骤，避免整轮对话异常崩溃。
-- **大输出溢出卸载**：配合 `OutputOffloadToolInterceptor`，超大工具输出会自动溢出至 `ArtifactStore`（见 [产物、记忆与检索](/zh/guide/memory-and-knowledge)），防止单次工具调用撑爆上下文窗口。
+// 检查历史条目并将活跃叶子指针回退至早期检查点
+List<SessionEntry> branch = session.history();
+session.rewindTo(branch.get(1).id());
 
-## 实时控制与树状操作
+// 或从任意历史节点分叉出一条全新独立会话用于实验对比
+AgentSession forked = session.fork(branch.get(1).id(), "support-101-experiment");
 
-运行中的 `AgentSession` 支持全套实时干预与时间旅行操作（在集群模式下通过 `RunControlPlane` 透明路由到持有 Lease 的 Pod）：
+// 随时手动触发上下文压缩
+session.compactNow();
+```
 
-| 操作 | 方法 | 行为说明 |
-| :--- | :--- | :--- |
-| **实时纠偏** | `session.steer(text)` | 在当前正在执行的工具批次之后立即注入纠偏指令，跳过排队中的剩余工具，引导模型转向 |
-| **追加追问** | `session.followUp(text)` | 将新消息排入队列，等当前 Turn 自然完成后自动衔接执行 |
-| **优雅中止** | `session.abort()` | 触发协作式 `AbortSignal`，安全取消在途 HTTP 流与可中断工具 |
-| **分支回退** | `session.rewind(targetEntryId)` | 将会话头指针非破坏性回退至历史任意节点，旧分支仍完整保留 |
-| **会话分叉** | `session.fork(targetEntryId, newSessionId)` | 从历史节点分叉出一条全新独立会话，用于 A/B 探索或问题复现 |
+## 实时控制：`steer`、`followUp`、`abort` 与 `Command.Inject`
 
-### 非破坏性上下文注入：`Command.Inject`
+无论是单机 JVM 还是多 Pod JDBC 集群，调用方均可通过 `RunControlPlane` 安全干预运行中的轮次：
 
-与会打断后续工具的 `Steer` 不同，`RunControlPlane.Command.Inject` 是一种**非破坏性的步骤边界注入**机制：
+| 操作 | API | 行为语义 |
+| --- | --- | --- |
+| **实时纠偏** | `session.steer(instruction)` | 在当前工具/步骤结束后立即中断，跳过排队中尚未开始的工具，注入纠偏指令并即时重定向模型。 |
+| **追加追问** | `session.followUp(nextPrompt)` | 将后续用户指令排入队列，待当前轮次自然完成后自动接续执行。 |
+| **非破坏性注入** | `session.inject(text)` (`Command.Inject`) | **非破坏性**上下文投递：在步骤边界追加外部通知（如后台子代理汇报或定时任务结果）而**不取消**任何在途工具；会话空闲时按需自动唤醒。 |
+| **优雅中止** | `session.abort(reason)` | 取消活跃 `AbortSignal`（透传至出站 HTTP 流与运行中工具），并以 `RunTerminationReason.ABORTED` 结束。 |
 
-- 若目标会话正在运行：`Inject` 等待当前工具批次完整提交后，将外部事件（如后台子代理完成汇报、定时任务触发或业务系统回调）安全追加到下一步上下文中，**不取消、不跳过**任何在途或排队工具。
-- 若目标会话处于空闲：自动触发唤醒（Wakeup），拉起一次新 Run 处理该注入消息。
+### 三阶段 `CancelTiming` 取消遥测
 
-## 统一异步子代理：`SubagentTool`
+每次中止或打断均在 `RunResult.cancelTimingOptional()` 与 `AgentEvent.RunFinished` 中精确记录三阶段延迟指标：
 
-当主 Agent 需要将耗时研究、并行对比或隔离上下文的子任务委托给专职子代理时，使用统一的 `SubagentTool`：
+- `cancelAcceptedAt()` → `outputStoppedAt()`（`stopLatencyMs()`）：从接收中止信号到停止出站 Token 输出的耗时。
+- `outputStoppedAt()` → `cleanupCompletedAt()`（`cleanupLatencyMs()`）：从停止输出到完成在途工具收尾与租约/会话清理的耗时。
 
-- **同一工具平滑切换同步/异步**：通过工具参数 `wait_seconds` 动态控制——默认等待 `30` 秒，若子代理在时间内完成则直接同步返回结果；若设为 `0` 或超时未完成，则自动转入后台执行（由 `BackgroundSubagentManager` 托管）并立即返回任务句柄。
-- **合并防抖唤醒**：当多个并行子代理在短时间内相继完成时，通过 `subagentCollectWindow`（默认 `200ms`）合并为单条 `Command.Inject` 唤醒父会话，避免惊群重入。
-- **配额与生命周期管控**：可精细配置单会话最大并发子代理数、单会话累计上限、全局并发上限、单任务超时与父会话关闭联动策略（`ParentClosePolicy`），并配套 `SubagentControlToolkit`（查询、追发消息、取消任务）。
+## HITL 审批模式（`BLOCKING` vs. `SUSPEND`）
+
+当 `PermissionPolicy` 返回 `REQUIRE_APPROVAL` 时，可选择 `ApprovalMode.BLOCKING`（在虚拟线程上等待 `ApprovalDecision.Handler` 回调，适合短交互）或 `ApprovalMode.SUSPEND`（持久化 `PendingApprovalEntry`、释放线程与租约、返回 `SUSPENDED_WAITING_APPROVAL`，并可在集群任意 Pod 通过 `resumeApproval(...)` 续跑）。详见 [安全护栏、权限与配额](/zh/guide/security-and-multi-tenant) 与 [人工审批与副作用对账](/zh/durable/interactions)。
+
+## 统一子代理原语：`SubagentTool`
+
+通过单一 `SubagentTool` 将专职子任务委托给隔离的子 `AgentRuntime`：
+
+- **同步快路径（`wait_seconds > 0`）**：父会话最多等待 `wait_seconds`，子代理在窗口内完成则直接同步返回结果。
+- **自动后台升级**：超过 `wait_seconds`（或显式设为 `0`）时自动由 `BackgroundSubagentManager` 接管后台运行并立即返回 `task_id`；完成后经 `subagentCollectWindow` 合并防抖，通过非破坏性 `Command.Inject` 汇报父会话——当装配了 `.durableTurnRuntime(durable)` 时自动经由持久轮次队列唤醒父会话。
 
 ```java
 import dev.openhusky.core.subagent.BackgroundSubagentManager;
+import dev.openhusky.core.subagent.SubagentControlToolkit;
 import dev.openhusky.core.subagent.SubagentTool;
 
-SubagentTool researcherTool = SubagentTool.builder("research_agent", researcherRuntime)
-        .description("委托专职研究代理执行深度资料检索，支持 wait_seconds 控制同步等待或转入后台")
+SubagentTool researchSubagent = SubagentTool.builder(
+        "delegate_research",
+        "将深度文档或代码库调研委托给隔离的专职子代理。",
+        researchRuntime
+)
         .backgroundManager(backgroundManager)
-        .defaultWaitSeconds(30)
+        .defaultWaitSeconds(15)
+        .maxDelegationDepth(3)
+        .readOnly(true)
+        .build();
+
+AgentRuntime parentRuntime = AgentRuntime.builder()
+        .llmClient(client)
+        .model(model)
+        .tool(researchSubagent)
+        .tools(SubagentControlToolkit.tools(backgroundManager)) // 状态查询与取消工具
         .build();
 ```
 
-## 持久化定时唤醒：`ScheduleDispatcher`
+## 持久化定时唤醒：`ScheduleDispatcher` 与 `CronExpression`
 
-对于"10 分钟后复查部署健康度"或"每天 09:00 生成巡检简报"这类长时异步场景，`ScheduleDispatcher` 配合 `ScheduleStore`（内存或 JDBC 持久化）与 `ScheduleToolkit` 提供生产级定时唤醒能力：
+借助 `InMemoryScheduleStore`（单机）或 `JdbcScheduleStore`（带抢占租约的多 Pod 集群）为 Agent 提供一次性延时定时器、周期检查与 5 段式 Cron 调度能力：
 
-- **支持一次性与 Cron 周期调度**：支持延迟唤醒（`scheduleOnceDelay`）、定点唤醒（`scheduleOnceAt`）以及标准 Cron 表达式（`CronExpression`），支持随机 Jitter 削峰与重叠策略（`OverlapPolicy`）。
-- **分布式防重复触发**：多 Pod 部署时通过 `JdbcScheduleStore` 领取租约（`scheduleClaimLease`），确保同一到期任务只触发一次。
-- **防失控安全边界**：内置最短触发间隔（默认 `60s`）、默认过期 TTL（`7d`）、单会话/单租户最大活跃定时数、连续失败转入 `DEAD_LETTER`，以及**无人值守连续自主唤醒上限**（默认 `50` 次，收到人工消息后自动清零）。
-- **条件取消钩子**：支持 `TimerCondition`，例如当某后台子代理提前回报结果时自动取消冗余的兜底定时器。
+```java
+import dev.openhusky.core.schedule.CronExpression;
+import dev.openhusky.core.schedule.ScheduleDispatcher;
+import dev.openhusky.core.schedule.ScheduleToolkit;
 
-::: info Spring Boot 显式启用唤醒组件
-在 `openhusky-spring-boot-starter` 中，`ScheduleDispatcher` 与 `BackgroundSubagentManager` 遵循 Fail-Closed 原则默认关闭，需显式设置 `openhusky.wakeup.enabled=true` 启用。
+ScheduleDispatcher dispatcher = ScheduleDispatcher.builder(runtime)
+        .scheduleStore(scheduleStore)           // InMemoryScheduleStore 或 JdbcScheduleStore
+        .durableTurnRuntime(durableRuntime)   // 可选：将 WAKEUP 唤醒投递至 DurableTurnRuntime
+        .minInterval(Duration.ofSeconds(60))    // 防止高频死循环
+        .defaultMaxFires(100)
+        .maxAutonomousWakeupsWithoutHumanInput(50)
+        .build();
+
+// 可通过 ScheduleToolkit.tools(dispatcher) 注册给模型调用，或以代码方式注册 Cron：
+CronExpression weekdayMorning = CronExpression.parse("0 9 * * 1-5");
+dispatcher.start();
+```
+
+::: warning 自主唤醒熔断保护
+`maxAutonomousWakeupsWithoutHumanInput`（默认 `50`）与 `minInterval`（默认 `60s`）防止无人值守时的无限 LLM 循环；任意人工消息都会通过 `runtime.recordHumanUserTurn(sessionId)` 重置计数器。
 :::
+
+## 延伸至多 Pod 持久控制面与检查点
+
+开启 `DurableTurnRuntime`（`openhusky-cluster-jdbc`）后，上述会话控制能力将全面获得跨节点抗崩溃语义：
+
+- **按会话严格 FIFO 排队与远程控制**：`durable.submit(...)`、`steerTurn(...)`、`injectTurn(...)` 与 `cancelTurn(...)` 依托 `openhusky_durable_session_queues` 与两阶段 `RunControlPlane` 安全跨 Pod 协调——详见 [队列、纠偏与轮次控制](/zh/durable/turn-controls)。
+- **阶段检查点与分支分叉隔离**：`ContinuationCheckpoint` 在数据库时钟 Fencing Lease 保护下原子推进阶段，`rewindTo` / `fork` 同受过期写入防护——详见 [检查点、回放与分支](/zh/durable/checkpoints)。
 
 ## 下一步
 
-- [产物、记忆与检索](/zh/guide/memory-and-knowledge) — 了解大输出溢出卸载、跨会话长期记忆与带引用知识检索
-- [多 Agent 与编排](/zh/guide/multi-agent-and-flow) — 对比 `SubagentTool`、同会话 `Handoff`、`openhusky-flow` 与 A2A 的适用边界
-- [多 Pod JDBC 集群](/zh/integrations/cluster) — 将会话树、控制面与定时唤醒无缝扩展到多副本 K8s 集群
+- [队列、纠偏与轮次控制](/zh/durable/turn-controls) — 深入持久模式下的按会话 FIFO 排队、`steerTurn`、`injectTurn` 与 `cancelTurn`。
+- [检查点、回放与分支](/zh/durable/checkpoints) — 了解持久阶段的检查点恢复、分支血缘校验与时间旅行。
+- [产物、记忆与知识检索](/zh/guide/memory-and-knowledge) — 持久化超大工具输出、跨会话记忆与租户级 RAG 引用。
+- [多 Agent 与编排](/zh/guide/multi-agent-and-flow) — 对比 `SubagentTool`、同会话 `Handoff`、`openhusky-flow` 与 A2A。

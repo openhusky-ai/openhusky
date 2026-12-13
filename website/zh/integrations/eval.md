@@ -1,64 +1,125 @@
-# 离线回放与评测
+# 离线回放与评测（`openhusky-eval`）
 
-修改一段 System Prompt、升级一次模型版本或调整工具描述，很容易在毫不知情的情况下引入隐蔽退化。`openhusky-eval` 提供零框架、无外部网络依赖的**轨迹录制、Fail-Closed 离线回放、混沌故障注入、多数投票 LLM Judge、声明式 `EvalSet` 回归门禁与单文件离线 HTML A/B Diff 报告**。
+`extensions/openhusky-eval` 将 Agent 质量保障从主观抽查转变为**零外部副作用的确定性 CI 工程**。支持脱敏 JSONL 轨迹录制、Fail-Closed 离线工具回放与混沌故障注入、奇数投票 LLM Judge 语义评分、ATIF v1.2 / OpenAI RL 数据集导出，以及面向 Pull Request 的 `EvalSetDiff` 与单文件离线 HTML 对比报告。
 
 ## 依赖引入
 
-```xml
-<dependency>
-    <groupId>dev.openhusky</groupId>
-    <artifactId>openhusky-eval</artifactId>
-    <scope>test</scope>
-</dependency>
+::: code-group
+
+```xml [Maven]
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-bom</artifactId>
+            <version>0.7.2</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+
+<dependencies>
+    <dependency>
+        <groupId>dev.openhusky</groupId>
+        <artifactId>openhusky-eval</artifactId>
+        <scope>test</scope>
+    </dependency>
+</dependencies>
 ```
 
-## 1. 轨迹录制与 Fail-Closed 离线回放
+```kotlin [Gradle (Kotlin DSL)]
+dependencies {
+    testImplementation(platform("dev.openhusky:openhusky-bom:0.7.2"))
+    testImplementation("dev.openhusky:openhusky-eval")
+}
+```
 
-### 录制生产/测试轨迹（`TrajectoryRecorder`）
+:::
 
-将 `TrajectoryRecorder` 挂载到 `AgentRuntime` 后，可自动录制完整对话轨迹为不可变 `TrajectoryCassette`（通过 `JsonlFileTrajectorySink` 落盘，支持 `DefaultSensitiveKeyRedactor` 自动脱敏 API Key / Token / 密码），也可通过 `SessionTrajectoryImporter` 直接从历史 `SessionStore` 导入，并支持导出为标准 OpenAI JSONL 或 ATIF 格式用于微调/RL 数据集。
+## 1. 脱敏轨迹录制与数据集导出
 
-### 零副作用离线回放（`ReplayToolProvider` + `ReplayToolInterceptor`）
-
-回放测试的核心底线是**绝对不能触发真实数据库写入、扣款或外部 HTTP 请求**：
-
-- **`ReplayLlmProvider`**：按录制轨迹重放模型响应流。
-- **`ReplayToolProvider`**：从录制的 Cassette 自动合成 Fail-Closed 桩工具（包含原动态 `ToolProvider`、MCP 工具与 `RunOptions.extraTools`）。若未挂载 `ReplayToolInterceptor` 而误调用桩工具，会直接抛出 `IllegalStateException`，物理隔绝真实副作用。
-- **`ReplayMissPolicy`**：当候选 Prompt 偏离录制轨迹时，可选择 `FAIL_FAST`（严格失败）或自定义策略。
-
-## 2. 确定性混沌测试：`FaultInjector`
-
-在 CI 中验证 Agent 面对工具超时、异常或中途取消时的恢复能力，无需搭建真实故障环境。`FaultInjector` 可在工具调用前按规则精准注入延迟、合成错误结果或抛出异常：
+通过 `OpenHuskyEval.installRecorder(...)` 一行挂载 `TrajectoryRecorder`。内置 `DefaultSensitiveKeyRedactor` 会在写入 `InMemoryTrajectorySink` 或 `JsonlFileTrajectorySink` 前自动脱敏 API Key、Token 与敏感字段：
 
 ```java
-import dev.openhusky.eval.FaultInjector;
-import dev.openhusky.eval.FaultRule;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.eval.*;
+
+InMemoryTrajectorySink sink = new InMemoryTrajectorySink(); // 或 new JsonlFileTrajectorySink(path)
+AgentRuntime.Builder builder = AgentRuntime.builder()
+        .llmClient(client)
+        .model(model)
+        .toolsFrom(new OrderTools());
+
+TrajectoryRecorder recorder = OpenHuskyEval.installRecorder(builder, sink);
+AgentRuntime runtime = builder.build();
+```
+
+此外，还可通过 `SessionTrajectoryImporter` 从已有 `SessionStore` 导入历史轨迹，或导出为 **ATIF v1.2**（`AtifTrajectoryExporter`）与 **OpenAI 微调/RL JSONL**（`OpenAiJsonlTrajectoryExporter`，支持 `ExportMode.FINAL_TURN` 与 `ExportMode.PER_STEP`）。
+
+## 2. Fail-Closed 离线回放与混沌故障注入
+
+在 CI 中验证提示词调整、护栏与工具编排，做到**零外网调用、零真实写库副作用**：
+
+- **`ReplayLlmProvider`**：按步确定性重放录制的 `ChatResponse` 流（完整模拟 `ThinkingDelta`、`TextDelta`、`ToolCall*` 分片及异常）。
+- **`ReplayToolProvider`**：直接从 `TrajectoryCassette` 合成 Fail-Closed 桩工具（覆盖动态 `ToolProvider`、MCP 工具与 `RunOptions.extraTools`）；若未挂载 `ReplayToolInterceptor` 而直接执行桩工具会立刻抛出 `IllegalStateException`。
+- **`ReplayToolInterceptor`**：按 `(toolName, canonicalArgs)` 命中并按 FIFO 返回录制结果（支持 `ignoreArgPaths(...)` 忽略时间戳/UUID 等动态字段）。默认采用 **`ReplayMissPolicy.FAIL_CLOSED_THROW`**（亦可选 **`ReplayMissPolicy.FAIL_CLOSED_ERROR`**），未显式通过 `allowPassthrough(...)` 放行的未命中调用绝不会穿透到真实系统。
+- **`FaultInjector`**：通过 `FaultRule` 在工具回放或执行前精确注入延迟、合成 `ToolResult.error(...)`、运行时异常或 `AbortSignal` 取消。
+
+```java
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.eval.*;
 
 import java.time.Duration;
 
 FaultInjector chaos = FaultInjector.builder()
-        .rule(FaultRule.returnError("lookup_invoice", 1, "upstream 503 service unavailable"))
-        .rule(FaultRule.delay("calculate_refund", Duration.ofMillis(200)))
+        .delay("lookup_order", 1, Duration.ofMillis(150))
+        .returnError("charge_card", 1, "GATEWAY_TIMEOUT")
+        .build();
+
+ReplayToolInterceptor replayTools = ReplayToolInterceptor.builder()
+        .fromCassette(cassette)
+        .ignoreArgPaths("$.requestId", "$.timestamp")
+        .missPolicy(ReplayMissPolicy.FAIL_CLOSED_THROW)
+        .faultInjector(chaos)
+        .build();
+
+AgentRuntime replayRuntime = AgentRuntime.builder()
+        .provider(ReplayLlmProvider.fromCassette(cassette))
+        .model(model)
+        .toolProvider(ReplayToolProvider.fromCassette(cassette))
+        .toolInterceptor(replayTools)
+        .permissionPolicy(PermissionPolicy.allowAll())
         .build();
 ```
 
-## 3. 声明式评测集（`EvalSet`）与多数投票 `LlmJudgeGrader`
+## 3. 多数投票 `LlmJudgeGrader`
 
-`EvalSet` 支持以纯 JSON 文件维护跨团队共享的回归用例集（`EvalSetLoader.fromJson(...)` / `fromPath(...)` / `fromResource(...)`），并由 `EvalSetRunner` 执行两阶段快速失败评测：
+将快速失败的确定性断言与语义评判相结合。`LlmJudgeGrader` 内置三大预设（`RUBRIC`、`RESPONSE_EQUIVALENCE`、`HALLUCINATION_CHECK`），采用 XML 数据围栏防 Prompt 注入、严格 JSON Schema Fail-Closed 解析，并支持**奇数次多数投票**（`votes(3)` / `votes(5)`）：
 
-1. **第一阶段：零成本确定性断言（Fast-Fail）**：先校验工具调用序列（`ToolMatchMode.IN_ORDER` / `ANY_ORDER` / `EXACT`）、禁止调用工具（`forbiddenTools`）、必含子串、最大步数、终止原因与最终会话状态（`expectedFinalState`）。确定性校验未通过的用例直接判定失败，节省 Judge 调用费用。
-2. **第二阶段：结构化 `LlmJudgeGrader` 多数投票**：通过严格 JSON Schema 输出 `{score, passed, reasoning, evidence}`，支持三大预设（`RUBRIC`、`RESPONSE_EQUIVALENCE`、`HALLUCINATION_CHECK`——基于工具输出与 `Citation` 检测幻觉）、XML 数据围栏防 Prompt 注入、Fail-Closed 裁决解析与奇数次多数投票（如 `judgeVotes(3)`）降低模型打分方差。
+```java
+LlmJudgeGrader rubricGrader = LlmJudgeGrader.builder(judgeClient, judgeModel)
+        .rubric("必须确认退款金额（$75.00）、订单号（ORD-901），并引用政策编号 REF-POL-2026。")
+        .passingScore(0.8)
+        .votes(3) // 奇数次多数投票降低评审方差
+        .build();
 
-## 4. CI 回归门禁与单文件 HTML A/B Diff 报告
+// 快捷预设方法：
+// LlmJudgeGrader.responseEquivalence(judgeClient, judgeModel, referenceAnswer)
+// LlmJudgeGrader.hallucinationCheck(judgeClient, judgeModel)
+```
 
-在 PR 门禁中对比 Baseline（v1）与 Candidate（v2）两次 `EvalSetReport`，使用 `EvalSetDiff.compute(...)` 计算 pass^k 变化、退化用例与改进用例，并调用 `HtmlEvalReportRenderer.renderDiff(...)` 生成**单文件、零外链、100% 离线可打开**的交互式 HTML 对比报告，直接作为 GitHub Actions / GitLab CI 产物归档：
+## 4. 声明式 `EvalSet`、`EvalSetRunner`、`EvalSetDiff` 与离线 HTML 报告
+
+通过 `EvalSetLoader`（`fromJson(...)` / `fromPath(...)` / `fromResource(...)`）加载受版本控制的 JSON 用例集，或直接从 `OpenHuskyDevUi` 导出：
 
 ```java
 import dev.openhusky.eval.*;
 
 import java.nio.file.Path;
 
-EvalSet suite = EvalSetLoader.fromPath(Path.of("src/test/resources/evals/refund-suite.json"));
+EvalSet suite = EvalSetLoader.fromPath(Path.of("evals/refund-regression.json"));
 
 EvalSetReport baseline = EvalSetRunner.builder(baselineRuntime)
         .judge(judgeClient, judgeModel)
@@ -72,16 +133,24 @@ EvalSetReport candidate = EvalSetRunner.builder(candidateRuntime)
         .build()
         .run(suite);
 
-EvalSetDiff diff = EvalSetDiff.compute(baseline, candidate);
+// 计算 CI 回归差异（支持 GateMode.PASS_POWER_K 与 GateMode.PASS_AT_K）
+EvalSetDiff diff = EvalSetDiff.compute(baseline, candidate, EvalSetDiff.GateMode.PASS_POWER_K);
+
+// 生成零外链、100% 离线可打开的单文件 HTML Diff 报告
 HtmlEvalReportRenderer.writeDiff(Path.of("target/eval-diff.html"), baseline, candidate);
 
-if (!diff.regressions().isEmpty()) {
+if (diff.hasRegressions()) {
     throw new AssertionError("检测到评测退化用例: " + diff.regressions());
 }
 ```
 
+::: tip Fast-Fail 成本优化
+`EvalSetRunner` 总是优先执行零成本确定性校验（`ToolMatchMode`、`forbiddenTools`、`requiredSubstrings`、`expectedFinalState`、`expectedTerminationReason`、`maxSteps`），若用例在确定性阶段已失败则自动跳过 `LlmJudgeGrader`。
+:::
+
 ## 下一步
 
-- [嵌入式 DevUI](/zh/integrations/devui) — 一键将真实调试会话导出为 `EvalSet` JSON
-- [端到端场景配方](/zh/manual/recipes) — 查看完整的 CI 评测门禁与 JUnit 5 集成配方
-- [测试、异常体系与故障排查手册](/zh/manual/testing-and-troubleshooting) — 掌握全套 100% 离线测试技巧
+- [嵌入式 DevUI](/zh/integrations/devui) — 一键将真实调试会话导出为 `EvalSet` JSON 与 Cassette。
+- [检查点、回放与分支](/zh/durable/checkpoints) — 了解 `SessionTrajectoryImporter` 如何将持久会话树转换为可回放轨迹。
+- [端到端场景配方](/zh/manual/recipes) — 复制完整的离线 CI 回归门禁配方。
+- [测试、异常体系与故障排查手册](/zh/manual/testing-and-troubleshooting) — 掌握 JUnit 5 与 CI 流水线的离线测试实践。

@@ -1,80 +1,97 @@
-# 核心与扩展 API 速查
+# 核心、模型与持久执行 API 速查
 
-本页汇总 `openhusky-ai`、`openhusky-core`、`openhusky-flow` 与 `openhusky-eval` 的核心类型与常用入口，便于日常开发快速查阅。
+本页汇总 OpenHusky `0.7.2` 中 `openhusky-ai`、`openhusky-core`（含统一执行内核与 `core.durable`）、`openhusky-flow` 与 `openhusky-eval` 的公开接口、枚举与关键入口，所有类型与方法签名均已核对自源码。
 
-## `openhusky-ai`（模型网关）
+## 1. `openhusky-ai`（模型网关 `dev.openhusky.ai.*`）
 
 | 类型 | 关键方法 / 成员 | 说明 |
 | :--- | :--- | :--- |
-| **`Providers`** | `openai`, `openaiResponses`, `anthropic`, `gemini`, `azureOpenAi`, `azureOpenAiResponses`, `azureOpenAiLegacy`, `vertexAiGemini`, `vertexAiGeminiExpress`, `volcengineArk`, `deepseek`, `qwen`, `zhipu`, `mistral`, `openRouter`, `ollama`, `litellm` | 线级 `LlmProvider` 便捷工厂 |
-| **`RequestAuth`** | `bearer(Supplier)`, `header(name, Supplier)`, `dynamicHeaders(Supplier)`, `none()` | 每请求动态鉴权/签名 SPI |
-| **`ProviderConfig`** | `builder(providerId, baseUrl)`, `sharedObjectMapper()`, `sharedHttpClient()` | 连接/读/流式超时、代理与共享序列化/HTTP 客户端 |
-| **`LlmClient`** | `of(provider)`, `withInterceptor(interceptor)`, `stream(...)`, `complete(...)`, `ping(model)` | 带拦截器链的统一调用入口 |
+| **`Providers`** | `openai`, `openaiResponses`, `anthropic`, `gemini`, `azureOpenAi`, `azureOpenAiResponses`, `azureOpenAiLegacy`, `vertexAiGemini`, `vertexAiGeminiExpress`, `volcengineArk`, `deepseek`, `qwen`, `zhipu`, `mistral`, `openRouter`, `ollama`, `litellm`, `forConfig` | 线级 `LlmProvider` 便捷工厂 |
+| **`RequestAuth`** | `bearer(Supplier)`, `header(name, Supplier)`, `dynamicHeaders(Supplier)`, `none()` | 每请求动态鉴权/签名 SPI（Azure Entra ID / GCP ADC / STS） |
+| **`ProviderConfig`** | `builder(providerId, baseUrl)`, `sharedObjectMapper()`, `effectiveHttpClient()` | 三层超时（默认 `connect=30s`、`read=5m`、`streamIdle=120s`、`streamTotal=30m`）与共享序列化/HTTP 客户端 |
+| **`LlmClient`** | `of(provider)`, `builder(provider).interceptor(...).build()`, `stream(...)`, `complete(...)`, `ping(model)` | 带拦截器链的统一调用入口 |
 | **`FallbackProvider`** | `new FallbackProvider(routes, cooldown, clock)`, `of(Route...)` | 多路由故障转移与冷却保护 |
-| **`RetryInterceptor`** | `defaults()` | 指数退避 + Jitter 智能重试 |
+| **`RetryInterceptor`** | `defaults()`, `builder()` | 指数退避 + Jitter 智能重试 |
 | **`ModelCatalog`** | `defaults()`, `fromJson(...)`, `mergeFromJson(...)`, `find(id)`, `require(id)`, `calculateCost(...)` | 外置 JSON 模型目录与前缀/快照归一化匹配 |
-| **`ContentBlock`** | `TextBlock`, `ImageBlock`, `DocumentBlock.fromBase64(...)`, `ThinkingBlock`, `ToolCallBlock` | 统一多模态内容块（`sealed interface`） |
+| **`ContentBlock` & `Message`** | `Message.{UserMessage, AssistantMessage, ToolMessage}`；`ContentBlock.{TextBlock, ImageBlock, DocumentBlock, ThinkingBlock, ToolCallBlock, ToolResultBlock}` | 统一多模态结构（`sealed interface`） |
 | **`ServerTool`** | `webSearch()`, `codeExecution()`, `urlContext()`, `raw(JsonNode)` | 模型服务端内置工具声明 |
 | **`HuskyExecutors`** | `newVirtualOrCachedExecutor(prefix)`, `newThreadFactory(...)`, `startThread(...)`, `isVirtual()`, `close(exec)` | Java 17 兼容、JDK 21+ 自动虚拟线程抽象 |
 
-## `openhusky-core`（运行时内核）
+## 2. `openhusky-core`（运行时内核 `dev.openhusky.core.*`）
+
+### 统一执行内核（`core.runtime` — RFC-029）
+
+Direct 模式与 Durable 模式共享同一套 `AgentLoop` 推理循环，通过 `TurnExecutionHost` 参数化边界持久化与恢复行为：
+
+| 类型 | 可见性 | 职责与核心入口 |
+| :--- | :--- | :--- |
+| **`AgentLoop`** | 包级私有（`core.runtime`） | 统一 4 阶段轮次驱动：`runTurn(TurnFrame, Phase, TurnExecutionHost)`（`Phase.INPUT`、`MODEL`、`BATCH`、`POST_BATCH`） |
+| **`TurnExecutionHost`** | 包级私有（`core.runtime`） | 主循环宿主 SPI，由 `DirectTurnHost` 与 `DurableTurnHost` 分别实现 |
+| **`AgentLoop.DirectTurnHost<T>`** | 私有内部类（`core.runtime`） | 进程内直连宿主，支撑 `AgentSession.prompt()` / `promptStructured()` 与 `EagerToolDispatcher` |
+| **`DurableTurnHost`** | 包级私有（`core.runtime`） | 持久宿主：校验会话分支血缘、步级落盘 `ContinuationCheckpoint`、驱动 `ToolExecutionJournal` WAL 与 `ToolRecoveryPolicy`，并禁用 `EagerToolDispatcher` |
+| **`DurableExecutionBridge`** | **公开**（`core.runtime`） | 窄执行桥接入口 `DurableExecutionBridge.forRuntime(runtime).executeTurn(ExecutionRequest)`，返回 `ExecutionOutcome`（`OutcomeKind`：`COMPLETED`、`SUSPENDED_WAITING_APPROVAL`、`SUSPENDED_UNKNOWN_EFFECT`、`YIELDED`、`CANCELLED`、`FAILED_PERMANENT`、`FAILED_TRANSIENT`、`SESSION_QUARANTINED`、`LEASE_LOST`、`FORCED_SHUTDOWN`） |
+| **`RunOptionsResolver`** | **公开**（`core.runtime`） | 协议无关的函数式 SPI `resolve(ResolveContext)`，在持久轮次认领或唤醒时动态水合 BYOK `LlmClient`、`ModelSpec` 与收紧策略 |
 
 ### 运行时、会话与控制
 
 | 类型 | 关键方法 / 成员 | 说明 |
 | :--- | :--- | :--- |
-| **`AgentRuntime`** | `builder()`, `openSession(sessionId, principal)`, `shutdownGracefully(timeout)` | 不可变共享运行时实例 |
-| **`AgentSession`** | `prompt(...)`, `promptStructured(...)`, `resumeApproval(id, decision)`, `steer(...)`, `followUp(...)`, `abort()`, `rewind(entryId)`, `fork(...)`, `setModel(...)`, `setActiveProfile(id)`, `setPermissionPolicy(...)` | 单会话状态机操作句柄 |
+| **`AgentRuntime`** | `builder()`, `toBuilder()`, `openSession(sessionId, principal)`, `durableExecutionBridge()`, `turnStore()`, `toolExecutionJournal()`, `approvalStore()`, `runOptionsResolver()`, `shutdownGracefully(timeout)` | 不可变共享运行时实例 |
+| **`AgentSession`** | `prompt(...)`, `promptStructured(...)`, `resumeApproval(id, decision)`, `steer(...)`, `followUp(...)`, `inject(...)`, `abort(...)`, `compactNow()`, `rewindTo(...)`, `fork(...)`, `setModel(...)`, `setActiveProfile(id)`, `setPermissionPolicy(...)` | 单会话操作句柄（持久模式会话禁止 Direct 内联写入，违规抛 `DurableSessionConflictException`） |
 | **`RunOptions`** | `builder().model(...).llmClient(...).permissionPolicy(...).toolAttribute(key, val).extraTools(...).toolProvider(...).toolFilter(...).inputGuardrail(...).outputStreamGuardrail(...)` | 单次运行覆盖参数与 BYOK 入口 |
-| **`RunResult`** | `terminationReason()`, `stepsExecuted()`, `totalUsage()`, `pendingApproval()`, `finalMessage()` | 运行结果与终止原因枚举（`RunTerminationReason`） |
-| **`StructuredOutputOptions`** | `builder().schemaName(...).strict(true).maxValidationRetries(2)` | 强类型结构化输出选项（配合 `StructuredRunResult<T>`） |
-| **`RunControlPlane`** | `Command.Abort`, `Command.Steer`, `Command.FollowUp`, `Command.Inject` | 跨 Pod 控制面与非破坏性步骤边界注入 |
+| **`RunResult`** | `terminationReason()`, `stepsExecuted()`, `turnsExecuted()`, `totalUsage()`, `pendingApproval()`, `finalText()` | 运行结果与终止原因枚举（`RunTerminationReason`） |
+| **`AgentEvent`** | `RunStarted`, `TurnStarted`, `StepStarted`, `StepFinished`, `TextDelta`, `ThinkingDelta`, `ToolCallDelta`, `ToolCallStarted`, `ToolCallProgress`, `ToolCallFinished`, `ApprovalRequested`, `ApprovalResolved`, `StateDelta`, `SteeringApplied`, `ContextInjected`, `BackgroundTaskUpdated`, `ScheduleUpdated`, `CompactionApplied`, `ModelChanged`, `AgentHandoff`, `DoomLoopDetected`, `GuardrailTriggered`, `QuotaExceeded`, `TurnFinished`, `RunFinished`, `RunError` | `sealed interface` 强类型运行时事件流 |
+
+### 持久执行 API（`dev.openhusky.core.durable.*`）
+
+| 类型 | 关键方法 / 成员 | 说明 |
+| :--- | :--- | :--- |
+| **`DurableTurnRuntime`** | `builder(AgentRuntime)`（`turnStore`、`toolExecutionJournal`、`approvalStore`、`workerEnabled`、`autoStart`、`maxConcurrentTurns`、`pollInterval`、`heartbeatInterval`、`reaperInterval`、`cleanupInterval`、`turnRetention`、`baseRetryBackoff`、`maxRetryBackoff`、`defaultMaxAttempts`、`defaultMaxYields`、`maxCleanupAttempts`、`quotas`、`reconciliationPolicy`、`inputSanitizer`、`runOptionsResolver`、`clock`、`observer`）；公开方法：`submit`、`getTurn`、`getTurnView`、`listTurns`、`cancelTurn`、`steerTurn`、`injectTurn`、`resumeApproval`、`listUnknownEffects`、`reconcileUnknownEffect`、`awaitCompletion`、`processNextTurnOnce`、`reclaimStaleOnce`、`purgeExpiredOnce`、`shutdownGracefully`、`close` | 持久轮次运行时核心编排器，所有操作强制校验 `Principal` |
+| **`TurnStore`** | `submit`、`claimNextRunnable`、`renewHeartbeat`、`updateCheckpoint`、`suspend`、`yieldForShutdown`、`requeueForRetry`、`markTerminal`、`quarantineSessionAndFailTurn`、`reclaimStaleRunning`、`requestCancel`、`recordApprovalAndResume`、`purgeTerminalTurns`、`queryMetrics`、`isDurableMode`、`isQuarantined`、`getQuarantineReason` | 纯 Java 持久队列与检查点 SPI（内置 `InMemoryTurnStore`、`JdbcTurnStore`） |
+| **`TurnSubmission`** | `builder(sessionId, promptText)` / `text(sessionId, promptText)`、`turnId`（<=96）、`idempotencyKey`（<=128）、`inputContent`、`source`、`modelId`、`providerId`、`profileId`、`metadata`、`maxAttempts`、`maxYields`、`nextAttemptAt`、`computePayloadDigest()` | 经过校验与摘要计算的持久轮次提交对象 |
+| **`TurnRecord` & `TurnView`** | `TurnRecord`（含 `executionGeneration`、`leaseFencingToken`、`executionIncarnation`、`ownership()`、`toView()`）；`TurnView`（对 HTTP/AG-UI 脱敏投影，隐藏内部栅栏令牌与原始堆栈） | 持久轮次全量存储记录与对外安全视图 |
+| **`TurnStatus`** | `QUEUED`、`RUNNING`、`SUSPENDED_WAITING_APPROVAL`、`SUSPENDED_UNKNOWN_EFFECT`、`COMPLETED`、`FAILED`、`CANCELLED`（`isTerminal()`、`isSuspended()`、`isActive()`） | 7 态持久轮次生命周期枚举 |
+| **`ContinuationPhase` & `ContinuationCheckpoint`** | 11 阶段枚举：`INITIAL_INPUT_PENDING`、`MODEL_STEP_PENDING`、`TOOL_BATCH_PENDING`、`APPROVAL_PENDING`、`APPROVAL_DECISION_READY`、`UNKNOWN_EFFECT_PENDING`、`POST_BATCH_PENDING`、`FINALIZATION_PENDING`、`CANCEL_CLEANUP_PENDING`、`FAILURE_CLEANUP_PENDING`、`TERMINAL` | 抗崩溃步级恢复状态机与持久化检查点 |
+| **`DurableOwnership` & `ClaimedTurn`** | `DurableOwnership(ownerInstanceId, executionGeneration, leaseFencingToken, executionIncarnation)` | 每次写轮次或工具日志时强校验的四元组所有权凭证 |
+| **`ToolExecutionJournal`** | `recordDispatched`、`recordFinishedAtomic`、`casRetryApprovedToDispatched`、`recordOrMarkUnknown`、`markUnknown`、`flushPendingReconciledStatePatches`、`reconcile`、`get`、`listByAssistantEntry`、`listByTurn`、`listAuditByTurn` | 预写式工具执行日志 SPI（内置 `InMemoryToolExecutionJournal`、`JdbcToolExecutionJournal`） |
+| **`JournalEntry` / `JournalEntryStatus` / `JournalResultPayload`** | `JournalEntryStatus`：`DISPATCHED`、`COMPLETED`、`FAILED`、`UNKNOWN`、`RECONCILED`、`RETRY_APPROVED`、`SKIPPED`；`JournalResultPayload.fromToolResult(...)` | 持久日志条目、状态与多模态/状态补丁载荷 |
+| **`ToolRecoveryPolicy`** | `AUTO_RETRY`（仅限只读工具默认）、`SUSPEND_FOR_RECONCILIATION`（**非只读工具 Fail-Closed 默认**）、`FAIL_TO_MODEL` | 工具执行中途崩溃/超时的恢复策略枚举 |
+| **`TurnReconciliationPolicy` / `ReconciliationResolution` / `ReconciliationOutcome`** | `TurnReconciliationPolicy.canReconcile(operator, turn, unknownEffect, resolution)`（默认 `denyAll()`）；`ReconciliationResolution.{supplyResult, allowRetry, failToModel, cancelTurn}`；`ReconciliationOutcome(turn, journalEntry, auditEntry, turnResumed)` | 未知副作用人工核账权限策略、决议与审计结果 |
+| **`ApprovalStore` & `DurableApprovalRecord`** | `recordDecision`、`tryRecordIfAbsent`、`markCancelledIfNotDecided`、`getDecision`、`markApplied` | 跨模式统一幂等人工审批持久化 SPI |
+| **`DurableTurnObserver` / `TurnQuotas` / `AdmissionInputSanitizer`** | `DurableTurnObserver` 生命周期回调；`TurnQuotas(maxQueuedPerSession, maxQueuedPerTenant)`；`AdmissionInputSanitizer` 准入同步脱敏 | 可观测性、排队配额与准入脱敏 SPI |
+| **持久异常体系** | `DurableException`、`DurableInfrastructureException`（`503`）、`StaleTurnOwnershipException`（`409`）、`DurableSessionConflictException`（`409`）、`SessionQuarantinedException`（`409`）、`TurnIdempotencyConflictException`（`409`）、`ReconciliationDeniedException`（`403`） | 持久执行专属受检/运行时异常与 HTTP 映射 |
 
 ### 工具、权限、护栏与配额
 
 | 类型 | 关键方法 / 成员 | 说明 |
 | :--- | :--- | :--- |
-| **`@Tool` / `@ToolParam`** | `name`, `description`, `readOnly`, `executionMode`, `endsTurnOnSuccess` | 声明式 Java 工具注解 |
-| **`ToolContext` / `ToolContextKey<T>`** | `principal()`, `idempotencyKey()`, `get(key)`, `require(key)`, `state(ns)`, `stateValue(ns, k, cls)`, `emitProgress(msg)` | 类型安全工具上下文与会话状态只读视图 |
+| **`@Tool` / `@ToolParam`** | `name`, `description`, `readOnly`, `recoveryPolicy`, `mode` (`SEQUENTIAL` / `PARALLEL_SAFE`), `endsTurnOnSuccess`, `timeoutSeconds` | 声明式 Java 工具注解 |
+| **`ToolContext` / `ToolContextKey<T>`** | `principal()`, `idempotencyKey()`（69 字符 `ohv1:<sha256>`）, `get(key)`, `require(key)`, `state(ns)`, `stateValue(ns, k, cls)`, `emitProgress(msg)` | 类型安全工具上下文与会话状态只读视图 |
 | **`ToolProvider`** | `resolve(ToolResolutionContext)` | 按步、按租户、按状态动态解析工具目录 |
-| **`PermissionPolicy`** | `failClosed()`, `readOnly()`, `allowAll()`, `strictest(a, b)` | 工具权限判定与最严收紧组合 |
-| **`ApprovalDecision`** | `approveOnce()`, `approveOnceWithModifiedArgs(...)`, `approveSession()`, `reject(reason)` | HITL 审批结果与参数改写 |
-| **`InputGuardrail`** | `ExecutionMode.BLOCKING`, `ExecutionMode.PARALLEL_TRIPWIRE`, `Result.{Allow,Modify,Block}` | 内核输入护栏 SPI（内置 `RegexPiiGuardrail`） |
-| **`OutputStreamGuardrail`** | `openSession(ctx)`, `ChunkAction.{Emit,Hold,Block}`, `FinalAction.{Pass,Rewrite,Block}` | 流式滑窗输出护栏（内置 `KeywordBlocklistGuardrail`、`SlidingWindowBatchOutputGuardrail`） |
+| **`PermissionPolicy`** | `failClosed()`, `readOnly()`, `requireApprovalForWrites()`, `allowAll()`, `strictest(a, b)` | 工具权限判定与最严收紧组合 |
+| **`ApprovalDecision`** | `approveOnce()`, `approveOnceWithModifiedArgs(...)`, `approveForSession()`, `reject(reason)` | HITL 审批结果与参数改写 |
+| **`InputGuardrail` & `OutputStreamGuardrail`** | `ExecutionMode.{BLOCKING, PARALLEL_TRIPWIRE}`；`RegexPiiGuardrail`、`KeywordBlocklistGuardrail`、`SlidingWindowBatchOutputGuardrail` | 内核输入与流式输出护栏 |
 | **`QuotaPolicy`** | `acquireRun(...)`, `checkBeforeStep(...)`, `recordStepUsage(...)`, `releaseRun(...)` | 跨 Run 租户配额 SPI（内置 `InMemoryTenantQuotaPolicy`） |
 
 ### 产物、记忆、知识、Handoff、计划与唤醒
 
 | 类型 | 关键方法 / 成员 | 说明 |
 | :--- | :--- | :--- |
-| **`ArtifactStore` / `ArtifactToolkit`** | `put(...)`, `readUtf8Slice(...)`, `list(...)`；`ArtifactToolkit.tools(store)`；`OutputOffloadToolInterceptor.spillingTo(store, maxChars)` | 多 Pod 大输出溢出存储与安全分页切片回读 |
-| **`MemoryStore` / `MemoryToolkit`** | `upsert(...)`, `search(...)`, `deleteByPrincipal(tenantId, principalId)`；`MemoryToolkit.tools(store)`；`AsyncMemoryIngestionListener` | 租户隔离长期记忆、后台异步沉淀与 GDPR 清理 |
-| **`KnowledgeRetriever` / `KnowledgeToolkit`** | `retrieve(KnowledgeRequest)`；`KnowledgeToolkit.tool(retriever)`；`Citation.extractFromDetails(details)` | 轻量 RAG SPI 与结构化引用溯源 |
-| **`AgentProfile` / `HandoffTool`** | `AgentProfile.builder(id).tools(...).handoffTargets(...).sticky(true)` | 同会话零复述专家切换（自动生成 `transfer_to_<id>`） |
-| **`PlanToolkit`** | `tools()`, `guidance()`, `TOOL_UPDATE_PLAN`, `STATE_NAMESPACE` (`"plan"`) | 基于 `StatePatchEntry` 的结构化任务计划 |
-| **`SubagentTool` / `ScheduleDispatcher`** | `SubagentTool.builder(name, runtime).backgroundManager(...)`；`ScheduleDispatcher.builder(runtime)` | `wait_seconds` 同步/异步统一子代理与持久化定时唤醒 |
+| **`ArtifactStore` / `ArtifactToolkit`** | `put(...)`, `readUtf8Slice(...)`, `list(...)`；`OutputOffloadToolInterceptor.spillingTo(store, maxChars)` | 多 Pod 大输出溢出存储与切片回读 |
+| **`MemoryStore` / `MemoryToolkit`** | `upsert(...)`, `search(...)`, `deleteByPrincipal(tenantId, principalId)`；`AsyncMemoryIngestionListener` | 租户隔离长期记忆与 GDPR 清理 |
+| **`KnowledgeRetriever` / `KnowledgeToolkit`** | `retrieve(KnowledgeRequest)`；`Citation.extractFromDetails(details)` | 轻量 RAG SPI 与引用溯源 |
+| **`AgentProfile` / `HandoffTool`** | `AgentProfile.builder(id).tools(...).handoffTargets(...).sticky(true)` | 同会话零复述专家切换（`transfer_to_<id>`） |
+| **`PlanToolkit`** | `tools()`, `guidance()`, `TOOL_UPDATE_PLAN`, `STATE_NAMESPACE`（`"plan"`） | 基于 `StatePatchEntry` 的结构化任务计划 |
+| **`SubagentTool` / `ScheduleDispatcher`** | `SubagentTool.builder(name, runtime).backgroundManager(...)`；`ScheduleDispatcher.builder(runtime)` | `wait_seconds` 统一子代理与持久化定时唤醒 |
 
-## `openhusky-flow`（轻量确定性编排）
+## 3. `openhusky-flow` & `openhusky-eval`
 
-| 类型 | 关键方法 / 成员 | 说明 |
-| :--- | :--- | :--- |
-| **`Flows`** | `run(root, ctx)`, `agent(name, runtime)`, `step(name, [key], fn)`, `sequential(...)`, `parallel(...)`, `route(...)`, `loop(...)`, `whileLoop(...)` | 流式工作流编排与执行入口 |
-| **`FlowContext`** | `builder(sessionId).input(...).principal(...).observer(...).build()`, `getString(key)`, `put(key, val)`, `loopIteration()` | 线程安全黑板与隔离并行子会话派生 |
-| **`FlowResult`** | `status()` (`FlowStatus`), `output()`, `outputs()`, `totalUsage()`, `branchResults()`, `pendingApproval()`, `suspendedSessionId()`, `suspendedNodeName()` | 工作流执行结果与挂起审批透传 |
-| **`FailurePolicy`** | `FAIL_FAST`, `COLLECT_ALL` | 并行扇出失败处理策略 |
-
-## `openhusky-eval`（离线回放与评测）
-
-| 类型 | 关键方法 / 成员 | 说明 |
-| :--- | :--- | :--- |
-| **`TrajectoryRecorder`** | 挂载至 `AgentRuntime`，配合 `JsonlFileTrajectorySink` / `DefaultSensitiveKeyRedactor` | 录制脱敏轨迹 `TrajectoryCassette` |
-| **`ReplayLlmProvider` / `ReplayToolProvider`** | `ReplayToolProvider.fromCassette(cassette)` + `ReplayToolInterceptor` | 100% 离线、Fail-Closed 零副作用轨迹回放 |
-| **`FaultInjector` / `FaultRule`** | `FaultRule.returnError(...)`, `delay(...)`, `throwException(...)`, `abort(...)` | CI 确定性混沌故障注入 |
-| **`LlmJudgeGrader`** | `Preset.{RUBRIC, RESPONSE_EQUIVALENCE, HALLUCINATION_CHECK}` | 严格 JSON Schema + 奇数多数投票裁判 |
-| **`EvalSetLoader` / `EvalSetRunner`** | `fromJson(...)`, `fromPath(...)`, `fromResource(...)`；`EvalSetRunner.builder(runtime).judge(...).run(suite)` | 声明式评测集加载与两阶段快速失败执行 |
-| **`EvalSetDiff` / `HtmlEvalReportRenderer`** | `EvalSetDiff.compute(baseline, candidate)`；`renderDiff(...)` / `writeDiff(...)` | CI 回归对比与单文件离线 HTML 报告渲染 |
+| 模块 | 核心类型与方法 |
+| :--- | :--- |
+| **`openhusky-flow`** | `Flows.{run, agent, step, sequential, parallel, parallelBuilder, route, loop, whileLoop}`、`FlowContext`、`FlowResult`（`FlowStatus`）、`FailurePolicy.{FAIL_FAST, COLLECT_ALL}`、`SessionIsolation.{SHARED, ISOLATED_CHILD}` |
+| **`openhusky-eval`** | `TrajectoryRecorder`、`ReplayLlmProvider` / `ReplayToolProvider` / `ReplayToolInterceptor`、`FaultInjector` / `FaultRule`、`LlmJudgeGrader`、`EvalSetLoader` / `EvalSetRunner` / `EvalSetDiff` / `HtmlEvalReportRenderer` |
 
 ## 下一步
 
-- [会话、集群与协议 API 速查](/zh/reference/api-session-and-agui) — 查阅 Session、JDBC Cluster、AG-UI、MCP、A2A、DevUI、OTel 与 Sandbox API
+- [会话、集群与协议 API 速查](/zh/reference/api-session-and-agui) — 查阅 `JdbcCluster`、`DurableAgUiStreamBridge`、`EventStreamLog`、`/agui/turns`、`OtelDurableTurnObserver`、MCP、A2A、DevUI 与 Sandbox API
 - [模块矩阵与依赖边界](/zh/reference/modules) — 核对模块坐标与依赖方向

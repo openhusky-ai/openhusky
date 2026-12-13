@@ -1,6 +1,6 @@
 # Getting Started
 
-Build a streaming tool-calling agent in pure Java 17+ (native Virtual Threads on JDK 21+) and inspect every step in the embedded DevUI in under five minutes.
+Build a streaming tool-calling agent in pure Java 17+ (native Virtual Threads on JDK 21+) and inspect every step in the embedded DevUI in under five minutes—then scale the exact same agent to crash-resilient durable execution.
 
 ## Prerequisites
 
@@ -8,7 +8,7 @@ Build a streaming tool-calling agent in pure Java 17+ (native Virtual Threads on
 - **Maven 3.9+** or **Gradle 8+**
 - An API key for OpenAI, Anthropic, Google Gemini, Azure OpenAI, or any OpenAI-compatible gateway (or run completely offline with a stub `LlmProvider`)
 
-## 1. Add the OpenHusky BOM (`0.7.1`)
+## 1. Add the OpenHusky BOM (`0.7.2`)
 
 Import `openhusky-bom` so every module version stays aligned. Add `openhusky-core` for the runtime and `openhusky-devui` for the one-line visual inspector.
 
@@ -20,7 +20,7 @@ Import `openhusky-bom` so every module version stays aligned. Add `openhusky-cor
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.1</version>
+            <version>0.7.2</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -41,7 +41,7 @@ Import `openhusky-bom` so every module version stays aligned. Add `openhusky-cor
 
 ```kotlin [Gradle (Kotlin DSL)]
 dependencies {
-    implementation(platform("dev.openhusky:openhusky-bom:0.7.1"))
+    implementation(platform("dev.openhusky:openhusky-bom:0.7.2"))
     implementation("dev.openhusky:openhusky-core")
     implementation("dev.openhusky:openhusky-devui")
 }
@@ -91,7 +91,7 @@ public final class OrderTools {
 
 ## 3. Run Your First Streaming Agent
 
-Wire an `LlmProvider`, a `ModelSpec` from `ModelCatalog.defaults()`, your `@Tool` bean, and a fail-closed `PermissionPolicy`:
+Wire an `LlmClient` over `Providers`, a `ModelSpec` from `ModelCatalog.defaults()`, your `@Tool` bean, and a fail-closed `PermissionPolicy`:
 
 ```java
 import dev.openhusky.ai.catalog.ModelCatalog;
@@ -110,9 +110,8 @@ public final class QuickstartApp {
 
     public static void main(String[] args) {
         ModelSpec model = ModelCatalog.defaults().require("gpt-4.1");
-        LlmClient client = LlmClient.builder(Providers.openai(System.getenv("OPENAI_API_KEY")))
-                .interceptor(RetryInterceptor.defaults())
-                .build();
+        LlmClient client = LlmClient.of(Providers.openai(System.getenv("OPENAI_API_KEY")))
+                .withInterceptor(RetryInterceptor.defaults());
 
         try (AgentRuntime runtime = AgentRuntime.builder()
                 .llmClient(client)
@@ -163,6 +162,39 @@ try (AgentRuntime runtime = buildRuntime();
 
 Open `http://127.0.0.1:8089` in your browser. Every live run can be exported with one click as a declarative `EvalSet` JSON or replay cassette for CI regression testing.
 
+## 5. Scale to Durable Execution (Zero Rewrite)
+
+Because OpenHusky runs both direct and durable modes over the **same unified `AgentLoop`**, graduating `QuickstartApp` to crash-resilient multi-Pod execution requires **no changes** to `OrderTools`, prompts, or policies. Simply add `openhusky-cluster-jdbc`, wire `JdbcCluster` into `AgentRuntime`, and wrap it with `DurableTurnRuntime`:
+
+```java
+// Reuse the exact same AgentRuntime tools, model, and PermissionPolicy:
+try (JdbcCluster cluster = JdbcCluster.builder(dataSource).schemaAutoInit(true).build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .instanceId("pod-1")
+             .llmClient(client)
+             .model(model)
+             .sessionStore(cluster.sessionStore())
+             .leaseManager(cluster.leaseManager())
+             .controlPlane(cluster.controlPlane())
+             .turnStore(cluster.turnStore())
+             .toolExecutionJournal(cluster.toolExecutionJournal())
+             .approvalStore(cluster.approvalStore())
+             .toolsFrom(new OrderTools())
+             .permissionPolicy(PermissionPolicy.failClosed().allow("lookup_order").build())
+             .build();
+     DurableTurnRuntime durable = DurableTurnRuntime.builder(runtime)
+             .instanceId("pod-1")
+             .autoStart(true)
+             .build()) {
+
+    TurnRecord submitted = durable.submit(caller, TurnSubmission.text("order-chat-1", "Where is order ORD-901?"));
+    TurnRecord finished = durable.awaitCompletion(caller, submitted.turnId(), Duration.ofSeconds(30));
+    System.out.println(finished.finalOutputText());
+}
+```
+
+Head to the [Durable Quickstart](/durable/quickstart) for the complete runnable H2/PostgreSQL walkthrough including `ApprovalMode.SUSPEND` and `ToolContext.idempotencyKey()`.
+
 ## Spring Boot 3.x Quickstart
 
 If you are embedding OpenHusky inside an existing Spring Boot 3.x service, replace `openhusky-core` with `openhusky-spring-boot-starter`, configure `application.yml`, and annotate your tool beans with `@OpenHuskyTools`:
@@ -181,11 +213,11 @@ openhusky:
     enabled: true   # Mounted at /openhusky-ui (loopback-only by default)
 ```
 
-See the full [Spring Boot Integration Manual](/manual/spring-boot-integration) for multi-provider fallback, multi-agent registries, JDBC cluster mode, and Prometheus metrics.
+See the full [Spring Boot Integration Manual](/manual/spring-boot-integration) for multi-provider fallback, multi-agent registries, `openhusky.durable.enabled=true`, and Prometheus metrics.
 
 ## Next Steps
 
+- [Architecture & Design](/guide/architecture) — Understand the Three-Layer Architecture and ArchUnit module boundaries.
+- [Durable Quickstart](/durable/quickstart) — Stand up crash-resilient multi-Pod turns over plain JDBC.
 - [Model Gateway (`openhusky-ai`)](/guide/providers) — Configure OpenAI, Anthropic, Gemini, Azure OpenAI, Vertex AI, and fallback chains.
 - [Tools & Structured Output](/guide/tools-and-structured-output) — Eager parallel tools, 0-RTT presentation tools, dynamic `ToolProvider`, and typed `promptStructured`.
-- [Embedded DevUI](/integrations/devui) — Explore all five built-in inspector views and one-click `EvalSet` export.
-- [Examples & Coding Harness](/manual/examples-and-harness) — Run 6 offline reference apps with zero API keys.

@@ -1,140 +1,147 @@
-# 安全护栏与治理
+# 安全护栏、权限与配额
 
-生产环境中的 Agent 往往拥有查库、退款、发工单甚至执行代码的权限。OpenHusky 将安全控制直接内建在运行时内核，以 **Fail-Closed（默认拒绝）** 为第一原则，覆盖身份隔离、工具权限与审批、输入/流式输出护栏以及跨 Run 租户配额四道防线。
+OpenHusky `0.7.2` 将**纵深防御、默认拒绝（Fail-Closed）**的安全栈直接内建在运行时内核。身份透传、会话隔离、工具权限、人工审批、持久运维对账 RBAC、实时流式护栏以及跨 Run 租户配额全部作为第一公民不变量存在。
 
 ## 1. 身份透传与会话隔离：`Principal` & `TENANT_ISOLATED`
 
-OpenHusky 不依赖易在虚拟线程和异步回调中泄漏的 `ThreadLocal`，而是通过显式不可变记录 `Principal`（包含 `principalId`、`tenantId`、`roles`）贯穿会话打开、工具调用、MCP 透传、知识检索、产物与记忆全链路。
+OpenHusky 不依赖易在虚拟线程与异步回调中泄漏的 `ThreadLocal`，而是通过不可变 `Principal`（`id`、`tenantId`、`roles`、`attributes`）贯穿会话、工具、MCP、知识检索、产物与记忆全链路。`AgentRuntime` 默认启用 **`SessionAccessPolicy.TENANT_ISOLATED`**：
 
-`AgentRuntime` 默认启用 `SessionAccessPolicy.TENANT_ISOLATED`：
+| 策略 | 规则说明 |
+| --- | --- |
+| `TENANT_ISOLATED`（默认） | 调用方必须同时匹配 `tenantId` **与**会话所有者 `principalId`；越权抛出 `SessionAccessDeniedException`。 |
+| `PRINCIPAL_ISOLATED` | 严格匹配 `principalId`，不区分租户分组。 |
+| `SHARED_TENANT` | 同租户内任意主体均可访问会话（适合团队共享客服台）。 |
+| `OPEN` | 关闭归属校验（仅限本地开发或单用户 CLI）。 |
 
-- 创建会话时将 `Principal` 归属写入 `SessionHeader`。
-- 后续打开、续跑、Steer、Abort、审批恢复或查询历史时，内核强制校验调用方租户与归属权，越权操作直接抛出 `SessionAccessDeniedException`。
+## 2. Fail-Closed 工具权限：`PermissionPolicy`
 
-```java
-Principal caller = Principal.of("ops-alice", "acme-corp");
-AgentSession session = runtime.openSession("session-101", caller);
-```
+`AgentRuntime` 默认采用 `PermissionPolicy.failClosed()`——未显式匹配 `allow(...)` 或 `requireApproval(...)` 的工具一律 **DENY**：
 
-## 2. 工具权限与组合策略：`PermissionPolicy`
-
-所有工具调用在进入实际执行前都必须通过 `PermissionPolicy` 审查，返回三种明确决策：`ALLOW`、`REQUIRE_APPROVAL` 或 `DENY`。
-
-- **默认 Fail-Closed**：`PermissionPolicy.failClosed()` 拒绝一切未显式放行的工具。
-- **策略收紧组合（`strictest`）**：使用 `PermissionPolicy.strictest(first, second)` 合并全局安全底线与租户/Profile 级策略——遵循最严优先（`DENY > REQUIRE_APPROVAL > ALLOW`），确保低层扩展永远无法越过平台安全底线。
+- **严格优先级**：`DENY > REQUIRE_APPROVAL > ALLOW`。
+- **单调收紧合并**：使用 `PermissionPolicy.strictest(base, override)` 合并全局安全底线、Profile 策略与单次 `RunOptions` 覆盖策略，确保请求级配置**永远无法越权提权**。
 
 ```java
-import dev.openhusky.core.policy.PermissionPolicy;
-
 PermissionPolicy platformBaseline = PermissionPolicy.failClosed()
-        .allow("lookup_*", "search_knowledge")
-        .requireApproval("refund_*", "delete_*")
-        .deny("drop_table")
+        .allowReadOnlyTools()
+        .allow("search_*", "lookup_order")
+        .requireApproval("issue_refund", "delete_*")
+        .deny("drop_database")
         .build();
 
-// 与租户或单次 RunOptions 策略做最严合并
-PermissionPolicy effective = PermissionPolicy.strictest(platformBaseline, tenantPolicy);
+PermissionPolicy effective = PermissionPolicy.strictest(platformBaseline, tenantOverridePolicy);
 ```
 
-## 3. HITL 人工审批：`BLOCKING` vs `SUSPEND` 与参数改写
+## 3. HITL 人工审批：`BLOCKING` vs. `SUSPEND` 与参数改写
 
-当策略返回 `REQUIRE_APPROVAL` 时，运行时支持两种审批模式：
+当工具权限判定为 `REQUIRE_APPROVAL` 时，支持两种执行模式（`ApprovalMode`）：
 
-| 模式 | 适用部署 | 运行机制 |
-| :--- | :--- | :--- |
-| **`ApprovalMode.BLOCKING`** | 单机 / 本地开发 / 同步 CLI | 挂起当前虚拟线程等待 `ApprovalHandler` 或 `AgUiApprovalBroker` 回调 |
-| **`ApprovalMode.SUSPEND`** | 无状态多 Pod K8s 生产集群 | 持久化 `PendingApprovalEntry`、立即释放线程与 Fencing Lease，返回 `RunTerminationReason.SUSPENDED_WAITING_APPROVAL`；人工审批回调可命中任意 Pod，通过 `session.resumeApproval(approvalId, decision)` 断点续跑 |
+| 模式 | 工作机制 | 适用场景 |
+| --- | --- | --- |
+| `ApprovalMode.BLOCKING` | 暂停当前虚拟线程等待 `ApprovalDecision.Handler`（或 `AgUiApprovalBroker`）回调。 | 本地 CLI、单机应用、30 秒内完成确认的交互式审批。 |
+| `ApprovalMode.SUSPEND` | 持久化 `PendingApprovalEntry`（持久模式下同时落库 `openhusky_approvals`），立即释放线程与租约并返回 `SUSPENDED_WAITING_APPROVAL`。 | 无状态多 Pod K8s 集群、耗时数分钟甚至数天的审批流程。 |
 
-### 审批参数改写（Modified Arguments）
+### 参数改写与会话级授权
 
-审批人不仅可以批准（`APPROVE_ONCE` / `APPROVE_SESSION`）或拒绝（`REJECT`），还可以在批准时**安全改写工具参数**（例如把 Agent 申请的 `$500` 退款改为 `$200`）：
+审批人可在批准前审查并**安全改写工具参数**（如将 `$150` 退款上限调整为 `$50`）：
 
 ```java
-import dev.openhusky.core.policy.ApprovalDecision;
-import java.util.Map;
-
-ApprovalDecision modified = ApprovalDecision.approveOnceWithModifiedArgs(
-        Map.of("orderId", "ORD-901", "amountUsd", 200.00)
+ApprovalDecision edited = ApprovalDecision.approveOnceWithModifiedArgs(
+        Map.of("orderId", "ORD-901", "refundUsd", 50.00)
 );
-RunResult resumed = session.resumeApproval(approvalId, modified);
+
+// 也可选择会话级授权或附带原因拒绝：
+// ApprovalDecision.approveForSession()
+// ApprovalDecision.reject("超出客服一线退款额度")
+
+RunResult resumed = session.resumeApproval(approvalId, edited);
+// 在持久模式下使用：durableRuntime.resumeApproval(approver, turnId, approvalId, edited);
 ```
 
-改写后的参数仅在 `APPROVE_ONCE` 下生效，执行前会重新经过 JSON Schema 校验并持久化审计记录。
+## 4. 运维副作用对账 RBAC：`TurnReconciliationPolicy`
 
-## 4. 内核级安全护栏：输入与流式输出
+在持久模式（`DurableTurnRuntime`）下，若工作节点在执行非 `readOnly` 写工具期间崩溃（默认 `ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION`），轮次会失败关闭并停留在 `SUSPENDED_UNKNOWN_EFFECT`，彻底阻断重复扣款或重复写入。
 
-OpenHusky `0.7.1` 在内核提供了无需外部网关即可生效的输入与输出安全护栏，触发时统一发出 `AgentEvent.GuardrailTriggered`（AG-UI 映射为 `openhusky:guardrail_triggered`）并计入 OTel 指标：
-
-### 输入护栏：`InputGuardrail`
-
-覆盖全部外部输入通道（`USER_PROMPT`、`FOLLOW_UP`、`STEERING`、`CONTEXT_INJECT`），支持两种执行模式：
-
-- **`BLOCKING`（默认）**：在写入 `SessionStore` 与调用 LLM 之前同步执行，支持 `Allow`、`Modify`（如 PII 脱敏后再落库）与 `Block`（可选 `HistoryPolicy`：`OMIT` / `PERSIST_REDACTED` / `PERSIST_REFUSAL_ONLY`）。
-- **`PARALLEL_TRIPWIRE`**：在虚拟线程上与主 LLM 调用**并行执行**，避免增加首字延迟（TTFT）。配合内核暂存提交（Staged Commit）、提前工具执行门控与可选输出缓冲（`bufferOutputUntilParallelGuardrailsPass`），一旦触发 Tripwire 立即中止主请求并拦截副作用（仅支持 `Allow` 与 `Block`）。
-
-### 流式输出护栏：`OutputStreamGuardrail`
-
-嵌入模型流式事件翻译管道（覆盖 `TEXT` 与 `THINKING` 通道），每次尝试自动开启独立 `Session` 并在 `finally` 关闭：
-
-- 内置 `RegexPiiGuardrail`（支持邮箱、手机号、身份证/银行卡等正则脱敏或阻断）与 `KeywordBlocklistGuardrail`（支持滑窗跨 chunk 关键词掩码或阻断），以及用于外部审核模型的 `SlidingWindowBatchOutputGuardrail`。
-- 返回 `ChunkAction.Emit` / `Hold`（滑窗暂存等待边界字符）/ `Block`（支持 `retractPrevious` 通知前端撤回已输出片段并替换为安全文案）。
+列举与核销这些不确定副作用的权限由独立的 **`TurnReconciliationPolicy`** 控制（与 `SessionAccessPolicy` 分离，默认 **`TurnReconciliationPolicy.denyAll()`**）：
 
 ```java
-import dev.openhusky.core.guardrail.KeywordBlocklistGuardrail;
-import dev.openhusky.core.guardrail.RegexPiiGuardrail;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.TurnReconciliationPolicy;
 
-RegexPiiGuardrail piiRedactor = RegexPiiGuardrail.builder()
+DurableTurnRuntime durable = DurableTurnRuntime.builder(agentRuntime)
+        .reconciliationPolicy((operator, turn, unknownEffect, resolution) ->
+                operator.roles().contains("OPS_RECONCILER")
+                        && operator.tenantId().equals(turn.tenantId()))
+        .build();
+```
+
+授权运维人员先调用 `durable.listUnknownEffects(opsPrincipal, turnId)`，依据 `unknownEffect.durableIdempotencyKey()`（`ohv1:...`）核查外部支付/业务账本，再通过 `reconcileUnknownEffect(...)` 提交四种标准核销动作之一（`supplyResult`、`allowRetry`、`failToModel` 或 `cancelTurn`），并自动写入不可变审计条目 `ReconciliationAuditEntry`。完整流程请参见 [人工审批与副作用对账](/zh/durable/interactions)。
+
+## 5. 内核级安全护栏：输入与流式输出
+
+OpenHusky `0.7.2` 在内核直接提供不依赖外部网关的输入与流式输出护栏，触发时发出 `AgentEvent.GuardrailTriggered`（AG-UI 映射为 `openhusky:guardrail_triggered`）并计入 OTel 指标：
+
+### `InputGuardrail`（`BLOCKING` 与 `PARALLEL_TRIPWIRE`）
+
+- **`ExecutionMode.BLOCKING`（默认）**：在写入会话日志与调用 LLM 前同步运行，支持 `Allow`、`Modify`（如先做 PII 脱敏再入库）与 `Block`（返回 `RunTerminationReason.GUARDRAIL_BLOCKED`）。
+- **`ExecutionMode.PARALLEL_TRIPWIRE`**：在虚拟线程上与主 LLM 请求**并行执行**，避免增加首字延迟（TTFT）；配合默认输出缓冲（`bufferOutputUntilParallelGuardrailsPass(true)`），一旦触发 Tripwire 立即中止主请求。*（注：`DurableTurnHost` 为保障落盘一致性，同步评估所有输入护栏后再持久化 `INITIAL_USER`。）*
+
+### `OutputStreamGuardrail`（实时滑窗脱敏 / 熔断）
+
+实时评估流式 `TextDelta`（及可选 `ThinkingDelta`）分片，支持 `ChunkAction`（`Emit`、`Hold`、`Block`）与 `FinalAction`（`Pass`、`Rewrite`、`Block`）：
+
+- **`RegexPiiGuardrail`**（同时实现输入与流式输出护栏）：检测并脱敏邮箱、手机号、校验位验证的身份证号、Luhn 校验银行卡号、SSN 与自定义正则——通过暂存窗口跨 SSE 分片边界准确识别。
+- **`KeywordBlocklistGuardrail`**（同时实现输入与流式输出护栏）：基于 Aho-Corasick 自动机跨分片掩码或阻断敏感关键词/密钥。
+- **`SlidingWindowBatchOutputGuardrail`**：按重叠滑窗异步对接外部审核模型（`ModerationEvaluator`）。
+
+```java
+RegexPiiGuardrail pii = RegexPiiGuardrail.builder()
         .mode(RegexPiiGuardrail.Mode.REDACT)
         .build();
 
-KeywordBlocklistGuardrail secretMasker = KeywordBlocklistGuardrail.builder()
-        .keyword("INTERNAL_SECRET_99")
+KeywordBlocklistGuardrail secrets = KeywordBlocklistGuardrail.builder()
+        .keywords("INTERNAL_SECRET_99", "PROD_MASTER_KEY")
         .mode(KeywordBlocklistGuardrail.Mode.MASK)
         .maskText("[REDACTED]")
         .build();
 
 AgentRuntime runtime = AgentRuntime.builder()
-        .provider(provider)
+        .llmClient(client)
         .model(model)
-        .inputGuardrail(piiRedactor)
-        .outputStreamGuardrail(secretMasker)
+        .inputGuardrail(pii)
+        .outputStreamGuardrail(secrets)
         .build();
 ```
 
-## 5. 跨 Run 租户配额治理：`QuotaPolicy`
+## 6. 跨 Run 租户配额：`QuotaPolicy` → HTTP `429`
 
-除单次运行保护（`maxStepsPerTurn`、`maxTotalTokensPerRun`、`maxRunDuration` 与 `DoomLoopGuardInterceptor`）外，`QuotaPolicy` SPI 提供跨会话、跨 Run 的租户级资源治理：
-
-- **Run 准入（`acquireRun`）**：在 `RunStarted` 之前校验并发数、RPM、TPM 与日成本预算；超限时抛出 `QuotaExceededException`，AG-UI 协议层自动映射为 **HTTP `429 Too Many Requests`**（附带 `Retry-After` 响应头）。
-- **步前检查（`checkBeforeStep`）与真实扣减（`recordStepUsage`）**：支持 `Allow`、`Throttle` 或 `Deny`（中途中止并返回 `RunTerminationReason.QUOTA_EXCEEDED`），退出时在 `finally` 中幂等释放 `QuotaLease`。
+`QuotaPolicy`（内置 `InMemoryTenantQuotaPolicy`，并可按 SPI 扩展 Redis/JDBC 实现）统一约束跨普通 Run、后台子代理与定时唤醒的并发数、RPM、TPM 与日美元预算：
 
 ```java
-import dev.openhusky.core.quota.InMemoryTenantQuotaPolicy;
-
 InMemoryTenantQuotaPolicy quota = InMemoryTenantQuotaPolicy.builder()
-        .maxConcurrentRuns(8)
-        .requestsPerMinute(120)
-        .tokensPerMinute(200_000)
-        .maxDailyCostUsd(50.0)
+        .maxConcurrentRuns(4)
+        .maxConcurrentSubagentRuns(2)
+        .requestsPerMinute(60)
+        .tokensPerMinute(100_000)
+        .maxDailyCostUsd(25.0)
         .build();
 ```
 
-多 Pod 集群中可实现 `QuotaPolicy` 对接 Redis 令牌桶或数据库配额中心。
+租户超限时抛出 `QuotaExceededException(quotaType, reason, retryAfter)`：
+- 运行时发出 `AgentEvent.QuotaExceeded` 并以 `RunTerminationReason.QUOTA_EXCEEDED` 终止；
+- AG-UI HTTP / Spring MVC 端点自动返回 **HTTP `429 Too Many Requests`** 与标准 `Retry-After` 响应头；
+- OTel 递增 `openhusky.quota.exceeded.count{openhusky.quota.type=...}`。
 
-## 全链路 Fail-Closed 隔离边界一览
+## 7. 全链路 Fail-Closed 边界总览
 
-| 子系统 | 默认 Fail-Closed 保障 |
-| :--- | :--- |
-| **工具权限** | `PermissionPolicy.failClosed()` 默认拒绝一切未显式放行的工具；`strictest` 只能收紧 |
-| **动态工具** | 动态 `ToolProvider` 不可覆盖静态工具；跨来源同名冲突直接失败 |
-| **会话访问** | `SessionAccessPolicy.TENANT_ISOLATED` 默认阻止跨租户访问 |
-| **产物与记忆** | 按 `Principal` + Scope 严格校验；跨租户查询返回空结果不泄露存在性 |
-| **知识检索** | `KnowledgeRequest` 强制携带 `Principal`；工具层仅允许白名单过滤键 |
-| **MCP 客户端** | 默认 `TENANT_SCOPED_STATEFUL` 会话隔离，防止租户凭证/上下文串台 |
-| **HTTP 端点与 DevUI** | AG-UI / A2A Spring MVC 无 `PrincipalResolver` 时拒绝匿名访问；DevUI 默认关闭且仅限本机 `127.0.0.1` |
+- **产物（`ArtifactScope`）**：严格校验 `(tenantId, principalId, sessionId)`；`allowTenantScope` 默认为 `false`。
+- **记忆（`MemoryScope`）**：按 `(tenantId, principalId, agentId, namespace)` 隔离，支持 `deleteByPrincipal(tenantId, principalId)` 一键清除。
+- **知识检索（`KnowledgeToolkit`）**：强制携带 `Principal`，`allowedFilterKeys` 白名单过滤模型传入条件。
+- **MCP（`StreamableHttpMcpTransport`）**：默认 `SessionMode.TENANT_SCOPED_STATEFUL` 且 `trustReadOnlyHint = false`。
+- **AG-UI / A2A / DevUI**：Spring MVC 控制器未配置身份解析且未显式开启 `allow-anonymous: true` 时拒绝启动；`OpenHuskyDevUi` 默认仅绑定 `127.0.0.1` 并拒绝代理转发流量（`HTTP 403`）。
 
 ## 下一步
 
-- [多租户 SaaS 架构实战](/zh/manual/multi-tenant-saas) — 将上述安全原语串联成可上线的企业多租户架构
-- [OTel 链路与指标](/zh/integrations/otel) — 监控护栏触发、配额拒绝与审批等待时长指标
-- [测试、异常体系与故障排查手册](/zh/manual/testing-and-troubleshooting) — 查看完整安全与配额异常分类表
+- [人工审批与副作用对账](/zh/durable/interactions) — 深入了解持久模式下的 `ApprovalMode.SUSPEND` 与运维核销全流程。
+- [多租户 SaaS 架构实战](/zh/manual/multi-tenant-saas) — 将认证、隔离、计量与数据抹除串联为生产级多租户方案。
+- [AG-UI 流式协议](/zh/integrations/ag-ui) — 了解 `Principal`、`RunOptions`、HTTP `429` 与 HITL 如何在 HTTP/SSE 上流转。
+- [部署与运维手册](/zh/manual/production-handbook) — 使用 PromQL 监控护栏拦截与配额超限告警。

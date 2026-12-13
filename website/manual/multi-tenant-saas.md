@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS Architecture Manual
 
-Building a B2B or consumer SaaS agent requires strict boundaries between tenants across every layer: HTTP auth, session history, dynamic tools, MCP sessions, LLM API keys (BYOK), guardrails, quotas, artifacts, memories, RAG retrieval, and GDPR erasure. This manual walks through the complete OpenHusky `0.7.1` multi-tenant architecture.
+Building a B2B or consumer SaaS agent requires strict boundaries between tenants across every layer: HTTP auth, session history, durable turn queues, operator reconciliation RBAC, dynamic tools, MCP sessions, LLM API keys (BYOK), guardrails, quotas, artifacts, memories, RAG retrieval, and GDPR erasure. This manual walks through the complete OpenHusky `0.7.2` multi-tenant architecture.
 
 ## Architecture Overview
 
@@ -12,18 +12,19 @@ PrincipalResolver  ──► Principal(id="user-42", tenantId="acme-corp", roles
 RunOptionsResolver ──► RunOptions(BYOK LlmClient?, PermissionPolicy override?, ToolContextKey attrs)
         │
         ▼
-┌─────────────────────────────── AgentRuntime Kernel ───────────────────────────────┐
-│ 1. QuotaPolicy (concurrency / RPM / TPM / daily USD -> HTTP 429 + Retry-After)    │
-│ 2. SessionAccessPolicy.TENANT_ISOLATED (validates tenantId + principalId)         │
-│ 3. InputGuardrail (BLOCKING PII redaction + PARALLEL_TRIPWIRE classifier)         │
-│ 4. ResolvedToolCatalog (ToolProvider scoped to Principal & ToolContextKey)        │
-│ 5. PermissionPolicy.strictest(runtimePolicy, profilePolicy, runOptionsPolicy)     │
-│ 6. OutputStreamGuardrail (real-time chunk redaction/masking/abort)                │
-└───────────────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────── AgentRuntime Kernel & Durable Layer ──────────────────────────────┐
+│ 1. QuotaPolicy / TurnQuotas (concurrency / RPM / TPM / queue caps -> HTTP 429 + Retry-After)     │
+│ 2. SessionAccessPolicy.TENANT_ISOLATED (authoritative check BEFORE dedup/queueing -> HTTP 403)   │
+│ 3. TurnReconciliationPolicy (operator-only RBAC for SUSPENDED_UNKNOWN_EFFECT -> HTTP 403)        │
+│ 4. InputGuardrail (BLOCKING PII redaction + PARALLEL_TRIPWIRE classifier)                        │
+│ 5. ResolvedToolCatalog (ToolProvider scoped to Principal & ToolContextKey)                       │
+│ 6. PermissionPolicy.strictest(runtimePolicy, profilePolicy, runOptionsPolicy)                    │
+│ 7. OutputStreamGuardrail (real-time chunk redaction/masking/abort)                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
         │                    │                    │                    │
         ▼                    ▼                    ▼                    ▼
   JdbcSessionStore    ArtifactScope /       KnowledgeRequest      MCP Transport
-  (tenant-isolated)   MemoryScope (JDBC)    (tenant filter)    (TENANT_SCOPED_STATEFUL)
+  & JdbcTurnStore     MemoryScope (JDBC)    (tenant filter)    (TENANT_SCOPED_STATEFUL)
 ```
 
 ## Step 1: Authenticate & Propagate `Principal` Across Every Protocol
@@ -36,7 +37,7 @@ public class MultiTenantAuthConfig {
 
     @Bean
     SpringAgUiPrincipalResolver agUiPrincipalResolver() {
-        return (HttpServletRequest request, AgUiRunInput input) -> extractPrincipal(request);
+        return request -> extractPrincipal(request);
     }
 
     @Bean
@@ -59,10 +60,13 @@ public class MultiTenantAuthConfig {
         JwtAuthenticationToken jwt = (JwtAuthenticationToken) SecurityContextHolder
                 .getContext().getAuthentication();
         if (jwt == null || !jwt.isAuthenticated()) {
-            throw new AgUiAuthException(401, "Missing or invalid bearer token");
+            throw AgUiAuthException.unauthorized("Missing or invalid bearer token");
         }
         String userId = jwt.getToken().getSubject();
         String tenantId = jwt.getToken().getClaimAsString("tenant_id");
+        if (userId == null || tenantId == null || tenantId.isBlank()) {
+            throw AgUiAuthException.forbidden("Token missing required tenant_id claim");
+        }
         Set<String> roles = Set.copyOf(jwt.getToken().getClaimAsStringList("roles"));
         return new Principal(userId, tenantId, roles, Map.of());
     }
@@ -73,18 +77,20 @@ For pure-JDK servers, pass equivalent lambdas to `AgUiJdkHttpHandler.Builder#pri
 
 ## Step 2: Enforce Session Isolation & Per-Tenant BYOK `RunOptions`
 
-Keep `SessionAccessPolicy.TENANT_ISOLATED` (the default) enabled on every `AgentRuntime`. Attempting to open, steer, abort, or approve another tenant's session immediately throws `SessionAccessDeniedException`.
+Keep `SessionAccessPolicy.TENANT_ISOLATED` (or stricter `PRINCIPAL_ISOLATED`) enabled on every `AgentRuntime`. Attempting to open, steer, abort, or approve another tenant's session immediately throws `SessionAccessDeniedException` (**HTTP `403 Forbidden`**).
 
-To support enterprise **Bring-Your-Own-Key (BYOK)**, per-tenant model routing, or per-tenant permission narrowing, implement `SpringAgUiRunOptionsResolver` (or `AgUiRunOptionsResolver` in pure JDK):
+### Zero-Secret Cross-Pod BYOK (`RunOptionsResolver`)
+
+In **Durable Mode**, OpenHusky tables (`openhusky_turns`, `openhusky_approvals`, `openhusky_session_entries`) **never persist API keys or `LlmClient` secrets**. Instead, when any worker pod claims a queued turn or resumes a `SUSPENDED_WAITING_APPROVAL` turn via `ApprovalMode.SUSPEND`, `DurableTurnRuntime` invokes `RunOptionsResolver.resolve(ResolveContext)` to rehydrate per-tenant BYOK credentials and policies fresh from your secret vault:
 
 ```java
 public static final ToolContextKey<String> TENANT_REGION =
         ToolContextKey.of("tenantRegion", String.class, "us-east-1");
 
 @Bean
-SpringAgUiRunOptionsResolver runOptionsResolver(TenantVaultService vault) {
-    return (HttpServletRequest req, AgUiRunInput input, Principal principal) -> {
-        TenantConfig cfg = vault.loadConfig(principal.tenantId());
+RunOptionsResolver durableAndWakeupRunOptionsResolver(TenantVaultService vault) {
+    return ctx -> {
+        TenantConfig cfg = vault.loadConfig(ctx.principal().tenantId());
 
         RunOptions.Builder opts = RunOptions.builder()
                 .toolAttribute(TENANT_REGION, cfg.deployRegion())
@@ -100,11 +106,38 @@ SpringAgUiRunOptionsResolver runOptionsResolver(TenantVaultService vault) {
 }
 ```
 
+For direct HTTP `POST /agui/run` requests, also register `SpringAgUiRunOptionsResolver` (or `AgUiRunOptionsResolver` in pure JDK) delegating to the same tenant configuration loader.
+
 ::: warning Security Guarantee on `RunOptions.permissionPolicy`
 OpenHusky always combines runtime, profile, and per-run policies via `PermissionPolicy.strictest(...)`. A `RunOptions` override can **restrict** tools for a tenant or role, never grant a tool that the runtime denied.
 :::
 
-## Step 3: Per-Tenant Dynamic Tools & `TENANT_SCOPED_STATEFUL` MCP
+## Step 3: Durable Multi-Tenant Isolation & Operator Reconciliation RBAC
+
+When `DurableTurnRuntime` is enabled (`openhusky.durable.enabled=true`), every public method requires an explicit `Principal` and enforces multi-tenant invariants at the storage boundary:
+
+1. **Authoritative Owner Check Before Deduplication (`403 Forbidden`)**: On first durable admission, `TurnStore.submit(...)` records `(owner_tenant_id, owner_principal_id)` on `openhusky_durable_session_queues` (and validates any existing `SessionHeader`). Every subsequent `submit`, `getTurnView`, `cancelTurn`, `resumeApproval`, and SSE `GET /agui/turns/{turnId}/events` verifies `SessionAccessPolicy` **before** checking `(sessionId, idempotencyKey)` or queue quotas — cross-tenant callers receive `SessionAccessDeniedException` (**HTTP `403`**) and cannot probe another tenant's idempotency keys or turn status.
+2. **Queue Quotas & Conflict Guards (`429` / `409`)**:
+   - `TurnQuotas(maxQueuedPerSession, maxQueuedPerTenant)` enforces atomic per-session and per-tenant queue caps inside `TurnStore.submit(...)`, failing with `TURN_QUOTA_EXCEEDED` / `SESSION_QUEUE_QUOTA_EXCEEDED` / `TENANT_QUEUE_QUOTA_EXCEEDED` (**HTTP `429 Too Many Requests`**).
+   - Reusing an `idempotencyKey` with a different payload digest throws `TurnIdempotencyConflictException` (**HTTP `409 Conflict`**).
+   - Mixing inline `AgentSession.prompt()` with a durable-adopted session throws `DurableSessionConflictException` (**HTTP `409`**), and corrupted/unrecoverable sessions fail closed with `SessionQuarantinedException` (**HTTP `409`**).
+3. **Separate Operator RBAC for `SUSPENDED_UNKNOWN_EFFECT` (`TurnReconciliationPolicy`)**:
+   - Reconciling uncertain tool side effects (`reconcileUnknownEffect(...)` / `POST /agui/turns/{turnId}/reconcile`) is a privileged operational action.
+   - `TurnReconciliationPolicy` defaults to **`TurnReconciliationPolicy.denyAll()`** (fail-closed) and is evaluated **in addition to** `SessionAccessPolicy`. Regular tenant end users fail with `ReconciliationDeniedException` (**HTTP `403 Forbidden`**).
+
+```java
+@Bean
+TurnReconciliationPolicy strictOperatorReconciliationPolicy() {
+    return (operator, turn, unknownEffect, resolution) -> {
+        boolean isOpsAdmin = operator.roles().contains("OPS_ADMIN");
+        boolean sameTenant = operator.tenantId().equals(turn.tenantId());
+        // Optionally restrict SUPPLY_RESULT vs ALLOW_RETRY to senior SRE roles
+        return isOpsAdmin && sameTenant;
+    };
+}
+```
+
+## Step 4: Per-Tenant Dynamic Tools & `TENANT_SCOPED_STATEFUL` MCP
 
 1. **Dynamic `ToolProvider`**: Expose plan-tier or feature-flagged tools per tenant without mutating runtime state:
 
@@ -119,7 +152,7 @@ ToolProvider tenantEntitlementTools = ctx -> {
 
 2. **Multi-tenant MCP**: Always use `StreamableHttpMcpTransport.SessionMode.TENANT_SCOPED_STATEFUL` (or `STATELESS`) with a per-request `McpAuthProvider` that maps `McpRequestContext.principal()` to that tenant's downstream OAuth2/API token. Never use `SHARED_STATEFUL` in a multi-tenant service.
 
-## Step 4: Guardrails & Per-Tenant Quotas (`QuotaPolicy`)
+## Step 5: Guardrails & Per-Tenant Quotas (`QuotaPolicy`)
 
 Protect both your downstream LLM budget and tenant data with kernel guardrails and per-tenant tiered limits:
 
@@ -136,19 +169,19 @@ QuotaPolicy tenantQuotaPolicy(TenantTierService tiers) {
 }
 ```
 
-For multi-Pod global quota enforcement, implement the 3-method `QuotaPolicy` SPI (`acquireRun`, `checkBeforeStep`, `recordStepUsage` + `releaseRun`) backed by Redis Lua scripts or PostgreSQL counters.
+For multi-Pod global quota enforcement, implement the `QuotaPolicy` SPI (`acquireRun`, `checkBeforeStep`, `recordStepUsage`, `releaseRun`) backed by Redis Lua scripts or PostgreSQL counters. Exceeding limits returns `QuotaExceededException` (**HTTP `429 Too Many Requests`** with `Retry-After`).
 
 Pair quotas with:
-- `RegexPiiGuardrail` (`Mode.REDACT`) on input to scrub PII before it reaches external LLM providers or session logs.
+- `RegexPiiGuardrail` (`Mode.REDACT`) on input (and optionally `AdmissionInputSanitizer` before persisting `openhusky_turns.input_json`) to scrub PII before it reaches external LLM providers or database tables.
 - `KeywordBlocklistGuardrail` / `SlidingWindowBatchOutputGuardrail` on output streams to prevent secret leakage or policy violations.
 
-## Step 5: Fail-Closed Artifacts, Memory & RAG
+## Step 6: Fail-Closed Artifacts, Memory & RAG
 
 - **Artifacts**: Use `JdbcArtifactStore` with `ArtifactToolkit.builder(store).allowTenantScope(false)` (default) so users can only inspect artifacts within their own session or user scope.
 - **Memory**: Use `JdbcMemoryStore` scoped to `(tenantId, principalId, agentId, namespace)` so tenant A's preferences never surface in tenant B's recall results.
 - **RAG (`KnowledgeRetriever`)**: Always bind `request.principal().tenantId()` as a mandatory hard filter in your vector database / Elasticsearch query, and lock down `KnowledgeToolkit.Builder#allowedFilterKeys(...)` so prompt-injected LLM arguments cannot override tenant filter fields.
 
-## Step 6: GDPR / Right-to-Erasure Workflow
+## Step 7: GDPR / Right-to-Erasure Workflow
 
 When a customer requests data deletion for `(tenantId, principalId)`, execute a clean deterministic erasure job across all stores:
 
@@ -162,11 +195,13 @@ public ErasureReport eraseUserData(String tenantId, String principalId) {
     // 2. Delete user-scoped and session-scoped artifacts
     int deletedArtifacts = artifactStore.deleteByScope(ArtifactScope.forUser(target));
 
-    // 3. Cancel active schedules & delete all owned sessions
+    // 3. Cancel active durable turns & schedules, then delete owned sessions
     List<SessionSummary> sessions = sessionStore.list(
             SessionQuery.builder().tenantId(tenantId).principalId(principalId).build());
     int deletedSessions = 0;
     for (SessionSummary s : sessions) {
+        durableTurnRuntime.findActiveTurn(s.id()).ifPresent(turn ->
+                durableTurnRuntime.cancelTurn(target, turn.turnId(), "GDPR erasure"));
         scheduleDispatcher.cancelAllForSession(s.id());
         deletedArtifacts += artifactStore.deleteByScope(ArtifactScope.forSession(target, s.id()));
         if (sessionStore.delete(s.id())) {
@@ -180,6 +215,6 @@ public ErasureReport eraseUserData(String tenantId, String principalId) {
 
 ## Next Steps
 
-- [Production Recipes](/manual/recipes) — Copy the complete Governed Enterprise SaaS Copilot recipe.
+- [Production Recipes](/manual/recipes) — Copy the complete Crash-Resilient Order Refund and Governed Enterprise SaaS Copilot recipes.
 - [Security & Multi-Tenant Isolation](/guide/security-and-multi-tenant) — Review every kernel security primitive in detail.
 - [Production Handbook](/manual/production-handbook) — Operate multi-tenant clusters safely in Kubernetes.

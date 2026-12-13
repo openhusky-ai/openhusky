@@ -94,6 +94,43 @@ FlowResult result = Flows.run(pipeline, FlowContext.of("ticket-99", "Double char
 System.out.println(result.status() + " -> " + result.output());`,
       },
       {
+        id: 'durable',
+        title: '持久执行',
+        file: 'DurableRefundWorker.java',
+        caption: '通过 JdbcCluster + DurableTurnRuntime 获得防脑裂租约、工具 WAL 与跨 Pod 恢复能力。',
+        code: `// 1. 从单一 DataSource 装配全套无状态集群与持久存储
+JdbcCluster cluster = JdbcCluster.builder(dataSource).schemaAutoInit(true).build();
+
+AgentRuntime runtime = AgentRuntime.builder()
+        .provider(Providers.openai(System.getenv("OPENAI_API_KEY")))
+        .model(ModelCatalog.defaults().require("gpt-4.1"))
+        .toolsFrom(new OrderTools())
+        .permissionPolicy(PermissionPolicy.failClosed()
+                .allow("lookup_order").requireApproval("refund_order").build())
+        .approvalMode(ApprovalMode.SUSPEND)
+        .sessionStore(cluster.sessionStore())
+        .leaseManager(cluster.leaseManager())
+        .controlPlane(cluster.controlPlane())
+        .turnStore(cluster.turnStore())
+        .toolExecutionJournal(cluster.toolExecutionJournal())
+        .approvalStore(cluster.approvalStore())
+        .build();
+
+// 2. 启动虚拟线程 DurableTurnRuntime 并提交幂等持久轮次
+try (DurableTurnRuntime durable = DurableTurnRuntime.builder(runtime)
+        .instanceId("pod-a")
+        .reconciliationPolicy((op, turn, info, res) -> "ops-admin".equals(op.id()))
+        .build()) {
+    Principal alice = Principal.of("alice", "acme");
+    TurnRecord submitted = durable.submit(alice, TurnSubmission
+            .builder("order-42", "Refund #ORD-555")
+            .idempotencyKey("req-2026-01")
+            .build());
+    TurnRecord done = durable.awaitCompletion(alice, submitted.turnId(), Duration.ofSeconds(30));
+    System.out.println(done.status() + " -> " + done.finalOutputText());
+}`,
+      },
+      {
         id: 'devui',
         title: 'DevUI 与评测',
         file: 'WorkbenchAndEval.java',
@@ -106,7 +143,7 @@ try (OpenHuskyDevUi devUi = OpenHuskyDevUi.serve(runtime, 8089)) {
 // 2. 运行离线回归评测集并输出单文件 HTML 报告
 EvalSet suite = EvalSetLoader.fromPath(Path.of("evals/support-suite.json"));
 EvalSetReport report = EvalSetRunner.builder(runtime)
-        .candidateLabel("v0.7.0")
+        .candidateLabel("v0.7.2")
         .skipLlmJudge(true)
         .build()
         .run(suite);
@@ -192,6 +229,43 @@ FlowResult result = Flows.run(pipeline, FlowContext.of("ticket-99", "Double char
 System.out.println(result.status() + " -> " + result.output());`,
     },
     {
+      id: 'durable',
+      title: 'Durable Turn',
+      file: 'DurableRefundWorker.java',
+      caption: 'Enforce fencing leases, tool WAL journaling, and cross-pod recovery via JdbcCluster + DurableTurnRuntime.',
+      code: `// 1. Wire all cluster & durable stores from a single DataSource
+JdbcCluster cluster = JdbcCluster.builder(dataSource).schemaAutoInit(true).build();
+
+AgentRuntime runtime = AgentRuntime.builder()
+        .provider(Providers.openai(System.getenv("OPENAI_API_KEY")))
+        .model(ModelCatalog.defaults().require("gpt-4.1"))
+        .toolsFrom(new OrderTools())
+        .permissionPolicy(PermissionPolicy.failClosed()
+                .allow("lookup_order").requireApproval("refund_order").build())
+        .approvalMode(ApprovalMode.SUSPEND)
+        .sessionStore(cluster.sessionStore())
+        .leaseManager(cluster.leaseManager())
+        .controlPlane(cluster.controlPlane())
+        .turnStore(cluster.turnStore())
+        .toolExecutionJournal(cluster.toolExecutionJournal())
+        .approvalStore(cluster.approvalStore())
+        .build();
+
+// 2. Start virtual-thread DurableTurnRuntime & submit an idempotent turn
+try (DurableTurnRuntime durable = DurableTurnRuntime.builder(runtime)
+        .instanceId("pod-a")
+        .reconciliationPolicy((op, turn, info, res) -> "ops-admin".equals(op.id()))
+        .build()) {
+    Principal alice = Principal.of("alice", "acme");
+    TurnRecord submitted = durable.submit(alice, TurnSubmission
+            .builder("order-42", "Refund #ORD-555")
+            .idempotencyKey("req-2026-01")
+            .build());
+    TurnRecord done = durable.awaitCompletion(alice, submitted.turnId(), Duration.ofSeconds(30));
+    System.out.println(done.status() + " -> " + done.finalOutputText());
+}`,
+    },
+    {
       id: 'devui',
       title: 'DevUI & Eval',
       file: 'WorkbenchAndEval.java',
@@ -204,7 +278,7 @@ try (OpenHuskyDevUi devUi = OpenHuskyDevUi.serve(runtime, 8089)) {
 // 2. Run declarative EvalSet offline & export an HTML dashboard
 EvalSet suite = EvalSetLoader.fromPath(Path.of("evals/support-suite.json"));
 EvalSetReport report = EvalSetRunner.builder(runtime)
-        .candidateLabel("v0.7.0")
+        .candidateLabel("v0.7.2")
         .skipLlmJudge(true)
         .build()
         .run(suite);
@@ -238,7 +312,8 @@ const TYPES = new Set([
   'KeywordBlocklistGuardrail', 'Mode', 'AgentProfile', 'FlowNode', 'Flows', 'FlowResult',
   'FlowContext', 'OpenHuskyDevUi', 'EvalSet', 'EvalSetLoader', 'EvalSetReport',
   'EvalSetRunner', 'HtmlEvalReportRenderer', 'OrderTools', 'BillingTools', 'String',
-  'System', 'Path',
+  'System', 'Path', 'JdbcCluster', 'DurableTurnRuntime', 'TurnSubmission', 'TurnRecord',
+  'ApprovalMode', 'Duration',
 ])
 
 const TOKEN_RE = /(\/\/.*$)|("(?:\\.|[^"\\])*")|(@[A-Za-z_][A-Za-z0-9_]*)|\b([A-Za-z_][A-Za-z0-9_]*)\b/g
@@ -306,7 +381,7 @@ const ui = computed(() =>
     : {
         eyebrow: 'Idiomatic Java API',
         heading: 'Write your tools. Let the runtime handle the rest.',
-        sub: 'Standard Java 17+ builders with zero framework inheritance or proxy magic—verified directly against the 0.7.0 codebase.',
+        sub: 'Standard Java 17+ builders with zero framework inheritance or proxy magic—verified directly against the 0.7.2 codebase.',
         copy: 'Copy',
         copied: 'Copied',
       }
