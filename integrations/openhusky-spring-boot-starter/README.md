@@ -6,7 +6,7 @@ Thin Spring Boot 3.4+ auto-configuration starter for OpenHusky (`dev.openhusky:o
 
 ## Installation
 
-Import `openhusky-bom` (`0.7.1` on Maven Central) and add `openhusky-spring-boot-starter`:
+Import `openhusky-bom` (`0.7.2` on Maven Central) and add `openhusky-spring-boot-starter`:
 
 ```xml
 <dependencyManagement>
@@ -14,7 +14,7 @@ Import `openhusky-bom` (`0.7.1` on Maven Central) and add `openhusky-spring-boot
         <dependency>
             <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-bom</artifactId>
-            <version>0.7.1</version>
+            <version>0.7.2</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -166,7 +166,7 @@ NamedAgentRuntimeCustomizer supportCustomizer(KnowledgeRetriever retriever) {
 
 Add `openhusky-session-jdbc` and `openhusky-cluster-jdbc` alongside your Spring Boot `DataSource` (PostgreSQL or MySQL). `OpenHuskyClusterAutoConfiguration` and `OpenHuskyJdbcArtifactMemoryAutoConfiguration` auto-wire `JdbcSessionStore`, `JdbcSessionLeaseManager`, `JdbcRunControlPlane`, `JdbcEventStreamLog`, `JdbcBackgroundTaskStore`, `JdbcScheduleStore`, `JdbcArtifactStore`, and `JdbcMemoryStore`, while Spring's `SmartLifecycle` drains active runs cleanly on `SIGTERM`.
 
-### 6. Runtime infrastructure and durable execution (0.7.2-SNAPSHOT)
+### 6. Runtime infrastructure and durable execution (`0.7.2`)
 
 Existing per-SPI beans keep their conditional defaults. To supply a complete namespace, declare a `RuntimeInfrastructure` bean for Direct or a `DurableInfrastructure` bean for Durable. Enable the default agent's worker with `openhusky.durable.enabled=true`. The following beans use a migrated JDBC schema.
 

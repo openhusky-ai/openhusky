@@ -8,11 +8,11 @@ Pure-JDBC `SessionStore` implementation for **PostgreSQL**, **MySQL**, **H2**, a
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-session-jdbc</artifactId>
-    <version>0.7.1</version>
+    <version>0.7.2</version>
 </dependency>
 ```
 
-*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.1`.)*
+*(Version managed automatically when importing `dev.openhusky:openhusky-bom:0.7.2`.)*
 
 ## Capabilities
 

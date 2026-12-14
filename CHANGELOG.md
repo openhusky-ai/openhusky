@@ -3,6 +3,31 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [0.7.2] - 2026-12-14
+
+### Added
+- **Lightweight Durable Turn Runtime (`DurableTurnRuntime`, RFC-028)**:
+  - Added backend-agnostic Durable Execution SPIs in `openhusky-core` (`dev.openhusky.core.durable`): `TurnStore`, `ToolExecutionJournal`, `ApprovalStore`, `DurableTurnRuntime`, `DurableExecutionBridge`, `DurableTurnObserver`, `RunOptionsResolver`, 11-phase `ContinuationCheckpoint` crash recovery, fail-closed `ToolRecoveryPolicy` (`SUSPEND_FOR_RECONCILIATION` / `SUSPENDED_UNKNOWN_EFFECT`), operator reconciliation (`reconcileUnknownEffect`), and step-unique 69-char `ToolContext.idempotencyKey`.
+  - Added JDBC V5 migrations (`META-INF/openhusky/sql/{generic,postgresql,mysql}/V5__openhusky_durable_turns.sql`) and pure-JDBC implementations in `openhusky-cluster-jdbc`: `JdbcTurnStore` (strict per-session FIFO + atomic lease claim + multi-pod candidate window jitter), `JdbcToolExecutionJournal`, unified `JdbcApprovalStore` (`openhusky_approvals`), DB-clock & epoch-advancing `JdbcSessionLeaseManager`, writer-fenced `JdbcEventStreamLog`, and transaction-aware `JdbcSessionStore.appendToLeafFencedInTransaction`.
+  - Added `DurableAgUiStreamBridge` and `/turns` HTTP/SSE endpoints (`Last-Event-ID` resumable streams) in `openhusky-agui`, `OtelDurableTurnObserver` in `openhusky-otel`, `OpenHuskyDurableAutoConfiguration` in `openhusky-spring-boot-starter`, and runnable `DurableOrderRefundDemoServer` in `openhusky-examples`.
+- **1.0 Architecture Convergence (`AgentDefinition`, `RuntimeInfrastructure`, `DurableInfrastructure`)**:
+  - Added immutable `AgentDefinition` (`AgentDefinition.builder(id)`, `filterTools`, `AgentRuntime.builder(definition)`) and canonical `agentId` propagation to new `SessionHeader`s, Spring `OpenHuskyAgentRegistry`, and `OpenHuskyOtel` default agent naming.
+  - Added `RuntimeInfrastructure` and `DurableInfrastructure` (including `DurableInfrastructure.inMemory()`) in `openhusky-core`, `JdbcCluster.infrastructure()` / `durableInfrastructure()` in `openhusky-cluster-jdbc`, and borrowed-bean bundle auto-wiring in `OpenHuskyInfrastructureConfiguration` (`openhusky-spring-boot-starter`).
+  - Published [docs/architecture-towards-1.0.md](docs/architecture-towards-1.0.md) and [docs/api-freeze-1.0.md](docs/api-freeze-1.0.md) establishing the 1.0 compatibility contract (100% source and binary compatible).
+
+### Changed
+- **Unified Direct & Durable `AgentLoop` (`TurnExecutionHost`, RFC-029)**:
+  - Re-rooted `DurableExecutionBridge` onto the same 4-phase `AgentLoop.runTurn` (`INPUT -> MODEL -> BATCH -> POST_BATCH`) kernel via package-private `TurnExecutionHost` / `DurableTurnHost`, retiring `DurableTurnExecutor` (-1,108 net runtime LOC) with zero Direct-mode overhead and full behavioral parity (`DirectVsDurableParityTest`).
+- **Modularized `AgentRuntime` & Single-Pass Spring Tool Filtering**:
+  - Extracted package-private `WakeupDispatcher`, `RunRegistry`, `RuntimeEvents`, and `DefinitionDraft` from `AgentRuntime`, and eliminated the temporary `probe` runtime during Spring Boot tool filtering.
+- **Virtual-Thread Offloading for Background Maintenance**:
+  - Offloaded blocking JDBC heartbeats, stale-turn reaping, and retention cleanup from timer threads onto `HuskyExecutors` virtual-thread pools with per-task in-flight guards to prevent head-of-line blocking.
+
+### Fixed
+- **Durable Turn Isolation, MySQL UTC Clock & Bounded Cleanup**: Fenced durable writes and control commands by `executionIncarnation`, preserved guardrail outcomes and scheduled wakeup accounting across retries, enforced session ownership and error sanitization, used `UTC_TIMESTAMP(6)` + UTC decoding on real MySQL/MariaDB servers without mutating shared connection-pool session timezone, bounded repeated lease-expiry cleanup loops via `cleanupAttempts` quarantine, and fixed W4 handoff recovery when interceptors strip `toolDetails`.
+- **Schedule Inject Deduplication, Active-Window Folding & Flow `agentId` Propagation**: Tightened scheduled inject deduplication to match consumed `sched:` command IDs instead of arbitrary user metadata fields, reused the loaded active window to avoid redundant full-branch reads on non-compacted or in-window schedule retries, and propagated `runtime.agentId()` when `AgentFlowNode` forks child sessions with `inheritParentHistory`.
+- **Examples & Test Stability**: Used a thread-safe event collector in `McpBidirectionalExample`, synchronized branch start in `ParallelFlowNestedAndAtomicMergeTest`, and handled transient H2 `INFORMATION_SCHEMA.SESSIONS` NPE in `RepairDuringPurge`.
+
 ## [0.7.1] - 2026-12-12
 
 ### Added

@@ -8,11 +8,11 @@ Pure-JDBC distributed runtime coordination, resumable event streaming, wakeup sc
 <dependency>
     <groupId>dev.openhusky</groupId>
     <artifactId>openhusky-cluster-jdbc</artifactId>
-    <version>0.7.1</version>
+    <version>0.7.2</version>
 </dependency>
 ```
 
-*(Transitively brings `openhusky-session-jdbc` and `openhusky-core`. Optional integrations for `openhusky-agui` and `openhusky-a2a` activate only when those modules are on the classpath. Version managed by `dev.openhusky:openhusky-bom:0.7.1`.)*
+*(Transitively brings `openhusky-session-jdbc` and `openhusky-core`. Optional integrations for `openhusky-agui` and `openhusky-a2a` activate only when those modules are on the classpath. Version managed by `dev.openhusky:openhusky-bom:0.7.2`.)*
 
 ## Components
 
@@ -39,7 +39,7 @@ Production deployments should apply the unified `V1`–`V5` dialect-specific mig
 
 ## Quickstart
 
-Use `JdbcCluster` to share the dialect, prefixes and fencing guard. The bundle methods below require 0.7.2-SNAPSHOT. On 0.7.1, use the individual session, lease and control plane setters.
+Use `JdbcCluster` to share the dialect, prefixes and fencing guard. The bundle methods below are available starting in `0.7.2` (on `0.7.1`, use the individual session, lease and control plane setters).
 
 ```java
 import dev.openhusky.cluster.jdbc.JdbcCluster;
@@ -73,7 +73,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource)
 }
 ```
 
-### Durable execution and multiple agents (0.7.2-SNAPSHOT)
+### Durable execution and multiple agents (`0.7.2`)
 
 Keep the same `AgentDefinition` and client as in the [local refund example](../../openhusky-examples/src/main/java/dev/openhusky/examples/durable/DurableOrderRefundDemoServer.java). Replace `DurableInfrastructure.inMemory()` with `cluster.durableInfrastructure()` for JDBC.
 
