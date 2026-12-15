@@ -35,7 +35,7 @@ JournalEntry（openhusky_turn_tool_executions）
 
 ## 统一 `AgentLoop` 与 `TurnExecutionHost`
 
-RFC-029 将核心推理状态流抽象为 `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)`，包含四个内核阶段（`Phase.INPUT`、`Phase.MODEL`、`Phase.BATCH`、`Phase.POST_BATCH`）：
+Direct 与 Durable 共用 RFC-029 定义的 `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)`。模型请求调用工具时，主循环进入 `EXECUTE_TOOLS`。工具执行完毕后，`ROUTE_AFTER_TOOLS` 决定直接结束本轮或再次调用模型。
 
 ```text
                           AgentRuntime（同一份 Agent 定义）
@@ -50,10 +50,12 @@ RFC-029 将核心推理状态流抽象为 `AgentLoop.runTurn(TurnFrame, Phase, T
                  │                                                      │
                  └──────────► AgentLoop.runTurn(frame, entry, host) ◄───┘
                                            │
-                              INPUT ─► MODEL ─► BATCH ─► POST_BATCH
-                                         ▲        │          │
-                                         └────────┴──────────┘
+            PROCESS_INPUT ─► CALL_MODEL ─► EXECUTE_TOOLS ─► ROUTE_AFTER_TOOLS
+                                 ▲                                  │
+                                 └──────────────────────────────────┘
 ```
+
+阶段名只在内核中使用。持久化检查点仍使用原有名称。例如，Worker 读取 `POST_BATCH_PENDING` 后进入 `ROUTE_AFTER_TOOLS`，根据已保存的工具结果继续决策。
 
 ### `DirectTurnHost` vs. `DurableTurnHost`
 

@@ -283,7 +283,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
 
 ### 3.5 保持单一主循环
 
-沿用 [RFC-029](rfc/029-unified-agent-loop-and-execution-host.md) 边界：[AgentLoop.runTurn](../core/openhusky-core/src/main/java/dev/openhusky/core/runtime/AgentLoop.java#L381) 统一负责 `INPUT → MODEL → BATCH → POST_BATCH` 推理决策；Direct 与 Durable 各自通过包内 `TurnExecutionHost` 承接宿主差异，外部调度器通过 `DurableExecutionBridge` 推进内核。
+沿用 [RFC-029](rfc/029-unified-agent-loop-and-execution-host.md) 边界：[AgentLoop.runTurn](../core/openhusky-core/src/main/java/dev/openhusky/core/runtime/AgentLoop.java#L381) 统一处理输入、模型调用、工具执行和后续路由（`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`）。Direct 与 Durable 各自通过包内 `TurnExecutionHost` 承接宿主差异，外部调度器通过 `DurableExecutionBridge` 推进内核。
 
 ---
 

@@ -199,16 +199,16 @@ final class DurableTurnHost implements TurnExecutionHost {
             TurnFrame frame = new TurnFrame(turnId, windowState, runConfig, loopController, emitter,
                     fencingToken, quotaLease, cp.deadlineAt(), this::effectiveInstant);
             Exit exit = switch (cp.phase()) {
-                case INITIAL_INPUT_PENDING -> loop.runTurn(frame, Phase.INPUT, this);
-                case MODEL_STEP_PENDING -> loop.runTurn(frame, Phase.MODEL, this);
-                case TOOL_BATCH_PENDING -> loop.runTurn(frame, Phase.BATCH, this);
-                case POST_BATCH_PENDING -> loop.runTurn(frame, Phase.POST_BATCH, this);
+                case INITIAL_INPUT_PENDING -> loop.runTurn(frame, Phase.PROCESS_INPUT, this);
+                case MODEL_STEP_PENDING -> loop.runTurn(frame, Phase.CALL_MODEL, this);
+                case TOOL_BATCH_PENDING -> loop.runTurn(frame, Phase.EXECUTE_TOOLS, this);
+                case POST_BATCH_PENDING -> loop.runTurn(frame, Phase.ROUTE_AFTER_TOOLS, this);
                 case APPROVAL_PENDING, APPROVAL_DECISION_READY, UNKNOWN_EFFECT_PENDING -> {
                     Exit early = checkBoundary();
                     if (early != null) yield early;
                     Exit pause = cp.phase() == ContinuationPhase.UNKNOWN_EFFECT_PENDING
                             ? recoverUnknown() : recoverApproval(frame);
-                    yield pause != null ? pause : loop.runTurn(frame, Phase.BATCH, this);
+                    yield pause != null ? pause : loop.runTurn(frame, Phase.EXECUTE_TOOLS, this);
                 }
                 case FINALIZATION_PENDING -> finish();
                 case CANCEL_CLEANUP_PENDING, FAILURE_CLEANUP_PENDING -> cleanup();
@@ -355,14 +355,14 @@ final class DurableTurnHost implements TurnExecutionHost {
         AttemptExit early = checkBoundary();
         if (early != null) return early;
         if (cp.pendingTerminationReason() == RunTerminationReason.GUARDRAIL_BLOCKED
-                || (phase == Phase.INPUT && cp.guardrailDecision() != GuardrailDecision.NONE
+                || (phase == Phase.PROCESS_INPUT && cp.guardrailDecision() != GuardrailDecision.NONE
                 && cp.guardrailDecision() != GuardrailDecision.ALLOW)) {
             return blocked(clearActiveStep().pendingTerminationReason(RunTerminationReason.GUARDRAIL_BLOCKED)
                     .phase(ContinuationPhase.FINALIZATION_PENDING).build());
         }
         project(frame);
         return switch (phase) {
-            case INPUT -> {
+            case PROCESS_INPUT -> {
                 var suffix = entriesAfter(windowState.snapshotBranchAndProjection().branch(), cp.lastCommittedEntryId());
                 var initial = findTaggedMessage(suffix, turnId, incarnation, KIND_INITIAL_USER);
                 if (initial != null) {
@@ -374,9 +374,9 @@ final class DurableTurnHost implements TurnExecutionHost {
                 }
                 yield null;
             }
-            case MODEL -> recoverReply(frame);
-            case BATCH -> null;
-            case POST_BATCH -> recoverPostBatch(frame);
+            case CALL_MODEL -> recoverReply(frame);
+            case EXECUTE_TOOLS -> null;
+            case ROUTE_AFTER_TOOLS -> recoverToolRouting(frame);
         };
     }
 
@@ -394,11 +394,11 @@ final class DurableTurnHost implements TurnExecutionHost {
     @Override
     public void commitNext(TurnFrame frame, Phase next) {
         persistCheckpoint(switch (next) {
-            case MODEL -> clearActiveStep().phase(ContinuationPhase.MODEL_STEP_PENDING).build();
-            case BATCH -> cp.toBuilder().phase(ContinuationPhase.TOOL_BATCH_PENDING)
+            case CALL_MODEL -> clearActiveStep().phase(ContinuationPhase.MODEL_STEP_PENDING).build();
+            case EXECUTE_TOOLS -> cp.toBuilder().phase(ContinuationPhase.TOOL_BATCH_PENDING)
                     .activeAssistantEntryId(frame.reply.entryId()).activeStepInProgress(true).build();
-            case POST_BATCH -> cp.toBuilder().phase(ContinuationPhase.POST_BATCH_PENDING).build();
-            case INPUT -> throw new IllegalStateException("Durable input is an entry phase");
+            case ROUTE_AFTER_TOOLS -> cp.toBuilder().phase(ContinuationPhase.POST_BATCH_PENDING).build();
+            case PROCESS_INPUT -> throw new IllegalStateException("Durable input is an entry phase");
         });
     }
 
@@ -906,7 +906,7 @@ final class DurableTurnHost implements TurnExecutionHost {
         return new BatchFacts(List.of(), new Message.ToolMessage(List.of(), Map.of()), 0, false, null);
     }
 
-    private Exit recoverPostBatch(TurnFrame frame) {
+    private Exit recoverToolRouting(TurnFrame frame) {
         acknowledge(collectCommittedCommandIds());
         if (frame.batch != null) return null;
 

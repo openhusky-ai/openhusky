@@ -35,7 +35,7 @@ JournalEntry (openhusky_turn_tool_executions)
 
 ## Unified `AgentLoop` & `TurnExecutionHost`
 
-Instead of maintaining two independent reasoning loops, RFC-029 extracts the core turn driver into `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)` with four reasoning phases (`Phase.INPUT`, `Phase.MODEL`, `Phase.BATCH`, `Phase.POST_BATCH`):
+Direct and Durable share the `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)` loop defined in RFC-029. When the model requests tools, the loop enters `EXECUTE_TOOLS`. Once results are available, `ROUTE_AFTER_TOOLS` decides whether to end the turn or call the model again.
 
 ```text
                        AgentRuntime (One Agent Definition)
@@ -50,10 +50,12 @@ Instead of maintaining two independent reasoning loops, RFC-029 extracts the cor
                │                                                    │
                └──────────► AgentLoop.runTurn(frame, entry, host) ◄─┘
                                          │
-                            INPUT ─► MODEL ─► BATCH ─► POST_BATCH
-                                       ▲        │          │
-                                       └────────┴──────────┘
+          PROCESS_INPUT ─► CALL_MODEL ─► EXECUTE_TOOLS ─► ROUTE_AFTER_TOOLS
+                               ▲                                  │
+                               └──────────────────────────────────┘
 ```
+
+The phase names are internal to the loop. Stored checkpoints keep their existing names. For example, a worker reading `POST_BATCH_PENDING` enters `ROUTE_AFTER_TOOLS` with the saved tool results.
 
 ### `DirectTurnHost` vs. `DurableTurnHost`
 

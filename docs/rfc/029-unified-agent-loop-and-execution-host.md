@@ -78,9 +78,9 @@ The audited files under [runtime](../../core/openhusky-core/src/main/java/dev/op
            |                                                      |
            +----------> AgentLoop.runTurn(frame, entry, host) <----+
                                       |
-                         INPUT -> MODEL -> BATCH -> POST_BATCH
-                                    ^  |              |
-                                    +--+--------------+
+       PROCESS_INPUT ─► CALL_MODEL ─► EXECUTE_TOOLS ─► ROUTE_AFTER_TOOLS
+                            ▲                                  │
+                            └──────────────────────────────────┘
                                       |  Exit
                                       v
                          caller's own run/attempt envelope
@@ -109,11 +109,11 @@ The Durable entry wrapper resolves recovery-only phases until it reaches a reaso
 
 ### 4.1 Package-private Java 17 surface
 
-The following are proposed declarations in `dev.openhusky.core.runtime`. Use the existing nested executor result types. The enum describes executable reasoning locations. It is never serialized.
+The following are proposed declarations in `dev.openhusky.core.runtime`. Use the existing nested executor result types. Each `Phase` names the next action in the loop. Only `ContinuationPhase` is persisted, so the V5 checkpoint names remain unchanged (see §5.1).
 
 ```java
 sealed interface Route permits Phase, Exit {}
-enum Phase implements Route { INPUT, MODEL, BATCH, POST_BATCH }
+enum Phase implements Route { PROCESS_INPUT, CALL_MODEL, EXECUTE_TOOLS, ROUTE_AFTER_TOOLS }
 enum ModelDisposition { INPUT_BLOCK, OUTPUT_BLOCK, ANSWER }
 non-sealed interface Exit extends Route {}
 
@@ -181,7 +181,7 @@ final class TurnFrame {
 
 - Initialize identity, window, config, controller, emitter and fence once from the envelope. Supply `Instant::now` for Direct and `() -> effectiveInstant(request)` for Durable budget checks. Keep the nullable backend clock override separate for store calls. Keep `AgentRuntime`, session ID and explicit `Principal` on the existing loop and pass them to its hosts. Keep the Direct run reference, nudge, drain, inherited attributes, typed task/value, validation errors, last assistant and quota summary on the Direct envelope. Use the original task's generic type throughout. No unchecked result casts.
 - `stepInTurn` counts completed steps for limit checks. Direct keeps its existing run-wide attempted-step count on model entry, including aborts. Durable projects counters from its current checkpoint and charges on evidence (§5.2). Use the persisted long token total for Durable comparisons. Reconstructing a `TokenUsage` from capped input/output columns loses cache counts. Direct retains the full `TokenUsage` including cache fields. Optional quota lease, deadline and profile may be null.
-- `initial` is absent on recovered input or non-input entry. `fresh` carries the current live executor result, including the exact snapshot, catalog, binding and eager dispatcher. `reply` may instead come from an existing message. Never fabricate a live executor result on recovery. `batch` contains the ordered committed tool message and original calls. `steering` holds an already claimed batch interruption. `lateInputCommitted` suppresses replay of a committed late no-tool input. Reset step-local references on return to `MODEL`, after publishing the next boundary. Preserve any newly staged input, gate, structured retry flag and cumulative state.
+- `initial` is absent on recovered input or non-input entry. `fresh` carries the current live executor result, including the exact snapshot, catalog, binding and eager dispatcher. `reply` may instead come from an existing message. Never fabricate a live executor result on recovery. `batch` contains the ordered committed tool message and original calls. `steering` holds an already claimed batch interruption. `lateInputCommitted` suppresses replay of a committed late no-tool input. Reset step-local references on return to `CALL_MODEL`, after publishing the next boundary. Preserve any newly staged input, gate, structured retry flag and cumulative state.
 - The Durable host alone owns `ExecutionRequest`, `DurableOwnership`, current `ContinuationCheckpoint`, latest acknowledged checkpoint, session evidence and outstanding claim IDs. It builds the next checkpoint from `cp.toBuilder()`, preserving fields outside the transition. Never reconstruct the whole checkpoint from the frame. No checkpoint, approval decision payload, journal or durable codec is required to construct a Direct frame.
 - Keep state out of thread locals. Worker tasks receive the existing typed tool contexts, signals and ledger. They never mutate the frame. No lock spans provider or tool execution. Use `HuskyExecutors` for concurrency and `ReentrantLock` where blocking I/O requires locking.
 
@@ -197,10 +197,10 @@ Exit runTurn(TurnFrame f, Phase entry, TurnExecutionHost host) {
             Exit early = host.enter(phase, f);
             if (early != null) return early;
             Route route = switch (phase) {
-                case INPUT -> input(f, host);
-                case MODEL -> model(f, host);
-                case BATCH -> batch(f, host);
-                case POST_BATCH -> postBatch(f, host);
+                case PROCESS_INPUT -> processInput(f, host);
+                case CALL_MODEL -> callModel(f, host);
+                case EXECUTE_TOOLS -> executeTools(f, host);
+                case ROUTE_AFTER_TOOLS -> routeAfterTools(f, host);
             };
             if (route instanceof Exit exit) return exit;
             if (route instanceof Phase next) {
@@ -217,12 +217,12 @@ Exit runTurn(TurnFrame f, Phase entry, TurnExecutionHost host) {
 }
 ```
 
-1. **INPUT** — If the host found an existing initial message, go to `MODEL`. Otherwise call `accept(initial, f)`. An accepted turn goes to `MODEL`. A block ends the run. An input blocked before admission to the turn must not gain a synthetic `TurnStarted` or `TurnFinished`.
-2. **MODEL** — A recovered `reply` bypasses all fresh-step checks. Otherwise check token budget, duration, then `stepInTurn >= maxStepsPerTurn`. Resolve the active binding via `ProfileResolver`, enforce quota, invoke once and retain the result's dispatcher in `f.eager`. Choose `INPUT_BLOCK` before `OUTPUT_BLOCK`, otherwise `ANSWER`, and pass that disposition to `recordModel`. A block returns an exit. Only an answer sets `f.reply`. Cancel unclaimed eager work on exit, block, error or no calls. Calls go to `BATCH`. For text, a previously committed late input goes straight to `MODEL`. Otherwise try steering, then `onText`, then eligible injection. A consumed input continues at `MODEL` unless blocked. With no continuation, return `NO_PROGRESS` for a broken doom loop, else `MODEL_MAX_TOKENS` for model truncation, else `COMPLETED`.
-3. **BATCH** — Call `executeBatch`. Propagate suspension or any other exit before writing a combined result. On success the tool message exists and the host has populated `f.batch`. Apply any already claimed steering through `accept` before advancing to `POST_BATCH`. A block overrides continuation. Never increment model counters here.
-4. **POST_BATCH** — Use committed facts, including on resume. Exclude structured output, handoff, steering and skips from early completion. Require nonempty original calls, equal result count, no missing/error result and **every** resolved tool to declare `endsTurnOnSuccess()`. Resolve the catalog only after the inexpensive checks. Success returns `End(COMPLETED, END_TURN)`. Otherwise allow injection only if another step fits the token, time and step budgets and the run is unstructured. Apply the host's drain and simultaneous-input rules, then return `MODEL`.
+1. **PROCESS_INPUT** — If the host found an existing initial message, go to `CALL_MODEL`. Otherwise call `accept(initial, f)`. An accepted turn goes to `CALL_MODEL`. A block ends the run. An input blocked before admission to the turn must not gain a synthetic `TurnStarted` or `TurnFinished`.
+2. **CALL_MODEL** — A recovered `reply` bypasses all fresh-step checks. Otherwise check token budget, duration, then `stepInTurn >= maxStepsPerTurn`. Resolve the active binding via `ProfileResolver`, enforce quota, invoke once and retain the result's dispatcher in `f.eager`. Choose `INPUT_BLOCK` before `OUTPUT_BLOCK`, otherwise `ANSWER`, and pass that disposition to `recordModel`. A block returns an exit. Only an answer sets `f.reply`. Cancel unclaimed eager work on exit, block, error or no calls. Calls go to `EXECUTE_TOOLS`. For text, a previously committed late input goes straight to `CALL_MODEL`. Otherwise try steering, then `onText`, then eligible injection. A consumed input continues at `CALL_MODEL` unless blocked. With no continuation, return `NO_PROGRESS` for a broken doom loop, else `MODEL_MAX_TOKENS` for model truncation, else `COMPLETED`.
+3. **EXECUTE_TOOLS** — Call `executeBatch`. Propagate suspension or any other exit before writing a combined result. On success the tool message exists and the host has populated `f.batch`. Apply any already claimed steering through `accept` before advancing to `ROUTE_AFTER_TOOLS`. A block overrides continuation. Never increment model counters here.
+4. **ROUTE_AFTER_TOOLS** — Use committed facts, including on resume. Exclude structured output, handoff, steering and skips from early completion. Require nonempty original calls, equal result count, no missing/error result and **every** resolved tool to declare `endsTurnOnSuccess()`. Resolve the catalog only after the inexpensive checks. Success returns `End(COMPLETED, END_TURN)`. Otherwise allow injection only if another step fits the token, time and step budgets and the run is unstructured. Apply the host's drain and simultaneous-input rules, then return `CALL_MODEL`.
 
-A Direct approval resume may enter `BATCH` with a resumed ledger and remaining calls. A Durable resume may enter `BATCH` with only a committed assistant or `POST_BATCH` with only persisted facts. A pending approval discovered during `BATCH` uses the same Durable approval routine as recovery entry. If a decision has landed, save the ready phase, apply it once and resume the batch from the refreshed projection. A different pending ID with no decision exits immediately. Both run the same post-batch code. Clear the in-flight model reference after batch processing even on suspension. Use the original nested `finally` scopes for gate and eager cleanup, including when a transition write throws. A gate passed to `invoke` is detached from the frame and closed in that invocation's `finally`. On a successful batch call clear `f.eager` because `ToolBatchExecutor` has already discarded unclaimed tasks. On a no-tool reply or block, cancel and clear it before processing more input. Preserve the Direct abort polls after an ordinary reply and after tool-message append.
+A Direct approval resume may enter `EXECUTE_TOOLS` with a resumed ledger and remaining calls. A Durable resume may enter `EXECUTE_TOOLS` with only a committed assistant or `ROUTE_AFTER_TOOLS` with only persisted facts. A pending approval discovered during `EXECUTE_TOOLS` uses the same Durable approval routine as recovery entry. If a decision has landed, save the ready phase, apply it once and resume the batch from the refreshed projection. A different pending ID with no decision exits immediately. Both use the same `routeAfterTools` handler. Clear the in-flight model reference after batch processing even on suspension. Use the original nested `finally` scopes for gate and eager cleanup, including when a transition write throws. A gate passed to `invoke` is detached from the frame and closed in that invocation's `finally`. On a successful batch call clear `f.eager` because `ToolBatchExecutor` has already discarded unclaimed tasks. On a no-tool reply or block, cancel and clear it before processing more input. Preserve the Direct abort polls after an ordinary reply and after tool-message append.
 
 ### 4.3 Hook-by-hook implementation
 
@@ -263,13 +263,13 @@ Keep [ContinuationPhase](../../core/openhusky-core/src/main/java/dev/openhusky/c
 
 | Persisted phase | Evidence and owner | Action and next boundary |
 |---|---|---|
-| `INITIAL_INPUT_PENDING` | Host checks saved decision and matching tagged `INITIAL_USER` after the anchor. | Block → finalization. Reuse committed input without guard evaluation or another human-turn event. Otherwise decode sanitized input and enter `INPUT`. Append allowed input once, then save `MODEL_STEP_PENDING`. |
-| `MODEL_STEP_PENDING` | `enter(MODEL)` inspects the matching suffix for assistant, refusal, block and late commands before fresh work. | Apply §5.2. Committed calls → `TOOL_BATCH_PENDING`. Late input → `MODEL_STEP_PENDING`. Final text, limits or block → `FINALIZATION_PENDING`. |
-| `TOOL_BATCH_PENDING` | `enter(BATCH)` and `executeBatch` locate the assistant, subsequent block/tool message, matching pending approval and per-assistant journal. | Block → finalization. Reuse completed batch, including outstanding steering. A pending decision routes to approval handling. Otherwise apply §5.3. Save `POST_BATCH_PENDING` or return approval/unknown suspension. No additional model charge. |
+| `INITIAL_INPUT_PENDING` | Host checks saved decision and matching tagged `INITIAL_USER` after the anchor. | Block → finalization. Reuse committed input without guard evaluation or another human-turn event. Otherwise decode sanitized input and enter `PROCESS_INPUT`. Append allowed input once, then save `MODEL_STEP_PENDING`. |
+| `MODEL_STEP_PENDING` | `enter(CALL_MODEL)` inspects the matching suffix for assistant, refusal, block and late commands before fresh work. | Apply §5.2. Committed calls → `TOOL_BATCH_PENDING`. Late input → `MODEL_STEP_PENDING`. Final text, limits or block → `FINALIZATION_PENDING`. |
+| `TOOL_BATCH_PENDING` | `enter(EXECUTE_TOOLS)` and `executeBatch` locate the assistant, subsequent block/tool message, matching pending approval and per-assistant journal. | Block → finalization. Reuse completed batch, including outstanding steering. A pending decision routes to approval handling. Otherwise apply §5.3. Save `POST_BATCH_PENDING` or return approval/unknown suspension. No additional model charge. |
 | `APPROVAL_PENDING` | Durable wrapper reads the decision by session and approval ID. A suspended head normally remains unclaimable. | Missing → re-park with `SUSPENDED_WAITING_APPROVAL`. Cancelled → cancel cleanup. Decided → `APPROVAL_DECISION_READY`. |
 | `APPROVAL_DECISION_READY` | Wrapper finds the current pending entry or original pending record by ID, then checks decision and journal before execution. | Apply §5.4. A second pending approval can re-park. A blocking call → `UNKNOWN_EFFECT_PENDING`. Clear resolved approval and save `TOOL_BATCH_PENDING` for the same assistant. |
 | `UNKNOWN_EFFECT_PENDING` | Wrapper scans **all** journal rows for the active assistant using the saved recovery policy. | Any blocking `DISPATCHED` or `UNKNOWN` → re-park `SUSPENDED_UNKNOWN_EFFECT`. Otherwise clear the unknown ID and save `TOOL_BATCH_PENDING`. No model or tool while blocked. |
-| `POST_BATCH_PENDING` | Host acknowledges landed commands and reconstructs assistant, tool message, steering, handoff and any block. | Block → finalization. Otherwise enter `POST_BATCH`. Eligible early completion → finalization. Else process eligible injection, clear active step/assistant/handoff target, keep active profile/count and save `MODEL_STEP_PENDING`. |
+| `POST_BATCH_PENDING` | Host acknowledges landed commands and reconstructs assistant, tool message, steering, handoff and any block. | Block → finalization. Otherwise enter `ROUTE_AFTER_TOOLS`. Eligible early completion → finalization. Else process eligible injection, clear active step/assistant/handoff target, keep active profile/count and save `MODEL_STEP_PENDING`. |
 | `FINALIZATION_PENDING` | Wrapper uses the saved reason, final text, history policy, blocked IDs and tagged history. | Repair missing history only, cancel targeted commands, preserve event rules and return a terminal checkpoint. Runtime atomically commits completion and releases the head, subject to cancellation. |
 | `CANCEL_CLEANUP_PENDING` | Wrapper inspects matching approval, branch and journal under lease. | Run §5.5. Return cancelled only after closure. Requeue failed cleanup or quarantine on exhaustion. |
 | `FAILURE_CLEANUP_PENDING` | Same evidence plus sanitized pending error and cleanup count. | Run §5.5. Preserve cause and return permanent failure only after closure. Cancellation can supersede failure. |
@@ -313,7 +313,7 @@ DurableTurnHost.executeBatch
       W2 recordDispatched or casRetryApprovedToDispatched -> external invocation
       W3 recordFinishedAtomic(result, patch, handoff + skips) -> sync window and ledger
   complete ordered results -> W4 append TOOL_BATCH -> apply claimed steering
-  commitNext(POST_BATCH) -> save POST_BATCH_PENDING
+  commitNext(ROUTE_AFTER_TOOLS) -> save POST_BATCH_PENDING
 ```
 
 1. Build `ToolInvocationId(turnId, assistantMessageEntryId, toolCallId)`. Keep `ToolInvocationId.computeIdempotencyKey` with session, logical run, assistant entry and call ID. A Durable logical run is the turn ID. Repeated `call_0` in different steps stays distinct. Retain incarnation in ownership, message and patch provenance, never substitute the attempt generation into the downstream key.

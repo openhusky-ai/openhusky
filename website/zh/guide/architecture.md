@@ -23,7 +23,7 @@ OpenHusky 将**推理循环机制**、**生产治理能力**与**抗崩溃持久
 │  AgentProfile 同会话交接 · SubagentTool · ScheduleDispatcher · L0-L4 沙箱    │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │  L1 · 统一执行内核（AgentLoop + TurnExecutionHost）                          │
-│  共享四阶段推理循环（INPUT -> MODEL -> BATCH -> POST_BATCH）                 │
+│  PROCESS_INPUT -> CALL_MODEL -> EXECUTE_TOOLS -> ROUTE_AFTER_TOOLS           │
 │  DirectTurnHost（进程内直连）与 DurableTurnHost（检查点持久执行）            │
 │  多协议流式网关（LlmClient）· 及早并行与 0-RTT @Tool 执行                    │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -31,7 +31,7 @@ OpenHusky 将**推理循环机制**、**生产治理能力**与**抗崩溃持久
 
 ### L1 · 统一执行内核（`AgentLoop` + `TurnExecutionHost`）
 
-遵循 RFC-029 设计，OpenHusky 彻底规避了"交互式引擎与异步持久引擎各自维护两套循环导致语义漂移"的陷阱。无论是 `AgentSession.prompt()` 还是 `DurableTurnRuntime.submit()`，底层都运行完全相同的 `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)` 状态机（涵盖 `INPUT`、`MODEL`、`BATCH`、`POST_BATCH` 四个阶段）：
+根据 RFC-029，`AgentSession.prompt()` 和 `DurableTurnRuntime.submit()` 共用 `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)`。主循环处理输入、调用模型、执行工具，再根据工具结果决定结束本轮或继续调用模型。
 
 | Host 实现 | 适用模式 | 边界行为 |
 | --- | --- | --- |

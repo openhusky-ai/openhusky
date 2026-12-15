@@ -8,7 +8,7 @@ Instead of wrapping LLM calls in a sprawling chain library, OpenHusky treats an 
 
 Every OpenHusky application builds on the same `AgentRuntime` and `@Tool` code, opting into governance and durability only when needed:
 
-1. **L1 · Unified Execution Core (`AgentLoop` + `TurnExecutionHost`)** — Defined in RFC-029, one shared 4-phase reasoning loop (`INPUT → MODEL → BATCH → POST_BATCH`) powers both in-process `DirectTurnHost` (`AgentSession.prompt()`) and distributed `DurableTurnHost` (`DurableTurnRuntime.submit()`).
+1. **L1 · Unified Execution Core (`AgentLoop` + `TurnExecutionHost`)** — Defined in RFC-029, one shared 4-phase reasoning loop (`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`) powers both in-process `DirectTurnHost` (`AgentSession.prompt()`) and distributed `DurableTurnHost` (`DurableTurnRuntime.submit()`).
 2. **L2 · Agent Harness & Governance** — Append-only tree sessions, cut-point-safe compaction, `ArtifactStore`, on-demand `MemoryStore`, thin `KnowledgeRetriever` + `Citation`s, `AgentProfile` handoffs, `SubagentTool`, `ScheduleDispatcher`, L0–L4 sandboxes, fail-closed `PermissionPolicy`, streaming guardrails, and `QuotaPolicy`.
 3. **L3 · Durable Execution (`DurableTurnRuntime` & `DurableTurnHost`)** — Defined in RFC-028/029, adds strict per-session FIFO queues, DB-clock fencing leases, write-ahead tool journaling (`ohv1:` idempotency keys), fail-closed `SUSPENDED_UNKNOWN_EFFECT` reconciliation, zero-secret cross-Pod `ApprovalMode.SUSPEND` HITL, and `Last-Event-ID` resumable SSE streams.
 

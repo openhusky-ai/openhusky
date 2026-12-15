@@ -160,7 +160,7 @@ final class AgentLoop {
             state.frame.activeProfileId = ProfileResolver.resolveActiveProfileId(
                     runtime, ctx.windowState().projection().activeProfile());
             state.frame.initial = initialTurn;
-            drainFollowUpTurns(state, Phase.INPUT);
+            drainFollowUpTurns(state, Phase.PROCESS_INPUT);
         });
     }
 
@@ -227,7 +227,7 @@ final class AgentLoop {
                     frame.config, frame.controller, frame.fencingToken, ctx.inheritedAttributes(),
                     frame.emitter, frame.activeProfileId, frame.handoffCount);
             state.resumed = new ResumedBatch(pending, stepSnapshot, resumed);
-            drainFollowUpTurns(state, Phase.BATCH);
+            drainFollowUpTurns(state, Phase.EXECUTE_TOOLS);
         }).runResult();
     }
 
@@ -385,15 +385,15 @@ final class AgentLoop {
                 Exit early = host.enter(phase, frame);
                 if (early != null) return early;
                 Route route = switch (phase) {
-                    case INPUT -> input(frame, host);
-                    case MODEL -> model(frame, host);
-                    case BATCH -> batch(frame, host);
-                    case POST_BATCH -> postBatch(frame, host);
+                    case PROCESS_INPUT -> processInput(frame, host);
+                    case CALL_MODEL -> callModel(frame, host);
+                    case EXECUTE_TOOLS -> executeTools(frame, host);
+                    case ROUTE_AFTER_TOOLS -> routeAfterTools(frame, host);
                 };
                 if (route instanceof Exit exit) return exit;
                 if (!(route instanceof Phase next)) throw new IllegalStateException("Missing turn transition");
                 host.commitNext(frame, next);
-                if (next == Phase.MODEL) frame.clearStepState();
+                if (next == Phase.CALL_MODEL) frame.clearStepState();
                 phase = next;
             }
         } finally {
@@ -406,20 +406,20 @@ final class AgentLoop {
         }
     }
 
-    private Route input(TurnFrame frame, TurnExecutionHost host) {
-        if (frame.initial == null) return Phase.MODEL;
+    private Route processInput(TurnFrame frame, TurnExecutionHost host) {
+        if (frame.initial == null) return Phase.CALL_MODEL;
         return acceptForModel(frame.initial, frame, host);
     }
 
-    private Route model(TurnFrame frame, TurnExecutionHost host) {
+    private Route callModel(TurnFrame frame, TurnExecutionHost host) {
         if (frame.reply == null) {
             Exit exit = invokeModel(frame, host);
             if (exit != null) return exit;
         }
         Reply reply = frame.reply;
-        if (reply.message().hasToolCalls()) return Phase.BATCH;
+        if (reply.message().hasToolCalls()) return Phase.EXECUTE_TOOLS;
         frame.discardEager();
-        if (frame.lateInputCommitted) return Phase.MODEL;
+        if (frame.lateInputCommitted) return Phase.CALL_MODEL;
 
         TurnInput steering = host.claim(InputGuardrail.Source.STEERING, frame);
         if (steering != null) return acceptForModel(steering, frame, host);
@@ -460,7 +460,7 @@ final class AgentLoop {
         return host.recordModel(frame, result, disposition);
     }
 
-    private Route batch(TurnFrame frame, TurnExecutionHost host) {
+    private Route executeTools(TurnFrame frame, TurnExecutionHost host) {
         Exit exit = host.executeBatch(frame);
         frame.fresh = null;
         frame.eager = null;
@@ -469,10 +469,10 @@ final class AgentLoop {
             Exit blocked = host.accept(frame.steering, frame);
             if (blocked != null) return blocked;
         }
-        return Phase.POST_BATCH;
+        return Phase.ROUTE_AFTER_TOOLS;
     }
 
-    private Route postBatch(TurnFrame frame, TurnExecutionHost host) {
+    private Route routeAfterTools(TurnFrame frame, TurnExecutionHost host) {
         BatchFacts facts = frame.batch;
         if (!frame.structured && !facts.steered() && facts.skippedCount() == 0
                 && facts.handoffTargetProfileId() == null
@@ -481,7 +481,7 @@ final class AgentLoop {
             return new End(RunTerminationReason.COMPLETED, StopReason.END_TURN);
         }
         TurnInput inject = claimInjection(frame, host);
-        return inject == null ? Phase.MODEL : acceptForModel(inject, frame, host);
+        return inject == null ? Phase.CALL_MODEL : acceptForModel(inject, frame, host);
     }
 
     private TurnInput claimInjection(TurnFrame frame, TurnExecutionHost host) {
@@ -492,7 +492,7 @@ final class AgentLoop {
 
     private Route acceptForModel(TurnInput input, TurnFrame frame, TurnExecutionHost host) {
         Exit exit = host.accept(input, frame);
-        return exit == null ? Phase.MODEL : exit;
+        return exit == null ? Phase.CALL_MODEL : exit;
     }
 
     private void drainFollowUpTurns(DirectTurnHost<?> host, Phase entry) {
@@ -501,7 +501,7 @@ final class AgentLoop {
             Exit exit = runTurn(frame, entry, host);
             host.finish(exit);
             // 未通过初始准入或恢复中的原批次再次中止时，沿用原有的事件边界。
-            if (entry == Phase.INPUT && host.turnsExecuted < frame.turnIndex) return;
+            if (entry == Phase.PROCESS_INPUT && host.turnsExecuted < frame.turnIndex) return;
             if (host.resumed != null) return;
             emit(frame.emitter, new AgentEvent.TurnFinished(sessionId, frame.runId, frame.turnIndex,
                     host.lastAssistant, frame.turnUsage, Instant.now()));
@@ -509,7 +509,7 @@ final class AgentLoop {
             TurnInput next = host.pollNextFollowUpOrInject();
             if (next == null) return;
             host.nextTurn(next);
-            entry = Phase.INPUT;
+            entry = Phase.PROCESS_INPUT;
         }
     }
 
@@ -597,10 +597,10 @@ final class AgentLoop {
 
         @Override
         public Exit enter(Phase phase, TurnFrame f) {
-            if (phase != Phase.INPUT && phase != Phase.MODEL) return null;
+            if (phase != Phase.PROCESS_INPUT && phase != Phase.CALL_MODEL) return null;
             pollAbort(f);
             if (!ctx.drainRequested().getAsBoolean()) return null;
-            if (phase == Phase.INPUT && turnsExecuted > 0) return new End(terminationReason, finalStopReason);
+            if (phase == Phase.PROCESS_INPUT && turnsExecuted > 0) return new End(terminationReason, finalStopReason);
             return new End(RunTerminationReason.ABORTED, StopReason.ABORTED);
         }
 
@@ -611,7 +611,7 @@ final class AgentLoop {
 
         @Override
         public Exit afterThrottle(TurnFrame f) {
-            Exit exit = enter(Phase.MODEL, f);
+            Exit exit = enter(Phase.CALL_MODEL, f);
             if (exit != null) return exit;
             var stop = TurnDecisions.budgetStop(f.totalTokens, f.config.maxTotalTokensPerRun(), f.deadlineAt, f.now);
             return stop == null ? null : new End(stop, StopReason.MAX_TOKENS);
@@ -797,7 +797,7 @@ final class AgentLoop {
                 appendMessage(Message.UserMessage.of(buildStructuredRetryPrompt(validationEx),
                         Map.of("structuredOutputRetry", true)), ctx);
                 f.forceNoTools = true;
-                return Phase.MODEL;
+                return Phase.CALL_MODEL;
             }
             return null;
         }
@@ -860,8 +860,8 @@ final class AgentLoop {
 
         @Override
         public void commitNext(TurnFrame f, Phase next) {
-            if (next == Phase.POST_BATCH) resumed = null;
-            if (next == Phase.MODEL) batchCatalog = null;
+            if (next == Phase.ROUTE_AFTER_TOOLS) resumed = null;
+            if (next == Phase.CALL_MODEL) batchCatalog = null;
         }
     }
 

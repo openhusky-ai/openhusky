@@ -25,7 +25,7 @@ Direct 模式与 Durable 模式共享同一套 `AgentLoop` 推理循环，通过
 
 | 类型 | 可见性 | 职责与核心入口 |
 | :--- | :--- | :--- |
-| **`AgentLoop`** | 包级私有（`core.runtime`） | 统一 4 阶段轮次驱动：`runTurn(TurnFrame, Phase, TurnExecutionHost)`（`Phase.INPUT`、`MODEL`、`BATCH`、`POST_BATCH`） |
+| **`AgentLoop`** | 包级私有（`core.runtime`） | 统一 4 阶段轮次驱动：`runTurn(TurnFrame, Phase, TurnExecutionHost)`（`PROCESS_INPUT`、`CALL_MODEL`、`EXECUTE_TOOLS`、`ROUTE_AFTER_TOOLS`） |
 | **`TurnExecutionHost`** | 包级私有（`core.runtime`） | 主循环宿主 SPI，由 `DirectTurnHost` 与 `DurableTurnHost` 分别实现 |
 | **`AgentLoop.DirectTurnHost<T>`** | 私有内部类（`core.runtime`） | 进程内直连宿主，支撑 `AgentSession.prompt()` / `promptStructured()` 与 `EagerToolDispatcher` |
 | **`DurableTurnHost`** | 包级私有（`core.runtime`） | 持久宿主：校验会话分支血缘、步级落盘 `ContinuationCheckpoint`、驱动 `ToolExecutionJournal` WAL 与 `ToolRecoveryPolicy`，并禁用 `EagerToolDispatcher` |

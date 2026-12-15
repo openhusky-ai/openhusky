@@ -8,7 +8,7 @@ OpenHusky 并不把 Agent 视作松散的 Prompt 串联脚本，而是将其工�
 
 所有 OpenHusky 应用都围绕同一套 `AgentRuntime` 与 `@Tool` 代码构建，只需按需叠加治理与持久层能力：
 
-1. **L1 · 统一执行内核（`AgentLoop` + `TurnExecutionHost`）** — 遵循 RFC-029，同一套四阶段推理循环（`INPUT → MODEL → BATCH → POST_BATCH`）同时驱动进程内 `DirectTurnHost`（`AgentSession.prompt()`）与分布式 `DurableTurnHost`（`DurableTurnRuntime.submit()`）。
+1. **L1 · 统一执行内核（`AgentLoop` + `TurnExecutionHost`）** — 遵循 RFC-029，同一套四阶段推理循环（`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`）同时驱动进程内 `DirectTurnHost`（`AgentSession.prompt()`）与分布式 `DurableTurnHost`（`DurableTurnRuntime.submit()`）。
 2. **L2 · 治理与工作台层** — 只追加树状会话、切点安全的上下文压缩、`ArtifactStore`、按需召回的 `MemoryStore`、轻量 `KnowledgeRetriever` + `Citation`、`AgentProfile` 同会话交接、`SubagentTool`、`ScheduleDispatcher`、L0–L4 执行沙箱、默认拒绝 `PermissionPolicy`、输入/流式输出护栏与租户配额 `QuotaPolicy`。
 3. **L3 · 持久执行层（`DurableTurnRuntime` & `DurableTurnHost`）** — 遵循 RFC-028/029，提供按会话严格 FIFO 轮次队列、基于 DB 时钟的 Fencing Leases、预写工具日志（`ohv1:` 幂等键）、不确定副作用的 `SUSPENDED_UNKNOWN_EFFECT` 失败关闭对账、零密钥跨 Pod `ApprovalMode.SUSPEND` 审批，以及基于 `Last-Event-ID` 的可续传 SSE 流。
 

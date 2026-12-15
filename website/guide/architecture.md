@@ -23,7 +23,7 @@ OpenHusky separates **reasoning mechanics**, **production governance**, and **cr
 │  AgentProfile handoffs · SubagentTool · ScheduleDispatcher · L0-L4 Sandboxes │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │  L1 · Unified Execution Core (AgentLoop + TurnExecutionHost)                 │
-│  Shared 4-phase reasoning loop (INPUT -> MODEL -> BATCH -> POST_BATCH)       │
+│  PROCESS_INPUT -> CALL_MODEL -> EXECUTE_TOOLS -> ROUTE_AFTER_TOOLS           │
 │  DirectTurnHost (in-process) & DurableTurnHost (checkpointed)                │
 │  Multi-protocol LlmClient gateway · Eager parallel & 0-RTT @Tool execution   │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -31,7 +31,7 @@ OpenHusky separates **reasoning mechanics**, **production governance**, and **cr
 
 ### L1 · Unified Execution Core (`AgentLoop` + `TurnExecutionHost`)
 
-Defined in RFC-029, OpenHusky avoids the dual-loop trap where an asynchronous durable engine drifts subtly from an interactive in-process loop. Both `AgentSession.prompt()` and `DurableTurnRuntime.submit()` execute the exact same `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)` state machine across four phases (`INPUT`, `MODEL`, `BATCH`, `POST_BATCH`):
+As described in RFC-029, `AgentSession.prompt()` and `DurableTurnRuntime.submit()` share `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionHost)`. The loop processes input, calls the model, executes any requested tools and uses the results to decide whether to finish the turn or call the model again.
 
 | Host Implementation | When Used | Boundary Behavior |
 | --- | --- | --- |

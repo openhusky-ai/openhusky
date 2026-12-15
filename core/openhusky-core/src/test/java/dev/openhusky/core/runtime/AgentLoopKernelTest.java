@@ -28,14 +28,14 @@ class AgentLoopKernelTest {
             frame.lateInputCommitted = true;
             var host = new RecoveryHost() {
                 @Override public void commitNext(TurnFrame f, Phase next) {
-                    assertEquals(Phase.MODEL, next);
+                    assertEquals(Phase.CALL_MODEL, next);
                     assertNotNull(f.reply);
                     assertTrue(f.lateInputCommitted);
                 }
             };
             assertEquals(new End(RunTerminationReason.MAX_STEPS, StopReason.MAX_TOKENS),
-                    loop.runTurn(frame, Phase.MODEL, host));
-            assertEquals(List.of(Phase.MODEL, Phase.MODEL), host.visited);
+                    loop.runTurn(frame, Phase.CALL_MODEL, host));
+            assertEquals(List.of(Phase.CALL_MODEL, Phase.CALL_MODEL), host.visited);
             assertNull(frame.reply);
             assertFalse(frame.lateInputCommitted);
         }
@@ -63,8 +63,8 @@ class AgentLoopKernelTest {
                     return pause;
                 }
             };
-            assertSame(pause, loop.runTurn(frame, Phase.POST_BATCH, host));
-            assertEquals(List.of(Phase.POST_BATCH), host.visited);
+            assertSame(pause, loop.runTurn(frame, Phase.ROUTE_AFTER_TOOLS, host));
+            assertEquals(List.of(Phase.ROUTE_AFTER_TOOLS), host.visited);
         }
     }
 

@@ -24,7 +24,7 @@ Both Direct Mode and Durable Mode execute the exact same `AgentLoop` reasoning s
 
 | Type | Visibility | Role & Key Entry Points |
 | --- | --- | --- |
-| `AgentLoop` | Package-private (`core.runtime`) | Unified 4-phase turn loop: `runTurn(TurnFrame, Phase, TurnExecutionHost)` (`Phase.INPUT`, `MODEL`, `BATCH`, `POST_BATCH`). |
+| `AgentLoop` | Package-private (`core.runtime`) | Unified 4-phase turn loop: `runTurn(TurnFrame, Phase, TurnExecutionHost)` (`PROCESS_INPUT`, `CALL_MODEL`, `EXECUTE_TOOLS`, `ROUTE_AFTER_TOOLS`). |
 | `TurnExecutionHost` | Package-private (`core.runtime`) | Host SPI parameterized across `DirectTurnHost` and `DurableTurnHost` (`enter`, `afterThrottle`, `claim`, `accept`, `invoke`, `recordModel`, `onText`, `executeBatch`, `endTurnCatalog`, `commitNext`). |
 | `AgentLoop.DirectTurnHost<T>` | Private inner (`core.runtime`) | In-process host for `AgentSession.prompt()` / `promptStructured()`, supporting `EagerToolDispatcher` and zero-overhead transitions. |
 | `DurableTurnHost` | Package-private (`core.runtime`) | Durable host validating branch ancestry, persisting `ContinuationCheckpoint` at every boundary, enforcing `ToolExecutionJournal` WAL + `ToolRecoveryPolicy`, and disabling `EagerToolDispatcher`. |
