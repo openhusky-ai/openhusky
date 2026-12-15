@@ -554,7 +554,7 @@ class JdbcDurableTurnFoundationTest {
                     "ops-admin-1", t0.plusSeconds(7));
             assertTrue(out2.turnResumed());
             assertEquals(TurnStatus.QUEUED, out2.turn().status());
-            assertEquals(ContinuationPhase.TOOL_BATCH_PENDING, out2.turn().continuationPhase());
+            assertEquals(ContinuationPhase.EXECUTE_TOOLS_PENDING, out2.turn().continuationPhase());
             assertNull(out2.turn().checkpoint().unknownToolCallId());
             assertEquals(JournalEntryStatus.RETRY_APPROVED, out2.journalEntry().status());
 

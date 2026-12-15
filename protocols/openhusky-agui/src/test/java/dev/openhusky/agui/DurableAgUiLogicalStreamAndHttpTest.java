@@ -221,7 +221,7 @@ class DurableAgUiLogicalStreamAndHttpTest {
         pod2Bridge.onTurnAttemptStarted(submitted, gen2);
         // Attempt 2's RunStarted must be suppressed!
         pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.RunStarted("sess-crash", "turn-crash-1", now, Map.of()));
-        pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.TurnRecovered("sess-crash", "turn-crash-1", 2L, 1, "MODEL_STEP_PENDING", now));
+        pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.TurnRecovered("sess-crash", "turn-crash-1", 2L, 1, "CALL_MODEL_PENDING", now));
         pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.StepStarted("sess-crash", "turn-crash-1", 1, now));
         pod2Bridge.onTurnEvent(submitted, gen2, new AgentEvent.TextDelta("sess-crash", "turn-crash-1", "final answer", now));
 

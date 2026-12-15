@@ -140,7 +140,7 @@ ReconciliationOutcome outcome = durable.reconcileUnknownEffect(
                 "已在支付对账后台确认凭证 RCP-9910"));
 ```
 
-每次对账操作都会向 `openhusky_turn_reconciliation_audit` 写入不可变审计记录（`ReconciliationAuditEntry`）。若同一步骤存在多个阻塞的 `UNKNOWN` / `DISPATCHED` 调用，只有在最后一个阻塞项结清后，`outcome.turnResumed()` 才会返回 `true` 并把轮次从 `SUSPENDED_UNKNOWN_EFFECT` 推进至 `QUEUED`（`TOOL_BATCH_PENDING`）。
+每次对账操作都会向 `openhusky_turn_reconciliation_audit` 写入不可变审计记录（`ReconciliationAuditEntry`）。若同一步骤存在多个阻塞的 `UNKNOWN` / `DISPATCHED` 调用，只有在最后一个阻塞项结清后，`outcome.turnResumed()` 才会返回 `true` 并把轮次从 `SUSPENDED_UNKNOWN_EFFECT` 推进至 `QUEUED`（`EXECUTE_TOOLS_PENDING`）。
 
 ## 下一步
 

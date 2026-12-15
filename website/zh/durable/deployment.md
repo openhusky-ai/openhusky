@@ -63,7 +63,9 @@ OpenHusky 绝不会在借出的连接上执行 `SET SESSION time_zone`，确保�
   ```
   *（或显式锁定 UTC：`connectionTimeZone=%2B00:00&forceConnectionTimeZoneToSession=true&preserveInstants=true`。）*
 
-### 3. 跨版本滚动升级检查清单
+### 3. 跨版本切换检查清单
+
+当前开发版更新了四个 `ContinuationPhase` 名称。JDBC 直接存储枚举名，V5 表结构相同的版本也可能无法读取彼此的检查点。切换命名版本时使用独立空库，保留原库供回滚，避免混用新旧 Worker。
 
 ::: warning 执行 V5 迁移与时区切换前务必停旧切新
 切勿在 MySQL 会话时区尚未对齐或仍存在旧版写入节点时混跑 `V5` 集群——旧节点 JVM 解码时间与数据库 `UTC_TIMESTAMP(6)` 不一致会导致租约被提前错误抢占。
@@ -73,7 +75,7 @@ OpenHusky 绝不会在借出的连接上执行 `SET SESSION time_zone`，确保�
 1. 优雅排空并停止所有旧版写入 Pod（`shutdownGracefully`）。
 2. 执行 `V5__openhusky_durable_turns.sql` 前完成数据库全量备份。
 3. 核查 MySQL Connector/J 的 `connectionTimeZone` 与数据库会话时区一致（若同步迁移为 UTC，先清理历史租约及校准 `next_run_at`/`next_attempt_at`/`deadline_at`）。
-4. 按选定方言执行统一 `V1`–`V5` 迁移脚本，然后共同启动新版 `0.7.2` Pod。
+4. 按选定方言执行统一 `V1`–`V5` 迁移脚本，然后共同启动相同版本的 Pod。
 
 ### 4. 连接池容量、`SIGTERM` 优雅排空与 OTel 指标
 

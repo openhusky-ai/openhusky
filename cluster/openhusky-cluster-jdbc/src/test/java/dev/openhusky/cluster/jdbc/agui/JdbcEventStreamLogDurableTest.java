@@ -193,7 +193,7 @@ class JdbcEventStreamLogDurableTest {
             DurableOwnership gen2 = new DurableOwnership("pod-2", 2L, 2L, turn.executionIncarnation());
             pod2Bridge.onTurnAttemptStarted(turn, gen2);
             pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.RunStarted("sess-takeover", "turn-takeover-1", now, Map.of()));
-            pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.TurnRecovered("sess-takeover", "turn-takeover-1", 2L, 1, "TOOL_BATCH_PENDING", now));
+            pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.TurnRecovered("sess-takeover", "turn-takeover-1", 2L, 1, "EXECUTE_TOOLS_PENDING", now));
             pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.StepStarted("sess-takeover", "turn-takeover-1", 2, now));
             pod2Bridge.onTurnEvent(turn, gen2, new AgentEvent.TextDelta("sess-takeover", "turn-takeover-1", "recovered!", now));
 

@@ -20,7 +20,7 @@ When a worker pod polls `TurnStore.claimNextRunnable(ownerInstanceId, leaseTtl, 
 
 The reserved `active_turn_id` is cleared to `NULL` **only** when:
 1. The turn commits a `TERMINAL` status (`COMPLETED`, `FAILED`, or `CANCELLED`) **after** session consistency cleanup completes, or
-2. A genuinely unstarted `QUEUED` turn (`executionGeneration == 0 && continuationPhase == INITIAL_INPUT_PENDING && lastCommittedEntryId == null`) is cancelled directly.
+2. A genuinely unstarted `QUEUED` turn (`executionGeneration == 0 && continuationPhase == PROCESS_INPUT_PENDING && lastCommittedEntryId == null`) is cancelled directly.
 
 ## Idempotent Submission (`TurnSubmission`)
 

@@ -55,7 +55,7 @@ Direct 与 Durable 共用 RFC-029 定义的 `AgentLoop.runTurn(TurnFrame, Phase,
                                  └──────────────────────────────────┘
 ```
 
-阶段名只在内核中使用。持久化检查点仍使用原有名称。例如，Worker 读取 `POST_BATCH_PENDING` 后进入 `ROUTE_AFTER_TOOLS`，根据已保存的工具结果继续决策。
+与主循环对应的四个检查点都在动作名后加 `_PENDING`，表示下一步要执行的动作。例如，Worker 读取 `ROUTE_AFTER_TOOLS_PENDING` 后进入 `ROUTE_AFTER_TOOLS`，根据已保存的工具结果继续决策。
 
 ### `DirectTurnHost` vs. `DurableTurnHost`
 
@@ -126,13 +126,13 @@ Direct 与 Durable 共用 RFC-029 定义的 `AgentLoop.runTurn(TurnFrame, Phase,
 
 | # | `ContinuationPhase` | 进入时机 | Worker 认领后的恢复动作 |
 | --- | --- | --- | --- |
-| 1 | `INITIAL_INPUT_PENDING` | 首次提交（`executionGeneration == 0`） | 检查已提交的 `INITIAL_USER` / `guardrailDecision`；同步执行 `InputGuardrail` 并幂等写入 `INITIAL_USER`。 |
-| 2 | `MODEL_STEP_PENDING` | 初始输入接收或批处理推进后 | 先扫描是否已有 `ASSISTANT` 或 `GUARDRAIL_REFUSAL`；否则校验配额/预算并调用模型。 |
-| 3 | `TOOL_BATCH_PENDING` | `AssistantMessage(tool_calls)` 提交后 | 记忆化复用已落盘的 `ToolExecutionJournal`，处理挂起审批与未知副作用，执行未触及工具并提交 `TOOL_BATCH`。 |
+| 1 | `PROCESS_INPUT_PENDING` | 首次提交（`executionGeneration == 0`） | 检查已提交的 `INITIAL_USER` / `guardrailDecision`；同步执行 `InputGuardrail` 并幂等写入 `INITIAL_USER`。 |
+| 2 | `CALL_MODEL_PENDING` | 初始输入接收或批处理推进后 | 先扫描是否已有 `ASSISTANT` 或 `GUARDRAIL_REFUSAL`；否则校验配额/预算并调用模型。 |
+| 3 | `EXECUTE_TOOLS_PENDING` | `AssistantMessage(tool_calls)` 提交后 | 记忆化复用已落盘的 `ToolExecutionJournal`，处理挂起审批与未知副作用，执行未触及工具并提交 `TOOL_BATCH`。 |
 | 4 | `APPROVAL_PENDING` | 敏感工具触发挂起审批 | 读取 `openhusky_approvals`；未决策则重新停靠 `SUSPENDED_WAITING_APPROVAL`，已决策则推进至 `APPROVAL_DECISION_READY`。 |
 | 5 | `APPROVAL_DECISION_READY` | `resumeApproval` 写入审批决策 | **先查 `ToolExecutionJournal` 再派发**（防止批准后刚调外部接口崩溃引发重复执行），随后执行或拒绝工具。 |
-| 6 | `UNKNOWN_EFFECT_PENDING` | 非 `AUTO_RETRY` 工具中断（`DISPATCHED`/`UNKNOWN`） | 扫描当前助手消息关联的所有日志行；仍有阻塞项则重新停靠 `SUSPENDED_UNKNOWN_EFFECT`，全部结清则转 `TOOL_BATCH_PENDING`。 |
-| 7 | `POST_BATCH_PENDING` | `TOOL_BATCH` 写入 `SessionStore` | 确认已落地的 `IN_FLIGHT` `STEER`/`INJECT` 指令，判定 `endsTurnOnSuccess()` 或交接，转 `MODEL_STEP_PENDING` 或 `FINALIZATION_PENDING`。 |
+| 6 | `UNKNOWN_EFFECT_PENDING` | 非 `AUTO_RETRY` 工具中断（`DISPATCHED`/`UNKNOWN`） | 扫描当前助手消息关联的所有日志行；仍有阻塞项则重新停靠 `SUSPENDED_UNKNOWN_EFFECT`，全部结清则转 `EXECUTE_TOOLS_PENDING`。 |
+| 7 | `ROUTE_AFTER_TOOLS_PENDING` | `TOOL_BATCH` 写入 `SessionStore` | 确认已落地的 `IN_FLIGHT` `STEER`/`INJECT` 指令，判定 `endsTurnOnSuccess()` 或交接，转 `CALL_MODEL_PENDING` 或 `FINALIZATION_PENDING`。 |
 | 8 | `FINALIZATION_PENDING` | 模型返回最终文本、到达预算上限或护栏拦截 | 幂等补齐缺失的脱敏/拒绝历史条目，提交 `COMPLETED`/`TERMINAL` 并释放 `active_turn_id`。 |
 | 9 | `CANCEL_CLEANUP_PENDING` | 对已启动或挂起 Turn 调用 `cancelTurn` | 取消待审批项，使用 `CLEANUP_TOOL_BATCH` 闭合悬空工具调用，提交 `CANCELLED`。 |
 | 10 | `FAILURE_CLEANUP_PENDING` | 永久性错误或重试预算耗尽 | 执行同一套幂等会话清理协议，随后提交 `FAILED`/`TERMINAL` 并释放 `active_turn_id`。 |

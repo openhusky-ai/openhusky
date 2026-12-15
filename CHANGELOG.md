@@ -3,6 +3,21 @@
 All notable changes to OpenHusky are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) (while in `0.x`, minor releases may introduce additive APIs and carefully noted refinements).
 
+## [Unreleased]
+
+### Breaking changes
+
+The four `ContinuationPhase` values that resume the agent loop now use the action name followed by `_PENDING`. Update Java references and any filters on turn responses, AG-UI recovery events or OpenTelemetry attributes.
+
+| Previous value | New value |
+|---|---|
+| `INITIAL_INPUT_PENDING` | `PROCESS_INPUT_PENDING` |
+| `MODEL_STEP_PENDING` | `CALL_MODEL_PENDING` |
+| `TOOL_BATCH_PENDING` | `EXECUTE_TOOLS_PENDING` |
+| `POST_BATCH_PENDING` | `ROUTE_AFTER_TOOLS_PENDING` |
+
+The V5 schema is unchanged. JDBC stores the exact enum name in `continuation_phase`. Use a fresh development store when switching versions and keep the previous store for rollback. Workers using different phase names cannot share a queue.
+
 ## [0.7.2] - 2026-12-14
 
 ### Added

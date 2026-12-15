@@ -226,7 +226,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
 
 ### 3.1 公开 API 冻结审计（P0）
 
-在 1.0 承诺源码与二进制兼容前，梳理 `core/openhusky-core` 公开面，形成明确分层清单（不破坏 RFC-029 承诺的兼容性）：
+在 1.0 承诺源码与二进制兼容前，梳理 `core/openhusky-core` 公开面，形成明确分层清单（见 [API 冻结清单](api-freeze-1.0.md)）：
 - **稳定业务 API**：普通应用直接使用的核心入口（`AgentRuntime`、`AgentDefinition`、`AgentSession`、`DurableTurnRuntime`、`PermissionPolicy`、`AgentProfile`、`RunOptions`、`RuntimeInfrastructure`、`DurableInfrastructure` 等）。
 - **稳定集成 SPI**：供协议、存储、遥测和工具扩展实现（`SessionStore`、`TurnStore`、`ToolExecutionJournal`、`ApprovalStore`、`RunOptionsResolver`、`StepInterceptor`、`ToolInterceptor` 等）。
 - **兼容保留 API**：保留二进制/源码兼容，但在 Javadoc 与文档中标注推荐替代（例如统一推荐 `runOptionsResolver`，`wakeupRunOptionsResolver` 标注兼容适配；明确 `durableExecutionBridge()` 与 `DurableExecutionBridge.forRuntime()` 的首选入口；明确 `isNoActionSentinel`、`recordHumanUserTurn`、`emitRuntimeEvent` 属于高级集成能力）。
@@ -338,7 +338,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(dataSource).build();
 
 ### 5.3 兼容与回滚
 
-- 本轮全部为增量 API 与内部重构：既有 `builder()`、`toBuilder()`、逐项 SPI、Spring 配置、事件名、会话格式、工具幂等键与 V5 存储协议保持源码与二进制兼容，不触发用户数据迁移。
+- 既有 `builder()`、`toBuilder()`、逐项 SPI、Spring 配置、事件名、会话格式、工具幂等键与 V5 表结构保持不变。四个主循环检查点已[更名](../CHANGELOG.md#breaking-changes)，新旧 Worker 不能混用同一队列。
 - 回滚 Durable 部署时，先停止新任务进入并排空/让出在途任务，确认目标版本兼容当前 V5 存储协议与工具集后再接管；回滚不能撤销已执行的外部副作用，也不能把未知结果任务重置为直接重试。
 
 ---

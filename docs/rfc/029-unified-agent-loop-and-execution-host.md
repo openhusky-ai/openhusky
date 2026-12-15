@@ -3,7 +3,7 @@
 - **Status** — Proposed for implementation
 - **Baseline** — OpenHusky `77efbe57`, Java 17, existing RFC-028 V5 stores
 - **Scope** — Package-private orchestration in `core/openhusky-core`, with regression coverage across the reactor
-- **Depends on** — [RFC-028](028-lightweight-durable-turn-runtime.md) §§3–8. This RFC implements the direction in §3.1 and preserves its storage and ownership protocols.
+- **Depends on** — [RFC-028](028-lightweight-durable-turn-runtime.md) §§3–8. This RFC implements the direction in §3.1 and retains its table layout and ownership protocol. The [four renamed checkpoint values](../../CHANGELOG.md#breaking-changes) are a pre-1.0 breaking change.
 
 ## 1. Executive summary and design principles
 
@@ -19,7 +19,7 @@ Design rules apply throughout the migration.
 2. Reuse the current model, tool, control, approval and projection machinery. Do not introduce another agent API, execution service hierarchy, workflow engine or public extension point.
 3. Preserve existing observable differences until separately specified. A successful parity test covers a defined common case. Each difference also needs its own assertion.
 4. Require zero additional Direct store operations and zero checkpoint or journal encoding, including on errors and approval resume. Preserve every Durable recovery boundary. Neither runtime may invoke the other as a fallback.
-5. Keep `AgentRuntime`, `AgentSession`, `DurableTurnRuntime`, `DurableExecutionBridge` (including its nested types), `TurnStore`, `ToolExecutionJournal` and `ApprovalStore` source and binary compatible. Keep configuration, events, metadata, V5 schema, serialized payloads and downstream invocation keys compatible.
+5. Keep `AgentRuntime`, `AgentSession`, `DurableTurnRuntime`, `DurableExecutionBridge` (including its nested types), `TurnStore`, `ToolExecutionJournal` and `ApprovalStore` source and binary compatible. Preserve configuration, event names, metadata keys, V5 schema and downstream invocation keys. The phase values in stored rows and public payloads follow §5.1.
 
 ## 2. Ground-truth audit
 
@@ -109,7 +109,7 @@ The Durable entry wrapper resolves recovery-only phases until it reaches a reaso
 
 ### 4.1 Package-private Java 17 surface
 
-The following are proposed declarations in `dev.openhusky.core.runtime`. Use the existing nested executor result types. Each `Phase` names the next action in the loop. Only `ContinuationPhase` is persisted, so the V5 checkpoint names remain unchanged (see §5.1).
+The following are proposed declarations in `dev.openhusky.core.runtime`. Use the existing nested executor result types. Each `Phase` names the next action in the loop. The four corresponding `ContinuationPhase` constants append `_PENDING` to the action name (see §5.1).
 
 ```java
 sealed interface Route permits Phase, Exit {}
@@ -236,7 +236,7 @@ A Direct approval resume may enter `EXECUTE_TOOLS` with a resumed ledger and rem
 | `recordModel` | Poll abort, preserve Direct usage, `StepFinished`, last assistant and refusal behavior. Append with the preallocated ID on the ordinary path. Keep the live snapshot and catalog for tools. | Check the linked signal. Persist a blocked output decision before refusal history. Otherwise append the tagged assistant with the same ID, emit `StepFinished` and stage counters, routing and anchor for the selected continuation. |
 | `onText` | For a structured task, prefetch a follow-up before decoding. On validation failure preserve the error. Retry within the limit unless truncated, append the internal correction and force no tools. Return the next phase or end. Ordinary text returns null. | Return null. `submitStructured` still rejects before execution. |
 | `executeBatch` | Use `executeToolBatch` with the live snapshot and eager dispatcher, or `continueRemainingBatch` after resume. Preserve approval suspension, resumed handoff skips, tool-message append, profile changes and post-append abort poll. | Recover the batch, seed the ledger and pass `DurableToolContext` to `executeDurableToolBatch` (§5.3). Return immediately on pause. Append a tagged tool message only when complete. Preserve a previously committed batch without another append. |
-| `endTurnCatalog` | Return the step or resumed catalog already in hand. | Resolve against the current projection, active profile, binding, principal and trigger attributes exactly as in `executePostBatchPending`. Dynamic providers can observe committed state changes. |
+| `endTurnCatalog` | Return the step or resumed catalog already in hand. | Resolve against the current projection, active profile, binding, principal and trigger attributes when entering `ROUTE_AFTER_TOOLS`. Dynamic providers can observe committed state changes. |
 | `commitNext` | No persistence. Retain run-local usage, profile, last assistant and pending gate for the next phase. | Synchronously publish the corresponding continuing checkpoint using §5.1. Set or clear the active assistant, step and handoff fields as required. Do not write over an existing block, suspension or terminal outcome. |
 
 The two `accept` implementations call the same ordered guardrail evaluator. Parameterize the guard selection and metadata merge at that boundary. Direct keeps command IDs through `Modify`. Durable restores the trusted `openhusky.durable.*` fields and steering marker from the claimed input. Keep `Allow`, sequential `Modify`, first `Block`, null-result failure and `GuardrailTriggered` order. For an accepted initial input, share the reset and `TurnStarted` sequence with explicit source eligibility (§6). The host owns persistence and parallel launch. Use the executor's guardrail flags only in the shared classifier. Host implementations receive the disposition and preserve event and append ordering.
@@ -254,7 +254,7 @@ Use package-private static methods on the loop or a single final `TurnDecisions`
 
 ### 5.1 Ownership and exhaustive entry mapping
 
-Keep [ContinuationPhase](../../core/openhusky-core/src/main/java/dev/openhusky/core/durable/ContinuationPhase.java) and [ContinuationCheckpoint](../../core/openhusky-core/src/main/java/dev/openhusky/core/durable/ContinuationCheckpoint.java) unchanged. Use an exhaustive Java 17 enum switch with no default for recovery dispatch. The four kernel phases are a projection of runnable work. Several persisted phases require **zero** reasoning.
+Use [ContinuationPhase](../../core/openhusky-core/src/main/java/dev/openhusky/core/durable/ContinuationPhase.java) and [ContinuationCheckpoint](../../core/openhusky-core/src/main/java/dev/openhusky/core/durable/ContinuationCheckpoint.java) for recovery. JDBC persists the enum name in `continuation_phase`. All workers sharing a queue must use the same names. Use an exhaustive Java 17 enum switch with no default for recovery dispatch. The four kernel phases are a projection of runnable work. Several persisted phases require **zero** reasoning.
 
 1. The runtime claims the reserved FIFO head and lease together. Bind the request to `turnId`, session, `executionIncarnation`, `ownerInstanceId`, `executionGeneration` and `leaseFencingToken`. Store and journal running writes require that ownership and `RUNNING`. Fenced session appends use the session token. Never substitute generation for the token. Reuse the existing backend clock, lock order, epoch advancement and reclaim checks.
 2. Verify access and branch integrity. If there is no anchor, create a missing header using the persisted owner. Otherwise require the anchor in the active window or the full branch of its leaf after compaction. A missing session or divergent branch returns `SESSION_QUARANTINED` with `SESSION_BRANCH_DIVERGED`. Never repair by resetting to an empty session.
@@ -263,13 +263,13 @@ Keep [ContinuationPhase](../../core/openhusky-core/src/main/java/dev/openhusky/c
 
 | Persisted phase | Evidence and owner | Action and next boundary |
 |---|---|---|
-| `INITIAL_INPUT_PENDING` | Host checks saved decision and matching tagged `INITIAL_USER` after the anchor. | Block → finalization. Reuse committed input without guard evaluation or another human-turn event. Otherwise decode sanitized input and enter `PROCESS_INPUT`. Append allowed input once, then save `MODEL_STEP_PENDING`. |
-| `MODEL_STEP_PENDING` | `enter(CALL_MODEL)` inspects the matching suffix for assistant, refusal, block and late commands before fresh work. | Apply §5.2. Committed calls → `TOOL_BATCH_PENDING`. Late input → `MODEL_STEP_PENDING`. Final text, limits or block → `FINALIZATION_PENDING`. |
-| `TOOL_BATCH_PENDING` | `enter(EXECUTE_TOOLS)` and `executeBatch` locate the assistant, subsequent block/tool message, matching pending approval and per-assistant journal. | Block → finalization. Reuse completed batch, including outstanding steering. A pending decision routes to approval handling. Otherwise apply §5.3. Save `POST_BATCH_PENDING` or return approval/unknown suspension. No additional model charge. |
+| `PROCESS_INPUT_PENDING` | Host checks saved decision and matching tagged `INITIAL_USER` after the anchor. | Block → finalization. Reuse committed input without guard evaluation or another human-turn event. Otherwise decode sanitized input and enter `PROCESS_INPUT`. Append allowed input once, then save `CALL_MODEL_PENDING`. |
+| `CALL_MODEL_PENDING` | `enter(CALL_MODEL)` inspects the matching suffix for assistant, refusal, block and late commands before fresh work. | Apply §5.2. Committed calls → `EXECUTE_TOOLS_PENDING`. Late input → `CALL_MODEL_PENDING`. Final text, limits or block → `FINALIZATION_PENDING`. |
+| `EXECUTE_TOOLS_PENDING` | `enter(EXECUTE_TOOLS)` and `executeBatch` locate the assistant, subsequent block/tool message, matching pending approval and per-assistant journal. | Block → finalization. Reuse completed batch, including outstanding steering. A pending decision routes to approval handling. Otherwise apply §5.3. Save `ROUTE_AFTER_TOOLS_PENDING` or return approval/unknown suspension. No additional model charge. |
 | `APPROVAL_PENDING` | Durable wrapper reads the decision by session and approval ID. A suspended head normally remains unclaimable. | Missing → re-park with `SUSPENDED_WAITING_APPROVAL`. Cancelled → cancel cleanup. Decided → `APPROVAL_DECISION_READY`. |
-| `APPROVAL_DECISION_READY` | Wrapper finds the current pending entry or original pending record by ID, then checks decision and journal before execution. | Apply §5.4. A second pending approval can re-park. A blocking call → `UNKNOWN_EFFECT_PENDING`. Clear resolved approval and save `TOOL_BATCH_PENDING` for the same assistant. |
-| `UNKNOWN_EFFECT_PENDING` | Wrapper scans **all** journal rows for the active assistant using the saved recovery policy. | Any blocking `DISPATCHED` or `UNKNOWN` → re-park `SUSPENDED_UNKNOWN_EFFECT`. Otherwise clear the unknown ID and save `TOOL_BATCH_PENDING`. No model or tool while blocked. |
-| `POST_BATCH_PENDING` | Host acknowledges landed commands and reconstructs assistant, tool message, steering, handoff and any block. | Block → finalization. Otherwise enter `ROUTE_AFTER_TOOLS`. Eligible early completion → finalization. Else process eligible injection, clear active step/assistant/handoff target, keep active profile/count and save `MODEL_STEP_PENDING`. |
+| `APPROVAL_DECISION_READY` | Wrapper finds the current pending entry or original pending record by ID, then checks decision and journal before execution. | Apply §5.4. A second pending approval can re-park. A blocking call → `UNKNOWN_EFFECT_PENDING`. Clear resolved approval and save `EXECUTE_TOOLS_PENDING` for the same assistant. |
+| `UNKNOWN_EFFECT_PENDING` | Wrapper scans **all** journal rows for the active assistant using the saved recovery policy. | Any blocking `DISPATCHED` or `UNKNOWN` → re-park `SUSPENDED_UNKNOWN_EFFECT`. Otherwise clear the unknown ID and save `EXECUTE_TOOLS_PENDING`. No model or tool while blocked. |
+| `ROUTE_AFTER_TOOLS_PENDING` | Host acknowledges landed commands and reconstructs assistant, tool message, steering, handoff and any block. | Block → finalization. Otherwise enter `ROUTE_AFTER_TOOLS`. Eligible early completion → finalization. Else process eligible injection, clear active step/assistant/handoff target, keep active profile/count and save `CALL_MODEL_PENDING`. |
 | `FINALIZATION_PENDING` | Wrapper uses the saved reason, final text, history policy, blocked IDs and tagged history. | Repair missing history only, cancel targeted commands, preserve event rules and return a terminal checkpoint. Runtime atomically commits completion and releases the head, subject to cancellation. |
 | `CANCEL_CLEANUP_PENDING` | Wrapper inspects matching approval, branch and journal under lease. | Run §5.5. Return cancelled only after closure. Requeue failed cleanup or quarantine on exhaustion. |
 | `FAILURE_CLEANUP_PENDING` | Same evidence plus sanitized pending error and cleanup count. | Run §5.5. Preserve cause and return permanent failure only after closure. Cancellation can supersede failure. |
@@ -283,9 +283,9 @@ Keep [ContinuationPhase](../../core/openhusky-core/src/main/java/dev/openhusky/c
 
 **W0, initial input.** On acceptance, append a fenced `INITIAL_USER` with turn and incarnation, then save its entry ID, active profile, `ALLOW` and next phase. If the append succeeds and the save fails, recover the entry by provenance. Never append the raw blocked prompt. Keep the existing non-sticky profile reset before the allowed user entry.
 
-**Before the LLM.** Treat `activeStepInProgress=true` as an in-flight indication, never as an instruction to increment counters. In `invoke`, set it on the Durable host's working checkpoint builder before the call, leaving both counters unchanged. Keep the acknowledged checkpoint unchanged. Both `stepInTurn + 1` and `totalSteps + 1` are prospective. A `MODEL_STEP_PENDING` checkpoint with either flag value and no committed response retries the same prospective index after normal limits and quota checks. No new pre-call write or speculative charge is required. The persisted tool-phase marker stays true until the step's batch is resolved. This preserves the V5 write sequence and handles a pre-marked entry without spending the last allowed step twice.
+**Before the LLM.** Treat `activeStepInProgress=true` as an in-flight indication, never as an instruction to increment counters. In `invoke`, set it on the Durable host's working checkpoint builder before the call, leaving both counters unchanged. Keep the acknowledged checkpoint unchanged. Both `stepInTurn + 1` and `totalSteps + 1` are prospective. A `CALL_MODEL_PENDING` checkpoint with either flag value and no committed response retries the same prospective index after normal limits and quota checks. No new pre-call write or speculative charge is required. The persisted tool-phase marker stays true until the step's batch is resolved. This preserves the V5 write sequence and handles a pre-marked entry without spending the last allowed step twice.
 
-**W1, assistant committed before its checkpoint.** Tag the assistant with `openhusky.durable.turnId`, `executionIncarnation`, `step`, `kind=ASSISTANT` and the doom-loop marker when applicable. Use the executor's preallocated entry ID. After append, fold reported usage, recorded cost and effective model/provider IDs into the working checkpoint. With calls, synchronously save `TOOL_BATCH_PENDING`, assistant ID, counters and `activeStepInProgress=true` **before** invoking any tool. Without calls, handle late steer/inject or finalization before the next checkpoint.
+**W1, assistant committed before its checkpoint.** Tag the assistant with `openhusky.durable.turnId`, `executionIncarnation`, `step`, `kind=ASSISTANT` and the doom-loop marker when applicable. Use the executor's preallocated entry ID. After append, fold reported usage, recorded cost and effective model/provider IDs into the working checkpoint. With calls, synchronously save `EXECUTE_TOOLS_PENDING`, assistant ID, counters and `activeStepInProgress=true` **before** invoking any tool. Without calls, handle late steer/inject or finalization before the next checkpoint.
 
 Recovery scans after `lastCommittedEntryId` using **both** turn and incarnation. For a committed response compute `newStep = max(cp.stepInTurn(), taggedStep)` and `delta = newStep - cp.stepInTurn()`. Retain the existing missing-step fallback of the next index. Add `delta` to total steps and apply stored message usage once only if positive. Do not replay `StepStarted`, provider, usage recorder or eager tasks. Preserve the last saved cost and routing when a message lacks that evidence. V5 does not guarantee reconstruction of uncheckpointed provider charges. Detect an already landed late `STEER` or `INJECT`, acknowledge its IDs, advance the anchor and continue. Use saved doom-loop metadata and stop reason for recovered final text.
 
@@ -313,7 +313,7 @@ DurableTurnHost.executeBatch
       W2 recordDispatched or casRetryApprovedToDispatched -> external invocation
       W3 recordFinishedAtomic(result, patch, handoff + skips) -> sync window and ledger
   complete ordered results -> W4 append TOOL_BATCH -> apply claimed steering
-  commitNext(ROUTE_AFTER_TOOLS) -> save POST_BATCH_PENDING
+  commitNext(ROUTE_AFTER_TOOLS) -> save ROUTE_AFTER_TOOLS_PENDING
 ```
 
 1. Build `ToolInvocationId(turnId, assistantMessageEntryId, toolCallId)`. Keep `ToolInvocationId.computeIdempotencyKey` with session, logical run, assistant entry and call ID. A Durable logical run is the turn ID. Repeated `call_0` in different steps stays distinct. Retain incarnation in ownership, message and patch provenance, never substitute the attempt generation into the downstream key.
@@ -412,7 +412,7 @@ These are compatibility constraints, including differences discovered during the
 
 ## 7. Incremental migration, verification and rollback
 
-Each phase is independently releasable from the preceding green revision. The core maintainer owns orchestration and removal of transitional code. The cluster maintainer verifies persistence and cross-version fixtures. The release maintainer owns deployment, monitoring and rollback. These are responsibilities for the implementation changes. This design introduces no runtime flag, schema migration, new dependency or deployment prerequisite.
+Each phase is independently releasable from the preceding green revision. The core maintainer owns orchestration and removal of transitional code. The cluster maintainer verifies persistence and checkpoint recovery. The release maintainer owns deployment, monitoring and rollback. These are responsibilities for the implementation changes. This design introduces no runtime flag, schema migration, new dependency or deployment prerequisite.
 
 ### Phase 1 — Characterize behavior and share decisions
 
@@ -440,10 +440,10 @@ Each phase is independently releasable from the preceding green revision. The co
 
 1. Move the metadata literals unchanged to a package-private `TurnMessageMetadata` holder. Update `ControlPlaneBridge.META_CONSUMED_COMMAND_IDS` and the two pending-approval tags in `ToolBatchExecutor`. Preserve existing wire strings, including `openhusky.durable.doomLoopBroken`, `STEER` and `INJECT`.
 2. Move branch verification, evidence lookup, checkpoint publication, resolver binding, approval/unknown recovery, cleanup and exception classification into the Durable host and wrapper. Keep `DurableTurnRuntime` as sole worker lifecycle owner. Wire the existing journal context into the unchanged invocation stack.
-3. Change only the implementation of `DurableExecutionBridge.executeTurn` to enter the host. Exercise recovery from each saved phase with the new binary and resume checkpoints written by the new binary using the prior revision. Use isolated store snapshots and scripted effects. Never shadow-run a live turn.
+3. Change only the implementation of `DurableExecutionBridge.executeTurn` to enter the host. Exercise recovery from each saved phase with a new worker using the same checkpoint names. Use isolated store snapshots and scripted effects. Never shadow-run a live turn.
 4. Delete `DurableTurnExecutor`, its `PhaseStepResult`, old phase driver and duplicate helpers in the same change. Remove any test-only routing switches, temporary tracing and stale references. Update runtime package documentation, the module README's execution path and RFC-028 cross-reference with the implementation.
 
-**Exit** — All gates below pass, the only continuing model/batch driver is `AgentLoop`, and no obsolete executor reference remains in production or tests. **Rollback** — Drain/yield workers, stop the new binary and deploy the last green V5 binary. Reclaim with the normal lease protocol. Preserve the original database, journal, queue heads, approvals and stream rows. Never reset ownership, replay a mutation manually or clear a quarantine to roll back code.
+**Exit** — All gates below pass, the only continuing model/batch driver is `AgentLoop`, and no obsolete executor reference remains in production or tests. **Rollback** — Stop workers and roll back to a binary that recognizes the stored phase names. For a development rollback across the rename, switch back to the previous binary and its original store. Preserve the original database, journal, queue heads, approvals and stream rows. Never reset ownership, replay a mutation manually or clear a quarantine to roll back code.
 
 ### Verification gates for each phase
 
@@ -473,7 +473,7 @@ For every injected fault, assert persisted phase, counts, anchor, actual invocat
 
 Canary a compatible V5 worker using normal assignment. Compare existing completed, failed, retried/yielded and stale-writer observations, approval and unknown-effect suspensions, cleanup backlog, oldest suspension age and logical stream closure against the prior revision. Check Direct provider/tool counts and latency under the same workload. Investigate changes against the recorded baseline. Stop promotion on duplicate dispatch, additional Direct I/O, lost command, early head release, stale write, incompatible payload or unexplained sustained regression. Use existing low-cardinality telemetry. Never add prompt, credentials, tool argument, session or turn labels.
 
-Before each merge, check the API diff, `git diff --check`, source references, obsolete helpers, temporary switches, diagnostics, unfinished work markers. Phase 3 ends only when the old driver and migration scaffolding are gone and both directions of checkpoint compatibility pass. No data backfill, V6 conversion, dual writes or scheduled cleanup remain.
+Before each merge, check the API diff, `git diff --check`, source references, obsolete helpers, temporary switches, diagnostics, unfinished work markers. Phase 3 ends only when the old driver and migration scaffolding are gone and recovery passes for all eleven phases. No data backfill, V6 conversion, dual writes or scheduled cleanup remain.
 
 ## 8. Complexity budget and tradeoffs
 

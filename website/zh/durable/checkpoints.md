@@ -34,18 +34,18 @@ OpenHusky 无需依赖字节码级回放机制，而是将 Append-Only 事件溯
 
 Worker 认领轮次后，`DurableTurnHost` 会扫描 `cp.lastCommittedEntryId()` 之后匹配 `(turnId, executionIncarnation)` 的会话条目，并按阶段执行幂等恢复：
 
-### `INITIAL_INPUT_PENDING`
+### `PROCESS_INPUT_PENDING`
 - 若锚点之后已存在带标记的 `INITIAL_USER` 条目（说明消息写入后、检查点更新前崩溃），直接复用该条目，不再重复触发 `InputGuardrail` 或重复发射人类输入事件。
 - 若输入被 `InputGuardrail` 拦截，`DurableTurnHost` 会先提交包含 `GuardrailDecision`（`BLOCK_OMITTED`、`BLOCK_REDACTED` 或 `BLOCK_REFUSAL`）与 `GUARDRAIL_BLOCKED` 的 `FINALIZATION_PENDING` 检查点，然后再按策略写入历史。
 
-### `MODEL_STEP_PENDING`
+### `CALL_MODEL_PENDING`
 - **不重复扣减 `maxStepsPerTurn`**：`activeStepInProgress` 仅表示尝试进行中，`stepInTurn` 与 `totalSteps` 仅在 `AssistantMessage` 成功写入 `SessionStore` **之后**才递增。即使在最后一步允许的模型调用期间崩溃，恢复后仍从同一个预期步数索引安全重试。
-- 若 `lastCommittedEntryId` 之后已存在带标记的 `ASSISTANT`（或 `GUARDRAIL_REFUSAL`），恢复逻辑直接对齐 `stepInTurn = max(stepInTurn, taggedStep)`、`totalSteps` 与 Token 用量而不重新请求大模型——含工具调用则直达 `TOOL_BATCH_PENDING`，否则直达 `POST_BATCH_PENDING` 或 `FINALIZATION_PENDING`。
+- 若 `lastCommittedEntryId` 之后已存在带标记的 `ASSISTANT`（或 `GUARDRAIL_REFUSAL`），恢复逻辑直接对齐 `stepInTurn = max(stepInTurn, taggedStep)`、`totalSteps` 与 Token 用量而不重新请求大模型。含工具调用时进入 `EXECUTE_TOOLS_PENDING`。纯文本回复后若有新输入，继续至 `CALL_MODEL_PENDING`，否则进入 `FINALIZATION_PENDING`。
 
-### `TOOL_BATCH_PENDING` 与 `POST_BATCH_PENDING`
-- 若对应的 `TOOL_BATCH` `ToolMessage` 已提交，直接推进至 `POST_BATCH_PENDING`。
+### `EXECUTE_TOOLS_PENDING` 与 `ROUTE_AFTER_TOOLS_PENDING`
+- 若对应的 `TOOL_BATCH` `ToolMessage` 已提交，直接推进至 `ROUTE_AFTER_TOOLS_PENDING`。
 - 否则，`DurableTurnHost` 在租约保护下先刷入已 `RECONCILED` 的待应用状态补丁，用 `ToolExecutionJournal` 中已记忆化的 `COMPLETED` / `FAILED` / `RECONCILED` / `SKIPPED` 结果预填充 `BatchResultLedger`，按 `ToolRecoveryPolicy` 处理 `DISPATCHED` / `UNKNOWN` 行，并仅执行尚未触达的工具调用——全程不额外消耗模型步数。
-- 在 `POST_BATCH_PENDING` 阶段，确认已落地的 `STEER`/`INJECT` 指令，判定 `endsTurnOnSuccess()`（若所有工具均成功且声明结束轮次、且无交接与插话，则直接进入 `FINALIZATION_PENDING`），否则重置步级锚点并推进到下一轮 `MODEL_STEP_PENDING`。
+- 在 `ROUTE_AFTER_TOOLS_PENDING` 阶段，确认已落地的 `STEER`/`INJECT` 指令，判定 `endsTurnOnSuccess()`（若所有工具均成功且声明结束轮次、且无交接与插话，则直接进入 `FINALIZATION_PENDING`），否则重置步级锚点并推进到下一轮 `CALL_MODEL_PENDING`。
 
 ### `FINALIZATION_PENDING` 与护栏历史幂等修复
 

@@ -463,14 +463,14 @@ class DurableTurnEngineFaultInjectionTest {
             @Override
             public TurnRecord updateCheckpoint(String turnId, DurableOwnership ownership,
                                                ContinuationCheckpoint cp, Instant nowOverride) {
-                if (cp.phase() == ContinuationPhase.MODEL_STEP_PENDING && cp.stepInTurn() == 0
+                if (cp.phase() == ContinuationPhase.CALL_MODEL_PENDING && cp.stepInTurn() == 0
                         && crashOnW0.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Injected W0 crash after INITIAL_USER append");
                 }
-                if (cp.phase() == ContinuationPhase.TOOL_BATCH_PENDING && crashOnW1.compareAndSet(true, false)) {
+                if (cp.phase() == ContinuationPhase.EXECUTE_TOOLS_PENDING && crashOnW1.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Injected W1 crash after AssistantMessage append");
                 }
-                if (cp.phase() == ContinuationPhase.POST_BATCH_PENDING && crashOnW4.compareAndSet(true, false)) {
+                if (cp.phase() == ContinuationPhase.ROUTE_AFTER_TOOLS_PENDING && crashOnW4.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Injected W4 crash after ToolMessage append");
                 }
                 return super.updateCheckpoint(turnId, ownership, cp, nowOverride);
@@ -718,14 +718,14 @@ class DurableTurnEngineFaultInjectionTest {
             @Override public ToolResult execute(ToolContext ctx, Map<String, Object> args) { return ToolResult.ok("shown"); }
         };
 
-        AtomicBoolean crashAtPostBatch = new AtomicBoolean(true);
+        AtomicBoolean crashBeforeToolRouting = new AtomicBoolean(true);
         TurnStore crashingStore = new InterceptingTurnStore(h.turnStore) {
             @Override
             public TurnRecord updateCheckpoint(String turnId, DurableOwnership ownership,
                                                ContinuationCheckpoint cp, Instant nowOverride) {
                 TurnRecord saved = super.updateCheckpoint(turnId, ownership, cp, nowOverride);
-                if (cp.phase() == ContinuationPhase.POST_BATCH_PENDING && crashAtPostBatch.compareAndSet(true, false)) {
-                    throw new DurableInfrastructureException("Crash at POST_BATCH_PENDING before endsTurnOnSuccess eval");
+                if (cp.phase() == ContinuationPhase.ROUTE_AFTER_TOOLS_PENDING && crashBeforeToolRouting.compareAndSet(true, false)) {
+                    throw new DurableInfrastructureException("Crash at ROUTE_AFTER_TOOLS_PENDING before endsTurnOnSuccess eval");
                 }
                 return saved;
             }
@@ -858,7 +858,7 @@ class DurableTurnEngineFaultInjectionTest {
                     events::add, notifications::add));
             assertEquals(DurableExecutionBridge.OutcomeKind.FAILED_TRANSIENT, retry.kind());
             assertEquals(h.turnStore.getTurn(id).orElseThrow().checkpoint(), retry.checkpoint());
-            assertEquals(ContinuationPhase.MODEL_STEP_PENDING, retry.checkpoint().phase());
+            assertEquals(ContinuationPhase.CALL_MODEL_PENDING, retry.checkpoint().phase());
             assertEquals(0, retry.checkpoint().stepInTurn());
             assertEquals(h.sessionStore.getActiveBranch("external").get(0).id(), retry.checkpoint().lastCommittedEntryId());
             assertTrue(notifications.isEmpty());
@@ -966,9 +966,9 @@ class DurableTurnEngineFaultInjectionTest {
              var claim = h.turnStore.claimNextRunnable("caller", Duration.ofMinutes(1), now).orElseThrow()) {
             var bridge = DurableExecutionBridge.forRuntime(runtime);
             var owner = claim.ownership();
-            var stopAt = cleanup ? ContinuationPhase.TOOL_BATCH_PENDING : phase;
+            var stopAt = cleanup ? ContinuationPhase.EXECUTE_TOOLS_PENDING : phase;
             TurnRecord saved = claim.turn();
-            if (phase != ContinuationPhase.INITIAL_INPUT_PENDING) {
+            if (phase != ContinuationPhase.PROCESS_INPUT_PENDING) {
                 var first = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(saved, owner, ALICE, null,
                         h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, record -> {
                             if (record.continuationPhase() == stopAt) {
@@ -1076,6 +1076,7 @@ class DurableTurnEngineFaultInjectionTest {
                      .baseRetryBackoff(Duration.ZERO).build()) {
             TurnRecord initial = worker.submit(ALICE, TurnSubmission.text("edit", "edit"));
             saved.add(initial.checkpoint());
+            assertEquals("PROCESS_INPUT_PENDING", initial.continuationPhase().name());
             assertTrue(worker.processNextTurnOnce());
             var pending = h.turnStore.getTurn(initial.turnId()).orElseThrow().checkpoint();
             saved.add(pending);
@@ -1088,8 +1089,8 @@ class DurableTurnEngineFaultInjectionTest {
             var completed = h.turnStore.getTurn(initial.turnId()).orElseThrow();
             saved.add(completed.checkpoint());
             assertEquals(TurnStatus.COMPLETED, completed.status());
-            assertEquals(List.of("MODEL_STEP_PENDING", "TOOL_BATCH_PENDING", "DISPATCHED", "TOOL_BATCH_PENDING",
-                    "POST_BATCH_PENDING", "MODEL_STEP_PENDING", "FINALIZATION_PENDING"), order);
+            assertEquals(List.of("CALL_MODEL_PENDING", "EXECUTE_TOOLS_PENDING", "DISPATCHED", "EXECUTE_TOOLS_PENDING",
+                    "ROUTE_AFTER_TOOLS_PENDING", "CALL_MODEL_PENDING", "FINALIZATION_PENDING"), order);
             var decision = h.approvalStore.getDecision("edit", pending.activeApprovalId()).orElseThrow();
             assertEquals("{\"value\":1}", decision.modifiedArgumentsJson());
             assertNotNull(decision.appliedEntryId());
@@ -1098,7 +1099,7 @@ class DurableTurnEngineFaultInjectionTest {
             var payload = DurableJsonCodec.decodeJournalResult(DurableJsonCodec.encodeJournalResult(row.resultPayload()));
             assertEquals(Collections.singletonMap("old", null), payload.stateDelta());
             var branch = h.sessionStore.getActiveBranch("edit");
-            var post = saved.stream().filter(cp -> cp.phase() == ContinuationPhase.POST_BATCH_PENDING).findFirst().orElseThrow();
+            var post = saved.stream().filter(cp -> cp.phase() == ContinuationPhase.ROUTE_AFTER_TOOLS_PENDING).findFirst().orElseThrow();
             var batch = branch.stream().filter(e -> e.id().equals(post.lastCommittedEntryId())).findFirst().orElseThrow();
             assertEquals("TOOL_BATCH", assertInstanceOf(SessionEntry.MessageEntry.class, batch).message()
                     .metadata().get("openhusky.durable.kind"));
@@ -1122,15 +1123,15 @@ class DurableTurnEngineFaultInjectionTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void crashAfterHandoffToolBatchAppendRecoversProfileBeforePostBatchCheckpoint(boolean stripToolDetails) {
+    void crashAfterHandoffToolBatchAppendRecoversProfileBeforeToolRoutingCheckpoint(boolean stripToolDetails) {
         DurableHarness h = new DurableHarness();
-        List<ContinuationCheckpoint> postBatch = new ArrayList<>();
+        List<ContinuationCheckpoint> routingCheckpoints = new ArrayList<>();
         TurnStore store = new InterceptingTurnStore(h.turnStore) {
             @Override
             public TurnRecord updateCheckpoint(String id, DurableOwnership owner, ContinuationCheckpoint cp, Instant now) {
-                if (cp.phase() == ContinuationPhase.POST_BATCH_PENDING) {
-                    postBatch.add(cp);
-                    if (postBatch.size() == 1) {
+                if (cp.phase() == ContinuationPhase.ROUTE_AFTER_TOOLS_PENDING) {
+                    routingCheckpoints.add(cp);
+                    if (routingCheckpoints.size() == 1) {
                         throw new DurableInfrastructureException("W4 after handoff TOOL_BATCH append");
                     }
                 }
@@ -1167,7 +1168,7 @@ class DurableTurnEngineFaultInjectionTest {
             assertTrue(durable.processNextTurnOnce());
             TurnRecord retry = durable.getTurn(ALICE, id).orElseThrow();
             assertEquals(TurnStatus.QUEUED, retry.status());
-            assertEquals(ContinuationPhase.TOOL_BATCH_PENDING, retry.checkpoint().phase());
+            assertEquals(ContinuationPhase.EXECUTE_TOOLS_PENDING, retry.checkpoint().phase());
             assertEquals(1, retry.checkpoint().totalSteps());
             assertEquals(0, retry.checkpoint().handoffCount());
             assertEquals(retry.checkpoint().activeAssistantEntryId(), retry.checkpoint().lastCommittedEntryId());
@@ -1182,11 +1183,11 @@ class DurableTurnEngineFaultInjectionTest {
 
             assertTrue(durable.processNextTurnOnce());
             TurnRecord done = durable.getTurn(ALICE, id).orElseThrow();
-            assertEquals(2, postBatch.size());
-            assertEquals(batch.id(), postBatch.get(1).lastCommittedEntryId());
-            assertEquals("billing", postBatch.get(1).activeHandoffTargetProfileId());
-            assertEquals("billing", postBatch.get(1).activeProfileId());
-            assertEquals(1, postBatch.get(1).handoffCount());
+            assertEquals(2, routingCheckpoints.size());
+            assertEquals(batch.id(), routingCheckpoints.get(1).lastCommittedEntryId());
+            assertEquals("billing", routingCheckpoints.get(1).activeHandoffTargetProfileId());
+            assertEquals("billing", routingCheckpoints.get(1).activeProfileId());
+            assertEquals(1, routingCheckpoints.get(1).handoffCount());
             assertEquals(List.of("TRIAGE", "BILLING"), prompts);
             assertEquals(TurnStatus.COMPLETED, done.status());
             assertEquals(ContinuationPhase.TERMINAL, done.checkpoint().phase());
@@ -1511,7 +1512,7 @@ class DurableTurnEngineFaultInjectionTest {
             @Override
             public TurnRecord updateCheckpoint(String turnId, DurableOwnership ownership,
                                                ContinuationCheckpoint cp, Instant nowOverride) {
-                if (cp.phase() == ContinuationPhase.TOOL_BATCH_PENDING
+                if (cp.phase() == ContinuationPhase.EXECUTE_TOOLS_PENDING
                         && crashBeforeAsstCp.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Crash before active_assistant_entry_id checkpoint");
                 }
@@ -1781,7 +1782,7 @@ class DurableTurnEngineFaultInjectionTest {
             public TurnRecord updateCheckpoint(String turnId, DurableOwnership ownership,
                                                ContinuationCheckpoint cp, Instant nowOverride) {
                 TurnRecord saved = super.updateCheckpoint(turnId, ownership, cp, nowOverride);
-                if (cp.phase() == ContinuationPhase.MODEL_STEP_PENDING && cp.stepInTurn() == 2
+                if (cp.phase() == ContinuationPhase.CALL_MODEL_PENDING && cp.stepInTurn() == 2
                         && crashAfterStep2.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Crash before step 3 budget check");
                 }

@@ -2,7 +2,7 @@
 
 Stage C（032）在 Stage B 的 `AgentDefinition` 基础上新增 `RuntimeInfrastructure`、`DurableInfrastructure`。`core/openhusky-core` 0.7.2-SNAPSHOT 的 `dev.openhusky.core` 共 18 个包、170 个公开顶层类型，其中 `runtime` 26 个、`durable` 45 个。公开嵌套类型、构造器、重载、常量及 record 组件随所属类型归类，下文单列例外和关键方法。兼容保留不表示计划删除。
 
-按 [RFC-029](rfc/029-unified-agent-loop-and-execution-host.md) 保持源码和二进制兼容。公开包名、事件、工具幂等键、会话与 [RFC-028](rfc/028-lightweight-durable-turn-runtime.md) V5 存储格式不变。
+1.0 冻结前，四个公开的 `ContinuationPhase` 常量已按 [RFC-029](rfc/029-unified-agent-loop-and-execution-host.md) 的主循环动作重新命名。引用这些常量的代码需要更新并重新编译。JDBC 存储值、恢复事件与追踪属性同步变化，详见[名称对照表](../CHANGELOG.md#breaking-changes)。[RFC-028](rfc/028-lightweight-durable-turn-runtime.md) V5 表结构、会话格式与工具幂等键保持不变。
 
 ## 1. 稳定业务 API
 
@@ -85,7 +85,7 @@ Spring 可提供一个组合 Bean，Starter 将其组件作为借用引用暴露
 
 组合不持有资源所有权。先关闭 `DurableTurnRuntime`，再关闭 `AgentRuntime`，最后由集群所有者关闭 `JdbcCluster` 及其控制平面。外部客户端、执行器与数据源仍由调用方或容器管理。运行时构建失败不关闭外部集群。
 
-已使用 V5 的部署无需迁移数据。新增命名空间要先准备对应前缀的表与索引，改前缀不会转移旧数据。回滚前先停止接收新任务，排空或让出在途任务，确认目标版本兼容 V5 与工具集。可恢复原六项设置，保持存储与前缀不变。未知副作用仍需对账。
+开发环境切换检查点命名版本时使用独立空库，并保留原库供回滚。新增命名空间要先准备对应前缀的表与索引，改前缀不会转移旧数据。回滚前先停止接收新任务，排空或让出在途任务，确认目标版本兼容 V5 与工具集。可恢复原六项设置，保持存储与前缀不变。未知副作用仍需对账。
 
 ## 提交前 Javadoc 回归检查
 

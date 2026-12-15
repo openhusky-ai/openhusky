@@ -63,7 +63,9 @@ OpenHusky never executes `SET SESSION time_zone` on borrowed connections so shar
   ```
   *(Or explicitly force UTC with `connectionTimeZone=%2B00:00&forceConnectionTimeZoneToSession=true&preserveInstants=true`.)*
 
-### 3. Mixed-Version Rolling Upgrade Checklist
+### 3. Version Cutover Checklist
+
+The development version renames four `ContinuationPhase` values. JDBC stores enum names directly, so workers can use the same V5 table layout and still disagree on checkpoint values. Use a fresh development database for the new names and keep the original database for rollback. Run only one naming version per queue.
 
 ::: warning Coordinated Cutover Before Schema V5 / Clock Changes
 Do **not** run legacy pods concurrently with `V5` or mismatched MySQL session timezones—clock divergence between legacy JVM decoding and DB `UTC_TIMESTAMP(6)` can cause premature lease reclamation.
@@ -73,7 +75,7 @@ Before upgrading an existing cluster:
 1. Drain and stop all legacy writers cleanly (`shutdownGracefully`).
 2. Back up the database before applying `V5__openhusky_durable_turns.sql`.
 3. Verify MySQL Connector/J `connectionTimeZone` agrees with the server session timezone (and clear any stale leases or skewed `next_run_at`/`next_attempt_at`/`deadline_at` rows if migrating timezones to UTC).
-4. Apply the unified `V1`–`V5` migrations for your dialect, then roll out the new `0.7.2` pods together.
+4. Apply the unified `V1`–`V5` migrations for your dialect, then roll out pods of the same version together.
 
 ### 4. Connection Pool Sizing, `SIGTERM` Draining & OTel Metrics
 

@@ -20,7 +20,7 @@ Worker 节点调用 `TurnStore.claimNextRunnable(ownerInstanceId, leaseTtl, nowO
 
 `active_turn_id` 仅在以下两种情况清空为 `NULL`：
 1. 活跃轮次在完成会话一致性清理后进入终态（`COMPLETED`、`FAILED` 或 `CANCELLED`）；
-2. 对**真正尚未启动**的 `QUEUED` 轮次（`executionGeneration == 0 && continuationPhase == INITIAL_INPUT_PENDING && lastCommittedEntryId == null`）执行直接取消。
+2. 对**真正尚未启动**的 `QUEUED` 轮次（`executionGeneration == 0 && continuationPhase == PROCESS_INPUT_PENDING && lastCommittedEntryId == null`）执行直接取消。
 
 ## 幂等提交契约（`TurnSubmission`）
 

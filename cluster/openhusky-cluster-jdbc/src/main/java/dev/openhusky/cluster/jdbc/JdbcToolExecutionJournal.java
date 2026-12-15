@@ -622,7 +622,7 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                             + "next_attempt_at = ?, updated_at = ? WHERE turn_id = ?";
                     try (PreparedStatement ps = conn.prepareStatement(resumeSql)) {
                         ps.setString(1, TurnStatus.QUEUED.name());
-                        ps.setString(2, ContinuationPhase.TOOL_BATCH_PENDING.name());
+                        ps.setString(2, ContinuationPhase.EXECUTE_TOOLS_PENDING.name());
                         JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
                         JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(now));
                         ps.setString(5, turnId);

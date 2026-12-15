@@ -55,7 +55,7 @@ Direct and Durable share the `AgentLoop.runTurn(TurnFrame, Phase, TurnExecutionH
                                └──────────────────────────────────┘
 ```
 
-The phase names are internal to the loop. Stored checkpoints keep their existing names. For example, a worker reading `POST_BATCH_PENDING` enters `ROUTE_AFTER_TOOLS` with the saved tool results.
+The four loop checkpoints append `_PENDING` to the next action. For example, a worker reading `ROUTE_AFTER_TOOLS_PENDING` enters `ROUTE_AFTER_TOOLS` with the saved tool results.
 
 ### `DirectTurnHost` vs. `DurableTurnHost`
 
@@ -126,13 +126,13 @@ Inside a turn, `ContinuationCheckpoint.phase()` tracks deterministic progress ac
 
 | # | `ContinuationPhase` | Entered When | Resumed Action on Worker Claim |
 | --- | --- | --- | --- |
-| 1 | `INITIAL_INPUT_PENDING` | Turn first submitted (`executionGeneration == 0`) | Checks existing tagged `INITIAL_USER` / `guardrailDecision`; evaluates `InputGuardrail`s and appends `INITIAL_USER` once. |
-| 2 | `MODEL_STEP_PENDING` | Initial input accepted or post-batch advancing | Checks for already committed `ASSISTANT` or `GUARDRAIL_REFUSAL`; otherwise checks budgets/quotas and calls LLM. |
-| 3 | `TOOL_BATCH_PENDING` | `AssistantMessage(tool_calls)` committed | Recovers/memoizes `ToolExecutionJournal` rows, runs untouched tools, handles pending approvals, commits `TOOL_BATCH`. |
+| 1 | `PROCESS_INPUT_PENDING` | Turn first submitted (`executionGeneration == 0`) | Checks existing tagged `INITIAL_USER` / `guardrailDecision`; evaluates `InputGuardrail`s and appends `INITIAL_USER` once. |
+| 2 | `CALL_MODEL_PENDING` | Initial input accepted or post-batch advancing | Checks for already committed `ASSISTANT` or `GUARDRAIL_REFUSAL`; otherwise checks budgets/quotas and calls LLM. |
+| 3 | `EXECUTE_TOOLS_PENDING` | `AssistantMessage(tool_calls)` committed | Recovers/memoizes `ToolExecutionJournal` rows, runs untouched tools, handles pending approvals, commits `TOOL_BATCH`. |
 | 4 | `APPROVAL_PENDING` | Sensitive tool requires HITL approval | Reads `openhusky_approvals`; re-parks in `SUSPENDED_WAITING_APPROVAL` if undecided, or advances to `APPROVAL_DECISION_READY`. |
 | 5 | `APPROVAL_DECISION_READY` | `resumeApproval` persisted a decision | Inspects `ToolExecutionJournal` BEFORE dispatch (prevents duplicate call if crash happened right after dispatch), executes/rejects tool. |
-| 6 | `UNKNOWN_EFFECT_PENDING` | Mutating tool interrupted (`DISPATCHED`/`UNKNOWN`) | Scans all journal rows for active assistant; re-parks in `SUSPENDED_UNKNOWN_EFFECT` if any blocking rows remain, else `TOOL_BATCH_PENDING`. |
-| 7 | `POST_BATCH_PENDING` | `TOOL_BATCH` committed to `SessionStore` | Commits `IN_FLIGHT` `STEER`/`INJECT` commands, checks `endsTurnOnSuccess()` / handoffs, and advances to `MODEL_STEP_PENDING` or `FINALIZATION_PENDING`. |
+| 6 | `UNKNOWN_EFFECT_PENDING` | Mutating tool interrupted (`DISPATCHED`/`UNKNOWN`) | Scans all journal rows for active assistant; re-parks in `SUSPENDED_UNKNOWN_EFFECT` if any blocking rows remain, else `EXECUTE_TOOLS_PENDING`. |
+| 7 | `ROUTE_AFTER_TOOLS_PENDING` | `TOOL_BATCH` committed to `SessionStore` | Commits `IN_FLIGHT` `STEER`/`INJECT` commands, checks `endsTurnOnSuccess()` / handoffs, and advances to `CALL_MODEL_PENDING` or `FINALIZATION_PENDING`. |
 | 8 | `FINALIZATION_PENDING` | Model returned final text, budget hit, or guardrail blocked | Repairs any missing redacted/refusal history idempotently and commits `COMPLETED` / `TERMINAL` + releases `active_turn_id`. |
 | 9 | `CANCEL_CLEANUP_PENDING` | `cancelTurn` invoked on started or suspended turn | Cancels pending approval, closes any dangling `AssistantMessage(tool_calls)` with `CLEANUP_TOOL_BATCH`, commits `CANCELLED`. |
 | 10 | `FAILURE_CLEANUP_PENDING` | Permanent error or exhausted retries | Runs the exact same idempotent session cleanup protocol, then commits `FAILED` / `TERMINAL` + releases `active_turn_id`. |

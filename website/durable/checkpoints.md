@@ -34,18 +34,18 @@ Every session entry written during a durable turn carries reserved provenance ta
 
 When a worker claims a turn, `DurableTurnHost` scans `SessionStore` after `cp.lastCommittedEntryId()` for entries matching `(turnId, executionIncarnation)` and resumes deterministically:
 
-### `INITIAL_INPUT_PENDING`
+### `PROCESS_INPUT_PENDING`
 - If a tagged `INITIAL_USER` entry already exists after the anchor (crash after append, before checkpoint save), it is reused without re-running `InputGuardrail`s or emitting a duplicate human-turn event.
 - If an `InputGuardrail` blocks the prompt, `DurableTurnHost` writes `FINALIZATION_PENDING` with `GuardrailDecision` (`BLOCK_OMITTED`, `BLOCK_REDACTED`, or `BLOCK_REFUSAL`) and `GUARDRAIL_BLOCKED` **before** appending any history entry.
 
-### `MODEL_STEP_PENDING`
+### `CALL_MODEL_PENDING`
 - **No double-charging `maxStepsPerTurn`**: `activeStepInProgress` is only an in-flight hint; `stepInTurn` and `totalSteps` increment strictly *after* `AssistantMessage` commits to `SessionStore`. A crash during the final allowed LLM call retries the same prospective index cleanly.
-- If a tagged `ASSISTANT` (or `GUARDRAIL_REFUSAL`) already landed after `lastCommittedEntryId`, recovery reconciles `stepInTurn = max(stepInTurn, taggedStep)`, `totalSteps`, and token usage without re-calling the LLM—advancing straight to `TOOL_BATCH_PENDING` (when `toolCalls` is non-empty) or `POST_BATCH_PENDING` / `FINALIZATION_PENDING`.
+- If a tagged `ASSISTANT` (or `GUARDRAIL_REFUSAL`) already landed after `lastCommittedEntryId`, recovery reconciles `stepInTurn = max(stepInTurn, taggedStep)`, `totalSteps`, and token usage without re-calling the LLM. A saved response with tool calls resumes at `EXECUTE_TOOLS_PENDING`. A text response continues at `CALL_MODEL_PENDING` if new input arrived, or proceeds to `FINALIZATION_PENDING`.
 
-### `TOOL_BATCH_PENDING` & `POST_BATCH_PENDING`
-- If a tagged `TOOL_BATCH` already exists, recovery advances straight to `POST_BATCH_PENDING`.
+### `EXECUTE_TOOLS_PENDING` & `ROUTE_AFTER_TOOLS_PENDING`
+- If a tagged `TOOL_BATCH` already exists, recovery advances straight to `ROUTE_AFTER_TOOLS_PENDING`.
 - Otherwise, `DurableTurnHost` flushes any `RECONCILED` pending state patches under lease, seeds `BatchResultLedger` with memoized `COMPLETED` / `FAILED` / `RECONCILED` / `SKIPPED` entries, handles `DISPATCHED` / `UNKNOWN` per `ToolRecoveryPolicy`, and executes only untouched calls—never charging another LLM step.
-- In `POST_BATCH_PENDING`, landed `STEER`/`INJECT` commands commit to `RunControlPlane`, `endsTurnOnSuccess()` is checked (short-circuiting to `FINALIZATION_PENDING` if every tool succeeded and declared it without handoffs/steering), or the loop advances to the next `MODEL_STEP_PENDING`.
+- In `ROUTE_AFTER_TOOLS_PENDING`, landed `STEER`/`INJECT` commands commit to `RunControlPlane`, `endsTurnOnSuccess()` is checked (short-circuiting to `FINALIZATION_PENDING` if every tool succeeded and declared it without handoffs/steering), or the loop advances to the next `CALL_MODEL_PENDING`.
 
 ### `FINALIZATION_PENDING` & Guardrail History Repair
 

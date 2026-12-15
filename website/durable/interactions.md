@@ -140,7 +140,7 @@ ReconciliationOutcome outcome = durable.reconcileUnknownEffect(
                 "Verified receipt RCP-9910 in payment ledger"));
 ```
 
-Every call appends an immutable audit row (`ReconciliationAuditEntry`) to `openhusky_turn_reconciliation_audit`. If a batch had multiple blocking `UNKNOWN` / `DISPATCHED` tool calls, `outcome.turnResumed()` stays `false` until the final blocking row is reconciled—at which point the turn atomically transitions from `SUSPENDED_UNKNOWN_EFFECT` back to `QUEUED` (`TOOL_BATCH_PENDING`).
+Every call appends an immutable audit row (`ReconciliationAuditEntry`) to `openhusky_turn_reconciliation_audit`. If a batch had multiple blocking `UNKNOWN` / `DISPATCHED` tool calls, `outcome.turnResumed()` stays `false` until the final blocking row is reconciled—at which point the turn atomically transitions from `SUSPENDED_UNKNOWN_EFFECT` back to `QUEUED` (`EXECUTE_TOOLS_PENDING`).
 
 ## Next Steps
 

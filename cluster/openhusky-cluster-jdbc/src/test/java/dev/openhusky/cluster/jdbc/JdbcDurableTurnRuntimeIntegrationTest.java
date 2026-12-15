@@ -414,7 +414,7 @@ class JdbcDurableTurnRuntimeIntegrationTest {
                         JournalEntryStatus.COMPLETED, JournalResultPayload.fromToolResult(t1Res, null),
                         null, clock.instant());
                 ContinuationCheckpoint midCp = podAClaim.turn().checkpoint().toBuilder()
-                        .phase(ContinuationPhase.TOOL_BATCH_PENDING)
+                        .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
                         .stepInTurn(1).totalSteps(1).activeStepInProgress(true)
                         .lastCommittedEntryId(asstId).activeAssistantEntryId(asstId).build();
                 clusterA.turnStore().updateCheckpoint(submitted.turnId(), podAClaim.ownership(), midCp, clock.instant());

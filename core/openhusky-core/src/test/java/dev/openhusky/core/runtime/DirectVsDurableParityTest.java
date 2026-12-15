@@ -1108,7 +1108,7 @@ class DirectVsDurableParityTest {
                         assertTrue(worker.processNextTurnOnce());
                         var retry = worker.getTurn(OWNER, first.turnId()).orElseThrow();
                         assertEquals(TurnStatus.QUEUED, retry.status());
-                        assertEquals(ContinuationPhase.MODEL_STEP_PENDING, retry.continuationPhase());
+                        assertEquals(ContinuationPhase.CALL_MODEL_PENDING, retry.continuationPhase());
                         assertEquals(0, retry.checkpoint().totalSteps());
                         assertEquals(1, store.getActiveBranch(SESSION).size());
                         assertEquals(17, checks.size());

@@ -110,7 +110,7 @@ public interface ToolExecutionJournal {
      * (never touching {@code SessionStore} while unleased), appends an immutable row to
      * {@code openhusky_turn_reconciliation_audit}, updates the target journal entry, and transitions
      * the turn from {@link TurnStatus#SUSPENDED_UNKNOWN_EFFECT} back to {@link TurnStatus#QUEUED}
-     * ({@link ContinuationPhase#TOOL_BATCH_PENDING}) ONLY once all blocking {@code DISPATCHED}/{@code UNKNOWN}
+     * ({@link ContinuationPhase#EXECUTE_TOOLS_PENDING}) ONLY once all blocking {@code DISPATCHED}/{@code UNKNOWN}
      * rows in the batch are resolved (or immediately to {@link ContinuationPhase#CANCEL_CLEANUP_PENDING}
      * for {@link ReconciliationResolutionType#CANCEL_TURN}).
      */

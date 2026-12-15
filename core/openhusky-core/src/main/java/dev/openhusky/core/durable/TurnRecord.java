@@ -129,7 +129,7 @@ public record TurnRecord(
     public boolean isGenuinelyUnstarted() {
         return status == TurnStatus.QUEUED
                 && executionGeneration == 0L
-                && checkpoint.phase() == ContinuationPhase.INITIAL_INPUT_PENDING
+                && checkpoint.phase() == ContinuationPhase.PROCESS_INPUT_PENDING
                 && checkpoint.lastCommittedEntryId() == null;
     }
 

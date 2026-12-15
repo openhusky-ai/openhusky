@@ -545,7 +545,7 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
                 }
                 if (remainingUnknownCallId == null) {
                     ContinuationCheckpoint nextCp = turn.checkpoint().toBuilder()
-                            .phase(ContinuationPhase.TOOL_BATCH_PENDING)
+                            .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
                             .unknownToolCallId(null)
                             .build();
                     updatedTurn = InMemoryTurnStore.copyTurnStatic(

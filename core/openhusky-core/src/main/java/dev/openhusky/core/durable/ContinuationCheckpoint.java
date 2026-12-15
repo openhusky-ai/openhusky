@@ -129,7 +129,7 @@ public record ContinuationCheckpoint(
 
     public static ContinuationCheckpoint initial(String profileId, String modelId, String providerId) {
         return new ContinuationCheckpoint(
-                ContinuationPhase.INITIAL_INPUT_PENDING,
+                ContinuationPhase.PROCESS_INPUT_PENDING,
                 1,
                 0,
                 0,

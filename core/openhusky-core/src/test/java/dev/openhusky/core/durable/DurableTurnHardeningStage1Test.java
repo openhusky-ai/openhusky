@@ -816,7 +816,7 @@ class DurableTurnHardeningStage1Test {
             TurnRecord submitted = dtr.submit(ALICE, TurnSubmission.text("s-p19-cp", "hi"));
             assertTrue(dtr.processNextTurnOnce());
 
-            // Outer catch ran requeueForRetry — checkpoint MUST have advanced to FINALIZATION_PENDING, NOT regressed to INITIAL_INPUT_PENDING!
+            // Outer catch ran requeueForRetry — checkpoint MUST have advanced to FINALIZATION_PENDING, NOT regressed to PROCESS_INPUT_PENDING!
             TurnRecord requeued = dtr.getTurn(ALICE, submitted.turnId()).orElseThrow();
             assertEquals(TurnStatus.QUEUED, requeued.status());
             assertEquals(ContinuationPhase.FINALIZATION_PENDING, requeued.continuationPhase(),
@@ -996,7 +996,7 @@ class DurableTurnHardeningStage1Test {
             public TurnRecord updateCheckpoint(String turnId, DurableOwnership o,
                                                ContinuationCheckpoint cp, Instant n) {
                 // Crash when trying to persist continuation checkpoint right AFTER late steering was committed!
-                if (cp.phase() == ContinuationPhase.MODEL_STEP_PENDING
+                if (cp.phase() == ContinuationPhase.CALL_MODEL_PENDING
                         && cp.stepInTurn() == 1
                         && crashOnContinueCheckpoint.compareAndSet(true, false)) {
                     throw new DurableInfrastructureException("Crash after late STEER commit, before continuation checkpoint");
@@ -1241,7 +1241,7 @@ class DurableTurnHardeningStage1Test {
             private ContinuationCheckpoint modelStep;
             @Override public TurnRecord updateCheckpoint(String id, DurableOwnership owner,
                                                          ContinuationCheckpoint cp, Instant now) {
-                if (cp.phase() == ContinuationPhase.MODEL_STEP_PENDING) modelStep = cp;
+                if (cp.phase() == ContinuationPhase.CALL_MODEL_PENDING) modelStep = cp;
                 var saved = super.updateCheckpoint(id, owner, cp, now);
                 if (boundary.equals("checkpoint") && cp.phase() == ContinuationPhase.FINALIZATION_PENDING
                         && cp.pendingTerminationReason() == RunTerminationReason.GUARDRAIL_BLOCKED && crash.getAndSet(false)) {
@@ -1280,7 +1280,7 @@ class DurableTurnHardeningStage1Test {
                 assertEquals(ContinuationPhase.FINALIZATION_PENDING, saved.phase());
                 assertEquals(refusal, saved.pendingFinalOutputText());
             } else {
-                assertEquals(ContinuationPhase.MODEL_STEP_PENDING, saved.phase());
+                assertEquals(ContinuationPhase.CALL_MODEL_PENDING, saved.phase());
             }
             assertEquals(boundary.equals("checkpoint") ? 0 : 1, h.sessionStore.getAllEntries("s").stream()
                     .filter(e -> e instanceof SessionEntry.MessageEntry me && me.message() instanceof Message.AssistantMessage).count());

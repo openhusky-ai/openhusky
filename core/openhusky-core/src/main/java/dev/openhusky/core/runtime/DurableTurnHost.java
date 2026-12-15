@@ -199,10 +199,10 @@ final class DurableTurnHost implements TurnExecutionHost {
             TurnFrame frame = new TurnFrame(turnId, windowState, runConfig, loopController, emitter,
                     fencingToken, quotaLease, cp.deadlineAt(), this::effectiveInstant);
             Exit exit = switch (cp.phase()) {
-                case INITIAL_INPUT_PENDING -> loop.runTurn(frame, Phase.PROCESS_INPUT, this);
-                case MODEL_STEP_PENDING -> loop.runTurn(frame, Phase.CALL_MODEL, this);
-                case TOOL_BATCH_PENDING -> loop.runTurn(frame, Phase.EXECUTE_TOOLS, this);
-                case POST_BATCH_PENDING -> loop.runTurn(frame, Phase.ROUTE_AFTER_TOOLS, this);
+                case PROCESS_INPUT_PENDING -> loop.runTurn(frame, Phase.PROCESS_INPUT, this);
+                case CALL_MODEL_PENDING -> loop.runTurn(frame, Phase.CALL_MODEL, this);
+                case EXECUTE_TOOLS_PENDING -> loop.runTurn(frame, Phase.EXECUTE_TOOLS, this);
+                case ROUTE_AFTER_TOOLS_PENDING -> loop.runTurn(frame, Phase.ROUTE_AFTER_TOOLS, this);
                 case APPROVAL_PENDING, APPROVAL_DECISION_READY, UNKNOWN_EFFECT_PENDING -> {
                     Exit early = checkBoundary();
                     if (early != null) yield early;
@@ -394,10 +394,10 @@ final class DurableTurnHost implements TurnExecutionHost {
     @Override
     public void commitNext(TurnFrame frame, Phase next) {
         persistCheckpoint(switch (next) {
-            case CALL_MODEL -> clearActiveStep().phase(ContinuationPhase.MODEL_STEP_PENDING).build();
-            case EXECUTE_TOOLS -> cp.toBuilder().phase(ContinuationPhase.TOOL_BATCH_PENDING)
+            case CALL_MODEL -> clearActiveStep().phase(ContinuationPhase.CALL_MODEL_PENDING).build();
+            case EXECUTE_TOOLS -> cp.toBuilder().phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
                     .activeAssistantEntryId(frame.reply.entryId()).activeStepInProgress(true).build();
-            case ROUTE_AFTER_TOOLS -> cp.toBuilder().phase(ContinuationPhase.POST_BATCH_PENDING).build();
+            case ROUTE_AFTER_TOOLS -> cp.toBuilder().phase(ContinuationPhase.ROUTE_AFTER_TOOLS_PENDING).build();
             case PROCESS_INPUT -> throw new IllegalStateException("Durable input is an entry phase");
         });
     }
@@ -982,7 +982,7 @@ final class DurableTurnHost implements TurnExecutionHost {
     }
 
     private Exit clearStaleApproval() {
-        persistCheckpoint(cp.toBuilder().activeApprovalId(null).phase(ContinuationPhase.TOOL_BATCH_PENDING).build());
+        persistCheckpoint(cp.toBuilder().activeApprovalId(null).phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build());
         return null;
     }
 
@@ -1010,7 +1010,7 @@ final class DurableTurnHost implements TurnExecutionHost {
                     cp = next.build();
                     return suspendUnknown(UnknownEffectInfo.fromJournalEntry(sessionId, journal.get(approvedInvId).orElse(existing)));
                 }
-                persistCheckpoint(next.phase(ContinuationPhase.TOOL_BATCH_PENDING).build());
+                persistCheckpoint(next.phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build());
                 return null;
             }
         }
@@ -1058,7 +1058,7 @@ final class DurableTurnHost implements TurnExecutionHost {
                     .activeApprovalId(null)
                     .activeAssistantEntryId(asstEntryId)
                     .lastCommittedEntryId(latestLeaf)
-                    .phase(ContinuationPhase.TOOL_BATCH_PENDING);
+                    .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING);
             if (resumed.handoffTargetProfileId() != null) {
                 nextCp.activeProfileId(resumed.handoffTargetProfileId())
                         .handoffCount(resumed.handoffCount())
@@ -1110,7 +1110,7 @@ final class DurableTurnHost implements TurnExecutionHost {
                 }
             }
         }
-        persistCheckpoint(cp.toBuilder().unknownToolCallId(null).phase(ContinuationPhase.TOOL_BATCH_PENDING).build());
+        persistCheckpoint(cp.toBuilder().unknownToolCallId(null).phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build());
         return null;
     }
 
