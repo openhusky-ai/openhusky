@@ -1,6 +1,6 @@
 # OpenHusky 生产级演进路线图（Roadmap · `0.7.x – 1.0`）
 
-> **当前基线**：OpenHusky `0.6.0`（开发分支 `0.6.1-SNAPSHOT`）已全面完成旧版 Roadmap 的 Phase 1–5 以及异步唤醒演进（RFC-014 ~ RFC-019）。
+> **当前基线**：OpenHusky `0.7.2`（开发分支 `0.7.3-SNAPSHOT`）已全面完成旧版 Roadmap 的 Phase 1–5、异步唤醒（RFC-014 ~ RFC-019）、企业准入与生态闭环（RFC-020 ~ RFC-027）、持久化执行与统一主循环（RFC-028 ~ RFC-029），以及面向 1.0 的核心收敛（`AgentDefinition`、`RuntimeInfrastructure`、`DurableInfrastructure`，详见 [architecture-towards-1.0.md](architecture-towards-1.0.md) 与 [api-freeze-1.0.md](api-freeze-1.0.md)）。
 >
 > **本版目标**：面向 **企业级规模化落地（ToB 多租户合规 / 高并发 ToC 治理）** 与 **一线开发者体验（DX / DevUI / Eval 闭环）**，系统性补齐对标 **Google ADK (Java/Python)、AgentScope (Java/Python)、OpenAI Agents SDK、LangGraph、PydanticAI** 的关键能力短板。
 >
@@ -40,7 +40,11 @@
 | **P1** | **RFC-025** | **同 Session `Handoff`（`AgentProfile`）与轻量确定性编排（`extensions/openhusky-flow`）** | `openhusky-session`, `openhusky-core`, `extensions/openhusky-flow`, `openhusky-agui`, `openhusky-otel` | ✅ **已实现**（[RFC-025](rfc/025-handoff-flow-and-plan-toolkit.md)）：补齐零二次复述延迟的同 Session 角色移交（0 DDL、全兼容多 Pod 与 `SUSPEND` HITL）；新增零依赖外环 `openhusky-flow` 提供 `Sequential`/`Parallel`/`Router`/`Loop` + `outputKey`；轻量 `PlanToolkit` |
 | **P1** | **RFC-026** | **通用嵌入式 DevUI（`extensions/openhusky-devui`）与 Eval LLM-Judge 闭环** | `extensions/openhusky-devui`, `extensions/openhusky-eval`, `openhusky-spring-boot-starter`, `openhusky-harness` | ✅ **已实现**（[RFC-026](rfc/026-eval-llm-judge-and-embedded-devui.md)）：`openhusky-eval` 补齐 `LlmJudgeGrader`、声明式 `EvalSet` JSON 与离线 HTML A/B Diff 报告；推出可挂任意 `AgentRuntime` 的通用 `OpenHuskyDevUi`（Trace 瀑布流 / State Diff / Compaction / 一键导出 EvalSet）与 Spring Boot 默认关闭 `/openhusky-ui` 挂载 |
 | **P1** | **RFC-027** | **MCP 生态完整闭环（Resources/Prompts 桥接 + 纯 JDK MCP Server）** | `protocols/openhusky-mcp` | ✅ **已实现**（[RFC-027](rfc/027-mcp-resources-prompts-and-pure-jdk-server.md)）：`McpResourceToolkit`（按需只读资源）+ `serverInstructions()` 聚合 + `McpPromptMapper`；新增 `dev.openhusky.mcp.server`（纯 JDK `HttpServer` + Stdio，Stateless-first，将 `@Tool`/`AgentRuntime` 暴露为 MCP Server）与 Starter 装饰器组合修复 |
-| **P2** | **RFC-028+** | **多云 / 高并发 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `cluster/openhusky-cluster-redis`, `extensions/*`, `protocols/openhusky-agui` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；`cluster-redis`（Jedis 加速热路径）；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
+| **P0** | **RFC-028** | **轻量持久化 Turn 运行时、权威崩溃恢复与工具预写日志** | `openhusky-session`, `openhusky-core`, `openhusky-session-jdbc`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-otel`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-028](rfc/028-lightweight-durable-turn-runtime.md)）：`DurableTurnRuntime`、11 阶段 `ContinuationCheckpoint`、Fail-Closed `ToolRecoveryPolicy`（默认 `SUSPEND_FOR_RECONCILIATION`）与对账审计、DB 时钟 + 立即递增 Fencing Lease、统一 `openhusky_approvals`、两阶段 `RunControlPlane`、逻辑单流 `DurableAgUiStreamBridge` |
+| **P0** | **RFC-029** | **统一 Direct 与 Durable 主循环（`TurnExecutionHost`）** | `openhusky-core` | ✅ **已实现**（[RFC-029](rfc/029-unified-agent-loop-and-execution-host.md)）：Direct 与 Durable 共享同一套 4 阶段 `AgentLoop.runTurn` 推理内核（`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`），退场重复的 `DurableTurnExecutor`，零 Direct 额外开销 |
+| **P1** | **RFC-030** | **Durable 跨 Pod 唤醒接缝与纯 JDBC 高频轮询降压** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-030](rfc/030-durable-wakeup-seam-and-jdbc-polling-optimization.md)）：微内核新增极简跨 Pod 唤醒接缝 `TurnWakeupChannel` 与 Worker 空载指数退避；`ScheduleDispatcher` 按 `nextDueAt` 动态睡眠；`JdbcEventStreamPoller` 批量 `IN (...)` 拉取 + `DurableAgUiStreamBridge` 高频 token 微批合并；PG `LISTEN/NOTIFY` 健康态自动降频兜底并统一唤醒 Durable Worker；补齐本机 H2 文件模式一键开发实践 |
+| **P1** | **RFC-031** | **PG/MySQL + Redis 混合集群加速** | `cluster/openhusky-cluster-redis`, `openhusky-agui`, `openhusky-spring-boot-starter`, `openhusky-bom` | 🧪 [已实现，待发布](rfc/031-redis-hybrid-cluster-overlay.md)。JDBC 负责业务持久化，Redis 加速事件回放、控制通知、任务唤醒和跨 Pod 租户配额。 |
+| **P2** | **RFC-032+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
 ---
 
@@ -174,9 +178,29 @@
      - 与 `openhusky-a2a` 定位严格互补（A2A = Agent 间长任务协作；MCP Server = 向 Claude Code / Cursor / 企业 MCP Gateway 暴露 `@Tool` 或封装后的 `AgentRuntime`）；
      - 传输无关的核心分发器 `McpServer`（复用 `AnnotatedToolScanner`、`PermissionPolicy`、`AbortSignal`、`emitProgress`，默认 **Stateless-first** 适配 K8s 多副本）+ `StdioMcpServerTransport` + `JdkHttpMcpServerHandler`（`com.sun.net.httpserver`，含 `McpHttpPrincipalResolver`）。
 
+#### RFC-030 · Durable 跨 Pod 唤醒接缝与纯 JDBC 高频轮询降压（✅ 已实现，详见 [RFC-030](rfc/030-durable-wakeup-seam-and-jdbc-polling-optimization.md)）
+- **核心目标**：不引入任何额外模块或第三方中间件，让「套餐 2（纯 JDBC 零中间件多 Pod）」与「套餐 1（本机 H2 文件模式）」在默认配置下即可获得低 DB 负载与低唤醒延迟，同时为外环 Redis/MQ 扩展补齐最后半块纯 Java SPI 接缝。
+- **关键交付**：
+  1. **内核极简跨 Pod 唤醒接缝（`core/openhusky-core`）**：
+     - 暴露零依赖的跨 Pod 唤醒扩展点（如 `TurnWakeupChannel` / 可外部触发的唤醒接口），使外部 PG `LISTEN/NOTIFY`、Redis PubSub 或 MQ 消费者可直接唤醒 `DurableTurnRuntime.pollLoop()` 与 `awaitCompletion()`，无需另写调度壳子；
+     - `DurableTurnRuntime` Worker 内置**空载指数退避**（连续空领时从 `pollInterval` 自动退避至上限，收到唤醒或新任务立即归位），并在本地提交带空闲槽位时支持本地优先触发；
+     - `ScheduleDispatcher` 升级支持利用 `ScheduleStore.nextDueAt()` 动态睡眠（新插入更早调度时提前唤醒），并可选轻量单 Leader 触发模式（Leader 仅负责到期投递，不承担重执行）。
+  2. **纯 JDBC 轮询与流式热路径降压（`cluster/openhusky-cluster-jdbc`）**：
+     - `JdbcEventStreamPoller` 读端改为按 `runId` 分块 `IN (...)` 批量拉取，消除多并发 SSE 下的 N 次循环单查；
+     - `JdbcEventStreamLog` 写端支持高频文本 delta 微批刷写（20–50ms 合并提交），显著降低 DB 行锁事务 IOPS；
+     - `JdbcNudgeDispatcher` 在 PostgreSQL `LISTEN/NOTIFY` 连接健康时自动将兜底轮询降频至 3–5s，并复用该通道支持 `DurableTurnRuntime` 跨 Pod 唤醒；
+     - 补充本机开发 **H2 文件模式 + `JdbcCluster`** 一键运行全功能（含跨重启 Durable）的实践文档与示例。
+
+#### RFC-031 · PG/MySQL + Redis 混合集群加速（[已实现，待发布](rfc/031-redis-hybrid-cluster-overlay.md)）
+- 在 RFC-030 的基础上，面向流式读写压力较高或需要跨 Pod 共享配额的集群。保留 JDBC 会话、执行租约、任务、工具日志和审批，默认关闭 Redis。
+- 新增可选的 `cluster/openhusky-cluster-redis` 模块。纯 Java 使用 `JdbcRedisOverlay.wrap(jdbc, config)`，Spring Boot 按功能装配。Jedis 客户端按 standalone、sentinel、cluster 选择，隔离可选依赖。
+- **事件流**使用 Redis Streams 保存有限历史。保护长期挂起的审批，历史丢失后由 AG-UI 在鉴权后返回已提交的会话快照与明确的重同步提示。
+- **控制通知与任务唤醒**使用 Pub/Sub 降低延迟，保留健康时的低频补查和异常时的轮询。指令先写 JDBC，Worker 仍由 TurnStore 授予执行权。
+- **租户配额**独立开启，支持并发租约续期、RPM、TPM 和日费用计量。以 RFC-030 为压测基线，分别验收三种 Redis 拓扑、故障恢复和回滚。
+
 ---
 
-### 第三梯队（P2）：多云、高并发与生态外环扩展池（RFC-028+，按需启动）
+### 第三梯队（P2）：多云、多模态与生态外环扩展池（RFC-032+，按需启动）
 
 所有条目均严格隔离在独立外环模块或可选扩展点中，不增加核心复杂度：
 
@@ -184,9 +208,8 @@
    - 采用 `software.amazon.awssdk:auth` + `sts` + `regions`（原生支持 EKS IRSA / Pod Identity / STS 凭证链）+ 复用 OpenHusky 纯 JDK `HttpClient` + 纯 Java `AwsEventStreamDecoder`（避开 Netty/CRT，100% 虚拟线程原生与 `AbortSignal` 取消语义）。
 2. **音频与视频多模态（`core/openhusky-ai`）**：
    - 新增 `ContentBlock.AudioBlock` / `VideoBlock`（Gemini 原生 + OpenAI `input_audio`，不支持的 Provider 显式抛 `InvalidRequestException` 而非静默丢弃）。
-3. **高并发流式集群加速（`cluster/openhusky-cluster-redis`）**：
-   - 第一步先在 `JdbcEventStreamLog` 内部做 `20–50ms` 微批刷写，立降 5–10x DB 写 IOPS；
-   - 百级以上高并发流式 SSE 场景落地 `cluster/openhusky-cluster-redis`（基于 **Jedis** 连接池，严禁 Lettuce 引入 Netty/Reactor），采用 **Hybrid 架构**：RDBMS 继续作为权威 `SessionStore`，Redis Streams/PubSub 仅加速 `EventStreamLog` 与 `RunControlPlane` Nudge 热路径。
+3. **单机本地 SQLite Durable（`cluster/openhusky-cluster-sqlite`）**：
+   - 面向桌面 Coding Harness 或需单文件 `.db` + FTS5 检索一体化的轻量自托管场景（不破坏 `openhusky-session-sqlite` 的 ArchUnit 分层约束）。
 4. **可选前端流式协议适配**：
    - Vercel AI SDK v5/v6 UI Message Stream（`x-vercel-ai-ui-message-stream: v1`）薄编码器 + 默认关闭的 Spring MVC 端点；
    - 可选 OpenAI-Compatible `/v1/chat/completions` Agent-as-Model 兼容网关（默认关闭，支持 `model` 字段路由到 `OpenHuskyAgentRegistry`）。
@@ -203,18 +226,24 @@
 ## 四、推荐推进节奏与依赖拓扑
 
 ```text
-Wave 1 (P0 · 企业准入与内核补盲 — 建议 0.7.0)
+Wave 1 (P0 · 企业准入与内核补盲 — 已发布 0.7.0)
   ├── ✅ RFC-020：动态 ToolProvider + ToolContext.state() + Schema DX + 多租户 MCP 热刷新
   ├── ✅ RFC-021：RequestAuth SPI + Azure/Vertex/Ark + DocumentBlock + ServerTools + ModelCatalog JSON
   ├── ✅ RFC-022：Input/OutputStream Guardrails + 跨 Run QuotaPolicy + AG-UI 429
   └── ✅ RFC-023：OTel GenAI Metrics + Spring Boot 多模型/多 Agent/单机 JDBC + SqlDialect SPI
 
-Wave 2 (P1 · 完整闭环与开发体验跃升 — 建议 0.8.0)
+Wave 2 (P1 · 完整闭环、Durable 运行时与 1.0 收敛 — 已发布 0.7.0 / 0.7.2)
   ├── ✅ RFC-024：ArtifactStore（修复多 Pod Offload）+ MemoryStore + KnowledgeRetriever & Citation
   ├── ✅ RFC-025：同 Session Handoff (AgentProfile) + extensions/openhusky-flow + PlanToolkit
   ├── ✅ RFC-026：Eval LLM-Judge & HTML Diff + 通用嵌入式 extensions/openhusky-devui
-  └── ✅ RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
+  ├── ✅ RFC-027：MCP Resources/Prompts 桥接 + 纯 JDK MCP Server
+  ├── ✅ RFC-028：Lightweight Durable Turn Runtime（Checkpoint + ToolJournal + Reconciliation）
+  └── ✅ RFC-029：Unified AgentLoop & TurnExecutionHost + 1.0 架构收敛（AgentDefinition / Infrastructure）
 
-Wave 3 (P2 · 多云与超高并发外环扩展 — 建议 0.9.x ~ 1.0)
-  └── RFC-028+：openhusky-ai-bedrock / Audio & Video / openhusky-cluster-redis / Vercel & OpenAI 适配 / S3 & Mem0
+Wave 3 (P1 · 分布式热路径降压与开箱即用集群套餐 — 下一步推进)
+  ├── ✅ RFC-030：Durable 跨 Pod 唤醒接缝 + Worker 空载退避 + JDBC 批量读/写微批 + PG NOTIFY 降频
+  └── 🧪 RFC-031：cluster/openhusky-cluster-redis（RedisClusterOverlay + Streams/PubSub/Wakeup/Lua Quota）
+
+Wave 4 (P2 · 多云、多模态与生态外环扩展 — 按需启动)
+  └── RFC-032+：openhusky-ai-bedrock / Audio & Video / cluster-sqlite / Vercel & OpenAI 适配 / S3 & Mem0
 ```

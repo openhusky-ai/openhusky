@@ -233,7 +233,7 @@ public final class AgUiRunner implements AutoCloseable {
                 .orElseThrow(() -> new DurableException(
                         "TURN_NOT_FOUND", "Turn not found: " + turnId));
         var expected = authorizeStream(turnId, turn.sessionId(), effective, dtr.turnStore(), Optional.of(turn));
-        streamTailer.streamAuthorized(turnId, expected, afterSequenceId, signal, sink);
+        streamTailer.streamAuthorized(turnId, expected, effective, afterSequenceId, signal, sink);
     }
 
     /**
@@ -272,6 +272,31 @@ public final class AgUiRunner implements AutoCloseable {
             }
         }
         return Optional.empty();
+    }
+
+    Optional<TurnRecord> durableTurn(String runId, EventStreamLog.StreamIdentity expected) {
+        if (durableTurnRuntime == null || expected == null || expected.incarnation() == null) {
+            return Optional.empty();
+        }
+        return durableTurnRuntime.turnStore().getTurn(runId)
+                .filter(t -> expected.incarnation().equals(t.executionIncarnation())
+                        && t.sessionId().equals(expected.sessionId()));
+    }
+
+    boolean reverifyDurableStreamAccess(String runId, EventStreamLog.StreamIdentity expected, Principal principal) {
+        if (durableTurnRuntime == null || expected == null || expected.incarnation() == null) {
+            return false;
+        }
+        try {
+            Optional<TurnRecord> turn = durableTurn(runId, expected);
+            if (turn.isEmpty()) {
+                return false;
+            }
+            authorizeStream(runId, expected.sessionId(), principal, durableTurnRuntime.turnStore(), turn);
+            return true;
+        } catch (SessionAccessDeniedException denied) {
+            return false;
+        }
     }
 
     boolean reconcileDurableStream(String runId, EventStreamLog.StreamIdentity expected) {
@@ -768,39 +793,52 @@ public final class AgUiRunner implements AutoCloseable {
                                                           TurnStore store, Optional<TurnRecord> turn) {
         Principal caller = principal != null ? principal : Principal.anonymous();
         SessionAccessPolicy policy = runtime.sessionAccessPolicy();
+        if (turn.isPresent()) {
+            // Durable authorization MUST rely strictly on JDBC Turn/Session/caller BEFORE touching EventStreamLog.
+            TurnRecord record = turn.get();
+            String sessionId = record.sessionId();
+            String incarnation = record.executionIncarnation();
+            if (threadId != null && !threadId.isBlank() && !threadId.equals(sessionId)) {
+                throw new SessionAccessDeniedException(runId, policy);
+            }
+            if (policy != SessionAccessPolicy.UNRESTRICTED) {
+                verifyControlAccess(sessionId, Principal.of(record.principalId(), record.tenantId()), caller);
+                Optional<Principal> owner = store == null ? Optional.empty() : store.getSessionOwner(sessionId);
+                Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
+                if ((owner.isPresent() && !policy.permits(owner.get(), caller))
+                        || (header.isPresent() && !policy.permits(header.get(), caller))) {
+                    throw new SessionAccessDeniedException(sessionId, policy);
+                }
+            }
+            return new EventStreamLog.StreamIdentity(sessionId, incarnation);
+        }
         var metadata = eventStreamLog.streamMetadata(runId);
         String bound = metadata.map(EventStreamLog.StreamMetadata::sessionId).filter(id -> !id.isBlank()).orElse(null);
-        String sessionId = turn.map(TurnRecord::sessionId).orElse(bound);
-        String incarnation = turn.map(TurnRecord::executionIncarnation)
-                .orElseGet(() -> metadata.map(EventStreamLog.StreamMetadata::incarnation).orElse(null));
-        if (sessionId == null) {
+        String incarnation = metadata.map(EventStreamLog.StreamMetadata::incarnation).orElse(null);
+        if (bound == null) {
+            // Even under UNRESTRICTED policy, never treat request-supplied threadId as confirmed Direct stream ownership.
             if (policy == SessionAccessPolicy.UNRESTRICTED) {
-                return new EventStreamLog.StreamIdentity(threadId, incarnation);
+                return new EventStreamLog.StreamIdentity(null, incarnation);
             }
             if (metadata.isEmpty() && threadId == null) {
                 throw new DurableException("RUN_NOT_FOUND", "Run stream not found: " + runId);
             }
             throw new SessionAccessDeniedException(runId, policy);
         }
-        if ((bound != null && !bound.equals(sessionId))
-                || (threadId != null && !threadId.isBlank() && !threadId.equals(sessionId))) {
+        if (threadId != null && !threadId.isBlank() && !threadId.equals(bound)) {
             throw new SessionAccessDeniedException(runId, policy);
         }
         if (policy == SessionAccessPolicy.UNRESTRICTED) {
-            return new EventStreamLog.StreamIdentity(sessionId, incarnation);
+            return new EventStreamLog.StreamIdentity(bound, incarnation);
         }
-        if (turn.isPresent()) {
-            TurnRecord record = turn.get();
-            verifyControlAccess(sessionId, Principal.of(record.principalId(), record.tenantId()), caller);
-        }
-        Optional<Principal> owner = store == null ? Optional.empty() : store.getSessionOwner(sessionId);
-        Optional<SessionHeader> header = runtime.sessionStore().getHeader(sessionId);
-        if ((turn.isEmpty() && owner.isEmpty() && header.isEmpty())
+        Optional<Principal> owner = store == null ? Optional.empty() : store.getSessionOwner(bound);
+        Optional<SessionHeader> header = runtime.sessionStore().getHeader(bound);
+        if ((owner.isEmpty() && header.isEmpty())
                 || (owner.isPresent() && !policy.permits(owner.get(), caller))
                 || (header.isPresent() && !policy.permits(header.get(), caller))) {
-            throw new SessionAccessDeniedException(sessionId, policy);
+            throw new SessionAccessDeniedException(bound, policy);
         }
-        return new EventStreamLog.StreamIdentity(sessionId, incarnation);
+        return new EventStreamLog.StreamIdentity(bound, incarnation);
     }
 
     /**

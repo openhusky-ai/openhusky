@@ -8,6 +8,7 @@ import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.durable.ApprovalDecisionKind;
 import dev.openhusky.core.durable.DurableApprovalRecord;
 import dev.openhusky.core.durable.TurnWakeupChannel;
+import dev.openhusky.core.schedule.ScheduleWakeupChannel;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
 import dev.openhusky.session.jdbc.SqlDialect;
@@ -70,6 +71,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private final Clock clock;
     private final JdbcNudgeDispatcher nudgeDispatcher;
     private final JdbcPgTurnWakeupChannel turnWakeupChannel;
+    private final JdbcPgScheduleWakeupChannel scheduleWakeupChannel;
 
     private JdbcRunControlPlane(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -111,6 +113,9 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 );
         this.turnWakeupChannel = (channel != null && this.dialect.supportsPgNotify())
                 ? new JdbcPgTurnWakeupChannel(this.dataSource, this.dialect, this.nudgeDispatcher, channel)
+                : null;
+        this.scheduleWakeupChannel = (channel != null && this.dialect.supportsPgNotify())
+                ? new JdbcPgScheduleWakeupChannel(this.dataSource, this.dialect, this.nudgeDispatcher, channel)
                 : null;
 
         if (builder.schemaAutoInit) {
@@ -154,6 +159,13 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
      */
     public Optional<TurnWakeupChannel> turnWakeupChannel() {
         return Optional.ofNullable(turnWakeupChannel);
+    }
+
+    /**
+     * 返回复用同一 PostgreSQL {@code LISTEN/NOTIFY} 连接的定时任务变更通道（若已配置且方言支持）。
+     */
+    public Optional<ScheduleWakeupChannel> scheduleWakeupChannel() {
+        return Optional.ofNullable(scheduleWakeupChannel);
     }
 
     JdbcNudgeDispatcher nudgeDispatcher() {

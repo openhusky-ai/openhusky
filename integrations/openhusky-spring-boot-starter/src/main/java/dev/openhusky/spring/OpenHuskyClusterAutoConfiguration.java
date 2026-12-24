@@ -18,6 +18,7 @@ import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.schedule.ScheduleStore;
+import dev.openhusky.core.schedule.ScheduleWakeupChannel;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.session.jdbc.JdbcFencingGuard;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
@@ -152,6 +153,14 @@ public class OpenHuskyClusterAutoConfiguration {
         @ConditionalOnProperty(prefix = "openhusky.cluster", name = "pg-notify-channel")
         public TurnWakeupChannel openHuskyJdbcTurnWakeupChannel(JdbcRunControlPlane controlPlane) {
             return controlPlane.turnWakeupChannel().orElseGet(TurnWakeupChannel::noop);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ScheduleWakeupChannel.class)
+        @ConditionalOnBean(JdbcRunControlPlane.class)
+        @Conditional(PgScheduleNotifyCondition.class)
+        public ScheduleWakeupChannel openHuskyJdbcScheduleWakeupChannel(JdbcRunControlPlane controlPlane) {
+            return controlPlane.scheduleWakeupChannel().orElseGet(ScheduleWakeupChannel::noop);
         }
 
         private static Connection openPgListenConnection(DataSource dataSource) {
@@ -340,7 +349,8 @@ public class OpenHuskyClusterAutoConfiguration {
         public JdbcScheduleStore openHuskyJdbcScheduleStore(
                 DataSource dataSource,
                 OpenHuskyProperties properties,
-                ObjectProvider<SqlDialect> sqlDialectProvider
+                ObjectProvider<SqlDialect> sqlDialectProvider,
+                ObjectProvider<ScheduleWakeupChannel> scheduleWakeupChannelProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcScheduleStore.Builder builder = JdbcScheduleStore.builder(dataSource)
@@ -352,6 +362,14 @@ public class OpenHuskyClusterAutoConfiguration {
                     sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
+            }
+            if (properties.getWakeup().isScheduleNotifyEnabled()) {
+                ScheduleWakeupChannel wakeupChannel = SpringBeanResolution.resolveOptionalUnique(
+                        scheduleWakeupChannelProvider, ScheduleWakeupChannel.class,
+                        "Mark the intended ScheduleWakeupChannel bean @Primary or remove the duplicate bean.");
+                if (wakeupChannel != null) {
+                    builder.wakeupChannel(wakeupChannel);
+                }
             }
             return builder.build();
         }
@@ -368,5 +386,22 @@ public class OpenHuskyClusterAutoConfiguration {
 
         @ConditionalOnProperty(prefix = "openhusky.cluster", name = "mode", havingValue = "jdbc")
         static class JdbcModeSelected {}
+    }
+
+    static final class PgScheduleNotifyCondition extends AllNestedConditions {
+
+        PgScheduleNotifyCondition() {
+            super(ConfigurationPhase.REGISTER_BEAN);
+        }
+
+        @ConditionalOnProperty(prefix = "openhusky.cluster", name = "pg-notify-channel")
+        static class PgNotifyConfigured {}
+
+        @ConditionalOnProperty(
+                prefix = "openhusky.wakeup",
+                name = "schedule-notify-enabled",
+                havingValue = "true",
+                matchIfMissing = true)
+        static class ScheduleNotifyEnabled {}
     }
 }

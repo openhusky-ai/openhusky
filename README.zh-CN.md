@@ -113,6 +113,7 @@ flowchart TD
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
         SessionJdbc["openhusky-session-jdbc<br/>JDBC 会话存储与 SqlDialect"]
         ClusterJdbc["openhusky-cluster-jdbc<br/>租约 · 控制面 · Artifacts/Memory"]
+        ClusterRedis["openhusky-cluster-redis<br/>事件流 · 唤醒 · 配额"]
     end
 
     Harness --> Capabilities
@@ -130,6 +131,9 @@ flowchart TD
     DevUI -. 可选 .-> Eval
     ClusterJdbc --> Core
     ClusterJdbc --> SessionJdbc
+    ClusterRedis --> Core
+    ClusterRedis -. optional .-> ClusterJdbc
+    ClusterRedis -. optional .-> AGUI
     Core --> AI
     Core --> Session
     SQLite --> Session
@@ -260,11 +264,12 @@ java -cp "openhusky-harness/target/classes:$(cat /tmp/harness.cp)" dev.openhusky
 | **持久化与集群 (`cluster/`)** | **`openhusky-session-sqlite`** | `cluster/openhusky-session-sqlite` | 可选单机 `SessionStore` 插件实现，基于 SQLite WAL 模式与 FTS5 中英文全文检索。 | [README](cluster/openhusky-session-sqlite/README.md) |
 | **持久化与集群 (`cluster/`)** | **`openhusky-session-jdbc`** | `cluster/openhusky-session-jdbc` | 纯 JDBC `SessionStore`（PostgreSQL/MySQL/H2 + `ServiceLoader` 可扩展 `SqlDialect` SPI），提供行锁 `FOR UPDATE` CAS、Fencing Epoch 与分方言 Flyway/Liquibase 迁移脚本。 | [README](cluster/openhusky-session-jdbc/README.md) |
 | **持久化与集群 (`cluster/`)** | **`openhusky-cluster-jdbc`** | `cluster/openhusky-cluster-jdbc` | 纯 JDBC 分布式 `SessionLeaseManager`、`RunControlPlane`、可续传 `EventStreamLog`、`JdbcA2aTaskStore`、异步唤醒存储（`JdbcBackgroundTaskStore`/`JdbcScheduleStore`）及 `JdbcArtifactStore`/`JdbcMemoryStore`，支撑无状态多 Pod K8s。 | [README](cluster/openhusky-cluster-jdbc/README.md) |
+| **持久化与集群 (`cluster/`)** | **`openhusky-cluster-redis`** | `cluster/openhusky-cluster-redis` | 可选的 JDBC 集群加速模块。通过 Redis Streams 回放事件，使用 Pub/Sub 提醒其他节点，并可开启共享租户配额。默认关闭，尚未发布。 | [README](cluster/openhusky-cluster-redis/README.md) |
 | **扩展与工作台 (`extensions/`)** | **`openhusky-eval`** | `extensions/openhusky-eval` | 纯 JDK 无损轨迹录制、Fail-Closed 防副作用回放（`ReplayToolProvider`）、混沌 `FaultInjector`、结构化 **`LlmJudgeGrader`**、声明式 `EvalSet` JSON、`EvalSetDiff` 门禁、离线 `HtmlEvalReportRenderer`、ATIF v1.2 / OpenAI RL 导出及 `pass@k`/`pass^k`。 | [README](extensions/openhusky-eval/README.md) |
 | **扩展与工作台 (`extensions/`)** | **`openhusky-flow`** | `extensions/openhusky-flow` | 纯 JDK 零依赖轻量确定性编排（`Flows.sequential`、隔离会话 `Flows.parallel`、`Flows.route`、`Flows.loop`/`whileLoop`、`Flows.agent`、`Flows.step`、`FlowContext`、`FlowObserver`）。 | [README](extensions/openhusky-flow/README.md) |
 | **扩展与工作台 (`extensions/`)** | **`openhusky-devui`** | `extensions/openhusky-devui` | 可发布零 Node 嵌入式开发工作台（`OpenHuskyDevUi.serve(runtime, 8089)`）：多 Agent 切换、实时 AG-UI SSE 对话、交互式 HITL 审批/改参/拒绝、会话树/状态/工具检视，以及可选一键导出 Cassette 与 `EvalSet`。 | [README](extensions/openhusky-devui/README.md) |
 | **框架集成 (`integrations/`)** | **`openhusky-spring-boot-starter`** | `integrations/openhusky-spring-boot-starter` | 超薄 Spring Boot 3.4+ 自动装配：多模型/Fallback 与多 Agent 注册中心、`@OpenHuskyTools` AOP 扫描、`AgentRuntimeCustomizer`、独立 JDBC/SQLite/集群/Artifacts/Memory、MCP/Skills/OTel/Micrometer/DevUI/AG-UI/A2A 自动装配与 `SmartLifecycle` 优雅停机。 | [README](integrations/openhusky-spring-boot-starter/README.md) |
-| **BOM 与参考应用（顶层）** | **`openhusky-bom`** | `openhusky-bom` | 统一管理全部 **18 个可发布 Maven 产物**（17 个库模块 + BOM；Reactor 共 **21 个模块**）版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
+| **BOM 与参考应用（顶层）** | **`openhusky-bom`** | `openhusky-bom` | 统一管理全部 **19 个可发布 Maven 产物**（18 个库模块 + BOM，Reactor 共 **22 个模块**）版本的 Maven BOM。 | [POM](openhusky-bom/pom.xml) |
 | **BOM 与参考应用（顶层）** | **`openhusky-harness`** | `openhusky-harness` | 官方第一方编程智能体工作台（JDK HTTP 守护进程 + React 前端），用于展示与端到端验证多会话流式对话、权限审批、Diff 视图、会话树分叉、Skills 与 MCP 管理（不发布至 Maven Central）。 | [README](openhusky-harness/README.md) |
 | **BOM 与参考应用（顶层）** | **`openhusky-examples`** | `openhusky-examples` | 统一交互式 Web 演示合集（**HuskyGear 电商导购** + **多租户企业客服与分诊台**）及 `0.7.2` 可运行 CLI 样例（`EnterpriseAssistantExample`、`MultiAgentHandoffAndFlowExample`、`DevUiAndEvalLoopExample`、`McpBidirectionalExample`；不发布至 Maven Central）。 | [README](openhusky-examples/README.md) |
 

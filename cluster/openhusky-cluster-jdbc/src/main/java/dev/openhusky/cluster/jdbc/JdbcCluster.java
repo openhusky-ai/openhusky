@@ -3,6 +3,7 @@ package dev.openhusky.cluster.jdbc;
 import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.runtime.DurableInfrastructure;
 import dev.openhusky.core.runtime.RuntimeInfrastructure;
+import dev.openhusky.core.schedule.ScheduleWakeupChannel;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSessionStore;
 import dev.openhusky.session.jdbc.SqlDialect;
@@ -59,6 +60,7 @@ public final class JdbcCluster implements AutoCloseable {
     private volatile boolean closed;
     private volatile JdbcNudgeDispatcher nudgeDispatcher;
     private volatile JdbcPgTurnWakeupChannel turnWakeupChannel;
+    private volatile JdbcPgScheduleWakeupChannel scheduleWakeupChannel;
     private volatile JdbcApprovalStore approvalStore;
     private volatile JdbcRunControlPlane controlPlane;
     private volatile JdbcTurnStore turnStore;
@@ -224,6 +226,28 @@ public final class JdbcCluster implements AutoCloseable {
     }
 
     /**
+     * 当配置了 {@code pgNotifyChannel} 且方言支持时，返回复用共享 {@code LISTEN/NOTIFY}
+     * 连接的定时任务变更通知通道。
+     */
+    public Optional<ScheduleWakeupChannel> scheduleWakeupChannel() {
+        ensureOpen();
+        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
+            return Optional.empty();
+        }
+        JdbcPgScheduleWakeupChannel existing = scheduleWakeupChannel;
+        if (existing != null) {
+            return Optional.of(existing);
+        }
+        lock.lock();
+        try {
+            ensureOpen();
+            return Optional.ofNullable(scheduleWakeupChannelLocked());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Lazily creates and returns the cluster {@link JdbcRunControlPlane}.
      *
      * @throws IllegalStateException if this {@code JdbcCluster} has been closed
@@ -383,6 +407,17 @@ public final class JdbcCluster implements AutoCloseable {
         return turnWakeupChannel;
     }
 
+    private JdbcPgScheduleWakeupChannel scheduleWakeupChannelLocked() {
+        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
+            return null;
+        }
+        if (scheduleWakeupChannel == null) {
+            scheduleWakeupChannel = new JdbcPgScheduleWakeupChannel(
+                    dataSource, dialect, nudgeDispatcherLocked(), pgNotifyChannel);
+        }
+        return scheduleWakeupChannel;
+    }
+
     private JdbcTurnStore buildTurnStoreLocked(JdbcApprovalStore store) {
         JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
                 .dialect(dialect)
@@ -399,6 +434,18 @@ public final class JdbcCluster implements AutoCloseable {
             builder.clock(explicitClock);
         }
         return builder.build();
+    }
+
+    /** 使用自定义通知通道构建独立调度存储，保留集群的时钟和表配置。 */
+    public JdbcScheduleStore newScheduleStore(ScheduleWakeupChannel channel) {
+        ensureOpen();
+        return JdbcScheduleStore.builder(dataSource)
+                .dialect(dialect)
+                .tablePrefix(tablePrefix)
+                .schemaAutoInit(schemaAutoInit)
+                .clock(explicitClock)
+                .wakeupChannel(channel)
+                .build();
     }
 
     /**
@@ -420,14 +467,7 @@ public final class JdbcCluster implements AutoCloseable {
         try {
             ensureOpen();
             if (scheduleStore == null) {
-                JdbcScheduleStore.Builder builder = JdbcScheduleStore.builder(dataSource)
-                        .dialect(dialect)
-                        .tablePrefix(tablePrefix)
-                        .schemaAutoInit(schemaAutoInit);
-                if (explicitClock != null) {
-                    builder.clock(explicitClock);
-                }
-                scheduleStore = builder.build();
+                scheduleStore = newScheduleStore(scheduleWakeupChannelLocked());
             }
             return scheduleStore;
         } finally {
@@ -528,6 +568,7 @@ public final class JdbcCluster implements AutoCloseable {
         JdbcRunControlPlane controlPlaneToClose;
         JdbcNudgeDispatcher dispatcherToClose;
         JdbcPgTurnWakeupChannel wakeupToClose;
+        JdbcPgScheduleWakeupChannel scheduleWakeupToClose;
         lock.lock();
         try {
             if (closed) {
@@ -540,8 +581,13 @@ public final class JdbcCluster implements AutoCloseable {
             nudgeDispatcher = null;
             wakeupToClose = turnWakeupChannel;
             turnWakeupChannel = null;
+            scheduleWakeupToClose = scheduleWakeupChannel;
+            scheduleWakeupChannel = null;
         } finally {
             lock.unlock();
+        }
+        if (scheduleWakeupToClose != null) {
+            scheduleWakeupToClose.close();
         }
         if (wakeupToClose != null) {
             wakeupToClose.close();

@@ -521,18 +521,17 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             afterSeq = AgUiHttpProtocol.parseAfterSequenceId(
                     exchange.getRequestHeaders().getFirst("Last-Event-ID"), query.get("afterSeq"));
             resolvedThreadId = AgUiHttpProtocol.verifyStreamAccess(runner, runId, threadIdParam, auth.principal());
+            if (resolvedThreadId == null
+                    && !runner.eventStreamLog().hasCursor(runId, afterSeq)
+                    && !runner.eventStreamLog().isTerminal(runId)) {
+                httpSupport.sendJson(exchange, 404, Map.of("error", "Run stream not found: " + runId));
+                return;
+            }
         } catch (RuntimeException ex) {
             if (sendMappedError(exchange, ex)) {
                 return;
             }
             throw ex;
-        }
-
-        if (!runner.eventStreamLog().hasCursor(runId, afterSeq)
-                && !runner.eventStreamLog().isTerminal(runId)
-                && resolvedThreadId == null) {
-            httpSupport.sendJson(exchange, 404, Map.of("error", "Run stream not found: " + runId));
-            return;
         }
 
         // For stream tailers, a client disconnect aborts only the tailer's local signal, never the active agent run.

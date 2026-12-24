@@ -11,10 +11,13 @@ import dev.openhusky.core.schedule.ScheduleQuotas;
 import dev.openhusky.core.schedule.ScheduleRecord;
 import dev.openhusky.core.schedule.ScheduleStatus;
 import dev.openhusky.core.schedule.ScheduleStore;
+import dev.openhusky.core.schedule.ScheduleWakeupChannel;
 import dev.openhusky.core.schedule.TimerCondition;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
 import dev.openhusky.session.jdbc.SqlDialect;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -56,6 +59,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
      */
     public static final Instant MYSQL_MAX_TIMESTAMP = Instant.parse("2038-01-19T00:00:00Z");
 
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcScheduleStore.class);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final TypeReference<LinkedHashMap<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
@@ -81,6 +85,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
     private final String quotaLocksTable;
     private final String countersTable;
     private final Clock clock;
+    private final ScheduleWakeupChannel wakeupChannel;
 
     private JdbcScheduleStore(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -90,9 +95,15 @@ public final class JdbcScheduleStore implements ScheduleStore {
         this.quotaLocksTable = this.tablePrefix + "schedule_quota_locks";
         this.countersTable = this.tablePrefix + "session_wakeup_counters";
         this.clock = builder.clock;
+        this.wakeupChannel = builder.wakeupChannel;
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initScheduleTable(this.dataSource, this.dialect, this.tablePrefix);
         }
+    }
+
+    @Override
+    public Optional<ScheduleWakeupChannel> wakeupChannel() {
+        return Optional.ofNullable(wakeupChannel);
     }
 
     public static Builder builder(DataSource dataSource) {
@@ -170,7 +181,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
         Instant lockTs = updatedAt != null ? updatedAt : createdAt;
 
         try {
-            return JdbcSupport.inTransaction(
+            ScheduleRecord stored = JdbcSupport.inTransaction(
                     dataSource,
                     conn -> {
                         // Lock quota scope rows FIRST before any plain SELECT (critical for InnoDB REPEATABLE READ)
@@ -221,6 +232,11 @@ public final class JdbcScheduleStore implements ScheduleStore {
                     },
                     () -> new IllegalStateException(
                             "Failed to acquire schedule quota lock after retries for schedule " + normalized.scheduleId()));
+            // 仅新插入 ACTIVE 记录且事务提交成功后才发送通知，重复幂等返回或失败回滚均不发送。
+            if (stored == normalized && normalized.status() == ScheduleStatus.ACTIVE) {
+                notifyScheduleChangedBestEffort();
+            }
+            return stored;
         } catch (DuplicateKeySignal dup) {
             if (rawDedupKey != null) {
                 Optional<ScheduleRecord> concurrentExisting = findActiveByDedupKey(normalized.sessionId(), rawDedupKey);
@@ -527,25 +543,28 @@ public final class JdbcScheduleStore implements ScheduleStore {
                         + " claim_expires_at = NULL, updated_at = ?"
                         + " WHERE schedule_id = ? AND claimed_by = ? AND status = ?";
 
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
-            validateMysqlTimestamp("updatedAt", effectiveUpdatedAt);
-            int idx = 1;
-            ps.setString(idx++, nextStatus.name());
-            if (!terminal) {
-                JdbcSupport.setTimestampUtc(ps, idx++, effectiveNextRunAt);
+        boolean updated = JdbcSupport.inTransaction(dataSource, conn -> {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
+                validateMysqlTimestamp("updatedAt", effectiveUpdatedAt);
+                int idx = 1;
+                ps.setString(idx++, nextStatus.name());
+                if (!terminal) {
+                    JdbcSupport.setTimestampUtc(ps, idx++, effectiveNextRunAt);
+                }
+                JdbcSupport.setTimestampUtc(ps, idx++, effectiveLastRunAt);
+                ps.setInt(idx++, Math.max(0, newFireCount));
+                JdbcSupport.setTimestampUtc(ps, idx++, effectiveUpdatedAt);
+                ps.setString(idx++, scheduleId);
+                ps.setString(idx++, ownerInstanceId);
+                ps.setString(idx, ScheduleStatus.ACTIVE.name());
+                return ps.executeUpdate() == 1;
             }
-            JdbcSupport.setTimestampUtc(ps, idx++, effectiveLastRunAt);
-            ps.setInt(idx++, Math.max(0, newFireCount));
-            JdbcSupport.setTimestampUtc(ps, idx++, effectiveUpdatedAt);
-            ps.setString(idx++, scheduleId);
-            ps.setString(idx++, ownerInstanceId);
-            ps.setString(idx, ScheduleStatus.ACTIVE.name());
-            return ps.executeUpdate() == 1;
-        } catch (SQLException e) {
-            throw new IllegalStateException("JDBC error completing fire for schedule " + scheduleId, e);
+        }, "JDBC error completing fire for schedule " + scheduleId);
+        if (updated && nextStatus == ScheduleStatus.ACTIVE) {
+            notifyScheduleChangedBestEffort();
         }
+        return updated;
     }
 
     @Override
@@ -575,25 +594,28 @@ public final class JdbcScheduleStore implements ScheduleStore {
                         + " claimed_by = NULL, claim_expires_at = NULL, updated_at = ?"
                         + " WHERE schedule_id = ? AND claimed_by = ? AND status = ?";
 
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
-            validateMysqlTimestamp("updatedAt", effectiveUpdatedAt);
-            int idx = 1;
-            ps.setString(idx++, nextStatus.name());
-            if (!terminal) {
-                JdbcSupport.setTimestampUtc(ps, idx++, effectiveNextRunAt);
+        boolean updated = JdbcSupport.inTransaction(dataSource, conn -> {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
+                validateMysqlTimestamp("updatedAt", effectiveUpdatedAt);
+                int idx = 1;
+                ps.setString(idx++, nextStatus.name());
+                if (!terminal) {
+                    JdbcSupport.setTimestampUtc(ps, idx++, effectiveNextRunAt);
+                }
+                ps.setInt(idx++, Math.max(0, consecutiveFailures));
+                ps.setString(idx++, normalizedError);
+                JdbcSupport.setTimestampUtc(ps, idx++, effectiveUpdatedAt);
+                ps.setString(idx++, scheduleId);
+                ps.setString(idx++, ownerInstanceId);
+                ps.setString(idx, ScheduleStatus.ACTIVE.name());
+                return ps.executeUpdate() == 1;
             }
-            ps.setInt(idx++, Math.max(0, consecutiveFailures));
-            ps.setString(idx++, normalizedError);
-            JdbcSupport.setTimestampUtc(ps, idx++, effectiveUpdatedAt);
-            ps.setString(idx++, scheduleId);
-            ps.setString(idx++, ownerInstanceId);
-            ps.setString(idx, ScheduleStatus.ACTIVE.name());
-            return ps.executeUpdate() == 1;
-        } catch (SQLException e) {
-            throw new IllegalStateException("JDBC error recording failure for schedule " + scheduleId, e);
+        }, "JDBC error recording failure for schedule " + scheduleId);
+        if (updated && nextStatus == ScheduleStatus.ACTIVE) {
+            notifyScheduleChangedBestEffort();
         }
+        return updated;
     }
 
     @Override
@@ -604,17 +626,20 @@ public final class JdbcScheduleStore implements ScheduleStore {
         String sql = "UPDATE " + schedulesTable
                 + " SET claimed_by = NULL, claim_expires_at = NULL, updated_at = ?"
                 + " WHERE schedule_id = ? AND claimed_by = ? AND status = ?";
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
-            JdbcSupport.setTimestampUtc(ps, 1, effectiveUpdatedAt);
-            ps.setString(2, scheduleId);
-            ps.setString(3, ownerInstanceId);
-            ps.setString(4, ScheduleStatus.ACTIVE.name());
-            return ps.executeUpdate() == 1;
-        } catch (SQLException e) {
-            throw new IllegalStateException("JDBC error unclaiming schedule " + scheduleId, e);
+        boolean updated = JdbcSupport.inTransaction(dataSource, conn -> {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                Instant effectiveUpdatedAt = resolveNow(conn, updatedAt);
+                JdbcSupport.setTimestampUtc(ps, 1, effectiveUpdatedAt);
+                ps.setString(2, scheduleId);
+                ps.setString(3, ownerInstanceId);
+                ps.setString(4, ScheduleStatus.ACTIVE.name());
+                return ps.executeUpdate() == 1;
+            }
+        }, "JDBC error unclaiming schedule " + scheduleId);
+        if (updated) {
+            notifyScheduleChangedBestEffort();
         }
+        return updated;
     }
 
     @Override
@@ -632,6 +657,58 @@ public final class JdbcScheduleStore implements ScheduleStore {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JDBC error querying nextDueAt", e);
+        }
+    }
+
+    @Override
+    public Optional<ClaimWindow> nextClaimableWindow() {
+        // 最早计划的可领取时间给出了上界，后续计划只需查到这个时间，复用 (status, next_run_at) 索引。
+        String candidate = "CASE WHEN claim_expires_at > next_run_at THEN claim_expires_at ELSE next_run_at END";
+        StringBuilder first = new StringBuilder("SELECT ").append(candidate).append(" AS upper_bound FROM ")
+                .append(schedulesTable).append(" WHERE status = ? AND next_run_at IS NOT NULL ORDER BY next_run_at");
+        dialect.appendLimit(first, 1);
+        try (Connection conn = dataSource.getConnection()) {
+            boolean useUtcDecode = clock == null && JdbcDurableSupport.usesMysqlUtcTimestamp(conn, dialect);
+            String nowExpr = clock != null ? "" : JdbcDurableSupport.currentTimestampExprSql(conn, dialect) + ", ";
+            String sql = "SELECT " + nowExpr + "MIN(" + candidate + ") FROM " + schedulesTable
+                    + " WHERE status = ? AND next_run_at <= (" + first + ")";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, ScheduleStatus.ACTIVE.name());
+                ps.setString(2, ScheduleStatus.ACTIVE.name());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    Instant now;
+                    Instant nextClaimable;
+                    if (clock != null) {
+                        now = truncateMicros(clock.instant());
+                        nextClaimable = JdbcSupport.getInstantUtc(rs, 1);
+                    } else {
+                        now = truncateMicros(JdbcDurableSupport.readDbCurrentTimestamp(rs, 1, useUtcDecode));
+                        nextClaimable = JdbcSupport.getInstantUtc(rs, 2);
+                    }
+                    if (now == null) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(new ClaimWindow(now, nextClaimable));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error querying nextClaimableWindow", e);
+        }
+    }
+
+    private void notifyScheduleChangedBestEffort() {
+        ScheduleWakeupChannel ch = this.wakeupChannel;
+        if (ch == null) {
+            return;
+        }
+        try {
+            ch.publishScheduleChanged();
+        } catch (RuntimeException ex) {
+            LOG.debug("Best-effort schedule change notification failed (write already committed): {}",
+                    ex.getMessage());
         }
     }
 
@@ -1031,6 +1108,7 @@ public final class JdbcScheduleStore implements ScheduleStore {
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
         private Clock clock;
+        private ScheduleWakeupChannel wakeupChannel;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -1061,6 +1139,14 @@ public final class JdbcScheduleStore implements ScheduleStore {
          */
         public Builder clock(Clock clock) {
             this.clock = clock;
+            return this;
+        }
+
+        /**
+         * 配置可选的跨节点定时任务变更通知通道；仅在事务提交成功后做 best-effort 发布。
+         */
+        public Builder wakeupChannel(ScheduleWakeupChannel wakeupChannel) {
+            this.wakeupChannel = wakeupChannel;
             return this;
         }
 

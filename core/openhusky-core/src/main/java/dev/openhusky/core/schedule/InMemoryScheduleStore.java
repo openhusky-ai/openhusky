@@ -522,6 +522,30 @@ public final class InMemoryScheduleStore implements ScheduleStore {
     }
 
     @Override
+    public Optional<ClaimWindow> nextClaimableWindow() {
+        lock.lock();
+        try {
+            Instant now = clock.instant();
+            Instant earliest = null;
+            for (ScheduleRecord record : records.values()) {
+                if (record.status() != ScheduleStatus.ACTIVE || record.nextRunAt() == null) {
+                    continue;
+                }
+                Instant claimableAt = record.nextRunAt();
+                if (record.claimExpiresAt() != null && record.claimExpiresAt().isAfter(claimableAt)) {
+                    claimableAt = record.claimExpiresAt();
+                }
+                if (earliest == null || claimableAt.isBefore(earliest)) {
+                    earliest = claimableAt;
+                }
+            }
+            return Optional.of(new ClaimWindow(now, earliest));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public int getAutonomousWakeupCount(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return 0;

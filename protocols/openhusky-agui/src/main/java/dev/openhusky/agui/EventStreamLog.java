@@ -347,6 +347,16 @@ public interface EventStreamLog {
     Optional<String> threadIdForRun(String runId);
 
     /**
+     * Returns the optional {@link DurableStreamAccess} capability implemented by backends (such as
+     * Redis Streams) that enforce existence-preserving takeover, flush-proof verification, and
+     * atomic replay inspection. Defaults to empty so existing in-memory and JDBC logs keep their
+     * established binding and repair semantics.
+     */
+    default Optional<DurableStreamAccess> durableStreamAccess() {
+        return Optional.empty();
+    }
+
+    /**
      * Returns the latest non-terminal {@code runId} registered for {@code threadId}, if known.
      */
     Optional<String> activeRunIdForThread(String threadId);

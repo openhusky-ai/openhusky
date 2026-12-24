@@ -46,6 +46,7 @@ import dev.openhusky.core.schedule.ScheduleDispatcher;
 import dev.openhusky.core.schedule.ScheduleQuotas;
 import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.schedule.ScheduleToolkit;
+import dev.openhusky.core.schedule.ScheduleWakeupChannel;
 import dev.openhusky.core.subagent.BackgroundSubagentManager;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.core.subagent.InMemoryBackgroundTaskStore;
@@ -996,11 +997,13 @@ public class OpenHuskyAutoConfiguration {
             ScheduleStore scheduleStore,
             ObjectProvider<BackgroundTaskStore> backgroundTaskStoreProvider,
             ObjectProvider<DurableTurnRuntime> durableTurnRuntimeProvider,
+            ObjectProvider<ScheduleWakeupChannel> scheduleWakeupChannelProvider,
             OpenHuskyProperties properties
     ) {
         OpenHuskyProperties.Wakeup w = properties.getWakeup();
         ScheduleDispatcher.Builder builder = ScheduleDispatcher.builder(agentRuntime)
                 .scheduleStore(scheduleStore)
+                .scheduleNotifyEnabled(w.isScheduleNotifyEnabled())
                 .quotas(new ScheduleQuotas(w.getMaxActivePerSession(), w.getMaxActivePerTenant()))
                 .defaultMaxFires(w.getDefaultMaxFires())
                 .defaultJitterMaxMs(w.getDefaultJitterMaxMs())
@@ -1011,6 +1014,17 @@ public class OpenHuskyAutoConfiguration {
         }
         if (w.getScheduleMaxPollInterval() != null) {
             builder.maxPollInterval(w.getScheduleMaxPollInterval());
+        }
+        if (w.getScheduleNotifiedMaxPollInterval() != null) {
+            builder.notifiedMaxPollInterval(w.getScheduleNotifiedMaxPollInterval());
+        }
+        if (w.isScheduleNotifyEnabled()) {
+            ScheduleWakeupChannel wakeupChannel = SpringBeanResolution.resolveOptionalUnique(
+                    scheduleWakeupChannelProvider, ScheduleWakeupChannel.class,
+                    "Mark the intended ScheduleWakeupChannel bean @Primary or remove the duplicate bean.");
+            if (wakeupChannel != null) {
+                builder.scheduleWakeupChannel(wakeupChannel);
+            }
         }
         if (w.getScheduleClaimLease() != null) {
             builder.claimLease(w.getScheduleClaimLease());

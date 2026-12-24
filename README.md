@@ -113,6 +113,7 @@ flowchart TD
         SQLite["openhusky-session-sqlite<br/>SQLite WAL + FTS5"]
         SessionJdbc["openhusky-session-jdbc<br/>JDBC SessionStore & SqlDialect"]
         ClusterJdbc["openhusky-cluster-jdbc<br/>Leases · ControlPlane · Artifacts/Memory"]
+        ClusterRedis["openhusky-cluster-redis<br/>Event streams · Wakeups · Quotas"]
     end
 
     Harness --> Capabilities
@@ -130,6 +131,9 @@ flowchart TD
     DevUI -. optional .-> Eval
     ClusterJdbc --> Core
     ClusterJdbc --> SessionJdbc
+    ClusterRedis --> Core
+    ClusterRedis -. optional .-> ClusterJdbc
+    ClusterRedis -. optional .-> AGUI
     Core --> AI
     Core --> Session
     SQLite --> Session
@@ -260,11 +264,12 @@ Modules are grouped by capability domain in the repository (`core/`, `protocols/
 | **Persistence & Cluster (`cluster/`)** | **`openhusky-session-sqlite`** | `cluster/openhusky-session-sqlite` | Optional single-node `SessionStore` implementation backed by SQLite WAL + FTS5 full-text search. | [README](cluster/openhusky-session-sqlite/README.md) |
 | **Persistence & Cluster (`cluster/`)** | **`openhusky-session-jdbc`** | `cluster/openhusky-session-jdbc` | Pure-JDBC `SessionStore` for PostgreSQL/MySQL/H2 + `ServiceLoader`-extensible `SqlDialect` SPI, row-level `FOR UPDATE` CAS, fencing epochs, and dialect-specific Flyway/Liquibase SQL migrations. | [README](cluster/openhusky-session-jdbc/README.md) |
 | **Persistence & Cluster (`cluster/`)** | **`openhusky-cluster-jdbc`** | `cluster/openhusky-cluster-jdbc` | Pure-JDBC `SessionLeaseManager`, durable `RunControlPlane`, resumable `EventStreamLog`, `JdbcA2aTaskStore`, wakeup stores (`JdbcBackgroundTaskStore` / `JdbcScheduleStore`), and `JdbcArtifactStore` / `JdbcMemoryStore` for stateless multi-pod Kubernetes. | [README](cluster/openhusky-cluster-jdbc/README.md) |
+| **Persistence & Cluster (`cluster/`)** | **`openhusky-cluster-redis`** | `cluster/openhusky-cluster-redis` | Optional JDBC cluster acceleration with Redis Streams replay, Pub/Sub notifications and shared tenant quotas. Disabled by default. Unreleased. | [README](cluster/openhusky-cluster-redis/README.md) |
 | **Extensions (`extensions/`)** | **`openhusky-eval`** | `extensions/openhusky-eval` | Pure-JDK lossless trajectory recording, fail-closed tool & streaming LLM replay (`ReplayToolProvider`), chaos `FaultInjector`, structured **`LlmJudgeGrader`**, declarative `EvalSet` JSON, `EvalSetDiff` CI gating, offline `HtmlEvalReportRenderer`, ATIF v1.2 / OpenAI RL export, and `pass@k` / `pass^k`. | [README](extensions/openhusky-eval/README.md) |
 | **Extensions (`extensions/`)** | **`openhusky-flow`** | `extensions/openhusky-flow` | Pure-JDK zero-dependency deterministic orchestration (`Flows.sequential`, `Flows.parallel` with isolated child sessions, `Flows.route`, `Flows.loop` / `whileLoop`, `Flows.agent`, `Flows.step`, `FlowContext`, `FlowObserver`). | [README](extensions/openhusky-flow/README.md) |
 | **Extensions (`extensions/`)** | **`openhusky-devui`** | `extensions/openhusky-devui` | Publishable zero-Node embedded developer workbench (`OpenHuskyDevUi.serve(runtime, 8089)`): multi-agent switcher, live AG-UI SSE chat, interactive HITL approve/modify/reject, session/state/tool inspector, and optional 1-click Cassette & `EvalSet` export. | [README](extensions/openhusky-devui/README.md) |
 | **Integrations (`integrations/`)** | **`openhusky-spring-boot-starter`** | `integrations/openhusky-spring-boot-starter` | Thin Spring Boot 3.4+ auto-configuration: multi-model/Fallback & multi-agent registries, `@OpenHuskyTools` AOP-aware scanner, `AgentRuntimeCustomizer`, standalone JDBC/SQLite/Cluster/Artifacts/Memory, MCP/Skills/OTel/Micrometer/DevUI/AG-UI/A2A auto-configuration, and `SmartLifecycle` graceful shutdown. | [README](integrations/openhusky-spring-boot-starter/README.md) |
-| **BOM & Apps (top-level)** | **`openhusky-bom`** | `openhusky-bom` | Maven Bill of Materials managing compatible versions across all **18 published artifacts** (17 libraries + BOM; **21 reactor modules** total). | [POM](openhusky-bom/pom.xml) |
+| **BOM & Apps (top-level)** | **`openhusky-bom`** | `openhusky-bom` | Maven Bill of Materials managing compatible versions across all **19 publishable artifacts** (18 libraries + BOM, **22 reactor modules** total). | [POM](openhusky-bom/pom.xml) |
 | **BOM & Apps (top-level)** | **`openhusky-harness`** | `openhusky-harness` | First-party coding agent harness workbench (JDK HTTP daemon + React UI) demonstrating multi-session streaming, approvals, diff viewing, session trees, skills, and MCP management (not published to Maven Central). | [README](openhusky-harness/README.md) |
 | **BOM & Apps (top-level)** | **`openhusky-examples`** | `openhusky-examples` | Unified interactive web showcase (**HuskyGear E-Commerce Copilot** + **Multi-Tenant Enterprise Support Desk**) plus runnable `0.7.2` CLI examples (`EnterpriseAssistantExample`, `MultiAgentHandoffAndFlowExample`, `DevUiAndEvalLoopExample`, `McpBidirectionalExample`; not published to Maven Central). | [README](openhusky-examples/README.md) |
 

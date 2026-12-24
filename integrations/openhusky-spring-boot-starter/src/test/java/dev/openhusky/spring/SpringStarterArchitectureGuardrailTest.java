@@ -76,10 +76,24 @@ class SpringStarterArchitectureGuardrailTest {
                         "dev.openhusky.session.sqlite..",
                         "dev.openhusky.session.jdbc..",
                         "dev.openhusky.cluster.jdbc..",
+                        "dev.openhusky.cluster.redis..",
+                        "redis.clients..",
                         "io.opentelemetry..",
                         "jakarta.servlet..",
                         "javax.servlet..",
                         "org.springframework.web..")
+                .check(classes);
+    }
+
+    @Test
+    void redisTypesMustBeIsolatedToOpenHuskyRedisClusterAutoConfiguration() {
+        noClasses()
+                .that().resideInAPackage("dev.openhusky.spring..")
+                .and().haveNameNotMatching(
+                        "dev\\.openhusky\\.spring\\.OpenHuskyRedisClusterAutoConfiguration(\\$.*)?")
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        "dev.openhusky.cluster.redis..",
+                        "redis.clients..")
                 .check(classes);
     }
 }

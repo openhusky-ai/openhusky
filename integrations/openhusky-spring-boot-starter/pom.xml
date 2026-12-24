@@ -94,6 +94,11 @@
         </dependency>
         <dependency>
             <groupId>dev.openhusky</groupId>
+            <artifactId>openhusky-cluster-redis</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>dev.openhusky</groupId>
             <artifactId>openhusky-mcp</artifactId>
             <optional>true</optional>
         </dependency>

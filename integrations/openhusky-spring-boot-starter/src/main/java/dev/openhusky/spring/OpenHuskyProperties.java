@@ -1125,6 +1125,11 @@ public class OpenHuskyProperties {
          */
         private Duration pgFallbackPollInterval = Duration.ofSeconds(3);
 
+        /**
+         * Optional Redis hybrid cluster overlay settings (RFC-031). Disabled by default.
+         */
+        private Redis redis = new Redis();
+
         public Mode getMode() {
             return mode;
         }
@@ -1223,6 +1228,161 @@ public class OpenHuskyProperties {
 
         public void setPgFallbackPollInterval(Duration pgFallbackPollInterval) {
             this.pgFallbackPollInterval = pgFallbackPollInterval;
+        }
+
+        public Redis getRedis() {
+            return redis;
+        }
+
+        public void setRedis(Redis redis) {
+            this.redis = redis != null ? redis : new Redis();
+        }
+
+        public static class Redis {
+            public enum Mode {
+                STANDALONE,
+                SENTINEL,
+                CLUSTER
+            }
+
+            public enum FailureMode {
+                FAIL_CLOSED,
+                FAIL_OPEN
+            }
+
+            public enum StepRateLimitBehavior {
+                DENY,
+                THROTTLE
+            }
+
+            private boolean enabled = false;
+            private Mode mode = Mode.STANDALONE;
+            private String uri;
+            private java.util.List<String> nodes = new java.util.ArrayList<>();
+            private String sentinelMaster;
+            private String username;
+            private String password;
+            private String sentinelUsername;
+            private String sentinelPassword;
+            private boolean ssl = false;
+            private String keyPrefix = "openhusky:";
+            private Duration connectTimeout = Duration.ofSeconds(2);
+            private Duration socketTimeout = Duration.ofSeconds(2);
+            private Duration poolWaitTimeout = Duration.ofSeconds(2);
+            private int maxPoolSize = 32;
+            private int maxIdle = 16;
+            private boolean eventStreamEnabled = true;
+            private int eventStreamMaxEventsPerRun = 2000;
+            private Duration eventStreamRetentionTtl = Duration.ofMinutes(30);
+            private Duration staleStreamAge = Duration.ofHours(24);
+            private Duration staleStreamScanInterval = Duration.ofMinutes(5);
+            private Duration eventStreamCheckInterval = Duration.ofSeconds(5);
+            private Duration eventStreamFallbackPollInterval = Duration.ofMillis(500);
+            private boolean controlPlaneNudgeEnabled = true;
+            private boolean turnWakeupEnabled = true;
+            private Duration controlPlaneCheckInterval = Duration.ofSeconds(5);
+            private Duration controlPlaneFallbackPollInterval = Duration.ofMillis(500);
+            private Quota quota = new Quota();
+
+            public boolean isEnabled() { return enabled; }
+            public void setEnabled(boolean enabled) { this.enabled = enabled; }
+            public Mode getMode() { return mode; }
+            public void setMode(Mode mode) { this.mode = mode != null ? mode : Mode.STANDALONE; }
+            public String getUri() { return uri; }
+            public void setUri(String uri) { this.uri = uri; }
+            public java.util.List<String> getNodes() { return nodes; }
+            public void setNodes(java.util.List<String> nodes) {
+                this.nodes = nodes != null ? new java.util.ArrayList<>(nodes) : new java.util.ArrayList<>();
+            }
+            public String getSentinelMaster() { return sentinelMaster; }
+            public void setSentinelMaster(String sentinelMaster) { this.sentinelMaster = sentinelMaster; }
+            public String getUsername() { return username; }
+            public void setUsername(String username) { this.username = username; }
+            public String getPassword() { return password; }
+            public void setPassword(String password) { this.password = password; }
+            public String getSentinelUsername() { return sentinelUsername; }
+            public void setSentinelUsername(String sentinelUsername) { this.sentinelUsername = sentinelUsername; }
+            public String getSentinelPassword() { return sentinelPassword; }
+            public void setSentinelPassword(String sentinelPassword) { this.sentinelPassword = sentinelPassword; }
+            public boolean isSsl() { return ssl; }
+            public void setSsl(boolean ssl) { this.ssl = ssl; }
+            public String getKeyPrefix() { return keyPrefix; }
+            public void setKeyPrefix(String keyPrefix) { this.keyPrefix = keyPrefix; }
+            public Duration getConnectTimeout() { return connectTimeout; }
+            public void setConnectTimeout(Duration connectTimeout) { this.connectTimeout = connectTimeout; }
+            public Duration getSocketTimeout() { return socketTimeout; }
+            public void setSocketTimeout(Duration socketTimeout) { this.socketTimeout = socketTimeout; }
+            public Duration getPoolWaitTimeout() { return poolWaitTimeout; }
+            public void setPoolWaitTimeout(Duration poolWaitTimeout) { this.poolWaitTimeout = poolWaitTimeout; }
+            public int getMaxPoolSize() { return maxPoolSize; }
+            public void setMaxPoolSize(int maxPoolSize) { this.maxPoolSize = maxPoolSize; }
+            public int getMaxIdle() { return maxIdle; }
+            public void setMaxIdle(int maxIdle) { this.maxIdle = maxIdle; }
+            public boolean isEventStreamEnabled() { return eventStreamEnabled; }
+            public void setEventStreamEnabled(boolean eventStreamEnabled) { this.eventStreamEnabled = eventStreamEnabled; }
+            public int getEventStreamMaxEventsPerRun() { return eventStreamMaxEventsPerRun; }
+            public void setEventStreamMaxEventsPerRun(int v) { this.eventStreamMaxEventsPerRun = v; }
+            public Duration getEventStreamRetentionTtl() { return eventStreamRetentionTtl; }
+            public void setEventStreamRetentionTtl(Duration d) { this.eventStreamRetentionTtl = d; }
+            public Duration getStaleStreamAge() { return staleStreamAge; }
+            public void setStaleStreamAge(Duration d) { this.staleStreamAge = d; }
+            public Duration getStaleStreamScanInterval() { return staleStreamScanInterval; }
+            public void setStaleStreamScanInterval(Duration d) { this.staleStreamScanInterval = d; }
+            public Duration getEventStreamCheckInterval() { return eventStreamCheckInterval; }
+            public void setEventStreamCheckInterval(Duration d) { this.eventStreamCheckInterval = d; }
+            public Duration getEventStreamFallbackPollInterval() { return eventStreamFallbackPollInterval; }
+            public void setEventStreamFallbackPollInterval(Duration d) { this.eventStreamFallbackPollInterval = d; }
+            public boolean isControlPlaneNudgeEnabled() { return controlPlaneNudgeEnabled; }
+            public void setControlPlaneNudgeEnabled(boolean v) { this.controlPlaneNudgeEnabled = v; }
+            public boolean isTurnWakeupEnabled() { return turnWakeupEnabled; }
+            public void setTurnWakeupEnabled(boolean v) { this.turnWakeupEnabled = v; }
+            public Duration getControlPlaneCheckInterval() { return controlPlaneCheckInterval; }
+            public void setControlPlaneCheckInterval(Duration d) { this.controlPlaneCheckInterval = d; }
+            public Duration getControlPlaneFallbackPollInterval() { return controlPlaneFallbackPollInterval; }
+            public void setControlPlaneFallbackPollInterval(Duration d) { this.controlPlaneFallbackPollInterval = d; }
+            public Quota getQuota() { return quota; }
+            public void setQuota(Quota quota) { this.quota = quota != null ? quota : new Quota(); }
+
+            public static class Quota {
+                private boolean enabled = false;
+                private FailureMode failureMode = FailureMode.FAIL_CLOSED;
+                private Duration leaseTtl = Duration.ofMinutes(5);
+                private String resetZone = "UTC";
+                private int maxConcurrentRuns = 0;
+                private int maxConcurrentSubagentRuns = 0;
+                private int requestsPerMinute = 0;
+                private long tokensPerMinute = 0L;
+                private double maxDailyCostUsd = 0.0;
+                private boolean countSubagentsTowardConcurrency = false;
+                private StepRateLimitBehavior stepRateLimitBehavior = StepRateLimitBehavior.DENY;
+
+                public boolean isEnabled() { return enabled; }
+                public void setEnabled(boolean enabled) { this.enabled = enabled; }
+                public FailureMode getFailureMode() { return failureMode; }
+                public void setFailureMode(FailureMode failureMode) {
+                    this.failureMode = failureMode != null ? failureMode : FailureMode.FAIL_CLOSED;
+                }
+                public Duration getLeaseTtl() { return leaseTtl; }
+                public void setLeaseTtl(Duration leaseTtl) { this.leaseTtl = leaseTtl; }
+                public String getResetZone() { return resetZone; }
+                public void setResetZone(String resetZone) { this.resetZone = resetZone; }
+                public int getMaxConcurrentRuns() { return maxConcurrentRuns; }
+                public void setMaxConcurrentRuns(int v) { this.maxConcurrentRuns = v; }
+                public int getMaxConcurrentSubagentRuns() { return maxConcurrentSubagentRuns; }
+                public void setMaxConcurrentSubagentRuns(int v) { this.maxConcurrentSubagentRuns = v; }
+                public int getRequestsPerMinute() { return requestsPerMinute; }
+                public void setRequestsPerMinute(int v) { this.requestsPerMinute = v; }
+                public long getTokensPerMinute() { return tokensPerMinute; }
+                public void setTokensPerMinute(long v) { this.tokensPerMinute = v; }
+                public double getMaxDailyCostUsd() { return maxDailyCostUsd; }
+                public void setMaxDailyCostUsd(double v) { this.maxDailyCostUsd = v; }
+                public boolean isCountSubagentsTowardConcurrency() { return countSubagentsTowardConcurrency; }
+                public void setCountSubagentsTowardConcurrency(boolean v) { this.countSubagentsTowardConcurrency = v; }
+                public StepRateLimitBehavior getStepRateLimitBehavior() { return stepRateLimitBehavior; }
+                public void setStepRateLimitBehavior(StepRateLimitBehavior b) {
+                    this.stepRateLimitBehavior = b != null ? b : StepRateLimitBehavior.DENY;
+                }
+            }
         }
     }
 
@@ -1428,6 +1588,17 @@ public class OpenHuskyProperties {
         private Duration scheduleMaxPollInterval;
 
         /**
+         * Enables automatic cross-node schedule change notifications (host > Redis > PG).
+         */
+        private boolean scheduleNotifyEnabled = true;
+
+        /**
+         * Maximum dynamic sleep interval while schedule notification subscription is confirmed healthy.
+         * Defaults to {@code max(60s, scheduleMaxPollInterval)} when unset.
+         */
+        private Duration scheduleNotifiedMaxPollInterval;
+
+        /**
          * Claim lease duration for distributed ScheduleDispatcher firing.
          */
         private Duration scheduleClaimLease = Duration.ofSeconds(30);
@@ -1534,6 +1705,22 @@ public class OpenHuskyProperties {
 
         public void setScheduleMaxPollInterval(Duration scheduleMaxPollInterval) {
             this.scheduleMaxPollInterval = scheduleMaxPollInterval;
+        }
+
+        public boolean isScheduleNotifyEnabled() {
+            return scheduleNotifyEnabled;
+        }
+
+        public void setScheduleNotifyEnabled(boolean scheduleNotifyEnabled) {
+            this.scheduleNotifyEnabled = scheduleNotifyEnabled;
+        }
+
+        public Duration getScheduleNotifiedMaxPollInterval() {
+            return scheduleNotifiedMaxPollInterval;
+        }
+
+        public void setScheduleNotifiedMaxPollInterval(Duration scheduleNotifiedMaxPollInterval) {
+            this.scheduleNotifiedMaxPollInterval = scheduleNotifiedMaxPollInterval;
         }
 
         public Duration getScheduleClaimLease() {

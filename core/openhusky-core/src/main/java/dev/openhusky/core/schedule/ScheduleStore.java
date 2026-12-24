@@ -115,6 +115,34 @@ public interface ScheduleStore {
     Optional<Instant> nextDueAt();
 
     /**
+     * 一次查询返回权威当前时间与最近可领取时间（综合 {@code next_run_at} 与未过期 {@code claim_expires_at}）。
+     *
+     * <p>第三方或旧实现可保持默认返回 {@link Optional#empty()}，调度器将回退至原有有界检查，
+     * 避免因本机时钟偏差无限推迟领取。</p>
+     */
+    default Optional<ClaimWindow> nextClaimableWindow() {
+        return Optional.empty();
+    }
+
+    /**
+     * 返回存储自带的可选跨节点变更通知通道（如 PG LISTEN/NOTIFY 或 Redis Pub/Sub）。
+     */
+    default Optional<ScheduleWakeupChannel> wakeupChannel() {
+        return Optional.empty();
+    }
+
+    /**
+     * 权威时钟与最近可领取时间快照；{@code nextClaimableAt} 为 {@code null} 表示无 ACTIVE 任务。
+     */
+    record ClaimWindow(Instant now, Instant nextClaimableAt) {
+        public ClaimWindow {
+            if (now == null) {
+                throw new IllegalArgumentException("ClaimWindow.now must not be null");
+            }
+        }
+    }
+
+    /**
      * Returns the current consecutive autonomous wakeup count for {@code sessionId} since the
      * last genuine human user turn.
      */

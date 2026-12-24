@@ -469,18 +469,17 @@ public class OpenHuskyAgUiMvcController {
             }
             afterSeq = AgUiHttpProtocol.parseAfterSequenceId(lastEventIdHeader, afterSeqParam);
             resolvedThreadId = AgUiHttpProtocol.verifyStreamAccess(targetRunner, runId, threadIdParam, principal);
+            if (resolvedThreadId == null
+                    && !targetRunner.eventStreamLog().hasCursor(runId, afterSeq)
+                    && !targetRunner.eventStreamLog().isTerminal(runId)) {
+                writeJsonError(response, HttpStatus.NOT_FOUND, "Run stream not found: " + runId);
+                return null;
+            }
         } catch (RuntimeException ex) {
             if (writeMappedError(response, ex)) {
                 return null;
             }
             throw ex;
-        }
-
-        if (!targetRunner.eventStreamLog().hasCursor(runId, afterSeq)
-                && !targetRunner.eventStreamLog().isTerminal(runId)
-                && resolvedThreadId == null) {
-            writeJsonError(response, HttpStatus.NOT_FOUND, "Run stream not found: " + runId);
-            return null;
         }
 
         response.setHeader("X-Accel-Buffering", "no");

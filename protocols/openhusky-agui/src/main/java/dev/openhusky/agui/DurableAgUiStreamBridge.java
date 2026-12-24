@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -228,6 +229,11 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
         if (turn == null) {
             return;
         }
+        Optional<DurableStreamAccess> durableAccess = eventStreamLog.durableStreamAccess();
+        if (durableAccess.isPresent()) {
+            handleDurableSubmitted(turn, durableAccess.get());
+            return;
+        }
         if (registerCurrentTurn(turn)) {
             AttemptKey key = new AttemptKey(turn.turnId(), turn.executionIncarnation());
             ownedTurnIds.add(key);
@@ -237,6 +243,43 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
             }
             evictSupersededLocalAttempts(turn.turnId(), turn.executionIncarnation());
         }
+    }
+
+    private void handleDurableSubmitted(TurnRecord turn, DurableStreamAccess access) {
+        String turnId = turn.turnId();
+        String incarnation = turn.executionIncarnation();
+        TurnRecord authoritative = turnStore == null ? turn
+                : turnStore.getTurn(turnId)
+                        .filter(current -> current.executionIncarnation().equals(incarnation)
+                                && current.sessionId().equals(turn.sessionId()))
+                        .orElse(null);
+        if (authoritative == null) {
+            return;
+        }
+        boolean allowed;
+        if (authoritative.isGenuinelyUnstarted()) {
+            DurableStreamAccess.DurableClaimResult init = access.initializeIfAbsent(
+                    turnId, authoritative.sessionId(), incarnation, 0L, 0L);
+            allowed = init.outcome() == DurableStreamAccess.ClaimOutcome.CLAIMED
+                    || init.outcome() == DurableStreamAccess.ClaimOutcome.TERMINAL;
+        } else {
+            DurableStreamAccess.AttachOutcome attached = access.attachExisting(
+                    turnId, authoritative.sessionId(), incarnation);
+            allowed = attached == DurableStreamAccess.AttachOutcome.ATTACHED
+                    || attached == DurableStreamAccess.AttachOutcome.TERMINAL;
+        }
+        if (!allowed) {
+            log.debug("Durable stream submit hook skipped for turn '{}' (gen={}): stream missing or conflicted",
+                    turnId, authoritative.executionGeneration());
+            return;
+        }
+        AttemptKey key = new AttemptKey(turnId, incarnation);
+        ownedTurnIds.add(key);
+        if (!isCurrentTurn(turnId, incarnation)) {
+            ownedTurnIds.remove(key);
+            return;
+        }
+        evictSupersededLocalAttempts(turnId, incarnation);
     }
 
     @Override
@@ -286,6 +329,14 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
 
     boolean registerCurrentTurn(TurnRecord turn) {
         if (!isCurrentTurn(turn.turnId(), turn.executionIncarnation())) return false;
+        Optional<DurableStreamAccess> durableAccess = eventStreamLog.durableStreamAccess();
+        if (durableAccess.isPresent()) {
+            DurableStreamAccess.AttachOutcome outcome = durableAccess.get().attachExisting(
+                    turn.turnId(), turn.sessionId(), turn.executionIncarnation());
+            return (outcome == DurableStreamAccess.AttachOutcome.ATTACHED
+                    || outcome == DurableStreamAccess.AttachOutcome.TERMINAL)
+                    && retainIfCurrent(turn);
+        }
         return registerStream(turn) && retainIfCurrent(turn);
     }
 
@@ -335,13 +386,49 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
         String turnId = turn.turnId();
         String sessionId = turn.sessionId();
         long generation = ownership.executionGeneration();
-        if (!isCurrentTurn(turnId, turn.executionIncarnation())) return;
+        Optional<DurableStreamAccess> durableAccess = eventStreamLog.durableStreamAccess();
         final EventStreamLog.WriterClaimResult claim;
-        try {
-            claim = claimWriter(turn, generation);
-        } catch (StaleStreamWriteException stale) {
-            handleStaleWrite(turnId, stale);
-            return;
+        if (durableAccess.isPresent()) {
+            TurnRecord authoritative = turnStore == null ? turn
+                    : turnStore.getTurn(turnId)
+                            .filter(current -> current.executionIncarnation().equals(turn.executionIncarnation())
+                                    && current.sessionId().equals(sessionId)
+                                    && current.status() == TurnStatus.RUNNING
+                                    && current.ownership().filter(ownership::equals).isPresent())
+                            .orElse(null);
+            if (authoritative == null) {
+                return;
+            }
+            try {
+                DurableStreamAccess.DurableClaimResult result = generation == 1L
+                        ? durableAccess.get().initializeIfAbsent(turnId, sessionId, turn.executionIncarnation(), generation, generation)
+                        : durableAccess.get().claimExistingWriter(turnId, sessionId, turn.executionIncarnation(), generation, generation);
+                if (result.outcome() == DurableStreamAccess.ClaimOutcome.MISSING) {
+                    log.warn("Durable stream missing for turn '{}' attempt generation {}; skipping stream writes",
+                            turnId, generation);
+                    return;
+                }
+                if (result.outcome() == DurableStreamAccess.ClaimOutcome.CONFLICT) {
+                    log.warn("Durable stream identity conflict for turn '{}' attempt generation {}; skipping stream writes",
+                            turnId, generation);
+                    return;
+                }
+                if (result.outcome() == DurableStreamAccess.ClaimOutcome.TERMINAL) {
+                    return;
+                }
+                claim = result.claim();
+            } catch (StaleStreamWriteException stale) {
+                handleStaleWrite(turnId, stale);
+                return;
+            }
+        } else {
+            if (!isCurrentTurn(turnId, turn.executionIncarnation())) return;
+            try {
+                claim = claimWriter(turn, generation);
+            } catch (StaleStreamWriteException stale) {
+                handleStaleWrite(turnId, stale);
+                return;
+            }
         }
         if (claim == null || !retainIfCurrent(turn) || claim.terminal()) return;
         if (!isCurrentAttempt(turnId, turn.executionIncarnation(), generation)
@@ -351,7 +438,7 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
         boolean runAlreadyStarted = claim.lastSequenceId() > 0L;
         AgUiEventMapper mapper = AgUiEventMapper.forDurableTurn(sessionId, turnId, runAlreadyStarted);
         AttemptKey key = new AttemptKey(turnId, turn.executionIncarnation());
-        ActiveAttemptStream attempt = new ActiveAttemptStream(turnId, generation, turn.executionIncarnation(),
+        ActiveAttemptStream attempt = new ActiveAttemptStream(turnId, sessionId, generation, turn.executionIncarnation(),
                 ownership, mapper, claim.openSpans());
         ActiveAttemptStream installed = activeStreams.compute(key, (ignored, existing) -> {
             if (existing != null) {
@@ -515,6 +602,11 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
             attempt.cancelScheduledFlushLocked();
             attempt.resetPreWriteBackoffLocked();
             attempt.flushAllPendingLocked();
+            if (!attempt.fencedOut && !attempt.streamCorrupted) {
+                eventStreamLog.durableStreamAccess().ifPresent(access ->
+                        access.confirmFlushed(turnId, attempt.sessionId, attempt.incarnation,
+                                attempt.generation, ownership.executionGeneration()));
+            }
         } catch (StaleStreamWriteException stale) {
             attempt.fencedOut = true;
             attempt.discardPendingLocked();
@@ -675,6 +767,11 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
     }
 
     private void finishTerminalStream(TurnRecord turn) {
+        Optional<DurableStreamAccess> durableAccess = eventStreamLog.durableStreamAccess();
+        if (durableAccess.isPresent()) {
+            finishDurableTerminalStream(turn, durableAccess.get());
+            return;
+        }
         String id = turn.turnId();
         if (!registerStream(turn)) return;
         AttemptKey key = new AttemptKey(id, turn.executionIncarnation());
@@ -804,6 +901,184 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
         }
     }
 
+    private void finishDurableTerminalStream(TurnRecord turn, DurableStreamAccess access) {
+        String id = turn.turnId();
+        String sessionId = turn.sessionId();
+        String incarnation = turn.executionIncarnation();
+        AttemptKey key = new AttemptKey(id, incarnation);
+        ActiveAttemptStream local = activeStreams.get(key);
+        boolean streamCorrupted = false;
+        if (local != null) {
+            local.lock.lock();
+            try {
+                local.cancelScheduledFlushLocked();
+                if (!local.fencedOut) {
+                    local.flushAllPendingLocked();
+                    if (!local.fencedOut && !local.streamCorrupted && local.ownership != null) {
+                        access.confirmFlushed(id, sessionId, incarnation,
+                                local.generation, local.ownership.executionGeneration());
+                    }
+                }
+                streamCorrupted = local.streamCorrupted;
+                local.fencedOut = true;
+                local.discardPendingLocked();
+                activeStreams.remove(key, local);
+            } catch (StaleStreamWriteException stale) {
+                local.fencedOut = true;
+                local.discardPendingLocked();
+                activeStreams.remove(key, local);
+                handleStaleWrite(id, stale);
+            } catch (RuntimeException ex) {
+                if (local.streamCorrupted) {
+                    streamCorrupted = true;
+                    local.fencedOut = true;
+                    local.discardPendingLocked();
+                    activeStreams.remove(key, local);
+                    log.warn("Ambiguous stream write failure while flushing terminal turn '{}'; marking stream incomplete: {}",
+                            id, ex.getMessage());
+                } else if (!local.fencedOut) {
+                    throw ex;
+                } else {
+                    local.discardPendingLocked();
+                    activeStreams.remove(key, local);
+                    throw ex;
+                }
+            } finally {
+                local.lock.unlock();
+            }
+        }
+        ownedTurnIds.remove(key);
+        evictSupersededLocalAttempts(id, incarnation);
+
+        DurableStreamAccess.AttachOutcome attach = access.attachExisting(id, sessionId, incarnation);
+        if (attach == DurableStreamAccess.AttachOutcome.MISSING
+                || attach == DurableStreamAccess.AttachOutcome.TERMINAL) {
+            return;
+        }
+        if (attach == DurableStreamAccess.AttachOutcome.CONFLICT) {
+            throw new SecurityException("Run stream already belongs to a different session or incarnation");
+        }
+
+        var expected = new EventStreamLog.StreamIdentity(sessionId, incarnation);
+        DurableStreamAccess.ReplayInspection inspection = access.inspectReplay(id, expected, 0L, 0);
+        if (inspection.status() == DurableStreamAccess.ReplayStatus.MISSING) {
+            return;
+        }
+        if (inspection.status() == DurableStreamAccess.ReplayStatus.CONFLICT) {
+            throw new SecurityException("Run stream already belongs to a different session or incarnation");
+        }
+        var meta = inspection.metadata();
+        if (meta != null && meta.isTerminal()) {
+            return;
+        }
+        long generation = meta != null ? meta.writerGeneration() : 0L;
+        if (generation == 0L || generation < turn.executionGeneration()) {
+            if (!isCurrentTurn(id, incarnation)) {
+                return;
+            }
+            generation = Math.max(1L, turn.executionGeneration());
+            DurableStreamAccess.DurableClaimResult initial =
+                    access.claimExistingWriter(id, sessionId, incarnation, generation, null);
+            if (initial.outcome() != DurableStreamAccess.ClaimOutcome.CLAIMED) {
+                return;
+            }
+        }
+        if (!eventStreamLog.revokeWriter(id, generation, incarnation)) {
+            var refreshed = eventStreamLog.streamMetadata(id);
+            if (refreshed.isPresent()) {
+                return;
+            }
+            return;
+        }
+        if (!isCurrentTurn(id, incarnation)) {
+            return;
+        }
+        generation++;
+        DurableStreamAccess.DurableClaimResult claimed =
+                access.claimExistingWriter(id, sessionId, incarnation, generation, null);
+        if (claimed.outcome() != DurableStreamAccess.ClaimOutcome.CLAIMED || claimed.claim() == null) {
+            return;
+        }
+        EventStreamLog.WriterClaimResult claim = claimed.claim();
+        if (claim.terminal()) {
+            return;
+        }
+
+        // Re-check flush proof atomically after claim (never treat writer_gen takeover as flush proof).
+        DurableStreamAccess.ReplayInspection postClaim = access.inspectReplay(id, expected, 0L, 0);
+        if (postClaim.status() == DurableStreamAccess.ReplayStatus.MISSING) {
+            return;
+        }
+        if (postClaim.metadata() != null && postClaim.metadata().isTerminal()) {
+            return;
+        }
+        boolean executed = turn.executionGeneration() > 0L;
+        boolean flushProofValid = !executed || (
+                postClaim.status() != DurableStreamAccess.ReplayStatus.CORRUPTED
+                        && postClaim.status() != DurableStreamAccess.ReplayStatus.UNAVAILABLE
+                        && postClaim.hasFlushProofFor(turn.executionGeneration()));
+        AgUiEvent last = claim.lastSequenceId() == 0L ? null
+                : eventStreamLog.readAfter(id, expected, Math.max(0L, claim.lastSequenceId() - 1L), 1).stream()
+                        .findFirst().map(EventStreamLog.SequencedEvent::event).orElse(null);
+        boolean lastWasIncompleteCustom = last instanceof AgUiEvent.Custom c
+                && "openhusky:stream_incomplete".equals(c.name());
+        boolean alreadyFinished = last instanceof AgUiEvent.RunFinished
+                || (last instanceof AgUiEvent.RunError err && "STREAM_INCOMPLETE".equals(err.code()));
+        boolean incomplete = streamCorrupted
+                || !flushProofValid
+                || claim.openSpans().streamIncomplete()
+                || lastWasIncompleteCustom;
+
+        if (!alreadyFinished) {
+            long now = System.currentTimeMillis();
+            if (incomplete) {
+                var mapper = AgUiEventMapper.forDurableTurn(sessionId, id, true);
+                var writer = new ActiveAttemptStream(id, sessionId, generation, incarnation, null, mapper,
+                        claim.openSpans().withStreamIncomplete());
+                List<AgUiEvent> incompleteFrames = new ArrayList<>();
+                if (!lastWasIncompleteCustom) {
+                    incompleteFrames.addAll(mapper.closeAbandonedSpans(claim.openSpans(), now));
+                    incompleteFrames.add(new AgUiEvent.Custom(
+                            "openhusky:stream_incomplete",
+                            Map.of(
+                                    "turnId", id,
+                                    "reason", flushProofValid ? "STREAM_WRITE_FAILED" : "STREAM_FLUSH_UNCONFIRMED",
+                                    "resyncFromSession", true,
+                                    "turnStatus", turn.status().name()),
+                            now,
+                            Map.of()));
+                }
+                if (!(last instanceof AgUiEvent.RunError)) {
+                    incompleteFrames.add(new AgUiEvent.RunError(
+                            "Stream incomplete due to event log write failure; resync from session snapshot",
+                            "STREAM_INCOMPLETE",
+                            now,
+                            Map.of(
+                                    "resyncFromSession", true,
+                                    "turnStatus", turn.status().name())));
+                }
+                writer.appendAll(incompleteFrames);
+            } else {
+                boolean resumeLocal = local != null && claim.openSpans().equals(local.mapper.openSpansSnapshot());
+                var mapper = resumeLocal ? local.mapper : AgUiEventMapper.forDurableTurn(sessionId, id, true);
+                var writer = new ActiveAttemptStream(id, sessionId, generation, incarnation, null, mapper, claim.openSpans());
+                List<AgUiEvent> frames = new ArrayList<>();
+                if (!resumeLocal) {
+                    frames.addAll(mapper.closeAbandonedSpans(claim.openSpans(), now));
+                }
+                for (var frame : terminalFrames(turn, mapper, now)) {
+                    if (!(last instanceof AgUiEvent.RunError && frame instanceof AgUiEvent.RunError)) {
+                        frames.add(frame);
+                    }
+                }
+                writer.appendAll(frames);
+            }
+        }
+        if (isCurrentTurn(id, incarnation)) {
+            eventStreamLog.markTerminalFenced(id, generation, incarnation);
+        }
+    }
+
     private static List<AgUiEvent> terminalFrames(TurnRecord turn, AgUiEventMapper mapper, long now) {
         ContinuationCheckpoint cp = turn.checkpoint();
         TokenUsage totalUsage = new TokenUsage(
@@ -918,6 +1193,7 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
 
     private final class ActiveAttemptStream {
         final String turnId;
+        final String sessionId;
         final long generation;
         final String incarnation;
         final DurableOwnership ownership;
@@ -938,7 +1214,13 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
 
         ActiveAttemptStream(String turnId, long generation, String incarnation, DurableOwnership ownership,
                             AgUiEventMapper mapper, OpenSpansSnapshot spans) {
+            this(turnId, null, generation, incarnation, ownership, mapper, spans);
+        }
+
+        ActiveAttemptStream(String turnId, String sessionId, long generation, String incarnation,
+                            DurableOwnership ownership, AgUiEventMapper mapper, OpenSpansSnapshot spans) {
             this.turnId = turnId;
+            this.sessionId = sessionId;
             this.generation = generation;
             this.incarnation = incarnation;
             this.ownership = ownership;
