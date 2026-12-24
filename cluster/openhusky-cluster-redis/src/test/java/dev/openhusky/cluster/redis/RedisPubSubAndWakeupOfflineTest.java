@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -30,25 +31,35 @@ class RedisPubSubAndWakeupOfflineTest {
              RedisPubSubHub hub = new RedisPubSubHub(provider, new RedisOverlayMetrics(),
                      Duration.ofMillis(400), 16)) {
 
-            CountDownLatch catchUp1 = new CountDownLatch(1);
-            CountDownLatch msgLatch = new CountDownLatch(1);
+            CountDownLatch catchUpStarted = new CountDownLatch(1);
+            CompletableFuture<Void> releaseCatchUp = new CompletableFuture<>();
             CopyOnWriteArrayList<String> messages = new CopyOnWriteArrayList<>();
 
-            try (var sub1 = hub.subscribe("test:ch", messages::add, catchUp1::countDown);
+            Runnable catchUp = () -> {
+                catchUpStarted.countDown();
+                releaseCatchUp.join();
+            };
+            try (var sub1 = hub.subscribe("test:ch", messages::add, catchUp);
                  var sub2 = hub.subscribe("test:ch", m -> {}, () -> {})) {
-                assertTrue(sub1.initiallyAcked());
-                assertTrue(sub2.initiallyAcked());
-                assertEquals(1, server.subscribeCount.get(), "Channels must be ref-counted");
-                assertTrue(catchUp1.await(2, TimeUnit.SECONDS));
-                assertTrue(hub.isHealthy());
+                try {
+                    assertTrue(sub1.initiallyAcked());
+                    assertTrue(sub2.initiallyAcked());
+                    assertEquals(1, server.subscribeCount.get(), "Channels must be ref-counted");
+                    assertTrue(catchUpStarted.await(2, TimeUnit.SECONDS));
+                    assertFalse(hub.isHealthy(), "The hub must stay degraded while catch-up is blocked");
+                } finally {
+                    releaseCatchUp.complete(null);
+                }
+                assertTrue(waitUntil(hub::isHealthy, 2000));
 
                 server.pushMessage("test:ch", "hello");
-                assertTrue(messages.contains("hello") || waitUntil(() -> messages.contains("hello"), 2000));
+                assertTrue(waitUntil(() -> messages.contains("hello"), 2000));
 
                 // Simulate disconnect -> hub must reconnect and re-subscribe
                 server.dropAllSubscribers();
                 assertTrue(waitUntil(() -> server.subscribeCount.get() >= 2 && hub.isHealthy(), 4000));
-                msgLatch.countDown();
+                server.pushMessage("test:ch", "reconnected");
+                assertTrue(waitUntil(() -> messages.contains("reconnected"), 2000));
             }
             assertTrue(waitUntil(() -> server.unsubscribeCount.get() >= 1, 2000));
         }
