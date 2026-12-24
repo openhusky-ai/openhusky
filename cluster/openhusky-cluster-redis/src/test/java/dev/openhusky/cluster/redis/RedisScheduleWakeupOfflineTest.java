@@ -11,8 +11,8 @@ import org.junit.jupiter.api.Timeout;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -44,23 +44,19 @@ class RedisScheduleWakeupOfflineTest {
             assertEquals(0, server.subscribeCount.get());
 
             CountDownLatch changed = new CountDownLatch(1);
-            AtomicInteger healthChanges = new AtomicInteger();
-            try (AutoCloseable hSub = channel.onHealthChange(healthChanges::incrementAndGet);
+            var healthChanges = new LinkedBlockingQueue<Boolean>();
+            try (AutoCloseable hSub = channel.onHealthChange(() -> healthChanges.add(channel.isHealthy()));
                  AutoCloseable sSub = channel.subscribeScheduleChanged(changed::countDown)) {
-                assertTrue(waitUntil(channel::isHealthy, 2000),
-                        "Channel must become healthy after ACK and initial catch-up");
-                assertTrue(changed.await(2, TimeUnit.SECONDS),
-                        "Initial catch-up must invoke listener");
-                assertTrue(healthChanges.get() >= 1);
+                assertTrue(changed.await(2, TimeUnit.SECONDS), "Initial catch-up must invoke listener");
+                assertEquals(Boolean.TRUE, healthChanges.poll(2, TimeUnit.SECONDS),
+                        "Channel must report readiness after ACK and initial catch-up");
 
-                // Drop subscriber -> must become unhealthy and fire health change
                 server.dropAllSubscribers();
-                assertTrue(waitUntil(() -> !channel.isHealthy(), 2000),
-                        "Disconnect must immediately drop schedule channel health");
-
-                // Reconnect -> must re-subscribe, catch up, and restore health
-                assertTrue(waitUntil(() -> server.subscribeCount.get() >= 2 && channel.isHealthy(), 4000),
-                        "Reconnect must restore schedule channel health after catch-up");
+                assertEquals(Boolean.FALSE, healthChanges.poll(2, TimeUnit.SECONDS),
+                        "Disconnect must notify the scheduler of degraded health");
+                assertEquals(Boolean.TRUE, healthChanges.poll(4, TimeUnit.SECONDS),
+                        "Reconnect must report readiness after catch-up");
+                assertTrue(server.subscribeCount.get() >= 2);
             }
             assertFalse(channel.isHealthy(), "Health must be false after last subscriber closes");
         }
@@ -111,17 +107,5 @@ class RedisScheduleWakeupOfflineTest {
             assertFalse(disabled.scheduleNotifyEnabled());
             assertFalse(disabled.scheduleWakeupChannel().isHealthy());
         }
-    }
-
-    private static boolean waitUntil(java.util.function.BooleanSupplier cond, long timeoutMs)
-            throws InterruptedException {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            if (cond.getAsBoolean()) {
-                return true;
-            }
-            Thread.sleep(20);
-        }
-        return cond.getAsBoolean();
     }
 }
