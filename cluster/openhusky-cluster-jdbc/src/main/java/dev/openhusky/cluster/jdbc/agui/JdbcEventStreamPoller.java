@@ -6,8 +6,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -28,6 +31,8 @@ import java.util.function.ToLongFunction;
 final class JdbcEventStreamPoller implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcEventStreamLog.class);
+    private static final int META_CHUNK_SIZE = 100;
+    private static final int EVENT_CHUNK_SIZE = 32;
     private static final int POLL_BATCH_SIZE = 500;
     private static final int READINESS_CAUGHT_UP = 0;
     private static final int READINESS_IN_FLIGHT = 1;
@@ -43,8 +48,23 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         );
     }
 
+    @FunctionalInterface
+    interface StreamMetaBatchReader {
+        Map<String, JdbcEventStreamLog.RunStreamMetaRow> readStreamMetaBatch(List<String> runIds);
+    }
+
+    @FunctionalInterface
+    interface EventMultiBatchReader {
+        JdbcEventStreamLog.BatchedEventBatch readEventsBatch(
+                List<JdbcEventStreamLog.DirtyRunCursor> dirtyRuns,
+                int limit
+        );
+    }
+
     private final Duration pollInterval;
     private final EventBatchReader batchReader;
+    private final StreamMetaBatchReader metaBatchReader;
+    private final EventMultiBatchReader multiBatchReader;
 
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<EventSubscription>> eventSubscriptions =
             new ConcurrentHashMap<>();
@@ -59,10 +79,14 @@ final class JdbcEventStreamPoller implements AutoCloseable {
 
     JdbcEventStreamPoller(
             Duration pollInterval,
-            EventBatchReader batchReader
+            EventBatchReader batchReader,
+            StreamMetaBatchReader metaBatchReader,
+            EventMultiBatchReader multiBatchReader
     ) {
         this.pollInterval = pollInterval;
         this.batchReader = batchReader;
+        this.metaBatchReader = metaBatchReader;
+        this.multiBatchReader = multiBatchReader;
     }
 
     AutoCloseable subscribe(String runId, long initialSeq, Consumer<SequencedEvent> listener) {
@@ -313,17 +337,122 @@ final class JdbcEventStreamPoller implements AutoCloseable {
         if (eventSubscriptions.isEmpty() && terminalSubscriptions.isEmpty()) {
             return;
         }
-        Set<String> runIds = new HashSet<>(eventSubscriptions.keySet());
-        runIds.addAll(terminalSubscriptions.keySet());
-        for (String runId : runIds) {
+        Set<String> runIdSet = new HashSet<>(eventSubscriptions.keySet());
+        runIdSet.addAll(terminalSubscriptions.keySet());
+        if (runIdSet.isEmpty()) {
+            return;
+        }
+        List<String> runIds = new ArrayList<>(runIdSet);
+        List<JdbcEventStreamLog.DirtyRunCursor> dirtyRuns = new ArrayList<>();
+
+        // Stage 1: chunked metadata probe (100 runs per IN (...) query)
+        for (int start = 0; start < runIds.size(); start += META_CHUNK_SIZE) {
             if (closed || pollingPaused) {
                 return;
             }
+            int end = Math.min(runIds.size(), start + META_CHUNK_SIZE);
+            List<String> metaChunk = runIds.subList(start, end);
+            Map<String, JdbcEventStreamLog.RunStreamMetaRow> metaMap;
             try {
-                pollSingleRun(runId);
+                metaMap = metaBatchReader.readStreamMetaBatch(metaChunk);
             } catch (RuntimeException ex) {
                 if (!closed) {
-                    LOG.debug("JDBC event stream poll failed for runId={}: {}", runId, ex.getMessage(), ex);
+                    LOG.debug("JDBC batched stream metadata poll failed: {}", ex.getMessage(), ex);
+                }
+                continue;
+            }
+            for (String runId : metaChunk) {
+                JdbcEventStreamLog.RunStreamMetaRow meta = metaMap.get(runId);
+                if (meta == null) {
+                    continue;
+                }
+                CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
+                boolean hasEventSubs = subs != null && !subs.isEmpty();
+                if (!hasEventSubs) {
+                    if (meta.terminal()) {
+                        tryNotifyTerminalOrDefer(runId, meta.identity(), meta.lastSeq());
+                    }
+                    continue;
+                }
+                long minSeq = minSeqForIdentity(subs, meta.identity());
+                if (minSeq == Long.MAX_VALUE || meta.lastSeq() <= minSeq) {
+                    if (meta.terminal()) {
+                        tryNotifyTerminalOrDefer(runId, meta.identity(), meta.lastSeq());
+                    }
+                    continue;
+                }
+                dirtyRuns.add(new JdbcEventStreamLog.DirtyRunCursor(
+                        runId, meta.identity(), minSeq, meta.terminal(), meta.lastSeq(), meta.trimmedThroughSeq()));
+            }
+        }
+
+        if (dirtyRuns.isEmpty() || closed || pollingPaused) {
+            return;
+        }
+        dirtyRuns.sort(Comparator.comparing(JdbcEventStreamLog.DirtyRunCursor::runId));
+
+        // Stage 2: chunked dirty-run event batch fetch (32 runs, LIMIT 500 per query)
+        for (int start = 0; start < dirtyRuns.size(); start += EVENT_CHUNK_SIZE) {
+            if (closed || pollingPaused) {
+                return;
+            }
+            int end = Math.min(dirtyRuns.size(), start + EVENT_CHUNK_SIZE);
+            List<JdbcEventStreamLog.DirtyRunCursor> eventChunk = dirtyRuns.subList(start, end);
+            JdbcEventStreamLog.BatchedEventBatch batch;
+            try {
+                batch = multiBatchReader.readEventsBatch(eventChunk, POLL_BATCH_SIZE);
+            } catch (RuntimeException ex) {
+                if (!closed) {
+                    LOG.debug("JDBC batched stream event poll failed: {}", ex.getMessage(), ex);
+                }
+                for (JdbcEventStreamLog.DirtyRunCursor cursor : eventChunk) {
+                    requestPoll(cursor.runId());
+                }
+                continue;
+            }
+
+            boolean truncated = batch.totalRows() >= POLL_BATCH_SIZE && batch.lastSeenRunId() != null;
+            for (JdbcEventStreamLog.DirtyRunCursor cursor : eventChunk) {
+                if (closed || pollingPaused) {
+                    return;
+                }
+                String runId = cursor.runId();
+                if (batch.identityMismatchedRunIds().contains(runId)) {
+                    requestPoll(runId);
+                    continue;
+                }
+                List<SequencedEvent> events = batch.eventsByRunId().getOrDefault(runId, List.of());
+                long trimmedThrough = Math.max(
+                        cursor.trimmedThroughSeq(),
+                        batch.trimmedThroughByRunId().getOrDefault(runId, cursor.trimmedThroughSeq()));
+                long lastSeq = Math.max(
+                        cursor.lastSeq(),
+                        batch.lastSeqByRunId().getOrDefault(runId, cursor.lastSeq()));
+                boolean terminal = cursor.terminal() || batch.terminalRunIds().contains(runId);
+
+                boolean hasGap = false;
+                CopyOnWriteArrayList<EventSubscription> subs = eventSubscriptions.get(runId);
+                if (subs != null && !subs.isEmpty()) {
+                    for (SequencedEvent se : events) {
+                        for (EventSubscription sub : subs) {
+                            if (!sub.deliverFromPoller(runId, se, trimmedThrough)) {
+                                hasGap = true;
+                            }
+                        }
+                    }
+                }
+
+                long maxDeliveredSeq = events.isEmpty()
+                        ? cursor.afterSeq()
+                        : events.get(events.size() - 1).sequenceId();
+                boolean maybeTruncated = truncated
+                        && (runId.equals(batch.lastSeenRunId())
+                        || events.isEmpty()
+                        || maxDeliveredSeq < lastSeq);
+                if (hasGap || maybeTruncated) {
+                    requestPoll(runId);
+                } else if (terminal) {
+                    tryNotifyTerminalOrDefer(runId, cursor.expectedIdentity(), lastSeq);
                 }
             }
         }

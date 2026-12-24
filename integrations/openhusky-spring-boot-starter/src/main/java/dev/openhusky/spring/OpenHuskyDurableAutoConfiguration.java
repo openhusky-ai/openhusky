@@ -15,6 +15,7 @@ import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnQuotas;
 import dev.openhusky.core.durable.TurnReconciliationPolicy;
 import dev.openhusky.core.durable.TurnStore;
+import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.RunOptionsResolver;
 import dev.openhusky.otel.OpenHuskyOtel;
@@ -109,6 +110,7 @@ public class OpenHuskyDurableAutoConfiguration {
             ObjectProvider<TurnReconciliationPolicy> reconciliationPolicyProvider,
             ObjectProvider<AdmissionInputSanitizer> inputSanitizerProvider,
             ObjectProvider<RunOptionsResolver> runOptionsResolverProvider,
+            ObjectProvider<TurnWakeupChannel> wakeupChannelProvider,
             ObjectProvider<DurableTurnObserver> observers
     ) {
         OpenHuskyProperties.Durable d = properties.getDurable();
@@ -125,6 +127,9 @@ public class OpenHuskyDurableAutoConfiguration {
 
         if (d.getPollInterval() != null) {
             builder.pollInterval(d.getPollInterval());
+        }
+        if (d.getMaxPollInterval() != null) {
+            builder.maxPollInterval(d.getMaxPollInterval());
         }
         if (d.getHeartbeatInterval() != null) {
             builder.heartbeatInterval(d.getHeartbeatInterval());
@@ -164,6 +169,13 @@ public class OpenHuskyDurableAutoConfiguration {
                 "Mark the intended RunOptionsResolver bean @Primary or remove the duplicate bean.");
         if (runOptionsResolver != null) {
             builder.runOptionsResolver(runOptionsResolver);
+        }
+
+        TurnWakeupChannel wakeupChannel = SpringBeanResolution.resolveOptionalUnique(
+                wakeupChannelProvider, TurnWakeupChannel.class,
+                "Mark the intended TurnWakeupChannel bean @Primary or remove the duplicate bean.");
+        if (wakeupChannel != null) {
+            builder.wakeupChannel(wakeupChannel);
         }
 
         observers.orderedStream().forEach(builder::observer);
@@ -221,9 +233,11 @@ public class OpenHuskyDurableAutoConfiguration {
                 TurnStore turnStore,
                 OpenHuskyProperties properties
         ) {
+            Duration coalesceWindow = properties.getAgui().getDurableDeltaCoalesceWindow();
             return DurableAgUiStreamBridge.create(
                     eventStreamLog, turnStore,
-                    properties.getAgui().isEmitInitialStateSnapshot()
+                    properties.getAgui().isEmitInitialStateSnapshot(),
+                    coalesceWindow != null ? coalesceWindow : DurableAgUiStreamBridge.DEFAULT_DELTA_COALESCE_WINDOW
             );
         }
     }

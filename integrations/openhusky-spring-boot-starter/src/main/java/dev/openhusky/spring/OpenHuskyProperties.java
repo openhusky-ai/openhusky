@@ -9,6 +9,7 @@ import dev.openhusky.core.runtime.ApprovalMode;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
 import dev.openhusky.core.runtime.PendingApprovalPolicy;
 import dev.openhusky.core.runtime.SessionAccessPolicy;
+import dev.openhusky.core.schedule.ScheduleDispatcher;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -902,6 +903,12 @@ public class OpenHuskyProperties {
          */
         private boolean emitInitialStateSnapshot = true;
 
+        /**
+         * Write-side coalescing window for consecutive text and reasoning delta frames in
+         * {@code DurableAgUiStreamBridge} ({@code Duration.ZERO} disables coalescing).
+         */
+        private Duration durableDeltaCoalesceWindow = Duration.ofMillis(30);
+
         private final Mvc mvc = new Mvc();
 
         public boolean isEnabled() {
@@ -926,6 +933,14 @@ public class OpenHuskyProperties {
 
         public void setEmitInitialStateSnapshot(boolean emitInitialStateSnapshot) {
             this.emitInitialStateSnapshot = emitInitialStateSnapshot;
+        }
+
+        public Duration getDurableDeltaCoalesceWindow() {
+            return durableDeltaCoalesceWindow;
+        }
+
+        public void setDurableDeltaCoalesceWindow(Duration durableDeltaCoalesceWindow) {
+            this.durableDeltaCoalesceWindow = durableDeltaCoalesceWindow;
         }
 
         public Mvc getMvc() {
@@ -1100,6 +1115,16 @@ public class OpenHuskyProperties {
          */
         private Duration eventStreamPollInterval = Duration.ofMillis(100);
 
+        /**
+         * Optional PostgreSQL LISTEN/NOTIFY channel uniting control-plane nudges and durable wakeups.
+         */
+        private String pgNotifyChannel;
+
+        /**
+         * Fallback control-plane polling interval while PostgreSQL LISTEN is healthy.
+         */
+        private Duration pgFallbackPollInterval = Duration.ofSeconds(3);
+
         public Mode getMode() {
             return mode;
         }
@@ -1182,6 +1207,22 @@ public class OpenHuskyProperties {
 
         public void setEventStreamPollInterval(Duration eventStreamPollInterval) {
             this.eventStreamPollInterval = eventStreamPollInterval;
+        }
+
+        public String getPgNotifyChannel() {
+            return pgNotifyChannel;
+        }
+
+        public void setPgNotifyChannel(String pgNotifyChannel) {
+            this.pgNotifyChannel = pgNotifyChannel;
+        }
+
+        public Duration getPgFallbackPollInterval() {
+            return pgFallbackPollInterval;
+        }
+
+        public void setPgFallbackPollInterval(Duration pgFallbackPollInterval) {
+            this.pgFallbackPollInterval = pgFallbackPollInterval;
         }
     }
 
@@ -1381,6 +1422,12 @@ public class OpenHuskyProperties {
         private Duration schedulePollInterval = Duration.ofMillis(500);
 
         /**
+         * Maximum dynamic sleep interval for ScheduleDispatcher when no earlier schedule is due.
+         * Defaults to {@code max(schedulePollInterval, 5s)} when unset.
+         */
+        private Duration scheduleMaxPollInterval;
+
+        /**
          * Claim lease duration for distributed ScheduleDispatcher firing.
          */
         private Duration scheduleClaimLease = Duration.ofSeconds(30);
@@ -1479,6 +1526,14 @@ public class OpenHuskyProperties {
 
         public void setSchedulePollInterval(Duration schedulePollInterval) {
             this.schedulePollInterval = schedulePollInterval;
+        }
+
+        public Duration getScheduleMaxPollInterval() {
+            return scheduleMaxPollInterval;
+        }
+
+        public void setScheduleMaxPollInterval(Duration scheduleMaxPollInterval) {
+            this.scheduleMaxPollInterval = scheduleMaxPollInterval;
         }
 
         public Duration getScheduleClaimLease() {
@@ -2767,6 +2822,12 @@ public class OpenHuskyProperties {
         private Duration pollInterval = DurableTurnRuntime.DEFAULT_POLL_INTERVAL;
 
         /**
+         * Maximum worker idle backoff polling interval for runnable turns.
+         * Defaults to {@code max(pollInterval, 1s)} when unset.
+         */
+        private Duration maxPollInterval;
+
+        /**
          * Unified lease+turn heartbeat renewal interval. Defaults to {@code leaseTtl / 3} when unset.
          */
         private Duration heartbeatInterval;
@@ -2853,6 +2914,14 @@ public class OpenHuskyProperties {
 
         public void setPollInterval(Duration pollInterval) {
             this.pollInterval = pollInterval;
+        }
+
+        public Duration getMaxPollInterval() {
+            return maxPollInterval;
+        }
+
+        public void setMaxPollInterval(Duration maxPollInterval) {
+            this.maxPollInterval = maxPollInterval;
         }
 
         public Duration getHeartbeatInterval() {

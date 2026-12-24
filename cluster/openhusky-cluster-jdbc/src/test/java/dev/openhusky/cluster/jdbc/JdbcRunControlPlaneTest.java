@@ -7,6 +7,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import javax.sql.DataSource;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -273,6 +278,172 @@ class JdbcRunControlPlaneTest {
             assertTrue(podA.markApprovalCancelled("s-1", "apr-long", longActor));
             assertTrue(podB.isApprovalCancelled("s-1", "apr-long"));
             assertFalse(podB.tryClaimApproval("s-1", "apr-long", "pod-b"));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL", "MYSQL"})
+    void publishIdempotentCommitsControlCommandsWhenAutoCommitIsFalse(JdbcDialect mode) throws Exception {
+        DataSource rawDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_autocommit_false");
+        JdbcClusterSchema.initControlPlaneTables(rawDs, mode, null);
+
+        DataSource manualCommitDs = (DataSource) Proxy.newProxyInstance(
+                JdbcRunControlPlaneTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        Connection conn = (Connection) method.invoke(rawDs, args);
+                        conn.setAutoCommit(false);
+                        return conn;
+                    }
+                    return method.invoke(rawDs, args);
+                });
+
+        try (JdbcRunControlPlane cp = JdbcRunControlPlane.builder(manualCommitDs)
+                .dialect(mode)
+                .schemaAutoInit(false)
+                .build()) {
+
+            Instant t0 = Instant.parse("2026-12-23T15:00:00Z");
+            RunControlPlane.Command.Steer steer = new RunControlPlane.Command.Steer(
+                    "steer-ac-false", "s-ac", "adjust course", "u1", t0);
+            RunControlPlane.Command.Abort abort = new RunControlPlane.Command.Abort(
+                    "abort-ac-false", "s-ac", "run-1", "stop now", "u1", t0.plusSeconds(1));
+
+            assertTrue(cp.publishIdempotent(steer));
+            assertTrue(cp.publishIdempotent(abort));
+            assertFalse(cp.publishIdempotent(steer), "Duplicate STEER commandId must return false cleanly");
+            assertFalse(cp.publishIdempotent(abort), "Duplicate ABORT commandId must return false cleanly");
+
+            try (Connection reader = rawDs.getConnection();
+                 PreparedStatement ps = reader.prepareStatement(
+                         "SELECT COUNT(*) FROM openhusky_control_commands WHERE command_id = ?")) {
+                for (String id : List.of("steer-ac-false", "abort-ac-false")) {
+                    ps.setString(1, id);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        assertTrue(rs.next());
+                        assertEquals(1, rs.getInt(1),
+                                "Command " + id + " must be committed and visible on a fresh connection when autoCommit=false");
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL"})
+    void publishIdempotentCommitsInsertEvenWhenPostCommitPgNotifyFails(JdbcDialect mode) throws Exception {
+        DataSource rawDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_pg_notify_fail");
+        JdbcClusterSchema.initControlPlaneTables(rawDs, mode, null);
+
+        DataSource flakyNotifyDs = (DataSource) Proxy.newProxyInstance(
+                JdbcRunControlPlaneTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        Connection conn = (Connection) method.invoke(rawDs, args);
+                        conn.setAutoCommit(false);
+                        return Proxy.newProxyInstance(
+                                JdbcRunControlPlaneTest.class.getClassLoader(),
+                                new Class<?>[]{Connection.class},
+                                (cp, cm, ca) -> {
+                                    if ("prepareStatement".equals(cm.getName()) && ca != null && ca.length > 0
+                                            && String.valueOf(ca[0]).startsWith("SELECT pg_notify")) {
+                                        throw new SQLException("simulated pg_notify failure");
+                                    }
+                                    return cm.invoke(conn, ca);
+                                });
+                    }
+                    return method.invoke(rawDs, args);
+                });
+
+        try (JdbcRunControlPlane cp = JdbcRunControlPlane.builder(flakyNotifyDs)
+                .dialect(mode)
+                .schemaAutoInit(false)
+                .pgNotifyChannel("oh_ctrl_test")
+                .build()) {
+
+            RunControlPlane.Command.Steer steer = new RunControlPlane.Command.Steer(
+                    "steer-notify-fail", "s-nf", "keep going", "u1", Instant.parse("2026-12-23T15:05:00Z"));
+            assertTrue(cp.publishIdempotent(steer));
+
+            try (Connection reader = rawDs.getConnection();
+                 PreparedStatement ps = reader.prepareStatement(
+                         "SELECT COUNT(*) FROM openhusky_control_commands WHERE command_id = ?")) {
+                ps.setString(1, "steer-notify-fail");
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1),
+                            "Post-commit pg_notify failure must never roll back the committed control command");
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JdbcDialect.class, names = {"POSTGRESQL"})
+    void publishIdempotentSwallowsRuntimeExceptionFromPostCommitPgNotifyAndFiresLocalNudge(JdbcDialect mode) throws Exception {
+        DataSource rawDs = JdbcSessionLeaseManagerTest.createDataSource(mode, "ctrl_pg_notify_rt_fail");
+        JdbcClusterSchema.initControlPlaneTables(rawDs, mode, null);
+        java.util.concurrent.atomic.AtomicBoolean insertSeen = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread testThread = Thread.currentThread();
+
+        DataSource flakyNotifyDs = (DataSource) Proxy.newProxyInstance(
+                JdbcRunControlPlaneTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        if (Thread.currentThread() == testThread && insertSeen.get()) {
+                            throw new IllegalStateException("pool exhausted during post-commit pg_notify");
+                        }
+                        Connection conn = (Connection) method.invoke(rawDs, args);
+                        return Proxy.newProxyInstance(
+                                JdbcRunControlPlaneTest.class.getClassLoader(),
+                                new Class<?>[]{Connection.class},
+                                (cp, cm, ca) -> {
+                                    if ("prepareStatement".equals(cm.getName()) && ca != null && ca.length > 0
+                                            && String.valueOf(ca[0]).startsWith("INSERT INTO")) {
+                                        insertSeen.set(true);
+                                    }
+                                    return cm.invoke(conn, ca);
+                                });
+                    }
+                    return method.invoke(rawDs, args);
+                });
+
+        try (JdbcRunControlPlane cp = JdbcRunControlPlane.builder(flakyNotifyDs)
+                .dialect(mode)
+                .schemaAutoInit(false)
+                .pgNotifyChannel("oh_ctrl_rt_test")
+                .pgListenConnectionSupplier(() -> {
+                    try {
+                        return rawDs.getConnection();
+                    } catch (SQLException e) {
+                        throw new IllegalStateException(e);
+                    }
+                })
+                .build()) {
+
+            CountDownLatch localNudge = new CountDownLatch(1);
+            try (AutoCloseable ignored = cp.subscribeNudge("s-rt-nf", localNudge::countDown)) {
+                RunControlPlane.Command.Steer steer = new RunControlPlane.Command.Steer(
+                        "steer-notify-rt-fail", "s-rt-nf", "keep going", "u1",
+                        Instant.parse("2026-12-23T15:10:00Z"));
+                assertTrue(cp.publishIdempotent(steer));
+                assertTrue(localNudge.await(1, TimeUnit.SECONDS),
+                        "Local nudge listener must still fire when post-commit pg_notify throws RuntimeException");
+            }
+
+            try (Connection reader = rawDs.getConnection();
+                 PreparedStatement ps = reader.prepareStatement(
+                         "SELECT COUNT(*) FROM openhusky_control_commands WHERE command_id = ?")) {
+                ps.setString(1, "steer-notify-rt-fail");
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1),
+                            "Committed control command must remain persisted when post-commit pg_notify throws RuntimeException");
+                }
+            }
         }
     }
 }

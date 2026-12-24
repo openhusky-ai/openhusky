@@ -16,6 +16,7 @@ import dev.openhusky.core.cluster.SessionLeaseManager;
 import dev.openhusky.core.durable.ApprovalStore;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnStore;
+import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.schedule.ScheduleStore;
 import dev.openhusky.core.subagent.BackgroundTaskStore;
 import dev.openhusky.session.jdbc.JdbcFencingGuard;
@@ -36,6 +37,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 
 import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.SQLException;
 
 /**
  * Optional Spring Boot auto-configuration wiring JDBC-backed cluster beans for stateless
@@ -124,6 +127,13 @@ public class OpenHuskyClusterAutoConfiguration {
             if (cluster.getControlPollInterval() != null) {
                 builder.pollInterval(cluster.getControlPollInterval());
             }
+            if (cluster.getPgNotifyChannel() != null && !cluster.getPgNotifyChannel().isBlank()) {
+                builder.pgNotifyChannel(cluster.getPgNotifyChannel().trim());
+                builder.pgListenConnectionSupplier(() -> openPgListenConnection(dataSource));
+            }
+            if (cluster.getPgFallbackPollInterval() != null) {
+                builder.pgFallbackPollInterval(cluster.getPgFallbackPollInterval());
+            }
             SqlDialect dialect = SpringBeanResolution.resolveOptionalUnique(
                     sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
@@ -134,6 +144,22 @@ public class OpenHuskyClusterAutoConfiguration {
                 builder.approvalStore(approvalStore);
             }
             return builder.build();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(TurnWakeupChannel.class)
+        @ConditionalOnBean(JdbcRunControlPlane.class)
+        @ConditionalOnProperty(prefix = "openhusky.cluster", name = "pg-notify-channel")
+        public TurnWakeupChannel openHuskyJdbcTurnWakeupChannel(JdbcRunControlPlane controlPlane) {
+            return controlPlane.turnWakeupChannel().orElseGet(TurnWakeupChannel::noop);
+        }
+
+        private static Connection openPgListenConnection(DataSource dataSource) {
+            try {
+                return dataSource.getConnection();
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Failed to open PostgreSQL LISTEN connection", ex);
+            }
         }
     }
 
@@ -173,7 +199,8 @@ public class OpenHuskyClusterAutoConfiguration {
                 JdbcApprovalStore approvalStore,
                 JdbcSessionStore sessionStore,
                 OpenHuskyProperties properties,
-                ObjectProvider<SqlDialect> sqlDialectProvider
+                ObjectProvider<SqlDialect> sqlDialectProvider,
+                ObjectProvider<TurnWakeupChannel> wakeupChannelProvider
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
@@ -188,6 +215,12 @@ public class OpenHuskyClusterAutoConfiguration {
                     sqlDialectProvider, SqlDialect.class, SQL_DIALECT_HINT);
             if (dialect != null) {
                 builder.dialect(dialect);
+            }
+            TurnWakeupChannel wakeupChannel = SpringBeanResolution.resolveOptionalUnique(
+                    wakeupChannelProvider, TurnWakeupChannel.class,
+                    "Mark the intended TurnWakeupChannel bean @Primary or remove the duplicate bean.");
+            if (wakeupChannel != null) {
+                builder.wakeupChannel(wakeupChannel);
             }
             return builder.build();
         }

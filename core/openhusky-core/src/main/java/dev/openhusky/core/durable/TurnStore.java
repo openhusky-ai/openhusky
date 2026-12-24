@@ -65,6 +65,14 @@ public interface TurnStore {
         return TurnStoreMetrics.EMPTY;
     }
 
+    /**
+     * Returns an optional backend-provided cross-pod wakeup channel when this store shares one
+     * with its cluster facade.
+     */
+    default Optional<TurnWakeupChannel> wakeupChannel() {
+        return Optional.empty();
+    }
+
     Optional<TurnRecord> getTurn(String turnId);
 
     List<TurnRecord> listTurnsBySession(String sessionId, int limit);

@@ -23,9 +23,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
@@ -76,7 +80,12 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
         this.maxEventsPerRun = builder.maxEventsPerRun;
         this.retentionTtl = builder.retentionTtl;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
-        this.poller = new JdbcEventStreamPoller(builder.pollInterval, this::readAfterWithTerminal);
+        this.poller = new JdbcEventStreamPoller(
+                builder.pollInterval,
+                this::readAfterWithTerminal,
+                this::readStreamMetaBatch,
+                this::readEventsBatch
+        );
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initEventStreamTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -397,6 +406,11 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
 
     @Override
     public void updateOpenSpans(String runId, long writerGeneration, OpenSpansSnapshot openSpans) {
+        updateOpenSpans(runId, writerGeneration, null, openSpans);
+    }
+
+    @Override
+    public void updateOpenSpans(String runId, long writerGeneration, String incarnation, OpenSpansSnapshot openSpans) {
         String validRunId = requireNonBlank(runId, "runId");
         requirePositiveGeneration(writerGeneration);
         String encoded = encodeOpenSpans(openSpans);
@@ -407,7 +421,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
                 dataSource,
                 conn -> {
                     StreamMeta meta = lockStreamRow(conn, validRunId);
-                    meta.verifyWriter(validRunId, null, writerGeneration, null);
+                    meta.verifyWriter(validRunId, null, writerGeneration, incarnation);
                     String update = "UPDATE " + streamsTable
                             + " SET writer_generation = ?, open_spans_json = ?, updated_at = ? WHERE run_id = ?";
                     try (PreparedStatement ps = conn.prepareStatement(update)) {
@@ -606,6 +620,168 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
 
         PollResult {
             events = events == null || events.isEmpty() ? List.of() : List.copyOf(events);
+        }
+    }
+
+    record RunStreamMetaRow(
+            String runId,
+            StreamIdentity identity,
+            long lastSeq,
+            long trimmedThroughSeq,
+            boolean terminal
+    ) {}
+
+    record DirtyRunCursor(
+            String runId,
+            StreamIdentity expectedIdentity,
+            long afterSeq,
+            boolean terminal,
+            long lastSeq,
+            long trimmedThroughSeq
+    ) {}
+
+    record BatchedEventBatch(
+            Map<String, List<SequencedEvent>> eventsByRunId,
+            Map<String, Long> trimmedThroughByRunId,
+            Map<String, Long> lastSeqByRunId,
+            Set<String> terminalRunIds,
+            Set<String> identityMismatchedRunIds,
+            int totalRows,
+            String lastSeenRunId
+    ) {
+        static final BatchedEventBatch EMPTY = new BatchedEventBatch(
+                Map.of(), Map.of(), Map.of(), Set.of(), Set.of(), 0, null);
+    }
+
+    Map<String, RunStreamMetaRow> readStreamMetaBatch(List<String> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return Map.of();
+        }
+        StringBuilder sql = new StringBuilder(
+                "SELECT run_id, thread_id, incarnation, last_seq, trimmed_through_seq, is_terminal, terminal_at FROM ")
+                .append(streamsTable)
+                .append(" WHERE run_id IN (");
+        for (int i = 0; i < runIds.size(); i++) {
+            if (i > 0) {
+                sql.append(',');
+            }
+            sql.append('?');
+        }
+        sql.append(')');
+        Instant now = clock.instant();
+        Map<String, RunStreamMetaRow> out = new HashMap<>(runIds.size());
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            for (int i = 0; i < runIds.size(); i++) {
+                ps.setString(i + 1, runIds.get(i));
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String runId = rs.getString(1);
+                    String threadId = rs.getString(2);
+                    String incarnation = rs.getString(3);
+                    long lastSeq = rs.getLong(4);
+                    long trimmedThrough = rs.getLong(5);
+                    boolean terminal = rs.getBoolean(6);
+                    Instant terminalAt = JdbcSupport.getInstantUtc(rs, 7);
+                    if (isExpired(terminal, terminalAt, now)) {
+                        continue;
+                    }
+                    out.put(runId, new RunStreamMetaRow(
+                            runId, new StreamIdentity(threadId, incarnation), lastSeq, trimmedThrough, terminal));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error batch-reading stream metadata", e);
+        }
+    }
+
+    BatchedEventBatch readEventsBatch(List<DirtyRunCursor> dirtyRuns, int limit) {
+        if (dirtyRuns == null || dirtyRuns.isEmpty() || limit <= 0) {
+            return BatchedEventBatch.EMPTY;
+        }
+        Map<String, DirtyRunCursor> expectedByRunId = new HashMap<>(dirtyRuns.size());
+        StringBuilder sql = new StringBuilder(
+                "SELECT e.run_id, e.seq_id, e.event_type, e.payload_json, "
+                + "s.thread_id, s.incarnation, s.trimmed_through_seq, s.last_seq, s.is_terminal FROM ")
+                .append(eventsTable).append(" e JOIN ").append(streamsTable)
+                .append(" s ON s.run_id = e.run_id WHERE e.seq_id > s.trimmed_through_seq"
+                        + " AND e.seq_id <= s.last_seq AND (");
+        for (int i = 0; i < dirtyRuns.size(); i++) {
+            DirtyRunCursor cursor = dirtyRuns.get(i);
+            expectedByRunId.put(cursor.runId(), cursor);
+            if (i > 0) {
+                sql.append(" OR ");
+            }
+            sql.append("(e.run_id = ? AND e.seq_id > ?)");
+        }
+        sql.append(") ORDER BY e.run_id ASC, e.seq_id ASC");
+        dialect.appendLimitOffset(sql, false);
+
+        Map<String, List<SequencedEvent>> eventsByRunId = new HashMap<>();
+        Map<String, Long> trimmedThroughByRunId = new HashMap<>();
+        Map<String, Long> lastSeqByRunId = new HashMap<>();
+        Set<String> terminalRunIds = new HashSet<>();
+        Set<String> identityMismatchedRunIds = new HashSet<>();
+        int totalRows = 0;
+        String lastSeenRunId = null;
+
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            int idx = 1;
+            for (DirtyRunCursor cursor : dirtyRuns) {
+                ps.setString(idx++, cursor.runId());
+                ps.setLong(idx++, cursor.afterSeq());
+            }
+            ps.setInt(idx, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    totalRows++;
+                    String runId = rs.getString(1);
+                    lastSeenRunId = runId;
+                    if (identityMismatchedRunIds.contains(runId)) {
+                        continue;
+                    }
+                    DirtyRunCursor expected = expectedByRunId.get(runId);
+                    if (expected == null) {
+                        continue;
+                    }
+                    String threadId = rs.getString(5);
+                    String incarnation = rs.getString(6);
+                    StreamIdentity expectedId = expected.expectedIdentity();
+                    if (!Objects.equals(expectedId.sessionId(), threadId)
+                            || !Objects.equals(expectedId.incarnation(), incarnation)) {
+                        identityMismatchedRunIds.add(runId);
+                        eventsByRunId.remove(runId);
+                        continue;
+                    }
+                    long seq = rs.getLong(2);
+                    String type = rs.getString(3);
+                    String json = rs.getString(4);
+                    long trimmedThrough = rs.getLong(7);
+                    long lastSeq = rs.getLong(8);
+                    boolean terminal = rs.getBoolean(9);
+
+                    trimmedThroughByRunId.merge(runId, trimmedThrough, Math::max);
+                    lastSeqByRunId.merge(runId, lastSeq, Math::max);
+                    if (terminal) {
+                        terminalRunIds.add(runId);
+                    }
+                    eventsByRunId.computeIfAbsent(runId, ignored -> new ArrayList<>())
+                            .add(new SequencedEvent(seq, JdbcAgUiEventCodec.decode(type, json), expectedId));
+                }
+            }
+            return new BatchedEventBatch(
+                    eventsByRunId,
+                    trimmedThroughByRunId,
+                    lastSeqByRunId,
+                    terminalRunIds,
+                    identityMismatchedRunIds,
+                    totalRows,
+                    lastSeenRunId);
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error batch-reading events", e);
         }
     }
 
@@ -877,7 +1053,7 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     }
 
     private static String encodeOpenSpans(OpenSpansSnapshot snapshot) {
-        if (snapshot == null || !snapshot.hasOpenSpans()) {
+        if (snapshot == null || (!snapshot.hasOpenSpans() && !snapshot.streamIncomplete())) {
             return null;
         }
         try {
@@ -908,9 +1084,13 @@ public final class JdbcEventStreamLog implements EventStreamLog, AutoCloseable {
     }
 
     private boolean isExpired(StreamMeta meta, Instant now) {
-        return meta.terminal()
-                && meta.terminalAt() != null
-                && !now.isBefore(meta.terminalAt().plus(retentionTtl));
+        return isExpired(meta.terminal(), meta.terminalAt(), now);
+    }
+
+    private boolean isExpired(boolean terminal, Instant terminalAt, Instant now) {
+        return terminal
+                && terminalAt != null
+                && !now.isBefore(terminalAt.plus(retentionTtl));
     }
 
     private boolean isDuplicateKeyException(Exception e) {

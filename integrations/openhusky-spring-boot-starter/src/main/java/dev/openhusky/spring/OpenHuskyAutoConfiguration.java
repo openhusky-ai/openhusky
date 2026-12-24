@@ -1009,6 +1009,9 @@ public class OpenHuskyAutoConfiguration {
         if (w.getSchedulePollInterval() != null) {
             builder.pollInterval(w.getSchedulePollInterval());
         }
+        if (w.getScheduleMaxPollInterval() != null) {
+            builder.maxPollInterval(w.getScheduleMaxPollInterval());
+        }
         if (w.getScheduleClaimLease() != null) {
             builder.claimLease(w.getScheduleClaimLease());
         }

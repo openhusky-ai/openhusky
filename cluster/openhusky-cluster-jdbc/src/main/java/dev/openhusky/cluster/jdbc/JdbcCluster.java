@@ -1,5 +1,6 @@
 package dev.openhusky.cluster.jdbc;
 
+import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.runtime.DurableInfrastructure;
 import dev.openhusky.core.runtime.RuntimeInfrastructure;
 import dev.openhusky.session.jdbc.JdbcDialect;
@@ -11,8 +12,10 @@ import java.sql.Connection;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Unified pure-JDBC assembly facade wiring all core OpenHusky cluster stores from a single
@@ -35,6 +38,8 @@ import java.util.function.Supplier;
  */
 public final class JdbcCluster implements AutoCloseable {
 
+    private static final Pattern SAFE_CHANNEL = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]{0,62}$");
+
     private final DataSource dataSource;
     private final SqlDialect dialect;
     private final String tablePrefix;
@@ -43,6 +48,7 @@ public final class JdbcCluster implements AutoCloseable {
     private final Clock clock;
     private final Clock explicitClock;
     private final Duration controlPollInterval;
+    private final Duration pgFallbackPollInterval;
     private final String pgNotifyChannel;
     private final Supplier<Connection> pgListenConnectionSupplier;
 
@@ -51,6 +57,8 @@ public final class JdbcCluster implements AutoCloseable {
 
     private final ReentrantLock lock = new ReentrantLock();
     private volatile boolean closed;
+    private volatile JdbcNudgeDispatcher nudgeDispatcher;
+    private volatile JdbcPgTurnWakeupChannel turnWakeupChannel;
     private volatile JdbcApprovalStore approvalStore;
     private volatile JdbcRunControlPlane controlPlane;
     private volatile JdbcTurnStore turnStore;
@@ -71,7 +79,14 @@ public final class JdbcCluster implements AutoCloseable {
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         this.explicitClock = builder.clock;
         this.controlPollInterval = builder.controlPollInterval;
-        this.pgNotifyChannel = builder.pgNotifyChannel;
+        this.pgFallbackPollInterval = builder.pgFallbackPollInterval;
+        String channel = (builder.pgNotifyChannel != null && !builder.pgNotifyChannel.isBlank())
+                ? builder.pgNotifyChannel.trim()
+                : null;
+        if (channel != null && !SAFE_CHANNEL.matcher(channel).matches()) {
+            throw new IllegalArgumentException("Invalid PostgreSQL NOTIFY channel: " + builder.pgNotifyChannel);
+        }
+        this.pgNotifyChannel = channel;
         this.pgListenConnectionSupplier = builder.pgListenConnectionSupplier;
 
         JdbcSessionLeaseManager.Builder leaseBuilder = JdbcSessionLeaseManager.builder(this.dataSource)
@@ -185,6 +200,30 @@ public final class JdbcCluster implements AutoCloseable {
     }
 
     /**
+     * Returns a shared PostgreSQL {@code LISTEN/NOTIFY} {@link TurnWakeupChannel} when
+     * {@code pgNotifyChannel} is configured and supported by {@link #dialect()}.
+     *
+     * @throws IllegalStateException if this {@code JdbcCluster} has been closed
+     */
+    public Optional<TurnWakeupChannel> turnWakeupChannel() {
+        ensureOpen();
+        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
+            return Optional.empty();
+        }
+        JdbcPgTurnWakeupChannel existing = turnWakeupChannel;
+        if (existing != null) {
+            return Optional.of(existing);
+        }
+        lock.lock();
+        try {
+            ensureOpen();
+            return Optional.ofNullable(turnWakeupChannelLocked());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Lazily creates and returns the cluster {@link JdbcRunControlPlane}.
      *
      * @throws IllegalStateException if this {@code JdbcCluster} has been closed
@@ -206,12 +245,16 @@ public final class JdbcCluster implements AutoCloseable {
                         .dialect(dialect)
                         .tablePrefix(tablePrefix)
                         .schemaAutoInit(schemaAutoInit)
-                        .approvalStore(approvalStore);
+                        .approvalStore(approvalStore)
+                        .nudgeDispatcher(nudgeDispatcherLocked());
                 if (explicitClock != null) {
                     builder.clock(explicitClock);
                 }
                 if (controlPollInterval != null) {
                     builder.pollInterval(controlPollInterval);
+                }
+                if (pgFallbackPollInterval != null) {
+                    builder.pgFallbackPollInterval(pgFallbackPollInterval);
                 }
                 if (pgNotifyChannel != null) {
                     builder.pgNotifyChannel(pgNotifyChannel);
@@ -303,6 +346,43 @@ public final class JdbcCluster implements AutoCloseable {
         return builder.build();
     }
 
+    private JdbcNudgeDispatcher nudgeDispatcherLocked() {
+        if (nudgeDispatcher == null) {
+            Duration effectivePoll = controlPollInterval != null
+                    ? controlPollInterval
+                    : JdbcRunControlPlane.DEFAULT_POLL_INTERVAL;
+            Duration effectiveFallback = pgFallbackPollInterval != null
+                    ? pgFallbackPollInterval
+                    : JdbcNudgeDispatcher.DEFAULT_PG_FALLBACK_POLL_INTERVAL;
+            Supplier<Connection> effectiveListenSupplier = pgListenConnectionSupplier != null
+                    ? pgListenConnectionSupplier
+                    : (pgNotifyChannel != null && dialect.supportsPgNotify()
+                            ? () -> JdbcNudgeDispatcher.openPgListenConnection(dataSource)
+                            : null);
+            nudgeDispatcher = new JdbcNudgeDispatcher(
+                    dataSource,
+                    dialect,
+                    tablePrefix + "control_commands",
+                    effectivePoll,
+                    effectiveFallback,
+                    pgNotifyChannel,
+                    effectiveListenSupplier
+            );
+        }
+        return nudgeDispatcher;
+    }
+
+    private JdbcPgTurnWakeupChannel turnWakeupChannelLocked() {
+        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
+            return null;
+        }
+        if (turnWakeupChannel == null) {
+            turnWakeupChannel = new JdbcPgTurnWakeupChannel(
+                    dataSource, dialect, nudgeDispatcherLocked(), pgNotifyChannel);
+        }
+        return turnWakeupChannel;
+    }
+
     private JdbcTurnStore buildTurnStoreLocked(JdbcApprovalStore store) {
         JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
                 .dialect(dialect)
@@ -311,6 +391,10 @@ public final class JdbcCluster implements AutoCloseable {
                 .leaseManager(leaseManager)
                 .approvalStore(store)
                 .sessionStore(sessionStore);
+        TurnWakeupChannel wakeup = turnWakeupChannelLocked();
+        if (wakeup != null) {
+            builder.wakeupChannel(wakeup);
+        }
         if (explicitClock != null) {
             builder.clock(explicitClock);
         }
@@ -442,6 +526,8 @@ public final class JdbcCluster implements AutoCloseable {
     @Override
     public void close() {
         JdbcRunControlPlane controlPlaneToClose;
+        JdbcNudgeDispatcher dispatcherToClose;
+        JdbcPgTurnWakeupChannel wakeupToClose;
         lock.lock();
         try {
             if (closed) {
@@ -450,11 +536,21 @@ public final class JdbcCluster implements AutoCloseable {
             closed = true;
             controlPlaneToClose = controlPlane;
             controlPlane = null;
+            dispatcherToClose = nudgeDispatcher;
+            nudgeDispatcher = null;
+            wakeupToClose = turnWakeupChannel;
+            turnWakeupChannel = null;
         } finally {
             lock.unlock();
         }
+        if (wakeupToClose != null) {
+            wakeupToClose.close();
+        }
         if (controlPlaneToClose != null) {
             controlPlaneToClose.close();
+        }
+        if (dispatcherToClose != null) {
+            dispatcherToClose.close();
         }
     }
 
@@ -472,6 +568,7 @@ public final class JdbcCluster implements AutoCloseable {
         private boolean schemaAutoInit = false;
         private Clock clock;
         private Duration controlPollInterval;
+        private Duration pgFallbackPollInterval;
         private String pgNotifyChannel;
         private Supplier<Connection> pgListenConnectionSupplier;
 
@@ -519,11 +616,29 @@ public final class JdbcCluster implements AutoCloseable {
             return this;
         }
 
+        public Builder pgFallbackPollInterval(Duration pgFallbackPollInterval) {
+            Objects.requireNonNull(pgFallbackPollInterval, "pgFallbackPollInterval");
+            if (pgFallbackPollInterval.isZero() || pgFallbackPollInterval.isNegative()) {
+                throw new IllegalArgumentException(
+                        "pgFallbackPollInterval must be positive: " + pgFallbackPollInterval);
+            }
+            this.pgFallbackPollInterval = pgFallbackPollInterval;
+            return this;
+        }
+
         public Builder pgNotifyChannel(String pgNotifyChannel) {
             this.pgNotifyChannel = pgNotifyChannel;
             return this;
         }
 
+        /**
+         * Supplies a dedicated PostgreSQL connection for {@code LISTEN}.
+         *
+         * <p>When omitted on a PostgreSQL dialect with {@code pgNotifyChannel} configured, defaults
+         * to {@code dataSource.getConnection()}. Because {@code LISTEN} holds one dedicated
+         * connection from the pool, deployments behind transaction-mode poolers (such as
+         * PgBouncer transaction pooling) should supply a direct session-mode connection.</p>
+         */
         public Builder pgListenConnectionSupplier(Supplier<Connection> pgListenConnectionSupplier) {
             this.pgListenConnectionSupplier = pgListenConnectionSupplier;
             return this;

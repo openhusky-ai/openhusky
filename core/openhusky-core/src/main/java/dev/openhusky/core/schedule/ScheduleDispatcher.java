@@ -1,5 +1,6 @@
 package dev.openhusky.core.schedule;
 
+import dev.openhusky.ai.util.HuskyExecutors;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.DurableTurnRuntime;
@@ -33,11 +34,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 
@@ -59,6 +60,8 @@ public final class ScheduleDispatcher implements AutoCloseable {
 
     public static final String SOURCE_SCHEDULE = "SCHEDULE";
     public static final int DEFAULT_MAX_AUTONOMOUS_WAKEUPS = 50;
+    public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofMillis(200);
+    public static final Duration DEFAULT_MAX_POLL_INTERVAL = Duration.ofSeconds(5);
     private static final long MAX_BACKOFF_SECONDS = 300L; // 5 minutes
     private static final Pattern CLOSING_WAKEUP_TAG =
             Pattern.compile("</scheduled-wakeup>", Pattern.CASE_INSENSITIVE);
@@ -69,6 +72,7 @@ public final class ScheduleDispatcher implements AutoCloseable {
     private final BackgroundTaskStore backgroundTaskStore;
     private final ScheduleQuotas quotas;
     private final Duration pollInterval;
+    private final Duration maxPollInterval;
     private final Duration claimLease;
     private final Duration minInterval;
     private final Duration defaultTtl;
@@ -83,11 +87,13 @@ public final class ScheduleDispatcher implements AutoCloseable {
     private final BiConsumer<ScheduleRecord, WakeupOutcome> outcomeListener;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean started = new AtomicBoolean(false);
-    private final ScheduledThreadPoolExecutor pollerExecutor;
+    private final ReentrantLock pollerLock = new ReentrantLock();
+    private final Condition pollerWakeup = pollerLock.newCondition();
+    private volatile boolean wakeupPending = false;
+    private volatile Thread pollerThread;
     private final AutoCloseable injectSubscription;
     private final AutoCloseable humanTurnSubscription;
     private final AutoCloseable runtimeEventSubscription;
-    private volatile ScheduledFuture<?> pollerFuture;
 
     private ScheduleDispatcher(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
@@ -99,7 +105,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
                 : new InMemoryScheduleStore(this.clock);
         this.backgroundTaskStore = builder.backgroundTaskStore;
         this.quotas = builder.quotas != null ? builder.quotas : ScheduleQuotas.defaults();
-        this.pollInterval = builder.pollInterval != null ? builder.pollInterval : Duration.ofMillis(200);
+        this.pollInterval = builder.pollInterval != null ? builder.pollInterval : DEFAULT_POLL_INTERVAL;
+        this.maxPollInterval = resolveMaxPollInterval(
+                this.pollInterval, builder.maxPollInterval, builder.pollIntervalExplicit);
         this.claimLease = builder.claimLease != null ? builder.claimLease : Duration.ofSeconds(30);
         this.minInterval = builder.minInterval != null ? builder.minInterval : Duration.ofSeconds(10);
         this.defaultTtl = builder.defaultTtl != null ? builder.defaultTtl : Duration.ofDays(7);
@@ -111,13 +119,6 @@ public final class ScheduleDispatcher implements AutoCloseable {
         this.batchLimit = builder.batchLimit;
         this.outcomeListener = builder.outcomeListener;
 
-        this.pollerExecutor = new ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(r, "openhusky-schedule-dispatcher-" + runtime.instanceId());
-            t.setDaemon(true);
-            return t;
-        });
-        this.pollerExecutor.setRemoveOnCancelPolicy(true);
-
         // Early-cancel ON_ANY_INJECT / ON_TASK_COMPLETED timers whenever non-schedule injects arrive
         this.injectSubscription = registerConditionCancelHook(runtime, scheduleStore, clock, closed);
         // Reset shared autonomous wakeup counter ONLY when a genuine human user turn executes
@@ -128,6 +129,21 @@ public final class ScheduleDispatcher implements AutoCloseable {
         if (builder.autoStart) {
             start();
         }
+    }
+
+    private static Duration resolveMaxPollInterval(
+            Duration pollInterval, Duration explicitMax, boolean pollIntervalExplicit) {
+        if (explicitMax != null) {
+            if (explicitMax.compareTo(pollInterval) < 0) {
+                throw new IllegalArgumentException(
+                        "maxPollInterval (" + explicitMax + ") must be >= pollInterval (" + pollInterval + ")");
+            }
+            return explicitMax;
+        }
+        if (pollIntervalExplicit && pollInterval.compareTo(Duration.ofMillis(100)) < 0) {
+            return pollInterval;
+        }
+        return pollInterval.compareTo(DEFAULT_MAX_POLL_INTERVAL) > 0 ? pollInterval : DEFAULT_MAX_POLL_INTERVAL;
     }
 
     public static Builder builder(AgentRuntime runtime) {
@@ -246,13 +262,22 @@ public final class ScheduleDispatcher implements AutoCloseable {
         }
     }
 
+    public Duration pollInterval() {
+        return pollInterval;
+    }
+
+    public Duration maxPollInterval() {
+        return maxPollInterval;
+    }
+
     public void start() {
         if (closed.get() || !started.compareAndSet(false, true)) {
             return;
         }
-        long periodMs = Math.max(10L, pollInterval.toMillis());
-        this.pollerFuture = pollerExecutor.scheduleWithFixedDelay(
-                this::safePollTick, periodMs, periodMs, TimeUnit.MILLISECONDS);
+        this.pollerThread = HuskyExecutors.startThread(
+                "openhusky-schedule-poller-" + runtime.instanceId(),
+                this::pollLoop
+        );
     }
 
     public ScheduleRecord scheduleOnceDelay(String sessionId,
@@ -397,6 +422,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
         );
         ScheduleRecord stored = scheduleStore.create(record, quotas);
         emitUpdated(stored, effectivePrincipal, now);
+        if (stored.status() == ScheduleStatus.ACTIVE && maxPollInterval.compareTo(pollInterval) > 0) {
+            signalPoller();
+        }
         return stored;
     }
 
@@ -489,6 +517,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
         );
         ScheduleRecord stored = scheduleStore.create(record, quotas);
         emitUpdated(stored, effectivePrincipal, now);
+        if (stored.status() == ScheduleStatus.ACTIVE && maxPollInterval.compareTo(pollInterval) > 0) {
+            signalPoller();
+        }
         return stored;
     }
 
@@ -622,11 +653,88 @@ public final class ScheduleDispatcher implements AutoCloseable {
         return claimed.size();
     }
 
-    private void safePollTick() {
+    private void pollLoop() {
+        while (!closed.get() && !runtime.isShuttingDown() && !Thread.currentThread().isInterrupted()) {
+            Duration sleepDuration = computeSleepDuration();
+            boolean woken = awaitNextPoll(sleepDuration);
+            if (closed.get() || runtime.isShuttingDown()) {
+                break;
+            }
+            if (woken && !isAnyScheduleDueNow()) {
+                continue;
+            }
+            int claimed = 0;
+            try {
+                claimed = pollOnce();
+            } catch (Throwable t) {
+                LOG.warn("ScheduleDispatcher poll tick failed: {}", t.getMessage(), t);
+            }
+            while (claimed >= batchLimit && !closed.get() && !runtime.isShuttingDown()) {
+                try {
+                    claimed = pollOnce();
+                } catch (Throwable t) {
+                    LOG.warn("ScheduleDispatcher poll tick failed: {}", t.getMessage(), t);
+                    break;
+                }
+            }
+        }
+    }
+
+    private boolean isAnyScheduleDueNow() {
         try {
-            pollOnce();
+            Optional<Instant> nextDue = scheduleStore.nextDueAt();
+            return nextDue.isPresent() && !nextDue.get().isAfter(clock.instant());
         } catch (Throwable t) {
-            LOG.warn("ScheduleDispatcher poll tick failed: {}", t.getMessage(), t);
+            return true;
+        }
+    }
+
+    private Duration computeSleepDuration() {
+        try {
+            Optional<Instant> nextDue = scheduleStore.nextDueAt();
+            if (nextDue.isEmpty()) {
+                return maxPollInterval;
+            }
+            Instant now = clock.instant();
+            Duration delay = Duration.between(now, nextDue.get());
+            if (delay.compareTo(pollInterval) <= 0) {
+                return pollInterval;
+            }
+            if (delay.compareTo(maxPollInterval) >= 0) {
+                return maxPollInterval;
+            }
+            return delay;
+        } catch (Throwable t) {
+            LOG.debug("Failed to compute ScheduleDispatcher nextDueAt sleep duration: {}", t.getMessage(), t);
+            return pollInterval;
+        }
+    }
+
+    private boolean awaitNextPoll(Duration sleepDuration) {
+        long waitNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), sleepDuration.toNanos());
+        pollerLock.lock();
+        try {
+            if (!closed.get() && !runtime.isShuttingDown() && !wakeupPending) {
+                pollerWakeup.awaitNanos(waitNanos);
+            }
+            boolean woken = wakeupPending;
+            wakeupPending = false;
+            return woken;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            pollerLock.unlock();
+        }
+    }
+
+    private void signalPoller() {
+        pollerLock.lock();
+        try {
+            wakeupPending = true;
+            pollerWakeup.signalAll();
+        } finally {
+            pollerLock.unlock();
         }
     }
 
@@ -1082,6 +1190,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
         );
         ScheduleRecord stored = scheduleStore.create(record, quotas);
         emitUpdated(stored, effectivePrincipal, now);
+        if (stored.status() == ScheduleStatus.ACTIVE && maxPollInterval.compareTo(pollInterval) > 0) {
+            signalPoller();
+        }
         return stored;
     }
 
@@ -1192,11 +1303,12 @@ public final class ScheduleDispatcher implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        ScheduledFuture<?> f = pollerFuture;
-        if (f != null) {
-            f.cancel(false);
+        signalPoller();
+        Thread poller = this.pollerThread;
+        this.pollerThread = null;
+        if (poller != null) {
+            poller.interrupt();
         }
-        pollerExecutor.shutdownNow();
         closeQuietly(injectSubscription);
         closeQuietly(humanTurnSubscription);
         closeQuietly(runtimeEventSubscription);
@@ -1220,7 +1332,9 @@ public final class ScheduleDispatcher implements AutoCloseable {
         private ScheduleStore scheduleStore;
         private BackgroundTaskStore backgroundTaskStore;
         private ScheduleQuotas quotas = ScheduleQuotas.defaults();
-        private Duration pollInterval = Duration.ofMillis(200);
+        private Duration pollInterval = DEFAULT_POLL_INTERVAL;
+        private boolean pollIntervalExplicit = false;
+        private Duration maxPollInterval;
         private Duration claimLease = Duration.ofSeconds(30);
         private Duration minInterval = Duration.ofSeconds(10);
         private Duration defaultTtl = Duration.ofDays(7);
@@ -1268,7 +1382,19 @@ public final class ScheduleDispatcher implements AutoCloseable {
             if (pollInterval != null && (pollInterval.isZero() || pollInterval.isNegative())) {
                 throw new IllegalArgumentException("pollInterval must be positive");
             }
-            this.pollInterval = pollInterval;
+            if (pollInterval != null) {
+                this.pollInterval = pollInterval;
+                this.pollIntervalExplicit = true;
+            }
+            return this;
+        }
+
+        public Builder maxPollInterval(Duration maxPollInterval) {
+            Objects.requireNonNull(maxPollInterval, "maxPollInterval");
+            if (maxPollInterval.isZero() || maxPollInterval.isNegative()) {
+                throw new IllegalArgumentException("maxPollInterval must be positive");
+            }
+            this.maxPollInterval = maxPollInterval;
             return this;
         }
 

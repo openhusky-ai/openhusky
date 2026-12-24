@@ -15,22 +15,28 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
- * Cross-pod nudge dispatcher for {@link JdbcRunControlPlane}.
+ * Cross-pod nudge and wakeup dispatcher for {@link JdbcRunControlPlane} and
+ * {@link JdbcPgTurnWakeupChannel}.
  *
- * <p>Exclusively owns {@code lifecycleLock}, the active nudge listener registry, the daemon
- * polling scheduler, and the optional reflection-based PostgreSQL {@code LISTEN/NOTIFY}
- * listener thread.</p>
+ * <p>Exclusively owns {@code lifecycleLock}, the active control-plane nudge and durable-wakeup
+ * listener registries, the adaptive control-plane poller thread, and the optional reflection-based
+ * PostgreSQL {@code LISTEN/NOTIFY} listener thread multiplexing {@code __oh:turn:work},
+ * {@code __oh:turn:term:<turnId>}, and legacy bare {@code <sessionId>} payloads.</p>
  */
 final class JdbcNudgeDispatcher implements AutoCloseable {
+
+    static final Duration DEFAULT_PG_FALLBACK_POLL_INTERVAL = Duration.ofSeconds(3);
+    static final String TURN_WORK_PAYLOAD = "__oh:turn:work";
+    static final String TURN_TERM_PREFIX = "__oh:turn:term:";
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcRunControlPlane.class);
 
@@ -38,20 +44,36 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
     private final SqlDialect dialect;
     private final String commandsTable;
     private final Duration pollInterval;
+    private final Duration pgFallbackPollInterval;
     private final String pgNotifyChannel;
     private final Supplier<Connection> pgListenConnectionSupplier;
 
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<Runnable>> nudgeListeners = new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<Runnable> workWakeupListeners = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<Runnable>> terminalWakeupListeners = new ConcurrentHashMap<>();
     private final ReentrantLock lifecycleLock = new ReentrantLock();
-    private volatile ScheduledExecutorService poller;
+    private final ReentrantLock pollerLock = new ReentrantLock();
+    private final Condition pollerWakeup = pollerLock.newCondition();
+    private volatile boolean pollerWakeupPending;
+    private volatile boolean pgListenHealthy;
+    private volatile Thread controlPollerThread;
     private volatile Thread pgListenerThread;
     private volatile boolean closed;
+
+    static Connection openPgListenConnection(DataSource dataSource) {
+        try {
+            return dataSource.getConnection();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to open PostgreSQL LISTEN connection", ex);
+        }
+    }
 
     JdbcNudgeDispatcher(
             DataSource dataSource,
             SqlDialect dialect,
             String commandsTable,
             Duration pollInterval,
+            Duration pgFallbackPollInterval,
             String pgNotifyChannel,
             Supplier<Connection> pgListenConnectionSupplier
     ) {
@@ -59,6 +81,9 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         this.dialect = dialect;
         this.commandsTable = commandsTable;
         this.pollInterval = pollInterval;
+        this.pgFallbackPollInterval = pgFallbackPollInterval != null
+                ? pgFallbackPollInterval
+                : DEFAULT_PG_FALLBACK_POLL_INTERVAL;
         this.pgNotifyChannel = pgNotifyChannel;
         this.pgListenConnectionSupplier = pgListenConnectionSupplier;
     }
@@ -67,7 +92,8 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         CopyOnWriteArrayList<Runnable> listeners = nudgeListeners.computeIfAbsent(
                 sessionId, ignored -> new CopyOnWriteArrayList<>());
         listeners.add(onNudge);
-        ensureBackgroundNudgeRunning();
+        ensureControlPollerRunning();
+        ensurePgListenerRunning();
         return () -> {
             listeners.remove(onNudge);
             if (listeners.isEmpty()) {
@@ -76,8 +102,34 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         };
     }
 
+    AutoCloseable subscribeWorkAvailable(Runnable onWorkAvailable) {
+        Objects.requireNonNull(onWorkAvailable, "onWorkAvailable");
+        workWakeupListeners.add(onWorkAvailable);
+        ensurePgListenerRunning();
+        return () -> workWakeupListeners.remove(onWorkAvailable);
+    }
+
+    AutoCloseable subscribeTurnTerminal(String turnId, Runnable onTerminal) {
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(onTerminal, "onTerminal");
+        CopyOnWriteArrayList<Runnable> listeners = terminalWakeupListeners.computeIfAbsent(
+                turnId, ignored -> new CopyOnWriteArrayList<>());
+        listeners.add(onTerminal);
+        ensurePgListenerRunning();
+        return () -> {
+            listeners.remove(onTerminal);
+            if (listeners.isEmpty()) {
+                terminalWakeupListeners.remove(turnId, listeners);
+            }
+        };
+    }
+
+    boolean isPgNotifyEnabled() {
+        return pgNotifyChannel != null && dialect.supportsPgNotify();
+    }
+
     void emitPgNotifyBestEffort(Connection conn, String payload) {
-        if (pgNotifyChannel == null || !dialect.supportsPgNotify()) {
+        if (!isPgNotifyEnabled()) {
             return;
         }
         try (PreparedStatement ps = conn.prepareStatement("SELECT pg_notify(?, ?)")) {
@@ -86,6 +138,26 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
             ps.execute();
         } catch (SQLException ex) {
             LOG.debug("Best-effort pg_notify('{}') skipped: {}", pgNotifyChannel, ex.getMessage());
+        }
+    }
+
+    void handlePgNotification(String payload) {
+        if (payload == null || payload.isBlank()) {
+            return;
+        }
+        if (TURN_WORK_PAYLOAD.equals(payload)) {
+            fireWorkWakeups();
+            return;
+        }
+        if (payload.startsWith(TURN_TERM_PREFIX)) {
+            String turnId = payload.substring(TURN_TERM_PREFIX.length());
+            if (!turnId.isBlank()) {
+                fireTurnTerminal(turnId);
+            }
+            return;
+        }
+        if (!payload.startsWith("__oh:")) {
+            fireNudges(payload);
         }
     }
 
@@ -104,15 +176,60 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         }
     }
 
+    void fireWorkWakeups() {
+        for (Runnable listener : workWakeupListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException ex) {
+                LOG.warn("Turn work-available listener threw exception: {}", ex.getMessage(), ex);
+            }
+        }
+    }
+
+    void fireTurnTerminal(String turnId) {
+        CopyOnWriteArrayList<Runnable> listeners = terminalWakeupListeners.get(turnId);
+        if (listeners == null || listeners.isEmpty()) {
+            return;
+        }
+        for (Runnable listener : listeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException ex) {
+                LOG.warn("Turn terminal wakeup listener threw exception for turn '{}': {}",
+                        turnId, ex.getMessage(), ex);
+            }
+        }
+    }
+
+    boolean isPgListenHealthy() {
+        return pgListenHealthy;
+    }
+
+    Duration effectiveControlPollInterval() {
+        if (pgListenHealthy && pgFallbackPollInterval.compareTo(pollInterval) > 0) {
+            return pgFallbackPollInterval;
+        }
+        return pollInterval;
+    }
+
+    void setPgListenHealthyForTest(boolean healthy) {
+        boolean wasHealthy = this.pgListenHealthy;
+        this.pgListenHealthy = healthy;
+        if (wasHealthy != healthy) {
+            signalControlPoller();
+        }
+    }
+
     @Override
     public void close() {
         closed = true;
+        pgListenHealthy = false;
         lifecycleLock.lock();
         try {
-            ScheduledExecutorService exec = this.poller;
-            this.poller = null;
-            if (exec != null) {
-                exec.shutdownNow();
+            Thread poller = this.controlPollerThread;
+            this.controlPollerThread = null;
+            if (poller != null) {
+                poller.interrupt();
             }
             Thread listener = this.pgListenerThread;
             this.pgListenerThread = null;
@@ -122,37 +239,80 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         } finally {
             lifecycleLock.unlock();
         }
+        signalControlPoller();
         nudgeListeners.clear();
+        workWakeupListeners.clear();
+        terminalWakeupListeners.clear();
     }
 
-    private void ensureBackgroundNudgeRunning() {
-        if (closed) {
+    private void ensureControlPollerRunning() {
+        if (closed || controlPollerThread != null) {
             return;
         }
-        if (poller == null) {
-            lifecycleLock.lock();
-            try {
-                if (closed) {
-                    return;
-                }
-                if (poller == null) {
-                    ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
-                        Thread t = new Thread(r, "openhusky-jdbc-control-poller");
-                        t.setDaemon(true);
-                        return t;
-                    });
-                    long intervalMs = Math.max(1L, pollInterval.toMillis());
-                    exec.scheduleWithFixedDelay(this::pollSubscribedSessionsSafe, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-                    this.poller = exec;
-                }
-                if (pgListenerThread == null && pgNotifyChannel != null && pgListenConnectionSupplier != null) {
-                    this.pgListenerThread = HuskyExecutors.startThread(
-                            "openhusky-jdbc-pg-listen-" + pgNotifyChannel,
-                            this::runPgListenLoop);
-                }
-            } finally {
-                lifecycleLock.unlock();
+        lifecycleLock.lock();
+        try {
+            if (!closed && controlPollerThread == null) {
+                this.controlPollerThread = HuskyExecutors.startThread(
+                        "openhusky-jdbc-control-poller",
+                        this::pollControlLoop);
             }
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void ensurePgListenerRunning() {
+        if (closed || pgListenerThread != null || pgNotifyChannel == null
+                || pgListenConnectionSupplier == null || !dialect.supportsPgNotify()) {
+            return;
+        }
+        lifecycleLock.lock();
+        try {
+            if (!closed && pgListenerThread == null && pgNotifyChannel != null
+                    && pgListenConnectionSupplier != null && dialect.supportsPgNotify()) {
+                this.pgListenerThread = HuskyExecutors.startThread(
+                        "openhusky-jdbc-pg-listen-" + pgNotifyChannel,
+                        this::runPgListenLoop);
+            }
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void pollControlLoop() {
+        while (!closed && !Thread.currentThread().isInterrupted()) {
+            pollerWakeupPending = false;
+            pollSubscribedSessionsSafe();
+            if (closed) {
+                break;
+            }
+            Duration waitDuration = effectiveControlPollInterval();
+            awaitNextControlPoll(waitDuration);
+        }
+    }
+
+    private void awaitNextControlPoll(Duration waitDuration) {
+        long waitNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), waitDuration.toNanos());
+        pollerLock.lock();
+        try {
+            if (!closed && !pollerWakeupPending) {
+                pollerWakeup.awaitNanos(waitNanos);
+            }
+            pollerWakeupPending = false;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pollerLock.unlock();
+        }
+    }
+
+    private void signalControlPoller() {
+        pollerLock.lock();
+        try {
+            pollerWakeupPending = true;
+            pollerWakeup.signalAll();
+        } finally {
+            pollerLock.unlock();
         }
     }
 
@@ -217,15 +377,21 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
         while (!closed && !Thread.currentThread().isInterrupted()) {
             try (Connection conn = pgListenConnectionSupplier.get()) {
                 if (conn == null) {
+                    markPgListenUnhealthy();
                     return;
                 }
+                if (!conn.getAutoCommit()) {
+                    conn.setAutoCommit(true);
+                }
                 try (Statement st = conn.createStatement()) {
-                    st.execute("LISTEN " + pgNotifyChannel);
+                    st.execute("LISTEN \"" + pgNotifyChannel + "\"");
                 }
                 Class<?> pgConnClass = Class.forName("org.postgresql.PGConnection");
                 Object pgConn = conn.unwrap(pgConnClass);
                 Method getNotifications = pgConnClass.getMethod("getNotifications", int.class);
                 Method getParameter = null;
+                pgListenHealthy = true;
+                signalControlPoller();
 
                 while (!closed && !Thread.currentThread().isInterrupted()) {
                     Object[] notifications = (Object[]) getNotifications.invoke(pgConn, 500);
@@ -235,13 +401,14 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
                                 getParameter = notif.getClass().getMethod("getParameter");
                             }
                             Object param = getParameter.invoke(notif);
-                            if (param instanceof String sid && !sid.isBlank()) {
-                                fireNudges(sid);
+                            if (param instanceof String payload && !payload.isBlank()) {
+                                handlePgNotification(payload);
                             }
                         }
                     }
                 }
             } catch (Exception ex) {
+                markPgListenUnhealthy();
                 if (!closed) {
                     LOG.debug("PostgreSQL LISTEN loop interrupted or failed (polling fallback active): {}",
                             ex.getMessage());
@@ -252,7 +419,17 @@ final class JdbcNudgeDispatcher implements AutoCloseable {
                         return;
                     }
                 }
+            } finally {
+                markPgListenUnhealthy();
             }
+        }
+    }
+
+    private void markPgListenUnhealthy() {
+        boolean wasHealthy = pgListenHealthy;
+        pgListenHealthy = false;
+        if (wasHealthy && !closed) {
+            signalControlPoller();
         }
     }
 }

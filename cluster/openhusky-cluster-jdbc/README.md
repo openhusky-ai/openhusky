@@ -103,3 +103,35 @@ Use profiles and handoff for specialists within one business agent. Workers for 
 ```bash
 ./mvnw -B -ntp test -pl cluster/openhusky-cluster-jdbc
 ```
+
+## Local All-In-One Dev with H2 File Mode
+
+For local development and crash-recovery testing without installing PostgreSQL or MySQL, pair
+`com.h2database:h2` file mode (`AUTO_SERVER=TRUE`) with `JdbcCluster.builder(ds).schemaAutoInit(true).build()`
+and `InMemoryEventStreamLog` (single-JVM, zero cross-pod event polling):
+
+```java
+JdbcDataSource ds = new JdbcDataSource();
+ds.setURL("jdbc:h2:file:./data/openhusky;AUTO_SERVER=TRUE");
+ds.setUser("sa");
+ds.setPassword("");
+
+InMemoryEventStreamLog eventLog = new InMemoryEventStreamLog();
+try (JdbcCluster cluster = JdbcCluster.builder(ds)
+        .schemaAutoInit(true)
+        .build();
+     AgentRuntime runtime = AgentRuntime.builder()
+             .llmClient(llmClient)
+             .model(modelSpec)
+             .infrastructure(cluster.durableInfrastructure())
+             .approvalMode(ApprovalMode.SUSPEND)
+             .build();
+     DurableTurnRuntime worker = DurableTurnRuntime.builder(runtime)
+             .autoStart(true)
+             .build();
+     DurableAgUiStreamBridge bridge = DurableAgUiStreamBridge.attach(worker, eventLog)) {
+    // Supports Direct, Durable (approval suspend, crash recovery, unknown-effect reconciliation),
+    // schedules, subagents, artifacts, and memory across process restarts (.mv.db).
+    // Switch to PostgreSQL/MySQL in production with zero application code changes.
+}
+```

@@ -49,12 +49,18 @@ public interface EventStreamLog {
             String openReasoningId,
             List<String> openToolCallIds,
             Integer openStepIndex,
-            boolean reasoningEnvelopeOnly
+            boolean reasoningEnvelopeOnly,
+            boolean streamIncomplete
     ) {
-        public static final OpenSpansSnapshot EMPTY = new OpenSpansSnapshot(null, null, List.of(), null);
+        public static final OpenSpansSnapshot EMPTY = new OpenSpansSnapshot(null, null, List.of(), null, false, false);
 
         public OpenSpansSnapshot(String text, String reasoning, List<String> calls, Integer step) {
-            this(text, reasoning, calls, step, false);
+            this(text, reasoning, calls, step, false, false);
+        }
+
+        public OpenSpansSnapshot(String text, String reasoning, List<String> calls, Integer step,
+                                 boolean reasoningEnvelopeOnly) {
+            this(text, reasoning, calls, step, reasoningEnvelopeOnly, false);
         }
 
         public OpenSpansSnapshot {
@@ -70,6 +76,15 @@ public interface EventStreamLog {
                     || openReasoningId != null
                     || !openToolCallIds.isEmpty()
                     || openStepIndex != null;
+        }
+
+        /**
+         * Returns an immutable copy marked with {@code streamIncomplete = true} so logical stream
+         * corruption survives attempt handoffs, suspensions, and cross-pod reconciliation.
+         */
+        public OpenSpansSnapshot withStreamIncomplete() {
+            return streamIncomplete ? this : new OpenSpansSnapshot(
+                    openTextMessageId, openReasoningId, openToolCallIds, openStepIndex, reasoningEnvelopeOnly, true);
         }
     }
 
@@ -189,6 +204,16 @@ public interface EventStreamLog {
      */
     default void updateOpenSpans(String runId, long writerGeneration, OpenSpansSnapshot openSpans) {
         // Default no-op for legacy custom implementations
+    }
+
+    /**
+     * Persists an updated {@link OpenSpansSnapshot} fenced by {@code writerGeneration} and
+     * {@code incarnation}.
+     *
+     * @throws StaleStreamWriteException if {@code writerGeneration} or {@code incarnation} is stale
+     */
+    default void updateOpenSpans(String runId, long writerGeneration, String incarnation, OpenSpansSnapshot openSpans) {
+        updateOpenSpans(runId, writerGeneration, openSpans);
     }
 
     /**

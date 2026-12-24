@@ -69,6 +69,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
     public static final int DEFAULT_MAX_INPUT_BYTES = 1_048_576;
     public static final int DEFAULT_MAX_METADATA_BYTES = 65_536;
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofMillis(100);
+    public static final Duration DEFAULT_MAX_POLL_INTERVAL = Duration.ofSeconds(1);
     public static final Duration DEFAULT_REAPER_INTERVAL = Duration.ofSeconds(5);
     public static final Duration DEFAULT_CLEANUP_INTERVAL = Duration.ofMinutes(5);
     public static final Duration DEFAULT_TURN_RETENTION = Duration.ofDays(7);
@@ -85,6 +86,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
     private final boolean workerEnabled;
     private final int maxConcurrentTurns;
     private final Duration pollInterval;
+    private final Duration maxPollInterval;
+    private final TurnWakeupChannel wakeupChannel;
     private final Duration leaseTtl;
     private final Duration heartbeatInterval;
     private final Duration reaperInterval;
@@ -115,11 +118,13 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final Condition workAvailable = lifecycleLock.newCondition();
-    private final Condition turnStateChanged = lifecycleLock.newCondition();
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<TurnWaiter>> turnWaiters = new ConcurrentHashMap<>();
 
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile boolean resetBackoff = false;
+    private volatile AutoCloseable workWakeupSubscription;
     private volatile Thread pollerThread;
     private volatile ScheduledFuture<?> reaperFuture;
     private volatile ScheduledFuture<?> cleanupFuture;
@@ -140,6 +145,12 @@ public final class DurableTurnRuntime implements AutoCloseable {
         this.workerEnabled = builder.workerEnabled;
         this.maxConcurrentTurns = builder.maxConcurrentTurns;
         this.pollInterval = builder.pollInterval;
+        this.maxPollInterval = resolveMaxPollInterval(
+                this.pollInterval, builder.maxPollInterval, builder.pollIntervalExplicit);
+        TurnWakeupChannel resolvedChannel = builder.wakeupChannel != null
+                ? builder.wakeupChannel
+                : this.turnStore.wakeupChannel().orElse(null);
+        this.wakeupChannel = resolvedChannel != null ? resolvedChannel : TurnWakeupChannel.noop();
         this.leaseTtl = builder.leaseTtl != null ? builder.leaseTtl : this.runtime.leaseTtl();
         this.heartbeatInterval = builder.heartbeatInterval != null
                 ? builder.heartbeatInterval
@@ -184,6 +195,21 @@ public final class DurableTurnRuntime implements AutoCloseable {
         }
     }
 
+    private static Duration resolveMaxPollInterval(
+            Duration pollInterval, Duration explicitMax, boolean pollIntervalExplicit) {
+        if (explicitMax != null) {
+            if (explicitMax.compareTo(pollInterval) < 0) {
+                throw new IllegalArgumentException(
+                        "maxPollInterval (" + explicitMax + ") must be >= pollInterval (" + pollInterval + ")");
+            }
+            return explicitMax;
+        }
+        if (pollIntervalExplicit && pollInterval.compareTo(Duration.ofMillis(100)) < 0) {
+            return pollInterval;
+        }
+        return pollInterval.compareTo(DEFAULT_MAX_POLL_INTERVAL) > 0 ? pollInterval : DEFAULT_MAX_POLL_INTERVAL;
+    }
+
     private static <T> T resolveComponent(String name, T bound, T supplied) {
         if (bound != null && supplied != null && bound != supplied) {
             throw new IllegalStateException("Conflicting infrastructure component: " + name);
@@ -207,6 +233,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         if (!started.compareAndSet(false, true)) {
             return;
         }
+        this.workWakeupSubscription = subscribeWorkWakeupSafe();
         this.pollerThread = HuskyExecutors.startThread(
                 "openhusky-durable-poller-" + instanceId,
                 this::pollLoop
@@ -296,6 +323,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 effective, runtime.sessionAccessPolicy(), effectiveSubmission, quotas, nowOverride());
         notifyObservers(o -> o.onTurnSubmitted(submitted));
         signalWorkAvailable();
+        publishWorkAvailableBestEffort();
         return submitted;
     }
 
@@ -340,7 +368,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
         if (cancelled.status().isTerminal()) {
             signalWorkAvailable();
-            signalTurnStateChanged();
+            signalTurnTerminal(turnId);
+            publishTurnTerminalBestEffort(turnId);
             return cancelled;
         }
 
@@ -360,7 +389,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 effectiveNow(), existing.executionIncarnation()
         ));
         signalWorkAvailable();
-        signalTurnStateChanged();
+        if (cancelled.status() == TurnStatus.QUEUED) {
+            publishWorkAvailableBestEffort();
+        }
         return cancelled;
     }
 
@@ -425,7 +456,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         TurnRecord resumed = turnStore.recordApprovalAndResume(
                 turnId, turn.executionIncarnation(), approvalId, decision, effective.id(), policyFp, nowOverride());
         signalWorkAvailable();
-        signalTurnStateChanged();
+        publishWorkAvailableBestEffort();
         return resumed;
     }
 
@@ -475,8 +506,11 @@ public final class DurableTurnRuntime implements AutoCloseable {
         notifyObservers(o -> o.onTurnReconciled(outcome.turn(), resolution.type(), outcome.turnResumed()));
         if (outcome.turnResumed()) {
             signalWorkAvailable();
+            publishWorkAvailableBestEffort();
+        } else if (outcome.turn() != null && outcome.turn().status().isTerminal()) {
+            signalTurnTerminal(turnId);
+            publishTurnTerminalBestEffort(turnId);
         }
-        signalTurnStateChanged();
         return outcome;
     }
 
@@ -492,26 +526,46 @@ public final class DurableTurnRuntime implements AutoCloseable {
             return initial;
         }
         long deadlineNanos = System.nanoTime() + Math.max(0L, timeout.toNanos());
-        while (true) {
-            TurnRecord current = requireSameTurn(initial);
-            if (current.status().isTerminal()) {
-                return current;
+        long waitMillis = 50L;
+        TurnWaiter waiter = new TurnWaiter();
+        turnWaiters.compute(turnId, (ignored, existing) -> {
+            CopyOnWriteArrayList<TurnWaiter> list = existing != null ? existing : new CopyOnWriteArrayList<>();
+            list.add(waiter);
+            return list;
+        });
+        AutoCloseable termSub = subscribeTurnTerminalSafe(turnId, waiter::signal);
+        try {
+            while (true) {
+                long observedEpoch = waiter.currentEpoch();
+                TurnRecord current = requireSameTurn(initial);
+                if (current.status().isTerminal()) {
+                    return current;
+                }
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    throw new DurableException("AWAIT_TIMEOUT",
+                            "Timed out waiting for turn '" + turnId + "' to complete (last status=" + current.status() + ")");
+                }
+                long waitNanos = Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(waitMillis));
+                waitMillis = Math.min(500L, waitMillis * 2L);
+                try {
+                    waiter.awaitUntil(observedEpoch, waitNanos);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new DurableException("AWAIT_INTERRUPTED",
+                            "Interrupted while awaiting completion of turn '" + turnId + "'", ie);
+                }
             }
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-                throw new DurableException("AWAIT_TIMEOUT",
-                        "Timed out waiting for turn '" + turnId + "' to complete (last status=" + current.status() + ")");
-            }
-            long waitNanos = Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(50));
-            lifecycleLock.lock();
+        } finally {
+            turnWaiters.computeIfPresent(turnId, (ignored, existing) -> {
+                existing.remove(waiter);
+                return existing.isEmpty() ? null : existing;
+            });
             try {
-                turnStateChanged.awaitNanos(waitNanos);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                throw new DurableException("AWAIT_INTERRUPTED",
-                        "Interrupted while awaiting completion of turn '" + turnId + "'", ie);
-            } finally {
-                lifecycleLock.unlock();
+                termSub.close();
+            } catch (Throwable ex) {
+                LOG.debug("Best-effort unsubscribe from TurnWakeupChannel.subscribeTurnTerminal('{}') failed: {}",
+                        turnId, ex.getMessage(), ex);
             }
         }
     }
@@ -549,14 +603,23 @@ public final class DurableTurnRuntime implements AutoCloseable {
     public List<TurnRecord> reclaimStaleOnce() {
         List<TurnRecord> reclaimed = turnStore.reclaimStaleRunning(50, baseRetryBackoff, maxCleanupAttempts, nowOverride());
         if (!reclaimed.isEmpty()) {
+            boolean hasQueued = false;
             for (TurnRecord rec : reclaimed) {
                 notifyObservers(o -> o.onTurnRecovered(rec));
                 if (rec.status() == TurnStatus.FAILED) {
                     notifyObservers(o -> o.onTurnFailed(rec, null, rec.errorCode()));
                 }
+                if (rec.status().isTerminal()) {
+                    signalTurnTerminal(rec.turnId());
+                    publishTurnTerminalBestEffort(rec.turnId());
+                } else if (rec.status() == TurnStatus.QUEUED) {
+                    hasQueued = true;
+                }
             }
             signalWorkAvailable();
-            signalTurnStateChanged();
+            if (hasQueued) {
+                publishWorkAvailableBestEffort();
+            }
         }
         return reclaimed;
     }
@@ -697,6 +760,18 @@ public final class DurableTurnRuntime implements AutoCloseable {
         return runtime;
     }
 
+    public Duration pollInterval() {
+        return pollInterval;
+    }
+
+    public Duration maxPollInterval() {
+        return maxPollInterval;
+    }
+
+    public TurnWakeupChannel wakeupChannel() {
+        return wakeupChannel;
+    }
+
     /**
      * Registers a {@link DurableTurnObserver} dynamically and returns a handle to unregister it.
      */
@@ -719,6 +794,10 @@ public final class DurableTurnRuntime implements AutoCloseable {
     // =========================================================================
 
     private void pollLoop() {
+        final long basePollNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), pollInterval.toNanos());
+        final long maxPollNanos = Math.max(basePollNanos, maxPollInterval.toNanos());
+        long currentWaitNanos = basePollNanos;
+
         while (!shuttingDown.get() && !closed.get()) {
             try {
                 if (!workerPermits.tryAcquire(pollInterval.toMillis(), TimeUnit.MILLISECONDS)) {
@@ -733,28 +812,30 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 break;
             }
 
+            clearWorkWakeupFlag();
             Optional<ClaimedTurn> claimedOpt;
             try {
                 claimedOpt = turnStore.claimNextRunnable(instanceId, leaseTtl, nowOverride());
             } catch (StaleTurnOwnershipException contention) {
                 workerPermits.release();
                 notifyObservers(DurableTurnObserver::onClaimContention);
-                awaitPollInterval();
+                currentWaitNanos = nextWaitNanosAfterPoll(currentWaitNanos, basePollNanos, maxPollNanos);
                 continue;
             } catch (Throwable ex) {
                 workerPermits.release();
                 notifyObservers(DurableTurnObserver::onClaimContention);
                 LOG.warn("Durable worker poll claimNextRunnable failed on '{}': {}", instanceId, ex.getMessage());
-                awaitPollInterval();
+                currentWaitNanos = nextWaitNanosAfterPoll(currentWaitNanos, basePollNanos, maxPollNanos);
                 continue;
             }
 
             if (claimedOpt.isEmpty()) {
                 workerPermits.release();
-                awaitPollInterval();
+                currentWaitNanos = nextWaitNanosAfterPoll(currentWaitNanos, basePollNanos, maxPollNanos);
                 continue;
             }
 
+            currentWaitNanos = basePollNanos;
             ClaimedTurn claimed = claimedOpt.get();
             try {
                 workerExecutor.execute(() -> {
@@ -775,6 +856,15 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         claimed.turn().turnId(), ex.getMessage(), ex);
             }
         }
+    }
+
+    private long nextWaitNanosAfterPoll(long currentWaitNanos, long basePollNanos, long maxPollNanos) {
+        boolean woken = awaitPollInterval(currentWaitNanos);
+        if (woken) {
+            return basePollNanos;
+        }
+        long doubled = currentWaitNanos > (Long.MAX_VALUE / 2L) ? maxPollNanos : currentWaitNanos * 2L;
+        return Math.min(maxPollNanos, Math.max(basePollNanos, doubled));
     }
 
     private void executeClaimedTurn(ClaimedTurn claimed) {
@@ -891,7 +981,6 @@ public final class DurableTurnRuntime implements AutoCloseable {
                                 latestCheckpoint.set(updated.checkpoint());
                             }
                         }
-                        signalTurnStateChanged();
                     },
                     maxCleanupAttempts
             );
@@ -900,44 +989,60 @@ public final class DurableTurnRuntime implements AutoCloseable {
             DurableExecutionBridge.OutcomeKind kind = outcome.kind();
             Instant now = nowOverride();
 
+            if (kind != DurableExecutionBridge.OutcomeKind.LEASE_LOST
+                    && kind != DurableExecutionBridge.OutcomeKind.FORCED_SHUTDOWN) {
+                notifyObservers(o -> o.onBeforeTurnOutcomeCommit(latestTurnRecord.get(), ownership));
+            }
+
             if (kind == DurableExecutionBridge.OutcomeKind.COMPLETED) {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.COMPLETED, outcome.checkpoint(),
                         outcome.terminationReason(), outcome.finalOutputText(), null, null, now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnCompleted(committed, ownership));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_APPROVAL) {
                 TurnRecord committed = turnStore.suspend(turnId, ownership, TurnStatus.SUSPENDED_WAITING_APPROVAL,
                         outcome.checkpoint(), now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnSuspendedWaitingApproval(committed, ownership));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT) {
                 TurnRecord committed = turnStore.suspend(turnId, ownership, TurnStatus.SUSPENDED_UNKNOWN_EFFECT,
                         outcome.checkpoint(), now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnSuspendedUnknownEffect(committed, ownership));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.YIELDED) {
                 TurnRecord committed = turnStore.yieldForShutdown(turnId, ownership, outcome.checkpoint(),
                         baseRetryBackoff, now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnYielded(committed, ownership));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.CANCELLED) {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.CANCELLED, outcome.checkpoint(),
                         RunTerminationReason.ABORTED, null, null,
                         DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnCancelled(committed, ownership));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.FAILED_PERMANENT) {
                 TurnRecord committed = turnStore.markTerminal(turnId, ownership, TurnStatus.FAILED, outcome.checkpoint(),
                         RunTerminationReason.ERROR, null, outcome.errorCode(),
                         DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnFailed(committed, ownership, outcome.errorCode()));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.FAILED_TRANSIENT) {
                 Duration backoff = computeRetryBackoff(turn.recoveryAttempts(), outcome.retryAfter());
                 TurnRecord committed = turnStore.requeueForRetry(turnId, ownership, outcome.checkpoint(), backoff,
                         outcome.errorCode(), DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnRequeuedForRetry(committed, ownership, outcome.errorCode()));
+                if (committed.continuationPhase() == ContinuationPhase.FAILURE_CLEANUP_PENDING
+                        || committed.continuationPhase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
+                        || backoff.isZero()) {
+                    publishWorkAvailableBestEffort();
+                }
             } else if (kind == DurableExecutionBridge.OutcomeKind.SESSION_QUARANTINED) {
                 TurnRecord committed = turnStore.quarantineSessionAndFailTurn(turnId, ownership,
                         outcome.checkpoint(),
@@ -946,6 +1051,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         DurableErrorSanitizer.sanitizeMessage(outcome.errorMessage()), now);
                 ownershipHandedOffToStore = true;
                 notifyObservers(o -> o.onTurnFailed(committed, ownership, outcome.errorCode()));
+                publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.LEASE_LOST) {
                 lostLease = true;
                 notifyObservers(o -> o.onStaleWriterRejected(turnId));
@@ -981,6 +1087,8 @@ public final class DurableTurnRuntime implements AutoCloseable {
                                     sanitized.errorMessage(), nowOverride());
                             ownershipHandedOffToStore = true;
                             notifyObservers(o -> o.onTurnFailed(committed, ownership, "CLEANUP_FAILED_QUARANTINED"));
+                            signalTurnTerminal(turnId);
+                            publishTurnTerminalBestEffort(turnId);
                         } else {
                             ContinuationCheckpoint retryCleanupCp = authoritativeCp.toBuilder()
                                     .cleanupAttempts(nextCleanupAttempt)
@@ -1027,7 +1135,6 @@ public final class DurableTurnRuntime implements AutoCloseable {
             activeWorkers.remove(handle);
             handle.finishedLatch.countDown();
             signalWorkAvailable();
-            signalTurnStateChanged();
         }
     }
 
@@ -1169,6 +1276,15 @@ public final class DurableTurnRuntime implements AutoCloseable {
     }
 
     private void stopBackgroundLoops() {
+        AutoCloseable workSub = this.workWakeupSubscription;
+        this.workWakeupSubscription = null;
+        if (workSub != null) {
+            try {
+                workSub.close();
+            } catch (Exception ignored) {
+                // Best-effort unsubscribe
+            }
+        }
         if (reaperFuture != null) {
             reaperFuture.cancel(false);
         }
@@ -1179,17 +1295,33 @@ public final class DurableTurnRuntime implements AutoCloseable {
         if (poller != null) {
             poller.interrupt();
         }
+        signalAllTurnWaiters();
     }
 
-    private void awaitPollInterval() {
-        long waitNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(5), pollInterval.toNanos());
+    private boolean awaitPollInterval(long waitNanos) {
+        long clampedNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), waitNanos);
         lifecycleLock.lock();
         try {
             if (!shuttingDown.get() && !closed.get()) {
-                workAvailable.awaitNanos(waitNanos);
+                if (!resetBackoff) {
+                    workAvailable.awaitNanos(clampedNanos);
+                }
             }
+            boolean woken = resetBackoff;
+            resetBackoff = false;
+            return woken;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void clearWorkWakeupFlag() {
+        lifecycleLock.lock();
+        try {
+            resetBackoff = false;
         } finally {
             lifecycleLock.unlock();
         }
@@ -1198,18 +1330,84 @@ public final class DurableTurnRuntime implements AutoCloseable {
     private void signalWorkAvailable() {
         lifecycleLock.lock();
         try {
+            resetBackoff = true;
             workAvailable.signalAll();
         } finally {
             lifecycleLock.unlock();
         }
     }
 
-    private void signalTurnStateChanged() {
-        lifecycleLock.lock();
+    private void signalTurnTerminal(String turnId) {
+        if (turnId == null) {
+            return;
+        }
+        CopyOnWriteArrayList<TurnWaiter> waiters = turnWaiters.get(turnId);
+        if (waiters == null || waiters.isEmpty()) {
+            return;
+        }
+        for (TurnWaiter waiter : waiters) {
+            waiter.signal();
+        }
+    }
+
+    private void signalAllTurnWaiters() {
+        for (CopyOnWriteArrayList<TurnWaiter> waiters : turnWaiters.values()) {
+            for (TurnWaiter waiter : waiters) {
+                waiter.signal();
+            }
+        }
+    }
+
+    private AutoCloseable subscribeWorkWakeupSafe() {
         try {
-            turnStateChanged.signalAll();
-        } finally {
-            lifecycleLock.unlock();
+            AutoCloseable sub = wakeupChannel.subscribeWorkAvailable(this::signalWorkAvailable);
+            return sub != null ? sub : () -> {};
+        } catch (Throwable ex) {
+            LOG.debug("Best-effort TurnWakeupChannel.subscribeWorkAvailable() failed: {}", ex.getMessage(), ex);
+            return () -> {};
+        }
+    }
+
+    private AutoCloseable subscribeTurnTerminalSafe(String turnId, Runnable onTerminal) {
+        try {
+            AutoCloseable sub = wakeupChannel.subscribeTurnTerminal(turnId, onTerminal);
+            return sub != null ? sub : () -> {};
+        } catch (Throwable ex) {
+            LOG.debug("Best-effort TurnWakeupChannel.subscribeTurnTerminal('{}') failed: {}",
+                    turnId, ex.getMessage(), ex);
+            return () -> {};
+        }
+    }
+
+    private void publishWorkAvailableBestEffort() {
+        try {
+            wakeupChannel.publishWorkAvailable();
+        } catch (Throwable ex) {
+            LOG.debug("Best-effort TurnWakeupChannel.publishWorkAvailable() failed: {}", ex.getMessage(), ex);
+        }
+    }
+
+    private void publishTurnTerminalBestEffort(String turnId) {
+        if (turnId == null || turnId.isBlank()) {
+            return;
+        }
+        try {
+            wakeupChannel.publishTurnTerminal(turnId);
+        } catch (Throwable ex) {
+            LOG.debug("Best-effort TurnWakeupChannel.publishTurnTerminal('{}') failed: {}",
+                    turnId, ex.getMessage(), ex);
+        }
+    }
+
+    private void publishCommittedHint(TurnRecord committed) {
+        if (committed == null) {
+            return;
+        }
+        if (committed.status().isTerminal()) {
+            signalTurnTerminal(committed.turnId());
+            publishTurnTerminalBestEffort(committed.turnId());
+        } else if (committed.status() == TurnStatus.QUEUED) {
+            publishWorkAvailableBestEffort();
         }
     }
 
@@ -1316,6 +1514,42 @@ public final class DurableTurnRuntime implements AutoCloseable {
         return clock != null ? clock.instant() : Instant.now();
     }
 
+    private static final class TurnWaiter {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition changed = lock.newCondition();
+        private long epoch = 0L;
+
+        long currentEpoch() {
+            lock.lock();
+            try {
+                return epoch;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void awaitUntil(long observedEpoch, long waitNanos) throws InterruptedException {
+            lock.lock();
+            try {
+                if (epoch == observedEpoch) {
+                    changed.awaitNanos(waitNanos);
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void signal() {
+            lock.lock();
+            try {
+                epoch++;
+                changed.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
     private static final class ActiveWorkerHandle {
         final String turnId;
         final String incarnation;
@@ -1343,6 +1577,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
         private boolean autoStart = true;
         private int maxConcurrentTurns = DEFAULT_MAX_CONCURRENT_TURNS;
         private Duration pollInterval = DEFAULT_POLL_INTERVAL;
+        private boolean pollIntervalExplicit = false;
+        private Duration maxPollInterval;
+        private TurnWakeupChannel wakeupChannel;
         private Duration leaseTtl;
         private Duration heartbeatInterval;
         private Duration reaperInterval = DEFAULT_REAPER_INTERVAL;
@@ -1414,6 +1651,21 @@ public final class DurableTurnRuntime implements AutoCloseable {
                 throw new IllegalArgumentException("pollInterval must be positive");
             }
             this.pollInterval = pollInterval;
+            this.pollIntervalExplicit = true;
+            return this;
+        }
+
+        public Builder maxPollInterval(Duration maxPollInterval) {
+            Objects.requireNonNull(maxPollInterval, "maxPollInterval");
+            if (maxPollInterval.isZero() || maxPollInterval.isNegative()) {
+                throw new IllegalArgumentException("maxPollInterval must be positive");
+            }
+            this.maxPollInterval = maxPollInterval;
+            return this;
+        }
+
+        public Builder wakeupChannel(TurnWakeupChannel wakeupChannel) {
+            this.wakeupChannel = wakeupChannel;
             return this;
         }
 

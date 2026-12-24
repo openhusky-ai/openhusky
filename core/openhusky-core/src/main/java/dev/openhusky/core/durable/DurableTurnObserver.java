@@ -36,6 +36,15 @@ public interface DurableTurnObserver {
     /** Called immediately before executing a claimed turn attempt under {@code ownership}. */
     default void onTurnAttemptStarted(TurnRecord turn, DurableOwnership ownership) {}
 
+    /**
+     * Invoked after a worker attempt finishes executing and immediately before the store commits
+     * a terminal or suspending outcome, allowing buffered observers (such as AG-UI delta coalescing)
+     * to flush pending frames or persist an incomplete-stream marker while this attempt still holds
+     * authoritative ownership.
+     */
+    default void onBeforeTurnOutcomeCommit(TurnRecord turn, DurableOwnership ownership) {
+    }
+
     /** Retire this exact attempt on exit, lease loss or forced shutdown. May repeat for the same ownership. */
     default void onTurnAttemptEnded(String turnId, DurableOwnership ownership) {}
 

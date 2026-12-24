@@ -23,6 +23,7 @@ import dev.openhusky.core.durable.TurnStatus;
 import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.TurnStoreMetrics;
+import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
@@ -96,6 +97,7 @@ public final class JdbcTurnStore implements TurnStore {
     private final JdbcSessionLeaseManager leaseManager;
     private final JdbcApprovalStore approvalStore;
     private final JdbcSessionStore sessionStore;
+    private final TurnWakeupChannel wakeupChannel;
     private final Clock clock;
 
     private JdbcTurnStore(Builder builder) {
@@ -108,6 +110,7 @@ public final class JdbcTurnStore implements TurnStore {
         this.auditTable = this.tablePrefix + "turn_reconciliation_audit";
         this.leasesTable = this.tablePrefix + "session_leases";
         this.clock = builder.clock;
+        this.wakeupChannel = builder.wakeupChannel;
 
         if (builder.leaseManager != null && (builder.leaseManager.dataSource() != dataSource
                 || !builder.leaseManager.sqlDialect().equals(dialect)
@@ -180,6 +183,11 @@ public final class JdbcTurnStore implements TurnStore {
 
     public JdbcApprovalStore approvalStore() {
         return approvalStore;
+    }
+
+    @Override
+    public Optional<TurnWakeupChannel> wakeupChannel() {
+        return Optional.ofNullable(wakeupChannel);
     }
 
     @Override
@@ -2018,6 +2026,7 @@ public final class JdbcTurnStore implements TurnStore {
         private JdbcSessionLeaseManager leaseManager;
         private JdbcApprovalStore approvalStore;
         private JdbcSessionStore sessionStore;
+        private TurnWakeupChannel wakeupChannel;
         private Clock clock;
 
         private Builder(DataSource dataSource) {
@@ -2055,6 +2064,11 @@ public final class JdbcTurnStore implements TurnStore {
 
         public Builder sessionStore(JdbcSessionStore sessionStore) {
             this.sessionStore = sessionStore;
+            return this;
+        }
+
+        public Builder wakeupChannel(TurnWakeupChannel wakeupChannel) {
+            this.wakeupChannel = wakeupChannel;
             return this;
         }
 

@@ -204,6 +204,11 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
 
     @Override
     public void updateOpenSpans(String runId, long writerGeneration, OpenSpansSnapshot openSpans) {
+        updateOpenSpans(runId, writerGeneration, null, openSpans);
+    }
+
+    @Override
+    public void updateOpenSpans(String runId, long writerGeneration, String incarnation, OpenSpansSnapshot openSpans) {
         String validRunId = requireNonBlank(runId, "runId");
         requirePositiveGeneration(writerGeneration);
         Instant now = clock.instant();
@@ -212,7 +217,7 @@ public final class InMemoryEventStreamLog implements EventStreamLog {
             if (isExpiredLocked(buffer, now)) {
                 buffer.resetLocked(now);
             }
-            buffer.verifyWriter(validRunId, null, writerGeneration, null);
+            buffer.verifyWriter(validRunId, null, writerGeneration, incarnation);
             buffer.openSpans = openSpans != null ? openSpans : OpenSpansSnapshot.EMPTY;
             buffer.lastUpdatedAt = now;
         } finally {

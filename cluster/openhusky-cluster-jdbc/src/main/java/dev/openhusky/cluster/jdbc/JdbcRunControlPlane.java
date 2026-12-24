@@ -7,9 +7,12 @@ import dev.openhusky.ai.transport.ProviderConfig;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.durable.ApprovalDecisionKind;
 import dev.openhusky.core.durable.DurableApprovalRecord;
+import dev.openhusky.core.durable.TurnWakeupChannel;
 import dev.openhusky.session.jdbc.JdbcDialect;
 import dev.openhusky.session.jdbc.JdbcSupport;
 import dev.openhusky.session.jdbc.SqlDialect;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -45,7 +48,9 @@ import java.util.regex.Pattern;
 public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable {
 
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofMillis(200);
+    public static final Duration DEFAULT_PG_FALLBACK_POLL_INTERVAL = JdbcNudgeDispatcher.DEFAULT_PG_FALLBACK_POLL_INTERVAL;
 
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcRunControlPlane.class);
     private static final ObjectMapper MAPPER = ProviderConfig.sharedObjectMapper();
     private static final Pattern SAFE_CHANNEL = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]{0,62}$");
 
@@ -64,6 +69,7 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
     private final JdbcApprovalStore approvalStore;
     private final Clock clock;
     private final JdbcNudgeDispatcher nudgeDispatcher;
+    private final JdbcPgTurnWakeupChannel turnWakeupChannel;
 
     private JdbcRunControlPlane(Builder builder) {
         this.dataSource = Objects.requireNonNull(builder.dataSource, "dataSource");
@@ -75,17 +81,37 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         if (pollInterval.isZero() || pollInterval.isNegative()) {
             throw new IllegalArgumentException("pollInterval must be positive: " + pollInterval);
         }
-        if (builder.pgNotifyChannel != null && !SAFE_CHANNEL.matcher(builder.pgNotifyChannel).matches()) {
+        Duration pgFallbackPollInterval = builder.pgFallbackPollInterval != null
+                ? builder.pgFallbackPollInterval
+                : DEFAULT_PG_FALLBACK_POLL_INTERVAL;
+        if (pgFallbackPollInterval.isZero() || pgFallbackPollInterval.isNegative()) {
+            throw new IllegalArgumentException("pgFallbackPollInterval must be positive: " + pgFallbackPollInterval);
+        }
+        String channel = (builder.pgNotifyChannel != null && !builder.pgNotifyChannel.isBlank())
+                ? builder.pgNotifyChannel.trim()
+                : null;
+        if (channel != null && !SAFE_CHANNEL.matcher(channel).matches()) {
             throw new IllegalArgumentException("Invalid PostgreSQL NOTIFY channel: " + builder.pgNotifyChannel);
         }
-        this.nudgeDispatcher = new JdbcNudgeDispatcher(
-                this.dataSource,
-                this.dialect,
-                this.commandsTable,
-                pollInterval,
-                builder.pgNotifyChannel,
-                builder.pgListenConnectionSupplier
-        );
+        Supplier<Connection> effectiveListenSupplier = builder.pgListenConnectionSupplier != null
+                ? builder.pgListenConnectionSupplier
+                : (channel != null && this.dialect.supportsPgNotify()
+                        ? () -> JdbcNudgeDispatcher.openPgListenConnection(this.dataSource)
+                        : null);
+        this.nudgeDispatcher = builder.nudgeDispatcher != null
+                ? builder.nudgeDispatcher
+                : new JdbcNudgeDispatcher(
+                        this.dataSource,
+                        this.dialect,
+                        this.commandsTable,
+                        pollInterval,
+                        pgFallbackPollInterval,
+                        channel,
+                        effectiveListenSupplier
+                );
+        this.turnWakeupChannel = (channel != null && this.dialect.supportsPgNotify())
+                ? new JdbcPgTurnWakeupChannel(this.dataSource, this.dialect, this.nudgeDispatcher, channel)
+                : null;
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initControlPlaneTables(this.dataSource, this.dialect, this.tablePrefix);
@@ -119,6 +145,19 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     public JdbcApprovalStore approvalStore() {
         return approvalStore;
+    }
+
+    /**
+     * Returns a {@link TurnWakeupChannel} sharing this control plane's PostgreSQL
+     * {@code LISTEN/NOTIFY} connection when {@code pgNotifyChannel} is configured and supported
+     * by the active {@link SqlDialect}.
+     */
+    public Optional<TurnWakeupChannel> turnWakeupChannel() {
+        return Optional.ofNullable(turnWakeupChannel);
+    }
+
+    JdbcNudgeDispatcher nudgeDispatcher() {
+        return nudgeDispatcher;
     }
 
     @Override
@@ -170,12 +209,14 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 + " claim_state, claimed_generation, claimed_at, created_at, target_incarnation)"
                 + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)";
 
-        try (Connection conn = dataSource.getConnection()) {
+        final String finalRunId = runId;
+        final String finalTargetTurnId = targetTurnId;
+        Boolean inserted = JdbcSupport.inTransaction(dataSource, conn -> {
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 ps.setString(1, command.commandId());
                 ps.setString(2, command.sessionId());
-                ps.setString(3, runId);
-                ps.setString(4, targetTurnId);
+                ps.setString(3, finalRunId);
+                ps.setString(4, finalTargetTurnId);
                 ps.setString(5, commandType);
                 ps.setString(6, command.actorId());
                 ps.setString(7, payloadJson);
@@ -183,17 +224,41 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
                 JdbcSupport.setTimestampUtc(ps, 9, Timestamp.from(command.createdAt()));
                 ps.setString(10, command.targetIncarnation());
                 ps.executeUpdate();
+                return Boolean.TRUE;
+            } catch (SQLException e) {
+                if (dialect.isDuplicateKeyException(e)) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException ignored) {
+                        // Transaction is discarded; duplicate idempotent publish returns false cleanly.
+                    }
+                    return Boolean.FALSE;
+                }
+                throw e;
             }
-            nudgeDispatcher.emitPgNotifyBestEffort(conn, command.sessionId());
-        } catch (SQLException e) {
-            if (dialect.isDuplicateKeyException(e)) {
-                return false;
-            }
-            throw new IllegalStateException("JDBC error publishing control command " + command.commandId(), e);
+        }, "JDBC error publishing control command " + command.commandId());
+
+        if (!Boolean.TRUE.equals(inserted)) {
+            return false;
         }
 
+        emitPgNotifyAfterCommit(command.sessionId());
         nudgeDispatcher.fireNudges(command.sessionId());
         return true;
+    }
+
+    private void emitPgNotifyAfterCommit(String payload) {
+        if (!nudgeDispatcher.isPgNotifyEnabled()) {
+            return;
+        }
+        try (Connection conn = dataSource.getConnection()) {
+            nudgeDispatcher.emitPgNotifyBestEffort(conn, payload);
+            if (!conn.getAutoCommit()) {
+                conn.commit();
+            }
+        } catch (SQLException | RuntimeException ex) {
+            LOG.debug("Best-effort post-commit pg_notify skipped for session '{}': {}", payload, ex.getMessage());
+        }
     }
 
     @Override
@@ -738,6 +803,9 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
     @Override
     public void close() {
+        if (turnWakeupChannel != null) {
+            turnWakeupChannel.close();
+        }
         nudgeDispatcher.close();
     }
 
@@ -876,9 +944,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
         private boolean schemaAutoInit = false;
         private Clock clock;
         private Duration pollInterval = DEFAULT_POLL_INTERVAL;
+        private Duration pgFallbackPollInterval = DEFAULT_PG_FALLBACK_POLL_INTERVAL;
         private String pgNotifyChannel;
         private Supplier<Connection> pgListenConnectionSupplier;
         private JdbcApprovalStore approvalStore;
+        private JdbcNudgeDispatcher nudgeDispatcher;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -913,11 +983,24 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
             return this;
         }
 
+        public Builder pgFallbackPollInterval(Duration pgFallbackPollInterval) {
+            this.pgFallbackPollInterval = Objects.requireNonNull(pgFallbackPollInterval, "pgFallbackPollInterval");
+            return this;
+        }
+
         public Builder pgNotifyChannel(String pgNotifyChannel) {
             this.pgNotifyChannel = pgNotifyChannel;
             return this;
         }
 
+        /**
+         * Supplies a dedicated PostgreSQL connection for {@code LISTEN}.
+         *
+         * <p>When omitted on a PostgreSQL dialect with {@code pgNotifyChannel} configured, defaults
+         * to {@code dataSource.getConnection()}. Because {@code LISTEN} holds one dedicated
+         * connection from the pool, deployments behind transaction-mode poolers (such as
+         * PgBouncer transaction pooling) should supply a direct session-mode connection.</p>
+         */
         public Builder pgListenConnectionSupplier(Supplier<Connection> pgListenConnectionSupplier) {
             this.pgListenConnectionSupplier = pgListenConnectionSupplier;
             return this;
@@ -925,6 +1008,11 @@ public final class JdbcRunControlPlane implements RunControlPlane, AutoCloseable
 
         public Builder approvalStore(JdbcApprovalStore approvalStore) {
             this.approvalStore = approvalStore;
+            return this;
+        }
+
+        Builder nudgeDispatcher(JdbcNudgeDispatcher nudgeDispatcher) {
+            this.nudgeDispatcher = nudgeDispatcher;
             return this;
         }
 
