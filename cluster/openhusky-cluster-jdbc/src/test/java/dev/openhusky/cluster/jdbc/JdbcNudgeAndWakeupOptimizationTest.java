@@ -201,19 +201,24 @@ class JdbcNudgeAndWakeupOptimizationTest {
                 .pgFallbackPollInterval(Duration.ofSeconds(4))
                 .build()) {
 
-            TurnWakeupChannel channel = cluster.turnWakeupChannel().orElseThrow();
+            JdbcPgTurnWakeupChannel channel = assertInstanceOf(
+                    JdbcPgTurnWakeupChannel.class, cluster.turnWakeupChannel().orElseThrow());
             assertSame(channel, cluster.turnStore().wakeupChannel().orElseThrow());
 
-            // Rapid burst of 20 work publishes within 10ms throttle window collapses into 1 pg_notify
+            // 固定相对时间，避免首次 JDBC 调用耗时跨过节流边界。
+            long start = System.nanoTime();
+            long window = TimeUnit.MILLISECONDS.toNanos(10);
+            String work = "openhusky_wakeup:" + JdbcNudgeDispatcher.TURN_WORK_PAYLOAD;
             for (int i = 0; i < 20; i++) {
-                channel.publishWorkAvailable();
+                channel.publishWorkAvailableAt(start + i * window / 20);
             }
-            long workCount = emittedPayloads.stream()
-                    .filter(s -> s.equals("openhusky_wakeup:" + JdbcNudgeDispatcher.TURN_WORK_PAYLOAD))
-                    .count();
-            assertEquals(1, workCount, "10ms CAS throttle should coalesce burst publishWorkAvailable() calls");
+            channel.publishWorkAvailableAt(start + window - 1);
+            assertEquals(List.of(work), emittedPayloads);
 
-            // Terminal hints are NOT throttled across distinct turns
+            channel.publishWorkAvailableAt(start + window);
+            channel.publishWorkAvailableAt(start + window);
+            assertEquals(List.of(work, work), emittedPayloads);
+
             channel.publishTurnTerminal("turn-a");
             channel.publishTurnTerminal("turn-b");
             assertTrue(emittedPayloads.contains("openhusky_wakeup:" + JdbcNudgeDispatcher.TURN_TERM_PREFIX + "turn-a"));

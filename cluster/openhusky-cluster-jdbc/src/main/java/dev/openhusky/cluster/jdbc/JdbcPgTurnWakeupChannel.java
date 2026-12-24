@@ -56,11 +56,14 @@ final class JdbcPgTurnWakeupChannel implements TurnWakeupChannel {
 
     @Override
     public void publishWorkAvailable() {
+        publishWorkAvailableAt(System.nanoTime());
+    }
+
+    void publishWorkAvailableAt(long now) {
         if (closed || pgNotifyChannel == null || !dialect.supportsPgNotify()) {
             return;
         }
         if (workThrottleNanos > 0L) {
-            long now = System.nanoTime();
             long prev = lastWorkNotifyNanos.get();
             if ((now - prev) >= 0L && (now - prev) < workThrottleNanos) {
                 return;
