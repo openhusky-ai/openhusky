@@ -75,6 +75,35 @@ try (McpHttpServer http = McpHttpServer.start(mcpServer, 8088)) {
 }
 ```
 
+## Progressive Tool Discovery with MCP (RFC-032)
+
+For a configured McpToolkit, classify adapters by server so newly advertised tools follow the same policy. The example keeps GitHub tools discoverable and subjects writes to approval.
+
+```java
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentRuntime;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolDiscoveryConfig.Exposure;
+import dev.openhusky.mcp.McpToolAdapter;
+
+ToolDiscoveryConfig discovery = ToolDiscoveryConfig.builder()
+        .classifier(tool -> tool instanceof McpToolAdapter adapter
+                && "github".equals(adapter.client().serverName())
+                ? Exposure.deferred("github")
+                : Exposure.direct())
+        .build();
+
+AgentRuntime runtime = AgentRuntime.builder()
+        .model(model)
+        .provider(provider)
+        .toolProvider(toolkit.asToolProvider())
+        .toolDiscovery(discovery)
+        .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+        .build();
+```
+
+Configure an approval handler or suspended approvals to run writes. The runtime still resolves the host catalog under RFC-020. Discovery reduces the tool definitions sent to the model.
+
 ## Testing
 
 ```bash

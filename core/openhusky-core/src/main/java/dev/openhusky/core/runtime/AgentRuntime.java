@@ -27,6 +27,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
 import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionQuery;
@@ -553,6 +554,7 @@ public final class AgentRuntime implements AutoCloseable {
     }
     public String defaultProfileId() { return definition.defaultProfileId; }
     public int maxHandoffsPerRun() { return definition.maxHandoffsPerRun; }
+    public ToolDiscoveryConfig toolDiscovery() { return definition.toolDiscovery; }
 
     public static final class Builder {
         private final DefinitionDraft draft;
@@ -1031,6 +1033,12 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder maxHandoffsPerRun(int maxHandoffsPerRun) {
             draft.maxHandoffsPerRun(maxHandoffsPerRun);
+            return this;
+        }
+
+        /** Configures progressive tool discovery (RFC-032). Pass {@code null} to disable. */
+        public Builder toolDiscovery(ToolDiscoveryConfig toolDiscovery) {
+            draft.toolDiscovery = toolDiscovery;
             return this;
         }
 

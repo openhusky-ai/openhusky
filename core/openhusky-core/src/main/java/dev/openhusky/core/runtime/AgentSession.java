@@ -1052,14 +1052,19 @@ public final class AgentSession {
                         sessionId, principal, compactBinding.model(), projection.state(), resolutionAttrs);
                 catalog = ResolvedToolCatalog.resolve(runtime, activeProfile, compactConfig, resolutionContext);
             } catch (RuntimeException ex) {
+                if (runtime.toolDiscovery() != null) {
+                    throw ex;
+                }
                 LOG.warn("ToolProvider resolution failed during manual compactNow for session '{}'; "
                         + "falling back to static tools: {}", sessionId, ex.getMessage(), ex);
                 catalog = runtime.staticToolCatalog();
             }
             List<ToolSpec> visibleTools = catalog.visibleSpecs(policy);
-            String systemPrompt = ProfileResolver.resolveSystemPrompt(
-                    runtime, activeProfile, compactConfig,
-                    new AgentRuntime.SessionContext(sessionId, principal, compactBinding.model(), projection.state()));
+            String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(
+                    ProfileResolver.resolveSystemPrompt(
+                            runtime, activeProfile, compactConfig,
+                            new AgentRuntime.SessionContext(sessionId, principal, compactBinding.model(), projection.state())),
+                    catalog.catalogAppendix(policy));
             ContextStrategy strategy = compactConfig.contextStrategy();
             ContextPipeline.PreparedContext prepared = strategy.prepare(new ContextStrategy.Request(
                     sessionId,

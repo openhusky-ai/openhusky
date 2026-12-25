@@ -5,6 +5,7 @@ import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
 import dev.openhusky.core.tool.ToolProvider;
 import dev.openhusky.core.tool.ToolResolutionContext;
 
@@ -15,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Step-scoped frozen immutable tool catalog combining static {@link AgentRuntime#tools()}
@@ -33,10 +35,18 @@ final class ResolvedToolCatalog {
 
     private final Map<String, AgentTool> toolsByName;
     private final List<AgentTool> orderedTools;
+    private final ToolDiscoveryView discoveryView;
 
     private ResolvedToolCatalog(Map<String, AgentTool> toolsByName, List<AgentTool> orderedTools) {
+        this(toolsByName, orderedTools, null);
+    }
+
+    private ResolvedToolCatalog(Map<String, AgentTool> toolsByName,
+                                List<AgentTool> orderedTools,
+                                ToolDiscoveryView discoveryView) {
         this.toolsByName = toolsByName;
         this.orderedTools = orderedTools;
+        this.discoveryView = discoveryView;
     }
 
     static ResolvedToolCatalog staticOnly(Map<String, AgentTool> staticTools) {
@@ -70,24 +80,27 @@ final class ResolvedToolCatalog {
         List<ToolProvider> runProviders = runConfig != null ? runConfig.toolProviders() : List.of();
         List<AgentTool> extraTools = runConfig != null ? runConfig.extraTools() : List.of();
         Predicate<AgentTool> filter = runConfig != null ? runConfig.toolFilter() : null;
+        boolean reserveSearchTool = runtime.toolDiscovery() != null;
 
-        // Zero-allocation fast path when no dynamic sources or filters are active.
+        // Zero-allocation fast path when no dynamic sources, filters, or discovery are active.
         if (runtimeProviders.isEmpty() && runProviders.isEmpty() && extraTools.isEmpty() && filter == null) {
-            return runtime.staticToolCatalog();
+            ResolvedToolCatalog base = runtime.staticToolCatalog();
+            return reserveSearchTool ? decorateForDiscovery(runtime, null, runConfig, context, base, null) : base;
         }
 
         Map<String, AgentTool> staticTools = runtime.tools();
         Map<String, AgentTool> dynamicByName = new LinkedHashMap<>();
 
         for (int i = 0, n = runtimeProviders.size(); i < n; i++) {
-            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName);
+            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
         }
         for (int i = 0, n = runProviders.size(); i < n; i++) {
-            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName);
+            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
         }
-        collectDynamic(extraTools, staticTools, dynamicByName);
+        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool);
 
-        return freezeCatalog(staticTools, dynamicByName, filter);
+        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter);
+        return reserveSearchTool ? decorateForDiscovery(runtime, null, runConfig, context, base, filter) : base;
     }
 
     private static ResolvedToolCatalog resolveForProfile(AgentRuntime runtime,
@@ -111,28 +124,97 @@ final class ResolvedToolCatalog {
         List<ToolProvider> runProviders = runConfig != null ? runConfig.toolProviders() : List.of();
         List<AgentTool> extraTools = runConfig != null ? runConfig.extraTools() : List.of();
         Predicate<AgentTool> filter = runConfig != null ? runConfig.toolFilter() : null;
+        boolean reserveSearchTool = runtime.toolDiscovery() != null;
 
         if (profileProviders.isEmpty()
                 && runtimeProviders.isEmpty()
                 && runProviders.isEmpty()
                 && extraTools.isEmpty()
                 && filter == null) {
-            return staticOnly(staticTools);
+            ResolvedToolCatalog base = staticOnly(staticTools);
+            return reserveSearchTool ? decorateForDiscovery(runtime, profile, runConfig, context, base, null) : base;
         }
 
         Map<String, AgentTool> dynamicByName = new LinkedHashMap<>();
         for (int i = 0, n = profileProviders.size(); i < n; i++) {
-            collectDynamic(profileProviders.get(i).resolve(context), staticTools, dynamicByName);
+            collectDynamic(profileProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
         }
         for (int i = 0, n = runtimeProviders.size(); i < n; i++) {
-            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName);
+            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
         }
         for (int i = 0, n = runProviders.size(); i < n; i++) {
-            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName);
+            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
         }
-        collectDynamic(extraTools, staticTools, dynamicByName);
+        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool);
 
-        return freezeCatalog(staticTools, dynamicByName, filter);
+        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter);
+        return reserveSearchTool ? decorateForDiscovery(runtime, profile, runConfig, context, base, filter) : base;
+    }
+
+    private static ResolvedToolCatalog decorateForDiscovery(AgentRuntime runtime,
+                                                            AgentProfile activeProfile,
+                                                            EffectiveRunConfig runConfig,
+                                                            ToolResolutionContext context,
+                                                            ResolvedToolCatalog base,
+                                                            Predicate<AgentTool> filter) {
+        ToolDiscoveryConfig config = runtime.toolDiscovery();
+        if (config == null || base.orderedTools.isEmpty()) {
+            return base;
+        }
+
+        List<ToolDiscoveryIndex.Candidate> directTools = new ArrayList<>();
+        List<ToolDiscoveryIndex.Candidate> discoverableTools = new ArrayList<>();
+        for (int i = 0, n = base.orderedTools.size(); i < n; i++) {
+            AgentTool tool = base.orderedTools.get(i);
+            ToolDiscoveryConfig.Exposure exposure = ToolDiscoveryView.classifyRespectingHandoff(config, tool);
+            ToolDiscoveryIndex.Candidate candidate = new ToolDiscoveryIndex.Candidate(tool, exposure, i);
+            if (exposure.isDiscoverable()) {
+                discoverableTools.add(candidate);
+            } else {
+                directTools.add(candidate);
+            }
+        }
+
+        String activeProfileId = activeProfile != null ? activeProfile.id() : null;
+        String scopeFingerprint = ToolDiscoveryState.computeScopeFingerprint(
+                context != null ? context.principal() : null,
+                activeProfileId);
+
+        Supplier<AgentSession.PolicyState> effectivePolicySupplier = runConfig != null
+                ? ProfileResolver.resolvePolicyStateSupplier(activeProfile, runConfig)
+                : null;
+        PermissionPolicy activePolicy = effectivePolicySupplier != null
+                ? AgentLoop.effectivePolicyState(runtime, effectivePolicySupplier).policy()
+                : null;
+
+        // Synthesize step-private search_tools only from currently non-DENY discoverable candidates.
+        List<ToolDiscoveryIndex.Candidate> initialAllowedCandidates = new ArrayList<>(discoverableTools.size());
+        for (int i = 0, n = discoverableTools.size(); i < n; i++) {
+            ToolDiscoveryIndex.Candidate c = discoverableTools.get(i);
+            if (activePolicy == null
+                    || ToolInvocationRunner.evaluatePermission(activePolicy, c.tool()) != PermissionPolicy.Decision.DENY) {
+                initialAllowedCandidates.add(c);
+            }
+        }
+
+        ToolSearchTool searchTool = null;
+        Map<String, AgentTool> catalogMap = base.toolsByName;
+        if (!initialAllowedCandidates.isEmpty()) {
+            ToolSearchTool candidateSearch = new ToolSearchTool(
+                    config, initialAllowedCandidates, scopeFingerprint, effectivePolicySupplier);
+            if (filter == null || filter.test(candidateSearch)) {
+                searchTool = candidateSearch;
+                Map<String, AgentTool> copy = new LinkedHashMap<>(base.toolsByName.size() + 1);
+                copy.putAll(base.toolsByName);
+                copy.put(ToolDiscoveryConfig.SEARCH_TOOL_NAME, searchTool);
+                catalogMap = Collections.unmodifiableMap(copy);
+            }
+        }
+
+        Map<String, Map<String, Object>> state = context != null ? context.state() : Map.of();
+        ToolDiscoveryView view = new ToolDiscoveryView(
+                config, directTools, discoverableTools, scopeFingerprint, state, searchTool);
+        return new ResolvedToolCatalog(catalogMap, base.orderedTools, view);
     }
 
     private static ResolvedToolCatalog freezeCatalog(Map<String, AgentTool> staticTools,
@@ -167,7 +249,8 @@ final class ResolvedToolCatalog {
 
     private static void collectDynamic(List<AgentTool> candidates,
                                        Map<String, AgentTool> staticTools,
-                                       Map<String, AgentTool> dynamicByName) {
+                                       Map<String, AgentTool> dynamicByName,
+                                       boolean reserveSearchTool) {
         if (candidates == null || candidates.isEmpty()) {
             return;
         }
@@ -182,6 +265,10 @@ final class ResolvedToolCatalog {
                         "Dynamic AgentTool must provide a non-null, non-blank ToolSpec name: " + candidate);
             }
             String name = spec.name();
+            if (reserveSearchTool && ToolDiscoveryConfig.SEARCH_TOOL_NAME.equals(name)) {
+                throw new IllegalStateException(
+                        "Dynamic tool '" + name + "' conflicts with reserved tool discovery entry (RFC-032)");
+            }
             if (staticTools.containsKey(name)) {
                 throw new IllegalStateException(
                         "Dynamic tool '" + name + "' conflicts with statically registered tool");
@@ -207,6 +294,9 @@ final class ResolvedToolCatalog {
     }
 
     List<ToolSpec> visibleSpecs(PermissionPolicy policy) {
+        if (discoveryView != null) {
+            return discoveryView.visibleSpecs(policy);
+        }
         if (orderedTools.isEmpty()) {
             return List.of();
         }
@@ -218,6 +308,14 @@ final class ResolvedToolCatalog {
             }
         }
         return specs.isEmpty() ? List.of() : List.copyOf(specs);
+    }
+
+    String catalogAppendix(PermissionPolicy policy) {
+        return discoveryView != null ? discoveryView.catalogAppendix(policy) : "";
+    }
+
+    static String appendCatalogAppendix(String baseSystemPrompt, String appendix) {
+        return ToolDiscoveryView.appendCatalogAppendix(baseSystemPrompt, appendix);
     }
 
     boolean isEmpty() {

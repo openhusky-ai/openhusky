@@ -12,6 +12,7 @@ import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime.SessionContext;
 import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
 import dev.openhusky.core.tool.ToolProvider;
 
 import java.time.Duration;
@@ -86,6 +87,7 @@ public final class AgentDefinition {
     public Map<String, AgentProfile> profiles() { return definition.profiles; }
     public String defaultProfileId() { return definition.defaultProfileId; }
     public int maxHandoffsPerRun() { return definition.maxHandoffsPerRun; }
+    public ToolDiscoveryConfig toolDiscovery() { return definition.toolDiscovery; }
 
     public static final class Builder {
         private final DefinitionDraft draft;
@@ -296,6 +298,12 @@ public final class AgentDefinition {
 
         public Builder maxHandoffsPerRun(int maxHandoffsPerRun) {
             draft.maxHandoffsPerRun(maxHandoffsPerRun);
+            return this;
+        }
+
+        /** Configures progressive tool discovery (RFC-032). Pass {@code null} to disable. */
+        public Builder toolDiscovery(ToolDiscoveryConfig toolDiscovery) {
+            draft.toolDiscovery = toolDiscovery;
             return this;
         }
 

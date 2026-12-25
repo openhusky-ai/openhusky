@@ -206,10 +206,14 @@ final class ModelStepExecutor {
                 sessionId, principal, model, projection.state(), resolutionAttrs);
         ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
                 runtime, activeProfile, stepRunConfig, resolutionContext);
-        List<ToolSpec> visibleTools = resolveVisibleTools(toolCatalog, stepRunConfig, forceNoTools);
-        String systemPrompt = ProfileResolver.resolveSystemPrompt(
-                runtime, activeProfile, stepRunConfig,
-                new AgentRuntime.SessionContext(sessionId, principal, model, projection.state()));
+        PermissionPolicy stepPolicy = AgentLoop.effectivePolicyState(runtime, stepRunConfig.policyStateSupplier()).policy();
+        List<ToolSpec> visibleTools = forceNoTools ? List.of() : toolCatalog.visibleSpecs(stepPolicy);
+        String catalogAppendix = forceNoTools ? "" : toolCatalog.catalogAppendix(stepPolicy);
+        String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(
+                ProfileResolver.resolveSystemPrompt(
+                        runtime, activeProfile, stepRunConfig,
+                        new AgentRuntime.SessionContext(sessionId, principal, model, projection.state())),
+                catalogAppendix);
 
         ContextStrategy.Request contextRequest = new ContextStrategy.Request(
                 sessionId, principal, branch, projection, model, llmClient,
@@ -263,9 +267,11 @@ final class ModelStepExecutor {
             }
             Map<String, Map<String, Object>> retryState = retryProjection.state();
             String retrySystemPrompt = prepared.compacted()
-                    ? ProfileResolver.resolveSystemPrompt(
-                            runtime, activeProfile, stepRunConfig,
-                            new AgentRuntime.SessionContext(sessionId, principal, model, retryState))
+                    ? ResolvedToolCatalog.appendCatalogAppendix(
+                            ProfileResolver.resolveSystemPrompt(
+                                    runtime, activeProfile, stepRunConfig,
+                                    new AgentRuntime.SessionContext(sessionId, principal, model, retryState)),
+                            catalogAppendix)
                     : systemPrompt;
             ContextStrategy.Request emergencyRequest = new ContextStrategy.Request(
                     sessionId, principal, emergencyBranch, retryProjection, model, llmClient,
@@ -310,19 +316,12 @@ final class ModelStepExecutor {
                 Map.of(), runConfig.toolAttributes());
         ResolvedToolCatalog catalog = ResolvedToolCatalog.resolve(
                 runtime, runConfig, new ToolResolutionContext(sessionId, principal, model, state, resolutionAttrs));
-        List<ToolSpec> visibleTools = resolveVisibleTools(catalog, runConfig, forceNoTools);
-        String systemPrompt = resolveSystemPrompt(model, runConfig, state);
-        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, messages, responseFormat);
-    }
-
-    private List<ToolSpec> resolveVisibleTools(ResolvedToolCatalog toolCatalog,
-                                               EffectiveRunConfig runConfig,
-                                               boolean forceNoTools) {
-        if (forceNoTools) {
-            return List.of();
-        }
         PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
-        return toolCatalog.visibleSpecs(policy);
+        List<ToolSpec> visibleTools = forceNoTools ? List.of() : catalog.visibleSpecs(policy);
+        String catalogAppendix = forceNoTools ? "" : catalog.catalogAppendix(policy);
+        String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(
+                resolveSystemPrompt(model, runConfig, state), catalogAppendix);
+        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, messages, responseFormat);
     }
 
     private String resolveSystemPrompt(ModelSpec model,

@@ -41,6 +41,7 @@ import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.Tool;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolExecutionMode;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.InMemorySessionStore;
 import dev.openhusky.session.SessionEntry;
@@ -746,6 +747,67 @@ class DurableTurnEngineFaultInjectionTest {
             TurnRecord done = durable.getTurn(ALICE, t.turnId()).orElseThrow();
             assertEquals(TurnStatus.COMPLETED, done.status());
             assertEquals(1, llmCalls.get());
+        }
+    }
+
+    @Test
+    void crashAfterFirstSearchCommitRestoresActivationAndContinuesBatch() {
+        DurableHarness h = new DurableHarness();
+        AtomicInteger commits = new AtomicInteger();
+        List<List<String>> declarations = new CopyOnWriteArrayList<>();
+        LlmProvider provider = (request, signal, sink) -> {
+            declarations.add(request.tools().stream().map(ToolSpec::name).toList());
+            if (declarations.size() == 1) {
+                return new ChatResponse(new Message.AssistantMessage(List.of(
+                        new ContentBlock.ToolCallBlock("s1", "search_tools", "{\"names\":[\"orders\"]}"),
+                        new ContentBlock.ToolCallBlock("s2", "search_tools", "{\"names\":[\"returns\"]}")),
+                        StopReason.TOOL_USE, TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+            }
+            return new ChatResponse(Message.AssistantMessage.text("done"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+        };
+        ToolExecutionJournal crashingJournal = new InterceptingJournal(h.journal) {
+            @Override
+            public JournalCommitResult recordFinishedAtomic(String sessionId, DurableOwnership ownership,
+                                                            ToolInvocationId invocationId, int stepIndex,
+                                                            String toolName, String approvalId,
+                                                            String effectiveArgumentsJson, String effectiveArgsDigest,
+                                                            ToolRecoveryPolicy recoveryPolicySnapshot,
+                                                            JournalEntryStatus terminalStatus,
+                                                            JournalResultPayload resultPayload,
+                                                            HandoffCommitSpec handoffSpec, Instant nowOverride) {
+                JournalCommitResult res = super.recordFinishedAtomic(sessionId, ownership, invocationId, stepIndex,
+                        toolName, approvalId, effectiveArgumentsJson, effectiveArgsDigest,
+                        recoveryPolicySnapshot, terminalStatus, resultPayload, handoffSpec, nowOverride);
+                if (commits.incrementAndGet() == 1) {
+                    throw new DurableInfrastructureException("Crash right after first search commit");
+                }
+                return res;
+            }
+        };
+
+        var discovery = ToolDiscoveryConfig.builder()
+                .classifier(t -> ToolDiscoveryConfig.Exposure.deferred("sales")).build();
+        try (AgentRuntime runtime = AgentRuntime.builder().provider(provider).model(MODEL)
+                .toolDiscovery(discovery).permissionPolicy(PermissionPolicy.allowAll())
+                .tools(tool("orders", ToolExecutionMode.SEQUENTIAL, true, ToolRecoveryPolicy.AUTO_RETRY,
+                                (ctx, args) -> fail("Search must not execute orders")),
+                        tool("returns", ToolExecutionMode.SEQUENTIAL, true, ToolRecoveryPolicy.AUTO_RETRY,
+                                (ctx, args) -> fail("Search must not execute returns")))
+                .sessionStore(h.sessionStore).leaseManager(h.leaseManager).controlPlane(h.controlPlane)
+                .turnStore(h.turnStore).toolExecutionJournal(crashingJournal).approvalStore(h.approvalStore)
+                .build();
+             DurableTurnRuntime worker = DurableTurnRuntime.builder(runtime)
+                     .autoStart(false).clock(h.clock).baseRetryBackoff(Duration.ZERO).build()) {
+            var turn = worker.submit(ALICE, TurnSubmission.text("search-crash", "go"));
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(1, commits.get());
+            assertEquals(1, declarations.size());
+            assertTrue(worker.processNextTurnOnce());
+            assertEquals(TurnStatus.COMPLETED, worker.getTurn(ALICE, turn.turnId()).orElseThrow().status());
+            assertEquals(2, commits.get());
+            assertEquals(2, h.sessionStore.getActiveBranch("search-crash").stream()
+                    .filter(SessionEntry.StatePatchEntry.class::isInstance).count());
+            assertEquals(List.of(List.of("search_tools"), List.of("search_tools", "orders", "returns")), declarations);
         }
     }
 

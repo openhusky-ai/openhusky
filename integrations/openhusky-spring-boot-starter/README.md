@@ -205,6 +205,50 @@ Use explicit Java assembly or separate deployments for [independent durable agen
 | `openhusky.otel.*` & `metrics.micrometer.*` | `agent-name`, `content-capture-mode`, `max-captured-chars`, `record-lifecycle-span-events`, `metrics-enabled` (`true`), plus automatic Micrometer `/actuator/prometheus` counters/timers (`openhusky.metrics.micrometer.enabled`). |
 | `openhusky.agui.*` / `a2a.*` / `devui.*` | Fail-closed MVC SSE endpoints, heartbeat/timeout settings, `allow-anonymous` (`false`), and opt-in `openhusky.devui.enabled` (`false`, `path: /openhusky-ui`). |
 
+## Progressive Tool Discovery Customizers (RFC-032)
+
+The example enables discovery only for the `ops` agent. To apply the same configuration globally, replace the named customizer with an `AgentRuntimeCustomizer` bean that returns `builder -> builder.toolDiscovery(config)`.
+
+```java
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolDiscoveryConfig.Exposure;
+import dev.openhusky.spring.NamedAgentRuntimeCustomizer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+class ToolDiscoverySpringConfig {
+
+    @Bean
+    ToolDiscoveryConfig defaultToolDiscovery() {
+        return ToolDiscoveryConfig.builder()
+                .classifier(tool -> {
+                    String name = tool.spec().name();
+                    if (name.startsWith("order_")) {
+                        return Exposure.summary("orders");
+                    }
+                    if (name.startsWith("mcp__github__")) {
+                        return Exposure.deferred("github");
+                    }
+                    return Exposure.direct();
+                })
+                .maxCatalogBytes(4096)
+                .maxActiveTools(16)
+                .maxActiveBytes(65_536)
+                .build();
+    }
+
+    @Bean
+    NamedAgentRuntimeCustomizer opsAgentToolDiscoveryCustomizer(ToolDiscoveryConfig config) {
+        return (agentName, builder) -> {
+            if ("ops".equals(agentName)) {
+                builder.toolDiscovery(config);
+            }
+        };
+    }
+}
+```
+
 ## Testing
 
 ```bash

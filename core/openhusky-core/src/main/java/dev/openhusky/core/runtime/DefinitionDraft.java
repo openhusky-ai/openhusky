@@ -13,6 +13,7 @@ import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime.SessionContext;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.AnnotatedToolScanner;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
 import dev.openhusky.core.tool.ToolProvider;
 
 import java.time.Duration;
@@ -51,6 +52,7 @@ final class DefinitionDraft {
     final Map<String, AgentProfile> profiles;
     String defaultProfileId;
     int maxHandoffsPerRun;
+    ToolDiscoveryConfig toolDiscovery;
 
     DefinitionDraft() {
         systemPrompt(null);
@@ -94,6 +96,7 @@ final class DefinitionDraft {
         profiles = snapshot ? immutableMap(source.profiles) : new LinkedHashMap<>(source.profiles);
         defaultProfileId = source.defaultProfileId;
         maxHandoffsPerRun = source.maxHandoffsPerRun;
+        toolDiscovery = source.toolDiscovery;
     }
 
     DefinitionDraft copy() {
@@ -269,6 +272,20 @@ final class DefinitionDraft {
     }
 
     private void validateStructure() {
+        if (toolDiscovery != null) {
+            if (tools.containsKey(ToolDiscoveryConfig.SEARCH_TOOL_NAME)) {
+                throw new IllegalStateException(
+                        "Static tool '" + ToolDiscoveryConfig.SEARCH_TOOL_NAME
+                                + "' conflicts with reserved tool discovery entry (RFC-032)");
+            }
+            for (AgentProfile profile : profiles.values()) {
+                if (profile.tools().containsKey(ToolDiscoveryConfig.SEARCH_TOOL_NAME)) {
+                    throw new IllegalStateException(
+                            "Profile '" + profile.id() + "' static tool '" + ToolDiscoveryConfig.SEARCH_TOOL_NAME
+                                    + "' conflicts with reserved tool discovery entry (RFC-032)");
+                }
+            }
+        }
         if (defaultProfileId != null && !profiles.containsKey(defaultProfileId)) {
             throw new IllegalStateException(
                     "defaultProfileId '" + defaultProfileId + "' is not registered in AgentRuntime.profiles()");

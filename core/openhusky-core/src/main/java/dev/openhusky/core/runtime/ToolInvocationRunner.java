@@ -183,6 +183,13 @@ final class ToolInvocationRunner {
             return policy.evaluateExplicitRule(tool.spec().name())
                     .orElse(PermissionPolicy.Decision.ALLOW);
         }
+        if (tool instanceof ToolSearchTool) {
+            return policy.evaluateExplicitRule(tool.spec().name())
+                    .map(d -> d == PermissionPolicy.Decision.ALLOW
+                            ? PermissionPolicy.Decision.ALLOW
+                            : PermissionPolicy.Decision.DENY)
+                    .orElse(PermissionPolicy.Decision.ALLOW);
+        }
         return policy.evaluate(tool);
     }
 

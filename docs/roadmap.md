@@ -44,7 +44,8 @@
 | **P0** | **RFC-029** | **统一 Direct 与 Durable 主循环（`TurnExecutionHost`）** | `openhusky-core` | ✅ **已实现**（[RFC-029](rfc/029-unified-agent-loop-and-execution-host.md)）：Direct 与 Durable 共享同一套 4 阶段 `AgentLoop.runTurn` 推理内核（`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`），退场重复的 `DurableTurnExecutor`，零 Direct 额外开销 |
 | **P1** | **RFC-030** | **Durable 跨 Pod 唤醒接缝与纯 JDBC 高频轮询降压** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-030](rfc/030-durable-wakeup-seam-and-jdbc-polling-optimization.md)）：微内核新增极简跨 Pod 唤醒接缝 `TurnWakeupChannel` 与 Worker 空载指数退避；`ScheduleDispatcher` 按 `nextDueAt` 动态睡眠；`JdbcEventStreamPoller` 批量 `IN (...)` 拉取 + `DurableAgUiStreamBridge` 高频 token 微批合并；PG `LISTEN/NOTIFY` 健康态自动降频兜底并统一唤醒 Durable Worker；补齐本机 H2 文件模式一键开发实践 |
 | **P1** | **RFC-031** | **PG/MySQL + Redis 混合集群加速** | `cluster/openhusky-cluster-redis`, `openhusky-agui`, `openhusky-spring-boot-starter`, `openhusky-bom` | 🧪 [已实现，待发布](rfc/031-redis-hybrid-cluster-overlay.md)。JDBC 负责业务持久化，Redis 加速事件回放、控制通知、任务唤醒和跨 Pod 租户配额。 |
-| **P2** | **RFC-032+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `DeferredToolCatalog` / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
+| **P1** | **RFC-032** | **渐进式工具发现与按需加载** | `core/openhusky-core` | [已实现并通过本机验收，待发布](rfc/032-progressive-tool-discovery.md)。按权限生成精简目录，搜索后加载完整 Schema，支持会话恢复。 |
+| **P2** | **RFC-033+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
 ---
 
@@ -200,7 +201,13 @@
 
 ---
 
-### 第三梯队（P2）：多云、多模态与生态外环扩展池（RFC-032+，按需启动）
+#### RFC-032 · [渐进式工具发现](rfc/032-progressive-tool-discovery.md)
+
+高频工具保持常驻，低频工具按名称、摘要或分组发现。模型使用 `search_tools` 选择工具，下一轮按原生协议调用。限制激活数量和字节数，恢复时重新校验当前工具及权限。
+
+---
+
+### 第三梯队（P2）：多云、多模态与生态外环扩展池（RFC-033+，按需启动）
 
 所有条目均严格隔离在独立外环模块或可选扩展点中，不增加核心复杂度：
 
@@ -213,9 +220,8 @@
 4. **可选前端流式协议适配**：
    - Vercel AI SDK v5/v6 UI Message Stream（`x-vercel-ai-ui-message-stream: v1`）薄编码器 + 默认关闭的 Spring MVC 端点；
    - 可选 OpenAI-Compatible `/v1/chat/completions` Agent-as-Model 兼容网关（默认关闭，支持 `model` 字段路由到 `OpenHuskyAgentRegistry`）。
-5. **外环专业存储 / 大工具集 / 商业数据库按需扩展**：
+5. **外环专业存储 / 商业数据库按需扩展**：
    - `extensions/openhusky-artifact-s3`（纯 JDK 对接 S3 / MinIO / OSS）与 `extensions/openhusky-memory-mem0`（纯 JDK 对接 Mem0 / ReMe）；
-   - `DeferredToolCatalog` / `search_tools` 元工具（服务 50+ 超大 MCP 目录的按需加载）；
    - `EmbeddingModel` 轻量 SPI（随语义记忆模块同步引入，不提前空建）；
    - `SqlDialect` 社区/企业方言包（Oracle / SQL Server / 达梦等）；
    - `McpElicitationHandler` 可选阻塞 Hook（视 MCP 无状态交互规范成熟度决定）；
@@ -242,8 +248,9 @@ Wave 2 (P1 · 完整闭环、Durable 运行时与 1.0 收敛 — 已发布 0.7.0
 
 Wave 3 (P1 · 分布式热路径降压与开箱即用集群套餐 — 下一步推进)
   ├── ✅ RFC-030：Durable 跨 Pod 唤醒接缝 + Worker 空载退避 + JDBC 批量读/写微批 + PG NOTIFY 降频
-  └── 🧪 RFC-031：cluster/openhusky-cluster-redis（RedisClusterOverlay + Streams/PubSub/Wakeup/Lua Quota）
+  ├── 🧪 RFC-031：cluster/openhusky-cluster-redis（RedisClusterOverlay + Streams/PubSub/Wakeup/Lua Quota）
+  └── 🧪 RFC-032：渐进式工具发现与按需加载
 
 Wave 4 (P2 · 多云、多模态与生态外环扩展 — 按需启动)
-  └── RFC-032+：openhusky-ai-bedrock / Audio & Video / cluster-sqlite / Vercel & OpenAI 适配 / S3 & Mem0
+  └── RFC-033+：openhusky-ai-bedrock / Audio & Video / cluster-sqlite / Vercel & OpenAI 适配 / S3 & Mem0
 ```

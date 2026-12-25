@@ -95,6 +95,53 @@ RunResult result = session.prompt("Please check invoice #9012 and issue a refund
 });
 ```
 
+## Progressive Tool Discovery (RFC-032)
+
+Discovery is **off by default**. For a large catalog, keep common tools `DIRECT`, provide a one-line `SUMMARY` for occasional actions, and group infrequent tools under `DEFERRED`. Enable it on either `AgentDefinition.Builder` or `AgentRuntime.Builder`. The example assumes an existing model and collection of tools named `localTools`.
+
+```java
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.runtime.AgentDefinition;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolDiscoveryConfig.Exposure;
+
+ToolDiscoveryConfig discovery = ToolDiscoveryConfig.builder()
+        .classifier(tool -> {
+            String name = tool.spec().name();
+            if (name.startsWith("local_")) {
+                return Exposure.direct();              // Always send full declaration
+            }
+            if (name.startsWith("order_")) {
+                return Exposure.summary("orders");     // First line (<=160 code points) in catalog
+            }
+            if (name.startsWith("mcp__github__")) {
+                return Exposure.deferred("github");    // Only group name shown once until loaded
+            }
+            return Exposure.direct();                  // null also normalizes to DIRECT
+        })
+        .maxCatalogBytes(4096)   // Must be >= 256 (UTF-8 bytes, includes header & truncation notice)
+        .maxActiveTools(16)      // Positive limit on concurrently activated tools
+        .maxActiveBytes(65_536)  // Compact JSON UTF-8 byte budget for activated ToolSpecs (not token count)
+        .build();
+
+AgentDefinition definition = AgentDefinition.builder("support")
+        .model(model)
+        .tools(localTools)
+        .toolDiscovery(discovery)
+        .permissionPolicy(PermissionPolicy.requireApprovalForWrites())
+        .build();
+```
+
+The model can call `search_tools({"query":"order status"})` or request exact names with `search_tools({"names":["order_get"]})`. Keyword search uses BM25 over names, groups and descriptions. It returns up to eight hits by default. Only keyword queries support `limit` (1–32 by default). The next model request contains the admitted tools with their current schemas. The model then calls them normally.
+
+- **Permissions.** Enabling discovery reserves `search_tools`. The runtime includes the search tool and catalog only if eligible candidates exist and the tool filter permits search. Explicit deny and approval rules both disable the search entry. Otherwise search runs without approval. A business tool always goes through its own authorization and approval checks, even when the model guesses an undisclosed name.
+- **State.** The session stores one ordered list under `openhusky.toolDiscovery.slot`, scoped by a fingerprint of the tenant, principal and profile. Switching scope hides the list. A successful search in another scope replaces it. Returning to the original profile may require another search. Session history and state exports can include tool names. Reducing permissions does not erase previous messages.
+- **Budgets.** New hits take priority over older selections. An oversized item is skipped and the next candidate is tried. The byte limit covers compact UTF-8 JSON for active tool definitions only. Direct tools, search, the catalog and provider wrappers cost extra. A first search usually adds one model call and may reduce prompt cache reuse.
+- **Metrics.** `ToolCallFinished.details` reports `matchedCount` after limiting, `activatedCount` for new additions, `evictedCount` and `activeBytes`. The search query and identities stay out of metric labels.
+- **Rollout.** Upgrade all workers before enabling discovery with matching configuration. To roll back, stop new searches and drain affected batches and approvals before disabling discovery. Disabled runtimes ignore the slot. No schema migration or deletion is required.
+
+See [RFC-032](../../docs/rfc/032-progressive-tool-discovery.md) for the recovery contract and measurements.
+
 ## Testing
 
 ```bash
