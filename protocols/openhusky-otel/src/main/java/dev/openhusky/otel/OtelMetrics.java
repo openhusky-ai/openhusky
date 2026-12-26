@@ -4,6 +4,7 @@ import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ModelSpec;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.TokenUsage;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
@@ -45,6 +46,9 @@ final class OtelMetrics {
             0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0,
             300.0, 600.0, 1800.0
     );
+    private static final List<Double> ARGUMENT_POLICY_DURATION_BUCKETS = List.of(
+            0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0
+    );
 
     static final AttributeKey<String> GEN_AI_TOKEN_TYPE = AttributeKey.stringKey("gen_ai.token.type");
     static final AttributeKey<String> GEN_AI_AGENT_NAME = AttributeKey.stringKey("gen_ai.agent.name");
@@ -62,6 +66,9 @@ final class OtelMetrics {
     static final AttributeKey<String> OPENHUSKY_RETRY_REASON = AttributeKey.stringKey("openhusky.retry.reason");
     static final AttributeKey<String> OPENHUSKY_HANDOFF_FROM_PROFILE = AttributeKey.stringKey("openhusky.handoff.from_profile");
     static final AttributeKey<String> OPENHUSKY_HANDOFF_TO_PROFILE = AttributeKey.stringKey("openhusky.handoff.to_profile");
+    static final AttributeKey<String> OPENHUSKY_POLICY_DECISION = AttributeKey.stringKey("openhusky.policy.decision");
+    static final AttributeKey<String> OPENHUSKY_POLICY_STAGE = AttributeKey.stringKey("openhusky.policy.stage");
+    static final AttributeKey<String> OPENHUSKY_POLICY_REASON = AttributeKey.stringKey("openhusky.policy.reason");
 
     private static final OtelMetrics DISABLED = new OtelMetrics();
 
@@ -82,6 +89,8 @@ final class OtelMetrics {
     private final LongCounter runCompleted;
     private final LongCounter llmRetries;
     private final LongCounter agentHandoffs;
+    private final LongCounter argumentPolicyDecisions;
+    private final DoubleHistogram argumentPolicyDuration;
 
     private OtelMetrics() {
         this.enabled = false;
@@ -100,6 +109,8 @@ final class OtelMetrics {
         this.runCompleted = null;
         this.llmRetries = null;
         this.agentHandoffs = null;
+        this.argumentPolicyDecisions = null;
+        this.argumentPolicyDuration = null;
     }
 
     private OtelMetrics(Meter meter, OpenHuskyOtelConfig config) {
@@ -176,6 +187,17 @@ final class OtelMetrics {
         this.agentHandoffs = meter.counterBuilder("openhusky.agent.handoffs")
                 .setUnit("{handoff}")
                 .setDescription("Count of same-session agent profile handoffs")
+                .build();
+
+        this.argumentPolicyDecisions = meter.counterBuilder("openhusky.policy.argument.decisions")
+                .setUnit("{decision}")
+                .setDescription("Count of argument-level permission policy evaluations")
+                .build();
+
+        this.argumentPolicyDuration = meter.histogramBuilder("openhusky.policy.argument.evaluation.duration")
+                .setUnit("s")
+                .setDescription("Argument-level permission policy evaluation duration in seconds")
+                .setExplicitBucketBoundariesAdvice(ARGUMENT_POLICY_DURATION_BUCKETS)
                 .build();
     }
 
@@ -384,6 +406,21 @@ final class OtelMetrics {
                 .put(OPENHUSKY_HANDOFF_TO_PROFILE, to);
         appendAgentName(attrs);
         agentHandoffs.add(1L, attrs.build());
+    }
+
+    void recordArgumentPolicyDecision(ToolArgumentPolicyObserver.Observation observation) {
+        if (!enabled || observation == null) {
+            return;
+        }
+        // RFC-034 §4: Strictly bounded enum labels ONLY — never ruleId, arguments, principal, state, or exception text.
+        AttributesBuilder attrs = Attributes.builder()
+                .put(OPENHUSKY_POLICY_DECISION, observation.decision() != null ? observation.decision().name() : "UNKNOWN")
+                .put(OPENHUSKY_POLICY_STAGE, observation.stage() != null ? observation.stage().name() : "UNKNOWN")
+                .put(OPENHUSKY_POLICY_REASON, observation.reason() != null ? observation.reason().name() : "NONE");
+        appendAgentName(attrs);
+        Attributes built = attrs.build();
+        argumentPolicyDecisions.add(1L, built);
+        argumentPolicyDuration.record(Math.max(0.0, observation.durationNanos() / 1_000_000_000.0), built);
     }
 
     static String classifyRetryReason(String reason) {

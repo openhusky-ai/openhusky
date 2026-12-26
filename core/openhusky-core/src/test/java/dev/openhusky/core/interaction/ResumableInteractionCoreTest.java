@@ -20,6 +20,7 @@ import dev.openhusky.core.durable.*;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver.Stage;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
 import dev.openhusky.core.runtime.RunTerminationReason;
@@ -270,8 +271,14 @@ class ResumableInteractionCoreTest {
         assertEquals(InputGuardrail.Source.INTERACTION_ANSWER, seenSources.get(0));
     }
 
-    @Test
-    void sameBatchBarrierApprovalModifyResumeAndIdempotentAnswer() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sameBatchBarrierApprovalModifyResumeAndIdempotentAnswer(boolean controlled) {
+        var stages = new java.util.concurrent.CopyOnWriteArrayList<Stage>();
+        var policy = PermissionPolicy.failClosed().allow("tool_a", "tool_c").requireApproval("ask_user");
+        if (controlled) {
+            policy.argumentPolicy("ask_user", "question-v1", request -> PermissionPolicy.Decision.ALLOW);
+        }
         MutableClock clock = new MutableClock(Instant.parse("2026-12-27T00:00:00Z"));
         var available = new java.util.concurrent.atomic.AtomicBoolean(true);
         AtomicInteger aCalls = new AtomicInteger();
@@ -305,8 +312,8 @@ class ResumableInteractionCoreTest {
                 .approvalStore(as)
                 .turnStore(ts)
                 .toolExecutionJournal(journal)
-                .permissionPolicy(PermissionPolicy.failClosed()
-                        .allow("tool_a").allow("tool_c").requireApproval("ask_user").build())
+                .permissionPolicy(policy.build())
+                .argumentPolicyObserver(obs -> stages.add(obs.stage()))
                 .approvalMode(dev.openhusky.core.runtime.ApprovalMode.SUSPEND)
                 .interactionConfig(InteractionConfig.builder()
                         .enabled(true)
@@ -396,6 +403,13 @@ class ResumableInteractionCoreTest {
             assertEquals(List.of("c-a", "c-b", "c-c"),
                     toolMsg.toolResults().stream().map(ContentBlock.ToolResultBlock::toolCallId).toList());
             assertTrue(toolMsg.toolResults().get(1).content().get(0).toString().contains("user-modified arguments"));
+            if (controlled) {
+                assertTrue(stages.containsAll(List.of(Stage.INTERACTION_READ, Stage.INTERACTION_ANSWER,
+                        Stage.INTERACTION_DISCLOSURE)), stages.toString());
+                assertFalse(stages.contains(Stage.INTERACTION_DISPATCH));
+            } else {
+                assertTrue(stages.isEmpty());
+            }
         }
     }
 

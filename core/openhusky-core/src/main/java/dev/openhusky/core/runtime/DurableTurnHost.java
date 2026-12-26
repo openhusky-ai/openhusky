@@ -50,6 +50,8 @@ import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.interaction.InteractionResultDisclosurePolicy;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
+import dev.openhusky.core.policy.ToolArgumentRequest;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.runtime.DurableExecutionBridge.ExecutionOutcome;
@@ -1022,7 +1024,8 @@ final class DurableTurnHost implements TurnExecutionHost {
     }
 
     boolean permitsInteraction(TurnRecord record, Principal owner, RunOptions options,
-                               InteractionRecord row, JournalEntry entry, ApprovalStore approvals) {
+                               InteractionRecord row, JournalEntry entry, ApprovalStore approvals,
+                               ToolArgumentPolicyObserver.Stage stage) {
         String id = record.sessionId();
         if (row.activeProfileId() != null && runtime.profile(row.activeProfileId()).isEmpty()) return false;
         RunWindowState window = RunWindowState.load(runtime.sessionStore(), id, () -> 0L);
@@ -1034,13 +1037,16 @@ final class DurableTurnHost implements TurnExecutionHost {
                 : ProfileResolver.resolveModelBinding(runtime, profile, config, owner, config.sessionModelBindingSupplier().get());
         var attrs = ToolInvocationRunner.buildResolutionAttributes(
                 Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, record.source()), config.toolAttributes());
-        var context = new ToolResolutionContext(id, owner, binding.model(), window.projection().state(), attrs);
+        var state = window.projection().state();
+        var context = new ToolResolutionContext(id, owner, binding.model(), state, attrs);
         return permitted(record, owner, row, entry, approvals,
-                ResolvedToolCatalog.resolve(runtime, profile, config, context, true), config);
+                ResolvedToolCatalog.resolve(runtime, profile, config, context, true), config, state, stage);
     }
 
     private boolean permitted(TurnRecord record, Principal owner, InteractionRecord row, JournalEntry entry,
-                              ApprovalStore approvals, ResolvedToolCatalog catalog, EffectiveRunConfig config) {
+                              ApprovalStore approvals, ResolvedToolCatalog catalog, EffectiveRunConfig config,
+                              Map<String, Map<String, Object>> state,
+                              ToolArgumentPolicyObserver.Stage stage) {
         String id = record.sessionId();
         if (!runtime.sessionStore().getHeader(id).map(h -> runtime.sessionAccessPolicy().permits(h, owner)).orElse(false)
                 || !row.executionIncarnation().equals(record.executionIncarnation())
@@ -1049,15 +1055,77 @@ final class DurableTurnHost implements TurnExecutionHost {
             return false;
         }
         PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, config.policyStateSupplier()).policy();
-        var decision = ToolInvocationRunner.evaluatePermission(policy, it);
-        if (decision != PermissionPolicy.Decision.REQUIRE_APPROVAL) return decision == PermissionPolicy.Decision.ALLOW;
+        boolean controlled = policy.matchesArgumentPolicy(entry.toolName());
+        if (!controlled) {
+            var decision = ToolInvocationRunner.evaluatePermission(policy, it);
+            if (decision != PermissionPolicy.Decision.REQUIRE_APPROVAL) return decision == PermissionPolicy.Decision.ALLOW;
+            String fingerprint = policy.fingerprint();
+            if (entry.approvalId() != null && fingerprint.equals(row.policyFingerprint())
+                    && approvals.getDecision(id, entry.approvalId()).filter(a ->
+                    a.decisionKind() == ApprovalDecisionKind.APPROVED && a.appliedEntryId() != null
+                            && record.turnId().equals(a.turnId())).isPresent()) return true;
+            return runtime.sessionStore().loadHead(id).map(h -> h.snapshot().approvedToolsByPolicy().get(fingerprint))
+                    .map(g -> g.contains(entry.toolName()) || g.contains("*")).orElse(false);
+        }
+
+        // RFC-034 §4: Controlled interactions strictly re-verify canonical args + digest, policy fingerprint,
+        // and one-shot applied approval matching this exact invocation. No session grant fallback.
+        ArgPolicyMetadata.FrozenArgsSnapshot snapshot;
+        try {
+            if (entry.effectiveArgumentsJson() == null || entry.effectiveArgumentsJson().isBlank()) {
+                throw new IllegalArgumentException("Missing effectiveArgumentsJson");
+            }
+            snapshot = ArgPolicyMetadata.canonicalizeAndSnapshotFromJson(entry.effectiveArgumentsJson());
+        } catch (Exception ex) {
+            runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY, stage,
+                    ToolArgumentPolicyObserver.Reason.NON_SERIALIZABLE_ARGS, null, 0L);
+            return false;
+        }
+        if (!snapshot.digest().equals(entry.effectiveArgsDigest())) {
+            runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY, stage,
+                    ToolArgumentPolicyObserver.Reason.CONTEXT_MISMATCH, null, 0L);
+            return false;
+        }
+        ToolArgumentRequest req = new ToolArgumentRequest(
+                entry.toolName(), snapshot.frozenArgs(), owner, id, record.turnId(),
+                row.activeProfileId(), it.readOnly(), state);
+        PermissionPolicy.ArgumentEvaluation eval =
+                ToolInvocationRunner.evaluatePermissionWithArguments(policy, it, req);
+        runtime.observeArgumentPolicy(eval.decision(), stage,
+                ToolInvocationRunner.reasonFor(eval), eval.ruleId(), eval.durationNanos());
+        if (eval.decision() == PermissionPolicy.Decision.DENY) {
+            return false;
+        }
+        if (eval.decision() == PermissionPolicy.Decision.ALLOW) {
+            return true;
+        }
         String fingerprint = policy.fingerprint();
-        if (entry.approvalId() != null && fingerprint.equals(row.policyFingerprint())
-                && approvals.getDecision(id, entry.approvalId()).filter(a ->
-                a.decisionKind() == ApprovalDecisionKind.APPROVED && a.appliedEntryId() != null
-                        && record.turnId().equals(a.turnId())).isPresent()) return true;
-        return runtime.sessionStore().loadHead(id).map(h -> h.snapshot().approvedToolsByPolicy().get(fingerprint))
-                .map(g -> g.contains(entry.toolName()) || g.contains("*")).orElse(false);
+        if (entry.approvalId() == null || !fingerprint.equals(row.policyFingerprint())) {
+            return false;
+        }
+        Optional<DurableApprovalRecord> approvalOpt = approvals.getDecision(id, entry.approvalId());
+        if (approvalOpt.isEmpty()) {
+            return false;
+        }
+        DurableApprovalRecord a = approvalOpt.get();
+        if (a.decisionKind() != ApprovalDecisionKind.APPROVED
+                || a.appliedEntryId() == null
+                || !record.turnId().equals(a.turnId())
+                || !fingerprint.equals(a.policyFingerprint())) {
+            return false;
+        }
+        if (a.modifiedArgumentsJson() != null) {
+            try {
+                ArgPolicyMetadata.FrozenArgsSnapshot modSnap =
+                        ArgPolicyMetadata.canonicalizeAndSnapshotFromJson(a.modifiedArgumentsJson());
+                if (!modSnap.digest().equals(entry.effectiveArgsDigest())) {
+                    return false;
+                }
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private JournalResultPayload applyDisclosureAndApprovalNote(
@@ -1070,8 +1138,9 @@ final class DurableTurnHost implements TurnExecutionHost {
         JournalResultPayload effective = basePayload;
         boolean allowed = toolCatalog == null
                 ? permitsInteraction(turn, req.principal(), req.cleanupOptions() == null ? req.runOptions() : req.cleanupOptions().get(),
-                        interaction, entry, approvalStore)
-                : permitted(turn, req.principal(), interaction, entry, approvalStore, toolCatalog, batchRunConfig);
+                        interaction, entry, approvalStore, ToolArgumentPolicyObserver.Stage.INTERACTION_DISCLOSURE)
+                : permitted(turn, req.principal(), interaction, entry, approvalStore, toolCatalog, batchRunConfig,
+                        windowState.projection().state(), ToolArgumentPolicyObserver.Stage.INTERACTION_DISCLOSURE);
         if (!allowed) return JournalResultPayload.errorText(InteractionErrorCodes.DISCLOSURE_DENIED);
         var decision = runtime.interactionConfig().resultDisclosurePolicy().evaluate(req.principal(),
                 new InteractionResultDisclosurePolicy.DisclosureContext(sessionId, turnId, interaction.interactionId(),
@@ -1348,10 +1417,13 @@ final class DurableTurnHost implements TurnExecutionHost {
         SessionEntry resolvedEntry = loop.approvalRecovery.appendPendingApprovalTransition(
                 windowState, pending, SessionEntry.PendingApprovalEntry.STATUS_RESOLVED, fencingToken);
         approvalStore.markApplied(pending.approvalId(), resolvedEntry.id());
-        if (DurableApprovalRecord.GRANT_SESSION.equalsIgnoreCase(approvalRecord.grantScope())
+        if (!ArgPolicyMetadata.isControlled(pending.metadata())
+                && DurableApprovalRecord.GRANT_SESSION.equalsIgnoreCase(approvalRecord.grantScope())
                 && approvalRecord.decisionKind() == ApprovalDecisionKind.APPROVED) {
-            AgentSession.PolicyState policyState = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier());
-            if (!policyState.perRunOverride()) {
+            AgentProfile profile = ProfileResolver.resolveActiveProfile(runtime, cp.activeProfileId());
+            AgentSession.PolicyState policyState = AgentLoop.effectivePolicyState(runtime,
+                    ProfileResolver.resolvePolicyStateSupplier(profile, runConfig));
+            if (!policyState.perRunOverride() && !policyState.policy().matchesArgumentPolicy(pending.pendingToolName())) {
                 SessionEntry grantEntry = windowState.appendFenced(fencingToken, parentId ->
                         new SessionEntry.ApprovalGrantEntry(
                                 UUID.randomUUID().toString(), parentId, Instant.now(),

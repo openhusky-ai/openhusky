@@ -20,6 +20,7 @@ import dev.openhusky.core.interaction.InteractionPlan;
 import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver.Stage;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolResolutionContext;
 import dev.openhusky.session.BranchSnapshot;
@@ -488,7 +489,16 @@ public final class DurableTurnRuntime implements AutoCloseable {
         Objects.requireNonNull(approvalId, "approvalId");
         Objects.requireNonNull(decision, "decision");
         TurnRecord turn = requireAuthorizedTurn(effective, turnId);
-        String policyFp = runtime.permissionPolicy() != null ? runtime.permissionPolicy().fingerprint() : null;
+        // RFC-034 §3.4: Preserve the effective policy fingerprint recorded on PendingApprovalEntry
+        // instead of overwriting it with the runtime default policy fingerprint.
+        String policyFp = runtime.sessionStore().loadHead(turn.sessionId())
+                .flatMap(head -> head.snapshot().activePendingApproval())
+                .filter(pa -> approvalId.equals(pa.approvalId())
+                        && turnId.equals(pa.metadata().get("openhusky.durable.turnId"))
+                        && turn.executionIncarnation().equals(pa.metadata().get("openhusky.durable.executionIncarnation")))
+                .map(dev.openhusky.session.SessionEntry.PendingApprovalEntry::policyFingerprint)
+                .filter(fp -> fp != null && !fp.isBlank())
+                .orElseGet(() -> runtime.permissionPolicy() != null ? runtime.permissionPolicy().fingerprint() : null);
         TurnRecord resumed = turnStore.recordApprovalAndResume(
                 turnId, turn.executionIncarnation(), approvalId, decision, effective.id(), policyFp, nowOverride());
         signalWorkAvailable();
@@ -572,7 +582,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
             return Optional.empty();
         }
         // RFC-033 §4.4: Re-verify tool binding & permission on read; hide on deny/revoke
-        if (!isInteractionReadPermitted(turn, effective, row)) {
+        if (!isInteractionReadPermitted(turn, row, Stage.INTERACTION_READ)) {
             throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
         }
         if (row.kind() == InteractionKind.USER) {
@@ -646,7 +656,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
                     "Interaction is no longer open (state=" + row.state() + ")");
         }
         // RFC-033 §4.4: Re-verify tool binding & permission on answer acceptance
-        if (!isInteractionReadPermitted(turn, effective, row)) {
+        if (!isInteractionReadPermitted(turn, row, Stage.INTERACTION_ANSWER)) {
             throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
         }
 
@@ -799,7 +809,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
             return false;
         }
         // RFC-033 §4.4: Re-verify authorization outside the DB transaction BEFORE claiming/dispatching!
-        PermissionCheckResult permCheck = recheckInteractionDispatchPermission(turn, pre);
+        PermissionCheckResult permCheck = recheckInteractionPermission(turn, pre, Stage.INTERACTION_DISPATCH);
         if (permCheck == PermissionCheckResult.DENIED) {
             String errJson = ExternalJobResult.error(
                     InteractionErrorCodes.PERMISSION_REVOKED + ": Dispatch permission revoked").toJson();
@@ -858,7 +868,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
         TurnRecord turn = turnStore.getTurn(row.turnId()).orElse(null);
         if (turn == null || turn.cancelRequested() || turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
                 || !row.executionIncarnation().equals(turn.executionIncarnation())) return;
-        PermissionCheckResult check = recheckInteractionDispatchPermission(turn, row);
+        PermissionCheckResult check = recheckInteractionPermission(turn, row, Stage.INTERACTION_DISPATCH);
         if (check != PermissionCheckResult.ALLOWED) {
             if (check == PermissionCheckResult.DENIED && claim.attemptNumber() == 1) {
                 if (turnStore.recordDispatchRejected(row.interactionId(), claim.claimToken(), "PERMISSION_REVOKED",
@@ -941,7 +951,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
 
     private enum PermissionCheckResult { ALLOWED, DENIED, TRANSIENT_ERROR }
 
-    private PermissionCheckResult recheckInteractionDispatchPermission(TurnRecord turn, InteractionRecord row) {
+    private PermissionCheckResult recheckInteractionPermission(TurnRecord turn, InteractionRecord row, Stage stage) {
         Principal owner = Principal.of(turn.principalId(), turn.tenantId());
         if (InteractionCodec.isAnonymous(owner)) {
             return PermissionCheckResult.DENIED;
@@ -949,15 +959,15 @@ public final class DurableTurnRuntime implements AutoCloseable {
         try {
             JournalEntry entry = journal.get(row.invocationId()).orElse(null);
             return entry != null && bridge.permitsInteraction(turn, owner, resolveRunOptions(turn, owner),
-                    row, entry, approvalStore) ? PermissionCheckResult.ALLOWED : PermissionCheckResult.DENIED;
+                    row, entry, approvalStore, stage) ? PermissionCheckResult.ALLOWED : PermissionCheckResult.DENIED;
         } catch (RuntimeException ex) {
             LOG.debug("Interaction authorization unavailable ({})", ex.getClass().getSimpleName());
             return PermissionCheckResult.TRANSIENT_ERROR;
         }
     }
 
-    private boolean isInteractionReadPermitted(TurnRecord turn, Principal user, InteractionRecord row) {
-        PermissionCheckResult result = recheckInteractionDispatchPermission(turn, row);
+    private boolean isInteractionReadPermitted(TurnRecord turn, InteractionRecord row, Stage stage) {
+        PermissionCheckResult result = recheckInteractionPermission(turn, row, stage);
         if (result == PermissionCheckResult.TRANSIENT_ERROR) {
             throw new DurableException(InteractionErrorCodes.UNAVAILABLE,
                     "Temporary error verifying interaction authorization");

@@ -7,6 +7,8 @@ import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
+import dev.openhusky.core.policy.ToolArgumentRequest;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolResult;
 import dev.openhusky.session.SessionEntry;
@@ -53,22 +55,29 @@ final class ToolApprovalGate {
             Map<String, Object> effectiveArgs,
             String modifiedCanonicalJson,
             long approvalWaitMs,
-            ToolInvocationRunner.SingleToolOutcome terminalOutcome
+            ToolInvocationRunner.SingleToolOutcome terminalOutcome,
+            ArgPolicyMetadata.FrozenArgsSnapshot effectiveSnapshot
     ) {
         static ApprovalOutcome approved(Map<String, Object> effectiveArgs,
                                         String modifiedCanonicalJson,
                                         long approvalWaitMs) {
-            return new ApprovalOutcome(true, effectiveArgs, modifiedCanonicalJson, approvalWaitMs, null);
+            return new ApprovalOutcome(true, effectiveArgs, modifiedCanonicalJson, approvalWaitMs, null, null);
+        }
+
+        static ApprovalOutcome approved(ArgPolicyMetadata.FrozenArgsSnapshot snapshot,
+                                        String modifiedCanonicalJson,
+                                        long approvalWaitMs) {
+            return new ApprovalOutcome(true, snapshot.frozenArgs(), modifiedCanonicalJson, approvalWaitMs, null, snapshot);
         }
 
         static ApprovalOutcome blocked(ContentBlock.ToolResultBlock resultBlock) {
             return new ApprovalOutcome(false, Map.of(), null, 0L,
-                    new ToolInvocationRunner.SingleToolOutcome(resultBlock, null));
+                    new ToolInvocationRunner.SingleToolOutcome(resultBlock, null), null);
         }
 
         static ApprovalOutcome suspended(ToolInvocationRunner.SuspendRequest suspendRequest) {
             return new ApprovalOutcome(false, Map.of(), null, 0L,
-                    new ToolInvocationRunner.SingleToolOutcome(null, suspendRequest));
+                    new ToolInvocationRunner.SingleToolOutcome(null, suspendRequest), null);
         }
     }
 
@@ -115,17 +124,29 @@ final class ToolApprovalGate {
                                      Consumer<AgentEvent> emitter,
                                      BatchResultLedger ledger,
                                      long fencingToken,
-                                     long startNanos) {
+                                     long startNanos,
+                                     boolean controlled,
+                                     ArgPolicyMetadata.FrozenArgsSnapshot initialSnapshot,
+                                     String approvalReason,
+                                     dev.openhusky.core.tool.Principal principal,
+                                     String activeProfileId,
+                                     Map<String, Map<String, Object>> projectedState) {
         Objects.requireNonNull(windowState, "windowState");
         String toolName = call.name();
-        if (isApprovedForSession(toolName, beforePolicy, stepSnapshot, ledger)) {
+        if (!controlled && isApprovedForSession(toolName, beforePolicy, stepSnapshot, ledger)) {
             return ApprovalOutcome.approved(parsedArgs, null, 0L);
         }
 
-        String reason = "Tool '" + toolName + "' requires user confirmation";
+        String reason = (approvalReason != null && !approvalReason.isBlank())
+                ? approvalReason
+                : (controlled
+                        ? "Tool '" + toolName + "' requires one-time approval. Session approval is disabled; approval applies only to this call."
+                        : "Tool '" + toolName + "' requires user confirmation");
         if (runConfig.approvalMode() == ApprovalMode.SUSPEND) {
             return ApprovalOutcome.suspended(
-                    new ToolInvocationRunner.SuspendRequest(call, reason, beforePolicy.policy().fingerprint()));
+                    new ToolInvocationRunner.SuspendRequest(
+                            call, reason, beforePolicy.policy().fingerprint(),
+                            controlled, controlled && initialSnapshot != null ? initialSnapshot.canonicalJson() : null));
         }
 
         ApprovalDecision.Handler handler = runtime.approvalHandler();
@@ -136,14 +157,27 @@ final class ToolApprovalGate {
                     AbortableTaskExecutor.elapsedMillis(startNanos), 0L, 0L, false, emitter));
         }
 
+        Map<String, Object> handlerArgs = (controlled && initialSnapshot != null)
+                ? initialSnapshot.frozenArgs()
+                : parsedArgs;
+        String eventArgsJson = (controlled && initialSnapshot != null)
+                ? initialSnapshot.canonicalJson()
+                : call.argumentsJson();
         HandlerDecisionResult waited = awaitHandlerDecision(
-                runId, call, parsedArgs, reason, handler, runConfig.approvalTimeout(), signal, emitter);
+                runId, call, handlerArgs, eventArgsJson, reason, handler, runConfig.approvalTimeout(), signal, emitter);
 
         Supplier<AgentSession.PolicyState> policyStateSupplier = runConfig.policyStateSupplier();
         // Re-verify policy generation after waiting for human approval (fail closed on mid-wait policy switch).
         AgentSession.PolicyState afterPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
         PermissionPolicy.Decision postDecision = ToolInvocationRunner.evaluatePermission(afterPolicy.policy(), tool);
-        if (afterPolicy.generation() != beforePolicy.generation() || postDecision == PermissionPolicy.Decision.DENY) {
+        boolean policyChanged = afterPolicy.generation() != beforePolicy.generation()
+                || (controlled && !afterPolicy.policy().fingerprint().equals(beforePolicy.policy().fingerprint()));
+        if (policyChanged || postDecision == PermissionPolicy.Decision.DENY) {
+            if (controlled) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.MODIFIED_ARGS,
+                        ToolArgumentPolicyObserver.Reason.POLICY_CHANGED, null, 0L);
+            }
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
                     waited.approvalWaitMs(), startNanos, emitter, ledger);
@@ -151,13 +185,36 @@ final class ToolApprovalGate {
 
         ApprovalDecision approval = waited.decision();
         boolean approved = approval != null && approval.isApproved();
-        ParsedModifiedArguments parsedModified = parseModifiedArguments(toolName, parsedArgs, approval, approved);
+        ParsedModifiedArguments parsedModified = parseModifiedArguments(
+                toolName, handlerArgs, approval, approved, controlled, initialSnapshot);
         if (parsedModified.errorMessage() != null) {
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     parsedModified.errorMessage(), waited.approvalWaitMs(), startNanos, emitter, ledger);
         }
 
-        if (!persistSessionApprovalGrant(
+        if (controlled && approved) {
+            ArgPolicyMetadata.FrozenArgsSnapshot effectiveSnap = parsedModified.snapshot();
+            ToolArgumentRequest recheckReq = new ToolArgumentRequest(
+                    toolName, effectiveSnap.frozenArgs(), principal, sessionId, runId,
+                    activeProfileId, tool.readOnly(), projectedState);
+            PermissionPolicy.ArgumentEvaluation reEval =
+                    ToolInvocationRunner.evaluatePermissionWithArguments(afterPolicy.policy(), tool, recheckReq);
+            runtime.observeArgumentPolicy(
+                    reEval.decision(),
+                    approval.hasModifiedArguments()
+                            ? ToolArgumentPolicyObserver.Stage.MODIFIED_ARGS
+                            : ToolArgumentPolicyObserver.Stage.PRE_APPROVAL,
+                    ToolInvocationRunner.reasonFor(reEval),
+                    reEval.ruleId(),
+                    reEval.durationNanos());
+            if (reEval.decision() == PermissionPolicy.Decision.DENY) {
+                return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
+                        reEval.reason() != null ? reEval.reason() : "Permission denied for tool: " + toolName,
+                        waited.approvalWaitMs(), startNanos, emitter, ledger);
+            }
+        }
+
+        if (!controlled && !persistSessionApprovalGrant(
                 windowState, toolName, approval, beforePolicy, policyStateSupplier, ledger, fencingToken)) {
             return blockWithApprovalResolved(runId, call, waited.approvalId(), toolName,
                     "Permission policy changed while awaiting approval; tool '" + toolName + "' blocked.",
@@ -182,12 +239,16 @@ final class ToolApprovalGate {
                     Math.max(waited.approvalWaitMs(), AbortableTaskExecutor.elapsedMillis(startNanos)),
                     waited.approvalWaitMs(), 0L, false, emitter));
         }
+        if (controlled) {
+            return ApprovalOutcome.approved(parsedModified.snapshot(), modifiedCanonicalJson, waited.approvalWaitMs());
+        }
         return ApprovalOutcome.approved(parsedModified.effectiveArgs(), modifiedCanonicalJson, waited.approvalWaitMs());
     }
 
     private HandlerDecisionResult awaitHandlerDecision(String runId,
                                                        ContentBlock.ToolCallBlock call,
-                                                       Map<String, Object> parsedArgs,
+                                                       Map<String, Object> handlerArgs,
+                                                       String eventArgsJson,
                                                        String reason,
                                                        ApprovalDecision.Handler handler,
                                                        Duration approvalTimeout,
@@ -196,7 +257,7 @@ final class ToolApprovalGate {
         String toolName = call.name();
         String approvalId = UUID.randomUUID().toString();
         ApprovalDecision.Request approvalReq = new ApprovalDecision.Request(
-                approvalId, sessionId, runId, call.id(), toolName, parsedArgs, reason);
+                approvalId, sessionId, runId, call.id(), toolName, handlerArgs, reason);
 
         // Register pending approval synchronously BEFORE emitting ApprovalRequested so external
         // callers responding immediately to the event can never race ahead of broker registration.
@@ -206,7 +267,7 @@ final class ToolApprovalGate {
         long approvalWaitMs;
         try {
             AgentLoop.emit(emitter, new AgentEvent.ApprovalRequested(
-                    sessionId, runId, approvalId, call.id(), toolName, call.argumentsJson(), reason, Instant.now()));
+                    sessionId, runId, approvalId, call.id(), toolName, eventArgsJson, reason, Instant.now()));
             signal.throwIfAborted();
 
             long approvalStartNanos = System.nanoTime();
@@ -226,18 +287,26 @@ final class ToolApprovalGate {
     private static ParsedModifiedArguments parseModifiedArguments(String toolName,
                                                                   Map<String, Object> originalArgs,
                                                                   ApprovalDecision approval,
-                                                                  boolean approved) {
+                                                                  boolean approved,
+                                                                  boolean controlled,
+                                                                  ArgPolicyMetadata.FrozenArgsSnapshot initialSnapshot) {
         if (!approved || !approval.hasModifiedArguments()) {
-            return new ParsedModifiedArguments(originalArgs, null, null);
+            return new ParsedModifiedArguments(originalArgs, null, null, initialSnapshot);
         }
         try {
+            if (controlled) {
+                ArgPolicyMetadata.FrozenArgsSnapshot snap =
+                        ArgPolicyMetadata.canonicalizeAndSnapshotFromJson(approval.modifiedArgumentsJson());
+                return new ParsedModifiedArguments(snap.frozenArgs(), snap.canonicalJson(), null, snap);
+            }
             Map<String, Object> parsedModified = ToolInvocationRunner.parseArgsStrict(approval.modifiedArgumentsJson());
             String modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(parsedModified);
-            return new ParsedModifiedArguments(parsedModified, modifiedCanonicalJson, null);
+            return new ParsedModifiedArguments(parsedModified, modifiedCanonicalJson, null, null);
         } catch (Exception ex) {
             return new ParsedModifiedArguments(
                     originalArgs, null,
-                    "Invalid modified JSON arguments for tool '" + toolName + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
+                    "Invalid modified JSON arguments for tool '" + toolName + "': " + DurableErrorSanitizer.toolFailureMessage(ex),
+                    initialSnapshot);
         }
     }
 
@@ -411,6 +480,7 @@ final class ToolApprovalGate {
     private record ParsedModifiedArguments(
             Map<String, Object> effectiveArgs,
             String modifiedCanonicalJson,
-            String errorMessage
+            String errorMessage,
+            ArgPolicyMetadata.FrozenArgsSnapshot snapshot
     ) {}
 }

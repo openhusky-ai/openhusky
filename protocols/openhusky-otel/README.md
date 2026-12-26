@@ -90,3 +90,7 @@ When `metricsEnabled` is `true` (default), `OpenHuskyOtel` emits 13 low-cardinal
 ## RFC-033 可恢复交互
 
 通过 `openhusky.durable.turns.interactions.suspended` 观测交互等待量。计数器 `openhusky.durable.interactions.*` 分别记录解决、到期、派发尝试和幂等命中。不要把表单、业务载荷或用户标识放入指标标签。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。
+
+## RFC-034 参数级权限与条件审批
+
+`OpenHuskyOtel.install(AgentRuntime.Builder, ...)` 自动注册低基数参数策略观察器，新增计数器 `openhusky.policy.argument.decisions` 与直方图 `openhusky.policy.argument.evaluation.duration`（秒）。指标标签仅限有限枚举 `openhusky.policy.decision`、`openhusky.policy.stage`、`openhusky.policy.reason`（及可选 `gen_ai.agent.name`），严禁将 `ruleId`、业务参数、身份、状态或异常正文作为维度。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

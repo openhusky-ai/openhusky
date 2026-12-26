@@ -259,3 +259,7 @@ class ToolDiscoverySpringConfig {
 ## RFC-033 可恢复交互
 
 已启用 Durable 的应用可设置 `openhusky.durable.interactions.enabled=true`，并用 `AgentRuntimeCustomizer` 注册工具。使用 JDBC 时先完成 V6。可选的 `openhusky.a2a.durable-enabled` 需唯一的 DurableTurnRuntime、支持绑定的存储及可信 SpringA2aPrincipalResolver。两个开关均默认关闭。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。
+
+## RFC-034 工具参数级权限与条件审批
+
+不新增 Spring 配置开关。直接通过现有 `AgentRuntimeCustomizer` 或 `NamedAgentRuntimeCustomizer` 调用 `builder.permissionPolicy(...)` 注册 `argumentPolicy(...)` 规则，默认不注册任何规则。多 Agent 场景可使用 `NamedAgentRuntimeCustomizer` 按 Agent 独立配置。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

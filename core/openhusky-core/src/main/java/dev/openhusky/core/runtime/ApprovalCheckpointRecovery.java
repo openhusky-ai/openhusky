@@ -15,6 +15,8 @@ import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.handoff.HandoffTool;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
+import dev.openhusky.core.policy.ToolArgumentRequest;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolResolutionContext;
@@ -202,16 +204,77 @@ final class ApprovalCheckpointRecovery {
                 resolveAndRejectPendingApproval(invocation, tool, denyMsg, denyMsg);
                 return defaultOutcome;
             }
+            boolean pendingControlled = ArgPolicyMetadata.isControlled(pending.metadata());
+            boolean currentControlled = currentPolicy.policy().matchesArgumentPolicy(pending.pendingToolName());
+            boolean eitherControlled = pendingControlled || currentControlled;
+
+            if (pendingControlled && !ArgPolicyMetadata.hasValidMarker(pending.metadata())) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.RECOVERY,
+                        ToolArgumentPolicyObserver.Reason.MISSING_MARKER, null, 0L);
+                String msg = "Controlled approval metadata is invalid or missing; please start a new call.";
+                resolveAndRejectPendingApproval(invocation, tool, msg, msg);
+                return defaultOutcome;
+            }
+            if (pendingControlled && !ArgPolicyMetadata.matchesPrincipal(pending.metadata(), principal)) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.RECOVERY,
+                        ToolArgumentPolicyObserver.Reason.PRINCIPAL_MISMATCH, null, 0L);
+                String msg = "Controlled approval principal does not match current execution principal; please start a new call.";
+                resolveAndRejectPendingApproval(invocation, tool, msg, msg);
+                return defaultOutcome;
+            }
+            if (pendingControlled && !ArgPolicyMetadata.matchesProfile(pending.metadata(), activeProfileId)) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.RECOVERY,
+                        ToolArgumentPolicyObserver.Reason.PROFILE_MISMATCH, null, 0L);
+                String msg = "Controlled approval profile does not match current active profile; please start a new call.";
+                resolveAndRejectPendingApproval(invocation, tool, msg, msg);
+                return defaultOutcome;
+            }
+            if (eitherControlled) {
+                String pendingFp = pending.policyFingerprint();
+                String currentFp = currentPolicy.policy().fingerprint();
+                if (!pendingControlled || !currentControlled
+                        || pendingFp == null || pendingFp.isBlank() || !pendingFp.equals(currentFp)) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.RECOVERY,
+                            ToolArgumentPolicyObserver.Reason.POLICY_CHANGED, null, 0L);
+                    String msg = "Approval policy changed for tool '" + pending.pendingToolName()
+                            + "'; please start a new call.";
+                    resolveAndRejectPendingApproval(invocation, tool, msg, msg);
+                    return defaultOutcome;
+                }
+            }
             if (!decision.isApproved()) {
                 String rejectMsg = decision.reason() != null ? decision.reason() : "Rejected by user";
                 resolveAndRejectPendingApproval(invocation, tool, rejectMsg, "Approval rejected: " + rejectMsg);
                 return defaultOutcome;
             }
 
-            ParsedResumedArguments parsed = parseResumedArguments(pending, decision);
+            ParsedResumedArguments parsed = parseResumedArguments(pending, decision, eitherControlled);
             if (parsed.parseError() != null) {
                 resolveAndRejectPendingApproval(invocation, tool, parsed.parseError(), parsed.parseError());
                 return defaultOutcome;
+            }
+
+            if (eitherControlled) {
+                ArgPolicyMetadata.FrozenArgsSnapshot snap = parsed.snapshot();
+                ToolArgumentRequest recReq = new ToolArgumentRequest(
+                        pending.pendingToolName(), snap.frozenArgs(), principal, sessionId, runId,
+                        activeProfileId, tool.readOnly(), stepSnapshot.state());
+                PermissionPolicy.ArgumentEvaluation recEval =
+                        ToolInvocationRunner.evaluatePermissionWithArguments(currentPolicy.policy(), tool, recReq);
+                runtime.observeArgumentPolicy(recEval.decision(),
+                        ToolArgumentPolicyObserver.Stage.RECOVERY,
+                        ToolInvocationRunner.reasonFor(recEval),
+                        recEval.ruleId(), recEval.durationNanos());
+                if (recEval.decision() == PermissionPolicy.Decision.DENY) {
+                    String denyMsg = recEval.reason() != null
+                            ? recEval.reason() : "Permission denied for tool '" + pending.pendingToolName() + "'.";
+                    resolveAndRejectPendingApproval(invocation, tool, denyMsg, denyMsg);
+                    return defaultOutcome;
+                }
             }
 
             if (tool instanceof HandoffTool && handoffCount >= runtime.maxHandoffsPerRun()) {
@@ -227,7 +290,7 @@ final class ApprovalCheckpointRecovery {
 
             ToolInvocationRunner.SingleToolOutcome outcome = executeApprovedResumedTool(
                     invocation, decision, tool, parsed, currentPolicy, effectiveRunConfig, controller,
-                    inheritedAttributes, activeProfileId, handoffCount);
+                    inheritedAttributes, activeProfileId, handoffCount, eitherControlled);
             if (outcome.isInteractionSuspended()) {
                 ledger.closeWithoutPersisting();
                 return new ResumedPendingContext(
@@ -434,25 +497,38 @@ final class ApprovalCheckpointRecovery {
     }
 
     private static ParsedResumedArguments parseResumedArguments(SessionEntry.PendingApprovalEntry pending,
-                                                                ApprovalDecision decision) {
+                                                                ApprovalDecision decision,
+                                                                boolean controlled) {
         if (decision.hasModifiedArguments()) {
             try {
+                if (controlled) {
+                    ArgPolicyMetadata.FrozenArgsSnapshot snap =
+                            ArgPolicyMetadata.canonicalizeAndSnapshotFromJson(decision.modifiedArgumentsJson());
+                    return new ParsedResumedArguments(snap.frozenArgs(), snap.canonicalJson(), null, snap);
+                }
                 Map<String, Object> effectiveArgs = ToolInvocationRunner.parseArgsStrict(decision.modifiedArgumentsJson());
                 String modifiedCanonicalJson = ToolInvocationRunner.serializeCanonicalArgs(effectiveArgs);
-                return new ParsedResumedArguments(effectiveArgs, modifiedCanonicalJson, null);
+                return new ParsedResumedArguments(effectiveArgs, modifiedCanonicalJson, null, null);
             } catch (Exception ex) {
                 return new ParsedResumedArguments(
                         null, null,
-                        "Invalid modified JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
+                        "Invalid modified JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex),
+                        null);
             }
         }
         try {
+            if (controlled) {
+                ArgPolicyMetadata.FrozenArgsSnapshot snap =
+                        ArgPolicyMetadata.canonicalizeAndSnapshotFromJson(pending.pendingToolArgumentsJson());
+                return new ParsedResumedArguments(snap.frozenArgs(), null, null, snap);
+            }
             Map<String, Object> effectiveArgs = ToolInvocationRunner.parseArgsStrict(pending.pendingToolArgumentsJson());
-            return new ParsedResumedArguments(effectiveArgs, null, null);
+            return new ParsedResumedArguments(effectiveArgs, null, null, null);
         } catch (Exception ex) {
             return new ParsedResumedArguments(
                     null, null,
-                    "Invalid JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex));
+                    "Invalid JSON arguments for tool '" + pending.pendingToolName() + "': " + DurableErrorSanitizer.toolFailureMessage(ex),
+                    null);
         }
     }
 
@@ -506,12 +582,15 @@ final class ApprovalCheckpointRecovery {
                                                                               AbortSignal.Controller controller,
                                                                               Map<String, Object> inheritedAttributes,
                                                                               String activeProfileId,
-                                                                              int handoffCount) {
+                                                                              int handoffCount,
+                                                                              boolean controlled) {
         SessionEntry.PendingApprovalEntry pending = invocation.pending();
         ensureResolvedTransitionIdempotent(
                 invocation.windowState(), pending, invocation.approvalStore(), invocation.fencingToken());
-        grantSessionApprovalIfRequested(
-                invocation.windowState(), pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
+        if (!controlled) {
+            grantSessionApprovalIfRequested(
+                    invocation.windowState(), pending, decision, currentPolicy, invocation.ledger(), invocation.fencingToken());
+        }
 
         String modifiedCanonicalJson = parsed.modifiedCanonicalJson();
         boolean modified = modifiedCanonicalJson != null;
@@ -524,12 +603,14 @@ final class ApprovalCheckpointRecovery {
         controlPlane.pollAbort(invocation.runId(), controller);
         AbortSignal signal = controller.signal();
         signal.throwIfAborted();
+        var checkCtx = new ToolInvocationRunner.ArgPolicyCheckContext(
+                controlled, activeProfileId, parsed.snapshot());
         return toolRunner.executeValidatedToolOutcome(
                 invocation.runId(), invocation.windowState(), pending.assistantMessageEntryId(),
                 invocation.pendingCall(), tool, parsed.effectiveArgs(), modifiedCanonicalJson,
                 currentPolicy, true, runConfig, signal, inheritedAttributes,
                 invocation.emitter(), invocation.ledger(), invocation.toolStartNanos(), invocation.approvalWaitMs(),
-                activeProfileId, handoffCount, invocation.durableCtx(), invocation.toolCatalog());
+                activeProfileId, handoffCount, invocation.durableCtx(), invocation.toolCatalog(), checkCtx);
     }
 
     static List<ContentBlock.ToolCallBlock> resolveOriginalToolCalls(List<SessionEntry> branch,
@@ -635,6 +716,7 @@ final class ApprovalCheckpointRecovery {
     private record ParsedResumedArguments(
             Map<String, Object> effectiveArgs,
             String modifiedCanonicalJson,
-            String parseError
+            String parseError,
+            ArgPolicyMetadata.FrozenArgsSnapshot snapshot
     ) {}
 }

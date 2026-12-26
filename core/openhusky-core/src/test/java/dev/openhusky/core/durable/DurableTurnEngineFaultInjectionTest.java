@@ -1417,6 +1417,42 @@ class DurableTurnEngineFaultInjectionTest {
     }
 
     @Test
+    void recoveringDispatchedControlledCallCannotRecreateSessionGrant() {
+        DurableHarness h = new DurableHarness();
+        Instant now = h.clock.instant();
+        String session = "controlled-recovery";
+        String id = h.turnStore.submit(ALICE, TurnSubmission.text(session, "edit"), TurnQuotas.DEFAULT, now).turnId();
+        var policy = PermissionPolicy.failClosed().allow("edit")
+                .argumentPolicy("edit", "edit-v1", r -> PermissionPolicy.Decision.REQUIRE_APPROVAL).build();
+        var edit = tool("edit", ToolExecutionMode.SEQUENTIAL, false, ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION,
+                (ctx, args) -> fail("already dispatched"));
+        LlmProvider provider = (req, signal, events) -> {
+            var call = new ContentBlock.ToolCallBlock("call", "edit", "{}");
+            var msg = new Message.AssistantMessage(List.of(call), StopReason.TOOL_USE, TokenUsage.ZERO, Map.of());
+            return new ChatResponse(msg, StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var runtime = h.newRuntime("bridge", provider, List.of(edit), policy, ApprovalMode.SUSPEND, null);
+             var claim = h.turnStore.claimNextRunnable("caller", Duration.ofMinutes(1), now).orElseThrow()) {
+            var bridge = DurableExecutionBridge.forRuntime(runtime);
+            var owner = claim.ownership();
+            var first = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(claim.turn(), owner, ALICE,
+                    null, h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, null));
+            var approvalId = first.pendingApproval().approvalId();
+            h.approvalStore.recordDecision(DurableApprovalRecord.fromDecision(approvalId, session, id,
+                    ApprovalDecision.approveForSession(), ALICE.id(), policy.fingerprint(), now));
+            var saved = h.turnStore.updateCheckpoint(id, owner, first.checkpoint().toBuilder()
+                    .phase(ContinuationPhase.APPROVAL_DECISION_READY).build(), now);
+            var invocation = new ToolInvocationId(id, saved.checkpoint().activeAssistantEntryId(), "call");
+            h.journal.recordDispatched(session, owner, invocation, 1, "edit", approvalId, "{}",
+                    ToolInvocationId.sha256LowerHex("{}"), ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION, now);
+            var resumed = bridge.executeTurn(new DurableExecutionBridge.ExecutionRequest(saved, owner, ALICE,
+                    null, h.turnStore, h.journal, h.approvalStore, null, null, null, h.clock::instant, null, null));
+            assertEquals(DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT, resumed.kind());
+            assertTrue(h.sessionStore.getActiveBranch(session).stream().noneMatch(SessionEntry.ApprovalGrantEntry.class::isInstance));
+        }
+    }
+
+    @Test
     void crashAfterApprovedMutatingToolDispatchedInApprovalDecisionReadyNeverReDispatches() {
         DurableHarness h = new DurableHarness();
         AtomicInteger llmStep = new AtomicInteger();

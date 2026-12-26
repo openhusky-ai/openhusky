@@ -95,3 +95,7 @@ Register a `SpringA2aPrincipalResolver` bean (fail-closed by default; or set `op
 ## RFC-033 可恢复交互
 
 启用 Durable 绑定须配置可信主体、支持绑定的任务存储和 DurableTurnRuntime。JDBC 需 V6 与 `durableBindingEnabled(true)`。发送时提供稳定的 contextId 和 messageId。任务 ID 与 Turn ID 一致，发送与流式发送返回当前快照，跨节点通过 `tasks/get` 查询进展。仅允许回答用户问题和审批，禁止回填外部服务结果。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。
+
+## RFC-034 参数级权限与条件审批
+
+Durable A2A 在 `SUSPENDED_WAITING_APPROVAL` 的现有 approval `DataPart` 中，仅按已授权的 `turnId`、`executionIncarnation` 与 `activeApprovalId` 匹配受控请求并增加可选安全 `reason`（含稳定 `ruleId` 与一次性提示），绝不直接暴露内部 `metadata`。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

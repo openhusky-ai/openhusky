@@ -48,6 +48,7 @@ public final class OpenHuskyOtel {
         builder.eventListener(runState::onEvent);
         builder.stepInterceptor(runState.stepInterceptor());
         builder.toolInterceptor(runState.toolInterceptor());
+        builder.argumentPolicyObserver(metrics::recordArgumentPolicyDecision);
         return builder;
     }
 

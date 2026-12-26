@@ -327,7 +327,8 @@ final class ToolBatchExecutor {
                     : batchPolicy.evaluate(call.name());
             if (tool != null
                     && tool.executionMode() == ToolExecutionMode.PARALLEL_SAFE
-                    && perm == PermissionPolicy.Decision.ALLOW) {
+                    && perm == PermissionPolicy.Decision.ALLOW
+                    && !batchPolicy.matchesArgumentPolicy(call.name())) {
                 parallelSafe.add(call);
             } else {
                 sequential.add(call);
@@ -569,8 +570,14 @@ final class ToolBatchExecutor {
                         ctx.durableCtx().executionIncarnation());
             }
         }
+        if (sr.controlled()) {
+            pendingMeta.putAll(ArgPolicyMetadata.toMetadata(principal, ctx.activeProfileId()));
+        }
         Map<String, Object> finalPendingMeta = pendingMeta.isEmpty()
                 ? Map.of() : Collections.unmodifiableMap(pendingMeta);
+        String persistedArgsJson = (sr.controlled() && sr.canonicalArgumentsJson() != null)
+                ? sr.canonicalArgumentsJson()
+                : sr.call().argumentsJson();
 
         SessionEntry pendingEntry = ctx.windowState().appendFenced(ctx.fencingToken(), parentId ->
                 new SessionEntry.PendingApprovalEntry(
@@ -586,7 +593,7 @@ final class ToolBatchExecutor {
                         ctx.assistantMessageEntryId(),
                         sr.call().id(),
                         sr.call().name(),
-                        sr.call().argumentsJson(),
+                        persistedArgsJson,
                         sr.reason(),
                         remaining,
                         completed,
@@ -600,9 +607,9 @@ final class ToolBatchExecutor {
         ctx.ledger().closeWithoutPersisting();
         AgentLoop.emit(ctx.emitter(), new AgentEvent.ApprovalRequested(
                 sessionId, ctx.runId(), approvalId, sr.call().id(), sr.call().name(),
-                sr.call().argumentsJson(), sr.reason(), Instant.now()));
+                persistedArgsJson, sr.reason(), Instant.now()));
         PendingApprovalInfo info = new PendingApprovalInfo(
-                approvalId, ctx.runId(), sr.call().id(), sr.call().name(), sr.call().argumentsJson(), sr.reason());
+                approvalId, ctx.runId(), sr.call().id(), sr.call().name(), persistedArgsJson, sr.reason());
         return new ToolBatchOutcome(List.of(), Map.of(), null, 0, info, pendingEntry.id(), null, ctx.handoffCount(), null);
     }
 

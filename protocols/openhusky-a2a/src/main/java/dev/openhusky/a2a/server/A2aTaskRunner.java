@@ -28,6 +28,7 @@ import dev.openhusky.core.interaction.InteractionCodec;
 import dev.openhusky.core.interaction.InteractionKind;
 import dev.openhusky.core.interaction.InteractionPlan;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.policy.ToolArgumentPolicy;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -1023,8 +1024,13 @@ public final class A2aTaskRunner {
             state = A2aTaskState.INPUT_REQUIRED;
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("type", "approval");
-            if (turn.checkpoint().activeApprovalId() != null) {
-                data.put("approvalId", turn.checkpoint().activeApprovalId());
+            String activeApprovalId = turn.checkpoint().activeApprovalId();
+            if (activeApprovalId != null) {
+                data.put("approvalId", activeApprovalId);
+                // RFC-034 §4: Expose optional safe reason for controlled requests matched strictly on
+                // authorized turnId, executionIncarnation, and activeApprovalId. Never expose raw metadata.
+                resolveControlledApprovalReason(turn, activeApprovalId)
+                        .ifPresent(reason -> data.put("reason", reason));
             }
             statusMsg = new A2aMessage(UUID.randomUUID().toString(), A2aMessage.ROLE_AGENT,
                     List.of(A2aPart.data(data)), turn.sessionId(), turn.turnId(), Map.of());
@@ -1062,6 +1068,17 @@ public final class A2aTaskRunner {
                 List.of(),
                 Map.of()
         );
+    }
+
+    private Optional<String> resolveControlledApprovalReason(TurnRecord turn, String activeApprovalId) {
+        return runtime.sessionStore().loadHead(turn.sessionId())
+                .flatMap(head -> head.snapshot().activePendingApproval())
+                .filter(pa -> activeApprovalId.equals(pa.approvalId()))
+                .filter(pa -> turn.turnId().equals(pa.metadata().get("openhusky.durable.turnId")))
+                .filter(pa -> turn.executionIncarnation().equals(pa.metadata().get("openhusky.durable.executionIncarnation")))
+                .filter(pa -> pa.metadata().containsKey(ToolArgumentPolicy.METADATA_VERSION_KEY))
+                .map(SessionEntry.PendingApprovalEntry::reason)
+                .filter(r -> r != null && !r.isBlank());
     }
 
     private static Map<String, Object> toQuestionMap(InteractionPlan.Question q) {

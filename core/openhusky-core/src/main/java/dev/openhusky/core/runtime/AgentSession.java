@@ -451,6 +451,13 @@ public final class AgentSession {
                                     .orElseThrow(() -> new IllegalStateException(
                                             "No active pending approval found with id '" + approvalId
                                                     + "' for session '" + sessionId + "'"));
+                            // RFC-034 §4: Direct cross-principal resume must fail BEFORE consuming the approval
+                            // so the original user can still resume and decide it.
+                            if (ArgPolicyMetadata.isControlled(pending.metadata())
+                                    && !ArgPolicyMetadata.matchesPrincipal(pending.metadata(), principal)) {
+                                throw new SessionAccessDeniedException(
+                                        sessionId, SessionAccessPolicy.PRINCIPAL_ISOLATED);
+                            }
                             return loop.resumeApproval(
                                     windowState,
                                     branch,

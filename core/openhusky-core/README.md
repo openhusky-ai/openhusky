@@ -192,3 +192,7 @@ See [RFC-032](../../docs/rfc/032-progressive-tool-discovery.md) for the recovery
 ## RFC-033 可恢复交互
 
 原有工具无需改动。在已认证的 Durable 任务中显式注册 `AskUserTool` 可等待用户回答。外部业务工具实现 `InteractionTool.prepare` 生成计划，宿主在 `InteractionConfig` 注册同名适配器和服务回调权限。等待期间释放执行租约，答案或回调到达后继续原调用。Direct、匿名及默认关闭状态均隐藏交互工具。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。
+
+## RFC-034 工具参数级权限与条件审批
+
+通过现有 `PermissionPolicy.failClosed().allow("refund").argumentPolicy("refund", "refund-v1", req -> ...)` 接入，支持 `AgentDefinition`、`AgentRuntime` 及 Spring `AgentRuntimeCustomizer` / `NamedAgentRuntimeCustomizer`，无新增配置开关。命中参数规则的调用走顺序路径、禁用 eager，所有审批按一次性处理（`APPROVE_SESSION` 同样仅覆盖当次），并在拦截器终点（写前日志与 RFC-033 `prepare` 前）固定规范化快照与摘要复核。规则语义变更必须升级 `ruleId`。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

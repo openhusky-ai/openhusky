@@ -49,6 +49,49 @@ class EagerToolExecutionTest {
     private static final ModelSpec MODEL = ModelSpec.custom("test-eager-model", 64_000, 4_096);
 
     @Test
+    void newlyControlledToolDiscardsEagerResultBeforeReconciliation() {
+        var started = new CountDownLatch(1);
+        var session = new java.util.concurrent.atomic.AtomicReference<AgentSession>();
+        var calls = new AtomicInteger();
+        var results = new CopyOnWriteArrayList<AgentEvent.ToolCallFinished>();
+        var tool = simpleTool("fetch_data", ToolExecutionMode.PARALLEL_SAFE, (ctx, args) -> {
+            calls.incrementAndGet();
+            started.countDown();
+            return ToolResult.ok("private data");
+        });
+        LlmProvider provider = (req, sig, sink) -> {
+            if (started.getCount() == 0) {
+                return new ChatResponse(Message.AssistantMessage.text("done"), StopReason.END_TURN, TokenUsage.ZERO, MODEL.id());
+            }
+            var tc = new ContentBlock.ToolCallBlock("tc1", "fetch_data", "{}");
+            sink.accept(new StreamEvent.ToolCallStart(0, tc.id(), tc.name()));
+            sink.accept(new StreamEvent.ToolCallDelta(0, tc.id(), tc.argumentsJson()));
+            sink.accept(new StreamEvent.ToolCallEnd(0, tc));
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail(e);
+            }
+            session.get().setPermissionPolicy(PermissionPolicy.failClosed().allow("fetch_data")
+                    .argumentPolicy("fetch_data", "revoked", r -> PermissionPolicy.Decision.DENY).build());
+            return new ChatResponse(new Message.AssistantMessage(List.of(tc), StopReason.TOOL_USE,
+                    TokenUsage.ZERO, Map.of()), StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
+        };
+        try (var runtime = AgentRuntime.builder().model(MODEL).provider(provider).tool(tool)
+                .permissionPolicy(PermissionPolicy.allowAll()).eagerToolExecution(true).build()) {
+            session.set(runtime.openSession("eager-revoke", Principal.of("user")));
+            session.get().prompt("read", event -> {
+                if (event instanceof AgentEvent.ToolCallFinished result) results.add(result);
+            });
+            assertEquals(1, calls.get());
+            assertEquals(1, results.size());
+            assertTrue(results.get(0).isError());
+            assertFalse(results.get(0).outputPreview().contains("private data"));
+        }
+    }
+
+    @Test
     void eagerToolOverlapsWithRemainingModelStreamAndReducesWallTime() throws Exception {
         CountDownLatch eagerStartedMidStream = new CountDownLatch(1);
         CountDownLatch modelStreamFinished = new CountDownLatch(1);

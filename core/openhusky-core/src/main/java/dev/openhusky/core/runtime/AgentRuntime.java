@@ -27,6 +27,7 @@ import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
@@ -94,6 +95,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final SessionAccessPolicy sessionAccessPolicy;
     private final List<StepInterceptor> stepInterceptors;
     private final List<ToolInterceptor> toolInterceptors;
+    private final List<ToolArgumentPolicyObserver> argumentPolicyObservers;
     private final ExecutorService toolExecutor;
     private final boolean ownsToolExecutor;
     private final SessionLeaseManager leaseManager;
@@ -141,6 +143,7 @@ public final class AgentRuntime implements AutoCloseable {
                 : SessionAccessPolicy.TENANT_ISOLATED;
         this.stepInterceptors = List.copyOf(builder.stepInterceptors);
         this.toolInterceptors = List.copyOf(builder.toolInterceptors);
+        this.argumentPolicyObservers = List.copyOf(builder.argumentPolicyObservers);
         this.events = new RuntimeEvents(builder.eventListeners, definition.modelSpec);
         SessionLeaseManager configuredLeases = builder.leaseManager.get("leaseManager");
         if (configuredLeases != null) {
@@ -285,6 +288,7 @@ public final class AgentRuntime implements AutoCloseable {
         }
         stepInterceptors.forEach(builder::stepInterceptor);
         toolInterceptors.forEach(builder::toolInterceptor);
+        argumentPolicyObservers.forEach(builder::argumentPolicyObserver);
         eventListeners().forEach(builder::eventListener);
         return builder;
     }
@@ -560,6 +564,26 @@ public final class AgentRuntime implements AutoCloseable {
     }
     public List<StepInterceptor> stepInterceptors() { return stepInterceptors; }
     public List<ToolInterceptor> toolInterceptors() { return toolInterceptors; }
+    public List<ToolArgumentPolicyObserver> argumentPolicyObservers() { return argumentPolicyObservers; }
+
+    void observeArgumentPolicy(PermissionPolicy.Decision decision,
+                               ToolArgumentPolicyObserver.Stage stage,
+                               ToolArgumentPolicyObserver.Reason reason,
+                               String ruleId,
+                               long durationNanos) {
+        if (argumentPolicyObservers.isEmpty()) {
+            return;
+        }
+        ToolArgumentPolicyObserver.Observation obs = new ToolArgumentPolicyObserver.Observation(
+                decision, stage, reason, ruleId, Math.max(0L, durationNanos));
+        for (ToolArgumentPolicyObserver observer : argumentPolicyObservers) {
+            try {
+                observer.onDecision(obs);
+            } catch (RuntimeException ignored) {
+                // Telemetry failures never disrupt policy enforcement.
+            }
+        }
+    }
 
     /** Returns the immutable build-time listeners copied by {@link #toBuilder()}. */
     public List<BiConsumer<EventContext, AgentEvent>> eventListeners() { return events.staticListeners(); }
@@ -616,6 +640,7 @@ public final class AgentRuntime implements AutoCloseable {
         private SessionAccessPolicy sessionAccessPolicy = SessionAccessPolicy.TENANT_ISOLATED;
         private final List<StepInterceptor> stepInterceptors = new ArrayList<>();
         private final List<ToolInterceptor> toolInterceptors = new ArrayList<>();
+        private final List<ToolArgumentPolicyObserver> argumentPolicyObservers = new ArrayList<>();
         private final List<BiConsumer<EventContext, AgentEvent>> eventListeners = new ArrayList<>();
         private ExecutorService toolExecutor;
         private final Binding<SessionLeaseManager> leaseManager = new Binding<>();
@@ -900,6 +925,11 @@ public final class AgentRuntime implements AutoCloseable {
 
         public Builder toolInterceptor(ToolInterceptor interceptor) {
             this.toolInterceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
+            return this;
+        }
+
+        public Builder argumentPolicyObserver(ToolArgumentPolicyObserver observer) {
+            this.argumentPolicyObservers.add(Objects.requireNonNull(observer, "observer"));
             return this;
         }
 

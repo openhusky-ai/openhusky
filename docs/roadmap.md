@@ -46,7 +46,8 @@
 | **P1** | **RFC-031** | **PG/MySQL + Redis 混合集群加速** | `cluster/openhusky-cluster-redis`, `openhusky-agui`, `openhusky-spring-boot-starter`, `openhusky-bom` | 🧪 [已实现，待发布](rfc/031-redis-hybrid-cluster-overlay.md)。JDBC 负责业务持久化，Redis 加速事件回放、控制通知、任务唤醒和跨 Pod 租户配额。 |
 | **P1** | **RFC-032** | **渐进式工具发现与按需加载** | `core/openhusky-core`、`core/openhusky-ai` | [扩展修订已通过本机验收，待发布](rfc/032-progressive-tool-discovery.md)。支持按权限发现、激活预算与会话恢复，可自定义检索和按模型启用原生加载。 |
 | **P0** | **RFC-033** | **[可恢复交互与异步工具](rfc/033-resumable-interactions-and-async-tools.md)** | `openhusky-core`、`openhusky-cluster-jdbc`、`openhusky-cluster-redis`、`openhusky-agui`、`openhusky-otel`、`openhusky-spring-boot-starter`、可选 `openhusky-a2a` | 已实现并通过[独立验收](guides/rfc-033-interactions-verification.md)，默认关闭。让原任务等待用户补充资料或外部系统返回结果，收到后继续执行。 |
-| **P2** | **RFC-034+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
+| **P1** | **[RFC-034](rfc/034-tool-argument-policies-and-conditional-approval.md)** | **工具参数级权限与条件审批（已验收，按需注册）** | core、AG-UI、A2A、OTel | 按实际参数决定放行、一次审批或拒绝，覆盖改参、跨节点恢复与异步派发 |
+| **P2** | **RFC-035+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
 ---
 
@@ -214,7 +215,7 @@
 
 ---
 
-### 第三梯队（P2）：多云、多模态与生态外环扩展池（RFC-034+，按需启动）
+### 第三梯队（P2）：多云、多模态与生态外环扩展池（RFC-035+，按需启动）
 
 所有条目均严格隔离在独立外环模块或可选扩展点中，不增加核心复杂度：
 
@@ -259,8 +260,9 @@ Wave 3 (P1 · 分布式热路径降压与开箱即用集群套餐 — 下一步�
   └── 🧪 RFC-032：渐进式工具发现与按需加载
 
 当前实施 (P0 · 依赖 RFC-028 至 RFC-031)
-  └── ✅ RFC-033：可恢复交互与异步工具（已验收，默认关闭）
+  ├── ✅ RFC-033：可恢复交互与异步工具（已验收，默认关闭）
+  └── ✅ RFC-034：工具参数级权限与条件审批（已验收，按需注册）
 
 Wave 4 (P2 · 多云、多模态与生态外环扩展 — 按需启动)
-  └── RFC-034+：openhusky-ai-bedrock / Audio & Video / cluster-sqlite / Vercel & OpenAI 适配 / S3 & Mem0
+  └── RFC-035+：openhusky-ai-bedrock / Audio & Video / cluster-sqlite / Vercel & OpenAI 适配 / S3 & Mem0
 ```

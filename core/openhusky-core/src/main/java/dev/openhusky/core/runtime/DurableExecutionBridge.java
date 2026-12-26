@@ -13,6 +13,7 @@ import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver.Stage;
 import dev.openhusky.core.tool.Principal;
 
 import java.time.Duration;
@@ -56,7 +57,12 @@ public final class DurableExecutionBridge {
 
     public boolean permitsInteraction(TurnRecord turn, Principal owner, RunOptions options,
                                       InteractionRecord row, JournalEntry entry, ApprovalStore approvals) {
-        return new DurableTurnHost(runtime).permitsInteraction(turn, owner, options, row, entry, approvals);
+        return permitsInteraction(turn, owner, options, row, entry, approvals, Stage.INTERACTION_DISPATCH);
+    }
+
+    public boolean permitsInteraction(TurnRecord turn, Principal owner, RunOptions options,
+                                      InteractionRecord row, JournalEntry entry, ApprovalStore approvals, Stage stage) {
+        return new DurableTurnHost(runtime).permitsInteraction(turn, owner, options, row, entry, approvals, stage);
     }
 
     /**

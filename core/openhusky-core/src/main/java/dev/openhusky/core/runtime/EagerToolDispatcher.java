@@ -108,6 +108,9 @@ final class EagerToolDispatcher {
 
         AgentSession.PolicyState policyState = AgentLoop.effectivePolicyState(
                 runtime, runConfig.policyStateSupplier());
+        if (policyState.policy().matchesArgumentPolicy(call.name())) {
+            return;
+        }
         if (ToolInvocationRunner.evaluatePermission(policyState.policy(), tool) != PermissionPolicy.Decision.ALLOW) {
             return;
         }
@@ -206,6 +209,10 @@ final class EagerToolDispatcher {
             return null;
         }
         AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
+        if (currentPolicy.policy().matchesArgumentPolicy(call.name())) {
+            task.cancel("Argument policy requires sequential evaluation");
+            return null;
+        }
         if (ToolInvocationRunner.evaluatePermission(currentPolicy.policy(), task.tool()) != PermissionPolicy.Decision.ALLOW) {
             task.cancel("Permission policy changed before reconciliation");
             return null;

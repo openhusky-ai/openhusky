@@ -110,3 +110,7 @@ Configure an approval handler or suspended approvals to run writes. The runtime 
 ```bash
 ./mvnw -B -ntp test -pl protocols/openhusky-mcp
 ```
+
+## RFC-034 参数级权限
+
+MCP 客户端工具通过 `McpToolAdapter` 接入 `openhusky-core` 统一执行链，直接使用 `PermissionPolicy.Builder.argumentPolicy(...)` 按实际暴露工具名和本次参数作出放行、一次审批或拒绝决定。目录过滤与工具发现仍保持名称级判断。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

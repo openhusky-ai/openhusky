@@ -39,3 +39,7 @@ server.start();
 ## RFC-033 可恢复交互
 
 已认证用户用 `GET /turns/{turnId}/interaction` 获取待办，用 `POST /turns/{turnId}/interaction/answer` 提交 `{"interactionId":"…","requestId":"…","answer":{"order":"B"}}`。使用表单实际字段名，重试复用同一请求 ID。匿名返回 401，无权或不存在返回 404。外部结果仅允许宿主通过受信服务身份回填。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。
+
+## RFC-034 参数级权限与条件审批
+
+受控审批通过现有 `openhusky:approval_requested` 事件、`ThreadStatus.PendingApprovalSummary` 及 `buildSuspendApprovePayload` 的 `reason` 字段传递安全提示（含稳定 `ruleId` 与一次性审批说明，不含业务参数与异常正文），不新增或变更协议字段。详见[接入与独立验收指南](../../docs/guides/rfc-034-argument-policies-verification.md)。

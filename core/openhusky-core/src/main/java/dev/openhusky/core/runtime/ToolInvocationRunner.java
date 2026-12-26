@@ -26,6 +26,8 @@ import dev.openhusky.core.interaction.InteractionPlan;
 import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.policy.ToolArgumentPolicyObserver;
+import dev.openhusky.core.policy.ToolArgumentRequest;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
@@ -69,7 +71,15 @@ final class ToolInvocationRunner {
     record SuspendRequest(
             ContentBlock.ToolCallBlock call,
             String reason,
-            String policyFingerprint
+            String policyFingerprint,
+            boolean controlled,
+            String canonicalArgumentsJson
+    ) {}
+
+    record ArgPolicyCheckContext(
+            boolean controlled,
+            String activeProfileId,
+            ArgPolicyMetadata.FrozenArgsSnapshot approvedSnapshot
     ) {}
 
     record InteractionSuspendRequest(
@@ -235,6 +245,47 @@ final class ToolInvocationRunner {
         return policy.evaluate(tool);
     }
 
+    static PermissionPolicy.ArgumentEvaluation evaluatePermissionWithArguments(PermissionPolicy policy,
+                                                                               AgentTool tool,
+                                                                               ToolArgumentRequest request) {
+        if (policy == null) {
+            return new PermissionPolicy.ArgumentEvaluation(PermissionPolicy.Decision.ALLOW, false, null, false, null, 0L);
+        }
+        if (tool == null) {
+            return new PermissionPolicy.ArgumentEvaluation(PermissionPolicy.Decision.DENY, false, null, false, "Unknown tool", 0L);
+        }
+        PermissionPolicy.Decision base = evaluatePermission(policy, tool);
+        PermissionPolicy.ArgumentEvaluation eval =
+                policy.evaluateWithArguments(tool.spec().name(), base, request);
+        // RFC-032 & RFC-034 §2.4: synthetic search_tools NEVER enters approval; REQUIRE_APPROVAL maps to DENY.
+        if (tool instanceof ToolSearchTool && eval.decision() == PermissionPolicy.Decision.REQUIRE_APPROVAL) {
+            return new PermissionPolicy.ArgumentEvaluation(
+                    PermissionPolicy.Decision.DENY, eval.controlled(), eval.ruleId(), eval.policyError(),
+                    eval.ruleId() != null
+                            ? "Permission denied for tool '" + tool.spec().name() + "' by argument policy (rule=" + eval.ruleId() + ")."
+                            : "Permission denied for tool: " + tool.spec().name(),
+                    eval.durationNanos());
+        }
+        return eval;
+    }
+
+    static ToolArgumentPolicyObserver.Reason reasonFor(PermissionPolicy.ArgumentEvaluation eval) {
+        if (eval.policyError()) {
+            return ToolArgumentPolicyObserver.Reason.POLICY_ERROR;
+        }
+        return switch (eval.decision()) {
+            case ALLOW -> eval.controlled()
+                    ? ToolArgumentPolicyObserver.Reason.RULE_ALLOW
+                    : ToolArgumentPolicyObserver.Reason.NONE;
+            case REQUIRE_APPROVAL -> eval.ruleId() != null
+                    ? ToolArgumentPolicyObserver.Reason.RULE_REQUIRE_APPROVAL
+                    : ToolArgumentPolicyObserver.Reason.BASE_REQUIRE_APPROVAL;
+            case DENY -> eval.ruleId() != null
+                    ? ToolArgumentPolicyObserver.Reason.RULE_DENY
+                    : ToolArgumentPolicyObserver.Reason.BASE_DENY;
+        };
+    }
+
     SingleToolOutcome executeSingleTool(String runId,
                                         RunWindowState windowState,
                                         ContentBlock.ToolCallBlock call,
@@ -341,12 +392,49 @@ final class ToolInvocationRunner {
         Map<String, Object> effectiveArgs = parsedArgs;
         String modifiedCanonicalJson = null;
         long approvalWaitMs = 0L;
+        boolean controlled = beforePolicy.policy().matchesArgumentPolicy(toolName);
+        ArgPolicyMetadata.FrozenArgsSnapshot effectiveSnapshot = null;
+        String approvalReason = null;
+        Map<String, Map<String, Object>> projectedState = controlled ? ledger.snapshotProjectedState() : Map.of();
+
+        if (controlled) {
+            try {
+                effectiveSnapshot = ArgPolicyMetadata.canonicalizeAndSnapshot(parsedArgs);
+            } catch (Exception ex) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.PRE_APPROVAL,
+                        ToolArgumentPolicyObserver.Reason.NON_SERIALIZABLE_ARGS, null, 0L);
+                return new SingleToolOutcome(
+                        commitPreDispatchError(runId, windowState, call, tool,
+                                ToolResult.error("Permission denied: tool arguments cannot be safely normalized."),
+                                AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
+                        null);
+            }
+            ToolArgumentRequest argReq = new ToolArgumentRequest(
+                    toolName, effectiveSnapshot.frozenArgs(), principal, sessionId, runId,
+                    activeProfileId, tool.readOnly(), projectedState);
+            PermissionPolicy.ArgumentEvaluation argEval =
+                    evaluatePermissionWithArguments(beforePolicy.policy(), tool, argReq);
+            runtime.observeArgumentPolicy(argEval.decision(), ToolArgumentPolicyObserver.Stage.PRE_APPROVAL,
+                    reasonFor(argEval), argEval.ruleId(), argEval.durationNanos());
+            decision = argEval.decision();
+            approvalReason = argEval.reason();
+            if (decision == PermissionPolicy.Decision.DENY) {
+                return new SingleToolOutcome(
+                        commitPreDispatchError(runId, windowState, call, tool,
+                                ToolResult.error(argEval.reason() != null ? argEval.reason() : "Permission denied for tool: " + toolName),
+                                AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
+                        null);
+            }
+            effectiveArgs = effectiveSnapshot.frozenArgs();
+        }
 
         boolean requiresApproval = decision == PermissionPolicy.Decision.REQUIRE_APPROVAL;
         if (requiresApproval) {
             ToolApprovalGate.ApprovalOutcome approvalOutcome = approvalGate.evaluateApproval(
-                    runId, windowState, call, tool, parsedArgs, beforePolicy, stepSnapshot, runConfig, signal,
-                    emitter, ledger, fencingToken, startNanos);
+                    runId, windowState, call, tool, effectiveArgs, beforePolicy, stepSnapshot, runConfig, signal,
+                    emitter, ledger, fencingToken, startNanos,
+                    controlled, effectiveSnapshot, approvalReason, principal, activeProfileId, projectedState);
             if (!approvalOutcome.proceed()) {
                 SingleToolOutcome term = approvalOutcome.terminalOutcome();
                 if (durableCtx != null && !term.isSuspended() && term.resultBlock() != null) {
@@ -357,12 +445,18 @@ final class ToolInvocationRunner {
             effectiveArgs = approvalOutcome.effectiveArgs();
             modifiedCanonicalJson = approvalOutcome.modifiedCanonicalJson();
             approvalWaitMs = approvalOutcome.approvalWaitMs();
+            if (approvalOutcome.effectiveSnapshot() != null) {
+                effectiveSnapshot = approvalOutcome.effectiveSnapshot();
+            }
         }
+
+        ArgPolicyCheckContext checkCtx = new ArgPolicyCheckContext(
+                controlled, activeProfileId, effectiveSnapshot);
 
         return executeValidatedToolOutcome(
                 runId, windowState, assistantMessageEntryId, call, tool, effectiveArgs, modifiedCanonicalJson,
                 beforePolicy, requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
-                startNanos, approvalWaitMs, activeProfileId, handoffCount, durableCtx, toolCatalog);
+                startNanos, approvalWaitMs, activeProfileId, handoffCount, durableCtx, toolCatalog, checkCtx);
     }
 
     ContentBlock.ToolResultBlock executeValidatedTool(String runId,
@@ -430,6 +524,33 @@ final class ToolInvocationRunner {
                                                   int handoffCount,
                                                   DurableToolContext durableCtx,
                                                   ResolvedToolCatalog toolCatalog) {
+        return executeValidatedToolOutcome(
+                runId, windowState, assistantMessageEntryId, call, tool, effectiveArgs, modifiedCanonicalJson,
+                beforePolicy, requiresApproval, runConfig, signal, inheritedAttributes, emitter, ledger,
+                startNanos, approvalWaitMs, activeProfileId, handoffCount, durableCtx, toolCatalog, null);
+    }
+
+    SingleToolOutcome executeValidatedToolOutcome(String runId,
+                                                  RunWindowState windowState,
+                                                  String assistantMessageEntryId,
+                                                  ContentBlock.ToolCallBlock call,
+                                                  AgentTool tool,
+                                                  Map<String, Object> effectiveArgs,
+                                                  String modifiedCanonicalJson,
+                                                  AgentSession.PolicyState beforePolicy,
+                                                  boolean requiresApproval,
+                                                  EffectiveRunConfig runConfig,
+                                                  AbortSignal signal,
+                                                  Map<String, Object> inheritedAttributes,
+                                                  Consumer<AgentEvent> emitter,
+                                                  BatchResultLedger ledger,
+                                                  long startNanos,
+                                                  long approvalWaitMs,
+                                                  String activeProfileId,
+                                                  int handoffCount,
+                                                  DurableToolContext durableCtx,
+                                                  ResolvedToolCatalog toolCatalog,
+                                                  ArgPolicyCheckContext checkCtx) {
         long safeApprovalWaitMs = Math.max(0L, approvalWaitMs);
         String toolName = call.name();
         String effectiveAssistantEntryId = assistantMessageEntryId != null
@@ -439,7 +560,8 @@ final class ToolInvocationRunner {
         Map<String, Map<String, Object>> projectedState = ledger.snapshotProjectedState();
 
         // Finding 3 Check #1: verify policy right before invoking tool execution (after ApprovalResolved).
-        String preExecPolicyError = verifyPolicyBeforeExecution(tool, beforePolicy, requiresApproval, policyStateSupplier);
+        String preExecPolicyError = verifyPolicyBeforeExecution(
+                tool, beforePolicy, requiresApproval, policyStateSupplier, checkCtx);
         if (preExecPolicyError != null) {
             return new SingleToolOutcome(
                     commitPreDispatchError(runId, windowState, call, tool, ToolResult.error(preExecPolicyError),
@@ -479,7 +601,7 @@ final class ToolInvocationRunner {
             try {
                 result = invokeWithOptionalTimeout(
                         tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
-                        beforePolicy, requiresApproval, policyStateSupplier, durableCtx, dispatchState);
+                        beforePolicy, requiresApproval, policyStateSupplier, durableCtx, dispatchState, checkCtx);
             } catch (InteractionSuspendSignal suspendSignal) {
                 return SingleToolOutcome.suspendedInteraction(suspendSignal.request);
             }
@@ -793,7 +915,8 @@ final class ToolInvocationRunner {
                                                  boolean approvedForInitialGeneration,
                                                  Supplier<AgentSession.PolicyState> policyStateSupplier,
                                                  DurableToolContext durableCtx,
-                                                 DurableDispatchState dispatchState) {
+                                                 DurableDispatchState dispatchState,
+                                                 ArgPolicyCheckContext checkCtx) {
         parentSignal.throwIfAborted();
         if (!AbortableTaskExecutor.hasPositiveTimeout(effectiveTimeout)) {
             // Do NOT discard a returned ToolResult on abort; caller commits it first and checks abort after.
@@ -804,7 +927,8 @@ final class ToolInvocationRunner {
                             approvedForInitialGeneration,
                             policyStateSupplier,
                             durableCtx,
-                            dispatchState));
+                            dispatchState,
+                            checkCtx));
         }
 
         String toolName = tool.spec().name();
@@ -822,7 +946,8 @@ final class ToolInvocationRunner {
                         approvedForInitialGeneration,
                         policyStateSupplier,
                         durableCtx,
-                        dispatchState),
+                        dispatchState,
+                        checkCtx),
                 new AbortableTaskExecutor.OutcomeMapper<ToolResult, ToolResult>() {
                     @Override
                     public ToolResult onSuccess(ToolResult result, long executionMs) {
@@ -881,12 +1006,33 @@ final class ToolInvocationRunner {
                                        AgentSession.PolicyState initialPolicy,
                                        boolean approvedForInitialGeneration,
                                        Supplier<AgentSession.PolicyState> policyStateSupplier) {
+        return verifyPolicyBeforeExecution(tool, initialPolicy, approvedForInitialGeneration, policyStateSupplier, null);
+    }
+
+    String verifyPolicyBeforeExecution(AgentTool tool,
+                                       AgentSession.PolicyState initialPolicy,
+                                       boolean approvedForInitialGeneration,
+                                       Supplier<AgentSession.PolicyState> policyStateSupplier,
+                                       ArgPolicyCheckContext checkCtx) {
         AgentSession.PolicyState current = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
-        if (current.generation() == initialPolicy.generation()) {
+        boolean controlled = (checkCtx != null && checkCtx.controlled())
+                || (tool != null && current.policy().matchesArgumentPolicy(tool.spec().name()))
+                || (tool != null && initialPolicy.policy().matchesArgumentPolicy(tool.spec().name()));
+        if (current.generation() == initialPolicy.generation()
+                && (!controlled || current.policy().fingerprint().equals(initialPolicy.policy().fingerprint()))) {
             return null;
         }
         if (approvedForInitialGeneration) {
+            if (controlled) {
+                runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                        ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                        ToolArgumentPolicyObserver.Reason.POLICY_CHANGED, null, 0L);
+            }
             return "Permission policy changed before tool execution; tool '" + tool.spec().name() + "' blocked.";
+        }
+        if (controlled) {
+            // Re-check with arguments at terminal end of interceptor chain if generation changed.
+            return null;
         }
         if (evaluatePermission(current.policy(), tool) == PermissionPolicy.Decision.ALLOW) {
             return null;
@@ -898,7 +1044,7 @@ final class ToolInvocationRunner {
                                AgentSession.PolicyState initialPolicy,
                                boolean approvedForInitialGeneration,
                                Supplier<AgentSession.PolicyState> policyStateSupplier) {
-        return invokeToolChain(invocation, initialPolicy, approvedForInitialGeneration, policyStateSupplier, null, null);
+        return invokeToolChain(invocation, initialPolicy, approvedForInitialGeneration, policyStateSupplier, null, null, null);
     }
 
     ToolResult invokeToolChain(ToolInterceptor.Invocation invocation,
@@ -907,13 +1053,108 @@ final class ToolInvocationRunner {
                                Supplier<AgentSession.PolicyState> policyStateSupplier,
                                DurableToolContext durableCtx,
                                DurableDispatchState dispatchState) {
+        return invokeToolChain(invocation, initialPolicy, approvedForInitialGeneration, policyStateSupplier,
+                durableCtx, dispatchState, null);
+    }
+
+    ToolResult invokeToolChain(ToolInterceptor.Invocation invocation,
+                               AgentSession.PolicyState initialPolicy,
+                               boolean approvedForInitialGeneration,
+                               Supplier<AgentSession.PolicyState> policyStateSupplier,
+                               DurableToolContext durableCtx,
+                               DurableDispatchState dispatchState,
+                               ArgPolicyCheckContext checkCtx) {
         ToolInterceptor.Chain terminal = inv -> {
-            // Finding 3 Check #2: verify policy right before inv.tool().execute(...) after queue wait & interceptors.
+            // Finding 3 Check #2: verify policy right before prepare / write-ahead DISPATCHED / execute.
             String blockedMsg = verifyPolicyBeforeExecution(
-                    inv.tool(), initialPolicy, approvedForInitialGeneration, policyStateSupplier);
+                    inv.tool(), initialPolicy, approvedForInitialGeneration, policyStateSupplier, checkCtx);
             if (blockedMsg != null) {
                 return ToolResult.error(blockedMsg);
             }
+
+            AgentSession.PolicyState currentPolicy = AgentLoop.effectivePolicyState(runtime, policyStateSupplier);
+            String actualToolName = inv.tool().spec().name();
+            boolean initiallyControlled = checkCtx != null && checkCtx.controlled();
+            boolean currentlyControlled = currentPolicy.policy().matchesArgumentPolicy(actualToolName)
+                    || initialPolicy.policy().matchesArgumentPolicy(actualToolName);
+            boolean controlledTerminal = initiallyControlled || currentlyControlled;
+
+            Map<String, Object> effectiveArgs = inv.arguments();
+            ArgPolicyMetadata.FrozenArgsSnapshot terminalSnapshot = null;
+            if (controlledTerminal) {
+                // 同名实现也可能调用不同的后端，本次授权只绑定解析出的工具和原调用身份。
+                if (inv.tool() != invocation.tool()) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            ToolArgumentPolicyObserver.Reason.CONTEXT_MISMATCH, null, 0L);
+                    return ToolResult.error("Tool execution blocked because the selected tool changed.");
+                }
+                ToolContext original = invocation.context();
+                if (!original.principal().equals(inv.context().principal())
+                        || !original.sessionId().equals(inv.context().sessionId())
+                        || !original.runId().equals(inv.context().runId())
+                        || !original.toolCallId().equals(inv.context().toolCallId())) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            ToolArgumentPolicyObserver.Reason.PRINCIPAL_MISMATCH, null, 0L);
+                    return ToolResult.error("Tool execution blocked because the call identity changed.");
+                }
+                if (approvedForInitialGeneration && (!currentPolicy.policy().fingerprint().equals(initialPolicy.policy().fingerprint())
+                        || currentPolicy.generation() != initialPolicy.generation())) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            ToolArgumentPolicyObserver.Reason.POLICY_CHANGED, null, 0L);
+                    return ToolResult.error("Permission policy changed before tool execution.");
+                }
+                // RFC-034 §3.5: Strictly canonicalize & isolate snapshot BEFORE prepare/write-ahead. NEVER fall back to "{}".
+                try {
+                    terminalSnapshot = ArgPolicyMetadata.canonicalizeAndSnapshot(inv.arguments());
+                } catch (Exception ex) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            ToolArgumentPolicyObserver.Reason.NON_SERIALIZABLE_ARGS, null, 0L);
+                    return ToolResult.error("Permission denied: tool arguments cannot be safely normalized.");
+                }
+                if (approvedForInitialGeneration && initiallyControlled && checkCtx.approvedSnapshot() != null
+                        && !terminalSnapshot.digest().equals(checkCtx.approvedSnapshot().digest())) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            ToolArgumentPolicyObserver.Reason.INTERCEPTOR_MODIFIED, null, 0L);
+                    return ToolResult.error(
+                            "Tool execution blocked because approved call arguments changed; please start a new call.");
+                }
+                String reqSessionId = original.sessionId();
+                String reqRunId = original.runId();
+                String reqProfileId = checkCtx != null ? checkCtx.activeProfileId() : null;
+                Map<String, Map<String, Object>> reqState = original.state();
+                ToolArgumentRequest terminalReq = new ToolArgumentRequest(
+                        actualToolName, terminalSnapshot.frozenArgs(), inv.context().principal(),
+                        reqSessionId, reqRunId, reqProfileId, inv.tool().readOnly(), reqState);
+                PermissionPolicy.ArgumentEvaluation terminalEval =
+                        evaluatePermissionWithArguments(currentPolicy.policy(), inv.tool(), terminalReq);
+                if (terminalEval.decision() == PermissionPolicy.Decision.DENY) {
+                    runtime.observeArgumentPolicy(PermissionPolicy.Decision.DENY,
+                            ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                            reasonFor(terminalEval), terminalEval.ruleId(), terminalEval.durationNanos());
+                    return ToolResult.error(terminalEval.reason() != null
+                            ? terminalEval.reason() : "Permission denied for tool: " + actualToolName);
+                }
+                if (terminalEval.decision() == PermissionPolicy.Decision.REQUIRE_APPROVAL) {
+                    if (!approvedForInitialGeneration || !initiallyControlled || checkCtx.approvedSnapshot() == null) {
+                        runtime.observeArgumentPolicy(PermissionPolicy.Decision.REQUIRE_APPROVAL,
+                                ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                                ToolArgumentPolicyObserver.Reason.INTERCEPTOR_REQUIRES_APPROVAL,
+                                terminalEval.ruleId(), terminalEval.durationNanos());
+                        return ToolResult.error(
+                                "Tool execution blocked because modified arguments require one-time approval; please start a new call.");
+                    }
+                }
+                runtime.observeArgumentPolicy(terminalEval.decision(),
+                        ToolArgumentPolicyObserver.Stage.PRE_DISPATCH,
+                        reasonFor(terminalEval), terminalEval.ruleId(), terminalEval.durationNanos());
+                effectiveArgs = terminalSnapshot.frozenArgs();
+            }
+
             // RFC-033 §4.1.1: Identify InteractionTool strictly at terminal end of interceptor chain!
             if (inv.tool() instanceof InteractionTool it) {
                 if (durableCtx == null || !durableCtx.interactionsAllowed()) {
@@ -926,7 +1167,13 @@ final class ToolInvocationRunner {
                     throw new AbortSignal.AbortedException(
                             reason != null ? reason : "Tool invocation aborted before prepare");
                 }
-                InteractionPlan plan = it.prepare(inv.context(), inv.arguments());
+                // Snapshot canonical JSON & digest strictly BEFORE prepare() so post-prepare mutations cannot affect it.
+                String canonicalArgs = terminalSnapshot != null
+                        ? terminalSnapshot.canonicalJson() : safeSerializeArgs(effectiveArgs, "{}");
+                String argsDigest = terminalSnapshot != null
+                        ? terminalSnapshot.digest() : ToolInvocationId.sha256LowerHex(canonicalArgs);
+                String policyFp = currentPolicy.policy().fingerprint();
+                InteractionPlan plan = it.prepare(inv.context(), effectiveArgs);
                 if (plan == null) {
                     return ToolResult.error("InteractionTool '" + it.spec().name() + "' prepare() returned null plan");
                 }
@@ -949,9 +1196,6 @@ final class ToolInvocationRunner {
                 } else {
                     throw new IllegalStateException("Unhandled InteractionPlan: " + plan);
                 }
-                String canonicalArgs = safeSerializeArgs(inv.arguments(), "{}");
-                String argsDigest = ToolInvocationId.sha256LowerHex(canonicalArgs);
-                String policyFp = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy().fingerprint();
                 String approvalId = dispatchState != null ? dispatchState.approvalId : durableCtx.activeApprovalId();
                 ContentBlock.ToolCallBlock origCall = new ContentBlock.ToolCallBlock(
                         inv.context().toolCallId(), it.spec().name(), canonicalArgs);
@@ -962,8 +1206,10 @@ final class ToolInvocationRunner {
             // RFC-028 §6.1 & P0-2: Innermost terminal atomic write-ahead DISPATCHED / CAS RETRY_APPROVED -> DISPATCHED
             // strictly after ToolInterceptor withArguments(...) transforms and final permission check!
             if (durableCtx != null && dispatchState != null) {
-                String canonicalArgs = safeSerializeArgs(inv.arguments(), "{}");
-                String argsDigest = ToolInvocationId.sha256LowerHex(canonicalArgs);
+                String canonicalArgs = terminalSnapshot != null
+                        ? terminalSnapshot.canonicalJson() : safeSerializeArgs(effectiveArgs, "{}");
+                String argsDigest = terminalSnapshot != null
+                        ? terminalSnapshot.digest() : ToolInvocationId.sha256LowerHex(canonicalArgs);
                 dispatchState.effectiveArgsJson = canonicalArgs;
                 dispatchState.effectiveArgsDigest = argsDigest;
                 if (dispatchState.retryApproved || !dispatchState.skipWriteAhead) {
@@ -1013,7 +1259,7 @@ final class ToolInvocationRunner {
                 throw new AbortSignal.AbortedException(
                         reason != null ? reason : "Tool invocation timed out or cancelled before execution");
             }
-            return inv.tool().execute(inv.context(), inv.arguments());
+            return inv.tool().execute(inv.context(), effectiveArgs);
         };
         List<ToolInterceptor> interceptors = runtime.toolInterceptors();
         ToolInterceptor.Chain chain = terminal;
