@@ -214,6 +214,7 @@ public class OpenHuskyClusterAutoConfiguration {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
                     .schemaAutoInit(cluster.isSchemaAutoInit())
+                    .interactionsEnabled(properties.getDurable().getInteractions().isEnabled())
                     .leaseManager(leaseManager)
                     .approvalStore(approvalStore)
                     .sessionStore(sessionStore);
@@ -304,7 +305,8 @@ public class OpenHuskyClusterAutoConfiguration {
         ) {
             OpenHuskyProperties.Cluster cluster = properties.getCluster();
             JdbcA2aTaskStore.Builder builder = JdbcA2aTaskStore.builder(dataSource)
-                    .schemaAutoInit(cluster.isSchemaAutoInit());
+                    .schemaAutoInit(cluster.isSchemaAutoInit())
+                    .durableBindingEnabled(properties.getA2a().isDurableEnabled());
             if (cluster.getTablePrefix() != null && !cluster.getTablePrefix().isBlank()) {
                 builder.tablePrefix(cluster.getTablePrefix());
             }

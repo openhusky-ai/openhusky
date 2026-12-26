@@ -49,7 +49,8 @@ public interface InputGuardrail {
         USER_PROMPT,
         FOLLOW_UP,
         STEERING,
-        CONTEXT_INJECT
+        CONTEXT_INJECT,
+        INTERACTION_ANSWER
     }
 
     enum HistoryPolicy {

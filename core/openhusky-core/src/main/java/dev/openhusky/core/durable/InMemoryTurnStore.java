@@ -43,6 +43,8 @@ public final class InMemoryTurnStore implements TurnStore {
     private final Map<String, SessionQueueState> queues = new HashMap<>();
     private final Map<String, TurnRecord> turnsById = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> idempotencyIndex = new HashMap<>();
+    private final Map<String, InteractionRecord> interactionsById = new LinkedHashMap<>();
+    private final Map<ToolInvocationId, String> interactionIdByInvocation = new HashMap<>();
     private volatile InMemoryRunControlPlane controlPlane;
     private volatile InMemoryToolExecutionJournal linkedJournal;
 
@@ -70,7 +72,17 @@ public final class InMemoryTurnStore implements TurnStore {
         this.controlPlane = controlPlane;
     }
 
-    void attachJournal(InMemoryToolExecutionJournal journal) {
+    private boolean interactionJournalBound;
+
+    synchronized void bindInteractionJournal(ToolExecutionJournal journal) {
+        if (linkedJournal != journal) throw new IllegalStateException("Share one journal with the in-memory turn store");
+        interactionJournalBound = true;
+    }
+
+    synchronized void attachJournal(InMemoryToolExecutionJournal journal) {
+        if (interactionJournalBound && linkedJournal != journal) {
+            throw new IllegalStateException("Cannot replace the interaction journal of a live store");
+        }
         this.linkedJournal = journal;
     }
 
@@ -283,7 +295,7 @@ public final class InMemoryTurnStore implements TurnStore {
     public TurnStoreMetrics queryMetrics(Instant now) {
         lock.lock();
         try {
-            long unknown = 0, approvals = 0, cleanup = 0;
+            long unknown = 0, approvals = 0, interactions = 0, cleanup = 0;
             Instant oldest = null;
             for (TurnRecord turn : turnsById.values()) {
                 if (turn.status().isTerminal()) {
@@ -292,6 +304,8 @@ public final class InMemoryTurnStore implements TurnStore {
                 if (turn.status().isSuspended()) {
                     if (turn.status() == TurnStatus.SUSPENDED_UNKNOWN_EFFECT) {
                         unknown++;
+                    } else if (turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION) {
+                        interactions++;
                     } else {
                         approvals++;
                     }
@@ -304,7 +318,7 @@ public final class InMemoryTurnStore implements TurnStore {
                     cleanup++;
                 }
             }
-            return TurnStoreMetrics.of(unknown, approvals, cleanup, oldest, resolveNow(now));
+            return TurnStoreMetrics.of(unknown, approvals, cleanup, interactions, oldest, resolveNow(now));
         } finally {
             lock.unlock();
         }
@@ -960,6 +974,9 @@ public final class InMemoryTurnStore implements TurnStore {
                         turn.sessionId(), turn.checkpoint().activeApprovalId(), turnId, actorPrincipalId, now);
             }
 
+            // RFC-033 §5.2: Atomically close any OPEN interaction row for this turn/incarnation on cancel
+            cancelOpenInteractionsLocked(turnId, turn.executionIncarnation(), actorPrincipalId, now);
+
             if (turn.status() == TurnStatus.RUNNING) {
                 TurnRecord flagged = copyTurn(turn, TurnStatus.RUNNING, turn.checkpoint(),
                         turn.recoveryAttempts(), turn.yieldCount(),
@@ -1123,6 +1140,7 @@ public final class InMemoryTurnStore implements TurnStore {
             for (String turnId : toDelete) {
                 TurnRecord removed = turnsById.remove(turnId);
                 purged.add(new PurgedTurn(turnId, removed.executionIncarnation()));
+                deleteInteractionsForTurnLocked(turnId, removed.executionIncarnation());
                 if (controlPlane != null) {
                     controlPlane.purgeTargeted(removed.sessionId(), turnId, removed.executionIncarnation());
                 }
@@ -1137,6 +1155,626 @@ public final class InMemoryTurnStore implements TurnStore {
         } finally {
             lock.unlock();
         }
+    }
+
+    // =========================================================================
+    // RFC-033 Resumable Interactions (In-Memory Parity with JdbcTurnStore)
+    // =========================================================================
+
+    @Override
+    public Instant interactionNow(Instant override) {
+        return resolveNow(override);
+    }
+
+    @Override
+    public void deferInteractionDispatch(String id, Instant nowOverride) {
+        lock.lock();
+        try {
+            Instant now = resolveNow(nowOverride);
+            InteractionRecord row = interactionsById.get(id);
+            if (row == null || !row.state().isOpen() || row.nextDispatchAt() == null
+                    || row.nextDispatchAt().isAfter(now) || (row.claimUntil() != null && row.claimUntil().isAfter(now))) return;
+            interactionsById.put(id, new InteractionRecord(id, row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    row.state(), row.dispatchState(), now.plusSeconds(5), row.attempts(), null, null,
+                    row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), row.reasonCode(),
+                    row.createdAt(), row.expiresAt(), row.resolvedAt()));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean supportsInteractions() {
+        return true;
+    }
+
+    @Override
+    public TurnRecord parkInteraction(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            InteractionParkSpec spec,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        Objects.requireNonNull(spec, "spec");
+        if (!turnId.equals(spec.invocationId().turnId())) {
+            throw new IllegalArgumentException("spec.invocationId.turnId must match turnId");
+        }
+        Instant now = resolveNow(nowOverride);
+
+        lock.lock();
+        try {
+            TurnRecord turn = requireRunningOwned(turnId, ownership);
+            if (turn.cancelRequested()) {
+                advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+                ContinuationCheckpoint cleanupCp = checkpoint.toBuilder()
+                        .phase(ContinuationPhase.CANCEL_CLEANUP_PENDING)
+                        .build();
+                TurnRecord cancelling = copyTurn(turn, TurnStatus.QUEUED, cleanupCp,
+                        turn.recoveryAttempts(), turn.yieldCount(),
+                        null, 0L, null,
+                        now, true, turn.cancelReason(),
+                        turn.terminationReason(), turn.finalOutputText(),
+                        turn.errorCode(), turn.errorMessage(), now, null);
+                turnsById.put(turnId, cancelling);
+                return cancelling;
+            }
+            if (interactionsById.containsKey(spec.interactionId())) {
+                throw new DurableSessionConflictException(turn.sessionId(),
+                        "Duplicate interactionId: " + spec.interactionId());
+            }
+            String existingIdForInv = interactionIdByInvocation.get(spec.invocationId());
+            if (existingIdForInv != null) {
+                throw new DurableSessionConflictException(turn.sessionId(),
+                        "Interaction already exists for invocation " + spec.invocationId());
+            }
+            InMemoryToolExecutionJournal journal = linkedJournal;
+            if (journal == null) throw new IllegalStateException("Interaction requires a linked tool journal");
+            journal.insertWaitingLocked(turn.sessionId(), ownership, spec, now);
+            InteractionDispatchState dispatchState =
+                    spec.kind() == dev.openhusky.core.interaction.InteractionKind.EXTERNAL
+                            ? InteractionDispatchState.READY
+                            : InteractionDispatchState.NONE;
+            Instant nextDispatchAt =
+                    spec.kind() == dev.openhusky.core.interaction.InteractionKind.EXTERNAL ? now : null;
+            InteractionRecord row = new InteractionRecord(
+                    spec.interactionId(),
+                    turnId,
+                    turn.executionIncarnation(),
+                    spec.invocationId().assistantMessageEntryId(),
+                    spec.invocationId().toolCallId(),
+                    spec.kind(),
+                    1,
+                    spec.planJson(),
+                    spec.adapterId(),
+                    spec.policyFingerprint(),
+                    spec.activeProfileId(),
+                    InteractionState.OPEN,
+                    dispatchState,
+                    nextDispatchAt,
+                    0,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    now,
+                    spec.expiresAt(),
+                    null
+            );
+            interactionsById.put(row.interactionId(), row);
+            interactionIdByInvocation.put(spec.invocationId(), row.interactionId());
+
+            advanceLeaseOnRelease(turn.sessionId(), ownership, now);
+            ContinuationCheckpoint parkedCp = checkpoint.toBuilder()
+                    .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
+                    .activeAssistantEntryId(spec.invocationId().assistantMessageEntryId())
+                    .activeApprovalId(null)
+                    .unknownToolCallId(null)
+                    .build();
+            TurnRecord suspended = copyTurn(turn, TurnStatus.SUSPENDED_WAITING_INTERACTION, parkedCp,
+                    turn.recoveryAttempts(), turn.yieldCount(),
+                    null, 0L, null,
+                    now, turn.cancelRequested(), turn.cancelReason(),
+                    turn.terminationReason(), turn.finalOutputText(),
+                    turn.errorCode(), turn.errorMessage(), now, null);
+            turnsById.put(turnId, suspended);
+            return suspended;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<InteractionRecord> getInteraction(String interactionId) {
+        if (interactionId == null || interactionId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            return Optional.ofNullable(interactionsById.get(interactionId));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<InteractionRecord> findOpenInteraction(String turnId, String expectedIncarnation) {
+        if (turnId == null || turnId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            for (InteractionRecord row : interactionsById.values()) {
+                if (turnId.equals(row.turnId())
+                        && (expectedIncarnation == null || expectedIncarnation.equals(row.executionIncarnation()))
+                        && row.state() == InteractionState.OPEN) {
+                    return Optional.of(row);
+                }
+            }
+            return Optional.empty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<InteractionRecord> findInteractionByInvocation(ToolInvocationId invocationId) {
+        if (invocationId == null) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            String id = interactionIdByInvocation.get(invocationId);
+            return id == null ? Optional.empty() : Optional.ofNullable(interactionsById.get(id));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public InteractionSubmitResult submitInteractionResultAndResume(
+            String turnId,
+            String expectedIncarnation,
+            String interactionId,
+            dev.openhusky.core.interaction.InteractionKind expectedKind,
+            String actorId,
+            String requestId,
+            String payloadDigest,
+            String resultJson,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(expectedIncarnation, "expectedIncarnation");
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(expectedKind, "expectedKind");
+        Objects.requireNonNull(actorId, "actorId");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(payloadDigest, "payloadDigest");
+        Objects.requireNonNull(resultJson, "resultJson");
+        Instant now = resolveNow(nowOverride);
+
+        lock.lock();
+        try {
+            TurnRecord turn = turnsById.get(turnId);
+            if (turn == null || !expectedIncarnation.equals(turn.executionIncarnation())) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.NOT_FOUND,
+                        "Interaction not found");
+            }
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (row == null
+                    || !turnId.equals(row.turnId())
+                    || !expectedIncarnation.equals(row.executionIncarnation())
+                    || row.kind() != expectedKind) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.NOT_FOUND,
+                        "Interaction not found");
+            }
+
+            // Idempotent receipt check applies even if queue head moved on or turn is terminal (RFC-033 §6.1)
+            if (row.state() == InteractionState.ANSWERED && row.requestId() != null) {
+                if (Objects.equals(actorId, row.actorId())
+                        && Objects.equals(requestId, row.requestId())
+                        && Objects.equals(payloadDigest, row.payloadDigest())) {
+                    return new InteractionSubmitResult(row.toReceipt(), true, turn);
+                }
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.CONFLICT,
+                        "Interaction already answered with a different request");
+            }
+            if (row.state() == InteractionState.EXPIRED) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.EXPIRED,
+                        "Interaction has expired");
+            }
+            if (row.state() != InteractionState.OPEN) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.CONFLICT,
+                        "Interaction is no longer open (state=" + row.state() + ")");
+            }
+            if (row.isExpired(now)) {
+                expireRowLocked(row, turn, now);
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.EXPIRED,
+                        "Interaction has expired");
+            }
+            SessionQueueState queue = queues.get(turn.sessionId());
+            if (turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
+                    || turn.cancelRequested()
+                    || queue == null
+                    || !turnId.equals(queue.activeTurnId)) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.CONFLICT,
+                        "Turn is no longer awaiting this interaction");
+            }
+            if (row.kind() == dev.openhusky.core.interaction.InteractionKind.EXTERNAL
+                    && !row.dispatchState().allowsCallback()) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.CONFLICT,
+                        "External interaction has not been dispatched yet");
+            }
+
+            InteractionRecord answered = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    InteractionState.ANSWERED, row.dispatchState(),
+                    null, row.attempts(), null, null,
+                    actorId, requestId, payloadDigest, resultJson, "ANSWERED",
+                    row.createdAt(), row.expiresAt(), now
+            );
+            interactionsById.put(interactionId, answered);
+
+            TurnRecord resumed = copyTurn(turn, TurnStatus.QUEUED,
+                    turn.checkpoint().toBuilder().phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build(),
+                    turn.recoveryAttempts(), turn.yieldCount(),
+                    null, 0L, null,
+                    now, turn.cancelRequested(), turn.cancelReason(),
+                    turn.terminationReason(), turn.finalOutputText(),
+                    turn.errorCode(), turn.errorMessage(), now, null);
+            turnsById.put(turnId, resumed);
+            return new InteractionSubmitResult(answered.toReceipt(), false, resumed);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public List<InteractionRecord> expireDueInteractions(int maxBatchSize, Instant nowOverride) {
+        int limit = maxBatchSize <= 0 ? 32 : maxBatchSize;
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            List<InteractionRecord> candidates = interactionsById.values().stream()
+                    .filter(r -> r.state() == InteractionState.OPEN && r.isExpired(now))
+                    .sorted(Comparator.comparing(InteractionRecord::expiresAt)
+                            .thenComparing(InteractionRecord::interactionId))
+                    .limit(limit)
+                    .toList();
+            List<InteractionRecord> updated = new ArrayList<>(candidates.size());
+            for (InteractionRecord row : candidates) {
+                TurnRecord turn = turnsById.get(row.turnId());
+                if (turn != null && row.executionIncarnation().equals(turn.executionIncarnation())) {
+                    updated.add(expireRowLocked(row, turn, now));
+                }
+            }
+            return List.copyOf(updated);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private InteractionRecord expireRowLocked(InteractionRecord row, TurnRecord turn, Instant now) {
+        boolean uncertain = row.kind() == dev.openhusky.core.interaction.InteractionKind.EXTERNAL
+                && row.hasAttemptedDispatch();
+        InteractionState nextState = uncertain ? InteractionState.UNCERTAIN : InteractionState.EXPIRED;
+        String reasonCode = uncertain ? "DISPATCH_EXPIRED_UNCERTAIN" : dev.openhusky.core.interaction.InteractionErrorCodes.TIMEOUT;
+        InteractionRecord resolved = new InteractionRecord(
+                row.interactionId(), row.turnId(), row.executionIncarnation(),
+                row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                nextState, row.dispatchState(),
+                null, row.attempts(), null, null,
+                row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), reasonCode,
+                row.createdAt(), row.expiresAt(), now
+        );
+        interactionsById.put(row.interactionId(), resolved);
+        if (turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION && !turn.cancelRequested()) {
+            TurnRecord woken = copyTurn(turn, TurnStatus.QUEUED,
+                    turn.checkpoint().toBuilder().phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build(),
+                    turn.recoveryAttempts(), turn.yieldCount(),
+                    null, 0L, null,
+                    now, turn.cancelRequested(), turn.cancelReason(),
+                    turn.terminationReason(), turn.finalOutputText(),
+                    turn.errorCode(), turn.errorMessage(), now, null);
+            turnsById.put(turn.turnId(), woken);
+        }
+        return resolved;
+    }
+
+    @Override
+    public List<String> listDueDispatchCandidateIds(int maxBatchSize, int maxAttempts, Instant nowOverride) {
+        int limit = maxBatchSize <= 0 ? 32 : maxBatchSize;
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            return interactionsById.values().stream()
+                    .filter(r -> r.kind() == dev.openhusky.core.interaction.InteractionKind.EXTERNAL)
+                    .filter(r -> r.state() == InteractionState.OPEN)
+                    .filter(r -> !r.isExpired(now))
+                    .filter(r -> r.dispatchState() == InteractionDispatchState.READY
+                            || r.dispatchState() == InteractionDispatchState.SENDING)
+                    .filter(r -> r.attempts() < maxAttempts)
+                    .filter(r -> r.nextDispatchAt() != null && !r.nextDispatchAt().isAfter(now))
+                    .filter(r -> r.claimUntil() == null || !r.claimUntil().isAfter(now))
+                    .sorted(Comparator.comparing(InteractionRecord::nextDispatchAt)
+                            .thenComparing(InteractionRecord::interactionId))
+                    .limit(limit)
+                    .map(InteractionRecord::interactionId)
+                    .toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<InteractionDispatchClaim> claimInteractionDispatch(
+            String interactionId,
+            int maxAttempts,
+            Duration claimTtl,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(claimTtl, "claimTtl");
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (row == null
+                    || row.kind() != dev.openhusky.core.interaction.InteractionKind.EXTERNAL
+                    || row.state() != InteractionState.OPEN
+                    || row.isExpired(now)
+                    || (row.dispatchState() != InteractionDispatchState.READY
+                            && row.dispatchState() != InteractionDispatchState.SENDING)
+                    || row.attempts() >= maxAttempts
+                    || row.nextDispatchAt() == null
+                    || row.nextDispatchAt().isAfter(now)
+                    || (row.claimUntil() != null && row.claimUntil().isAfter(now))) {
+                return Optional.empty();
+            }
+            TurnRecord turn = turnsById.get(row.turnId());
+            if (turn == null
+                    || !row.executionIncarnation().equals(turn.executionIncarnation())
+                    || turn.cancelRequested()
+                    || turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION) {
+                return Optional.empty();
+            }
+            int nextAttempts = row.attempts() + 1;
+            boolean finalAttempt = nextAttempts >= maxAttempts;
+            String claimToken = UUID.randomUUID().toString();
+            Instant claimUntil = now.plus(claimTtl);
+            Instant nextDispatchAt = finalAttempt ? null : claimUntil;
+
+            InteractionRecord claimedRow = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    row.state(), InteractionDispatchState.SENDING,
+                    nextDispatchAt, nextAttempts, claimToken, claimUntil,
+                    row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), row.reasonCode(),
+                    row.createdAt(), row.expiresAt(), row.resolvedAt()
+            );
+            interactionsById.put(interactionId, claimedRow);
+            String idemKey = row.invocationId().durableIdempotencyKey(turn.sessionId());
+            return Optional.of(new InteractionDispatchClaim(
+                    claimedRow, turn.sessionId(), turn.tenantId(), turn.principalId(),
+                    idemKey, claimToken, claimUntil, nextAttempts, finalAttempt));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean recordDispatchAccepted(String interactionId, String claimToken, Instant nowOverride) {
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(claimToken, "claimToken");
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (!matchesActiveClaim(row, claimToken, now)) {
+                return false;
+            }
+            InteractionRecord updated = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    row.state(), InteractionDispatchState.ACCEPTED,
+                    null, row.attempts(), null, null,
+                    row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), row.reasonCode(),
+                    row.createdAt(), row.expiresAt(), row.resolvedAt()
+            );
+            interactionsById.put(interactionId, updated);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean recordDispatchRejected(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(claimToken, "claimToken");
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (!matchesActiveClaim(row, claimToken, now)) {
+                return false;
+            }
+            InteractionRecord updated = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    InteractionState.FAILED, row.dispatchState(),
+                    null, row.attempts(), null, null,
+                    row.actorId(), row.requestId(), row.payloadDigest(), errorResultJson, reasonCode,
+                    row.createdAt(), row.expiresAt(), now
+            );
+            interactionsById.put(interactionId, updated);
+            wakeSuspendedTurnLocked(row, now);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean recordDispatchUncertain(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            Duration retryDelay,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(claimToken, "claimToken");
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (!matchesActiveClaim(row, claimToken, now)) {
+                return false;
+            }
+            Instant nextDispatchAt = (row.nextDispatchAt() != null && retryDelay != null)
+                    ? now.plus(retryDelay)
+                    : null;
+            InteractionRecord updated = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    row.state(), InteractionDispatchState.SENDING,
+                    nextDispatchAt, row.attempts(), null, null,
+                    row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), reasonCode,
+                    row.createdAt(), row.expiresAt(), row.resolvedAt()
+            );
+            interactionsById.put(interactionId, updated);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean revokeInteractionDispatch(
+            String interactionId,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(interactionId, "interactionId");
+        Instant now = resolveNow(nowOverride);
+        lock.lock();
+        try {
+            InteractionRecord row = interactionsById.get(interactionId);
+            if (row == null || row.state() != InteractionState.OPEN) {
+                return false;
+            }
+            if (!row.hasAttemptedDispatch()) {
+                InteractionRecord failed = new InteractionRecord(
+                        row.interactionId(), row.turnId(), row.executionIncarnation(),
+                        row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                        row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                        InteractionState.FAILED, row.dispatchState(),
+                        null, row.attempts(), null, null,
+                        row.actorId(), row.requestId(), row.payloadDigest(), errorResultJson, reasonCode,
+                        row.createdAt(), row.expiresAt(), now
+                );
+                interactionsById.put(interactionId, failed);
+                wakeSuspendedTurnLocked(row, now);
+                return true;
+            }
+            InteractionRecord halted = new InteractionRecord(
+                    row.interactionId(), row.turnId(), row.executionIncarnation(),
+                    row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                    row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                    row.state(), row.dispatchState(),
+                    null, row.attempts(), null, null,
+                    row.actorId(), row.requestId(), row.payloadDigest(), row.resultJson(), reasonCode,
+                    row.createdAt(), row.expiresAt(), row.resolvedAt()
+            );
+            interactionsById.put(interactionId, halted);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean matchesActiveClaim(InteractionRecord row, String claimToken, Instant now) {
+        return row != null
+                && row.state() == InteractionState.OPEN
+                && row.dispatchState() == InteractionDispatchState.SENDING
+                && claimToken.equals(row.claimToken())
+                && !row.isExpired(now) && row.claimUntil() != null
+                && row.claimUntil().isAfter(now);
+    }
+
+    private void wakeSuspendedTurnLocked(InteractionRecord row, Instant now) {
+        TurnRecord turn = turnsById.get(row.turnId());
+        if (turn != null
+                && row.executionIncarnation().equals(turn.executionIncarnation())
+                && turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION
+                && !turn.cancelRequested()) {
+            TurnRecord woken = copyTurn(turn, TurnStatus.QUEUED,
+                    turn.checkpoint().toBuilder().phase(ContinuationPhase.EXECUTE_TOOLS_PENDING).build(),
+                    turn.recoveryAttempts(), turn.yieldCount(),
+                    null, 0L, null,
+                    now, turn.cancelRequested(), turn.cancelReason(),
+                    turn.terminationReason(), turn.finalOutputText(),
+                    turn.errorCode(), turn.errorMessage(), now, null);
+            turnsById.put(turn.turnId(), woken);
+        }
+    }
+
+    private void cancelOpenInteractionsLocked(String turnId, String incarnation, String actorId, Instant now) {
+        for (Map.Entry<String, InteractionRecord> e : new ArrayList<>(interactionsById.entrySet())) {
+            InteractionRecord row = e.getValue();
+            if (turnId.equals(row.turnId())
+                    && incarnation.equals(row.executionIncarnation())
+                    && row.state() == InteractionState.OPEN) {
+                interactionsById.put(e.getKey(), new InteractionRecord(
+                        row.interactionId(), row.turnId(), row.executionIncarnation(),
+                        row.assistantMessageEntryId(), row.toolCallId(), row.kind(), row.version(),
+                        row.planJson(), row.adapterId(), row.policyFingerprint(), row.activeProfileId(),
+                        InteractionState.CANCELLED, row.dispatchState(),
+                        null, row.attempts(), null, null,
+                        actorId, row.requestId(), row.payloadDigest(), row.resultJson(), "CANCELLED",
+                        row.createdAt(), row.expiresAt(), now
+                ));
+            }
+        }
+    }
+
+    private void deleteInteractionsForTurnLocked(String turnId, String incarnation) {
+        interactionsById.entrySet().removeIf(e -> {
+            InteractionRecord r = e.getValue();
+            if (turnId.equals(r.turnId()) && incarnation.equals(r.executionIncarnation())) {
+                interactionIdByInvocation.remove(r.invocationId(), r.interactionId());
+                return true;
+            }
+            return false;
+        });
+    }
+
+    InteractionRecord getInteractionByInvocationLocked(ToolInvocationId invocationId) {
+        String id = interactionIdByInvocation.get(invocationId);
+        return id == null ? null : interactionsById.get(id);
     }
 
     // --- Package-private coordination hooks for InMemoryToolExecutionJournal ---

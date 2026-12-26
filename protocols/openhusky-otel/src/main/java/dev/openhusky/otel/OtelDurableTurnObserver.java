@@ -59,6 +59,10 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
     private final LongCounter recoveredCounter;
     private final LongCounter yieldedCounter;
     private final LongCounter staleWriterRejectedCounter;
+    private final LongCounter interactionResolvedCounter;
+    private final LongCounter interactionExpiredCounter;
+    private final LongCounter interactionDispatchCounter;
+    private final LongCounter interactionIdempotentHitCounter;
     private final LongUpDownCounter localUnknownEffects;
     private final BatchCallback storeGauges;
     private final LongHistogram queueAgeMsHistogram;
@@ -103,6 +107,22 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
                     .setUnit("{event}")
                     .setDescription("Count of stale writer rejections across turn/session/stream fencing")
                     .build();
+            this.interactionResolvedCounter = meter.counterBuilder("openhusky.durable.interactions.resolved")
+                    .setUnit("{interaction}")
+                    .setDescription("Count of resolved resumable interactions")
+                    .build();
+            this.interactionExpiredCounter = meter.counterBuilder("openhusky.durable.interactions.expired")
+                    .setUnit("{interaction}")
+                    .setDescription("Count of expired resumable interactions")
+                    .build();
+            this.interactionDispatchCounter = meter.counterBuilder("openhusky.durable.interactions.dispatch_attempts")
+                    .setUnit("{attempt}")
+                    .setDescription("Count of external interaction dispatch attempts")
+                    .build();
+            this.interactionIdempotentHitCounter = meter.counterBuilder("openhusky.durable.interactions.idempotent_hits")
+                    .setUnit("{hit}")
+                    .setDescription("Count of idempotent interaction receipt replays")
+                    .build();
             this.localUnknownEffects = store == null
                     ? meter.upDownCounterBuilder("openhusky.durable.turns.unknown_effects.active")
                             .setUnit("{turn}")
@@ -132,6 +152,10 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
             this.recoveredCounter = null;
             this.yieldedCounter = null;
             this.staleWriterRejectedCounter = null;
+            this.interactionResolvedCounter = null;
+            this.interactionExpiredCounter = null;
+            this.interactionDispatchCounter = null;
+            this.interactionIdempotentHitCounter = null;
             this.localUnknownEffects = null;
             this.storeGauges = null;
             this.queueAgeMsHistogram = null;
@@ -145,6 +169,8 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
                 .ofLongs().setUnit("{turn}").buildObserver();
         var approvals = meter.gaugeBuilder("openhusky.durable.turns.approvals.suspended")
                 .ofLongs().setUnit("{turn}").buildObserver();
+        var interactions = meter.gaugeBuilder("openhusky.durable.turns.interactions.suspended")
+                .ofLongs().setUnit("{turn}").buildObserver();
         var cleanup = meter.gaugeBuilder("openhusky.durable.turns.cleanup_backlog")
                 .ofLongs().setUnit("{turn}").buildObserver();
         var age = meter.gaugeBuilder("openhusky.durable.turns.oldest_suspension_age_ms")
@@ -154,9 +180,10 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
             var metrics = store.queryMetrics(null);
             unknown.record(metrics.activeUnknownEffects(), attributes);
             approvals.record(metrics.suspendedApprovalCount(), attributes);
+            interactions.record(metrics.suspendedInteractionCount(), attributes);
             cleanup.record(metrics.cleanupBacklogCount(), attributes);
             age.record(metrics.oldestSuspensionAgeMillis(), attributes);
-        }, unknown, approvals, cleanup, age);
+        }, unknown, approvals, interactions, cleanup, age);
     }
 
     @Override
@@ -170,6 +197,45 @@ public final class OtelDurableTurnObserver implements DurableTurnObserver, AutoC
     public void onTurnSubmitted(TurnRecord turn) {
         if (metricsEnabled) {
             submittedCounter.add(1L, baseMetricAttributes());
+        }
+    }
+
+    @Override
+    public void onInteractionResolved(TurnRecord turn, DurableOwnership ownership,
+                                      String interactionId, String kind, String outcomeCode) {
+        if (metricsEnabled) {
+            AttributesBuilder ab = baseMetricAttributes().toBuilder()
+                    .put(AttributeKey.stringKey("kind"), kind != null ? kind : "UNKNOWN")
+                    .put(AttributeKey.stringKey("outcome"), outcomeCode != null ? outcomeCode : "RESOLVED");
+            interactionResolvedCounter.add(1L, ab.build());
+        }
+    }
+
+    @Override
+    public void onInteractionExpired(TurnRecord turn, String interactionId, String kind, boolean uncertain) {
+        if (metricsEnabled) {
+            AttributesBuilder ab = baseMetricAttributes().toBuilder()
+                    .put(AttributeKey.stringKey("kind"), kind != null ? kind : "UNKNOWN")
+                    .put(AttributeKey.stringKey("outcome"), uncertain ? "UNCERTAIN" : "EXPIRED");
+            interactionExpiredCounter.add(1L, ab.build());
+        }
+    }
+
+    @Override
+    public void onInteractionDispatchAttempt(String interactionId, String adapterId, String outcomeCode) {
+        if (metricsEnabled) {
+            AttributesBuilder ab = baseMetricAttributes().toBuilder()
+                    .put(AttributeKey.stringKey("outcome"), outcomeCode != null ? outcomeCode : "UNKNOWN");
+            interactionDispatchCounter.add(1L, ab.build());
+        }
+    }
+
+    @Override
+    public void onInteractionIdempotentHit(String interactionId, String kind) {
+        if (metricsEnabled) {
+            AttributesBuilder ab = baseMetricAttributes().toBuilder()
+                    .put(AttributeKey.stringKey("kind"), kind != null ? kind : "UNKNOWN");
+            interactionIdempotentHitCounter.add(1L, ab.build());
         }
     }
 

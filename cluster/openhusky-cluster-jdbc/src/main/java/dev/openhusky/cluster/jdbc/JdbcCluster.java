@@ -46,6 +46,7 @@ public final class JdbcCluster implements AutoCloseable {
     private final String tablePrefix;
     private final String sessionTablePrefix;
     private final boolean schemaAutoInit;
+    private final boolean interactionsEnabled;
     private final Clock clock;
     private final Clock explicitClock;
     private final Duration controlPollInterval;
@@ -78,6 +79,7 @@ public final class JdbcCluster implements AutoCloseable {
                 ? SqlDialect.normalizeTablePrefix(builder.sessionTablePrefix)
                 : this.tablePrefix;
         this.schemaAutoInit = builder.schemaAutoInit;
+        this.interactionsEnabled = builder.interactionsEnabled;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
         this.explicitClock = builder.clock;
         this.controlPollInterval = builder.controlPollInterval;
@@ -420,6 +422,7 @@ public final class JdbcCluster implements AutoCloseable {
 
     private JdbcTurnStore buildTurnStoreLocked(JdbcApprovalStore store) {
         JdbcTurnStore.Builder builder = JdbcTurnStore.builder(dataSource)
+                .interactionsEnabled(interactionsEnabled)
                 .dialect(dialect)
                 .tablePrefix(tablePrefix)
                 .schemaAutoInit(schemaAutoInit)
@@ -612,6 +615,7 @@ public final class JdbcCluster implements AutoCloseable {
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private String sessionTablePrefix;
         private boolean schemaAutoInit = false;
+        private boolean interactionsEnabled;
         private Clock clock;
         private Duration controlPollInterval;
         private Duration pgFallbackPollInterval;
@@ -640,6 +644,11 @@ public final class JdbcCluster implements AutoCloseable {
             this.sessionTablePrefix = sessionTablePrefix == null
                     ? null
                     : SqlDialect.normalizeTablePrefix(sessionTablePrefix);
+            return this;
+        }
+
+        public Builder interactionsEnabled(boolean enabled) {
+            this.interactionsEnabled = enabled;
             return this;
         }
 

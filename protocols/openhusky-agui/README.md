@@ -35,3 +35,7 @@ server.start();
 ```bash
 ./mvnw -B -ntp test -pl protocols/openhusky-agui
 ```
+
+## RFC-033 可恢复交互
+
+已认证用户用 `GET /turns/{turnId}/interaction` 获取待办，用 `POST /turns/{turnId}/interaction/answer` 提交 `{"interactionId":"…","requestId":"…","answer":{"order":"B"}}`。使用表单实际字段名，重试复用同一请求 ID。匿名返回 401，无权或不存在返回 404。外部结果仅允许宿主通过受信服务身份回填。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。

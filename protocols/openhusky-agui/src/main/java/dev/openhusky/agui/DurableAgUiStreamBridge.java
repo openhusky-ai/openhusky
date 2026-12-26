@@ -552,6 +552,78 @@ public final class DurableAgUiStreamBridge implements DurableTurnObserver, AutoC
     }
 
     @Override
+    public void onTurnSuspendedWaitingInteraction(
+            TurnRecord turn,
+            DurableOwnership ownership,
+            dev.openhusky.core.durable.InteractionRecord interaction
+    ) {
+        // RFC-033 §6.2: Best-effort hint BEFORE closing/revoking writer; failure MUST NOT revoke flush proof or corrupt stream!
+        if (turn != null && interaction != null) {
+            emitBestEffortInteractionHint(turn.turnId(), ownership, "openhusky.interaction.pending", Map.of(
+                    "interactionId", interaction.interactionId(),
+                    "turnId", turn.turnId(),
+                    "kind", interaction.kind().name(),
+                    "expiresAt", interaction.expiresAt().toString()));
+        }
+        pauseAttemptWithoutTerminal(turn, ownership);
+    }
+
+    @Override
+    public void onInteractionResolved(
+            TurnRecord turn,
+            DurableOwnership ownership,
+            String interactionId,
+            String kind,
+            String outcomeCode
+    ) {
+        if (turn == null || ownership == null || interactionId == null) {
+            return;
+        }
+        emitBestEffortInteractionHint(turn.turnId(), ownership, "openhusky.interaction.resolved", Map.of(
+                "interactionId", interactionId,
+                "turnId", turn.turnId(),
+                "kind", kind != null ? kind : "UNKNOWN",
+                "outcomeCode", outcomeCode != null ? outcomeCode : "RESOLVED"));
+    }
+
+    private void emitBestEffortInteractionHint(
+            String turnId,
+            DurableOwnership ownership,
+            String customName,
+            Map<String, Object> value
+    ) {
+        if (turnId == null || ownership == null || ownership.executionIncarnation() == null) {
+            return;
+        }
+        ActiveAttemptStream attempt = activeStreams.get(new AttemptKey(turnId, ownership.executionIncarnation()));
+        if (attempt == null || !ownership.equals(attempt.ownership)) {
+            return;
+        }
+        attempt.lock.lock();
+        try {
+            if (attempt.fencedOut || attempt.streamCorrupted) {
+                return;
+            }
+            attempt.flushAllPendingLocked();
+            if (attempt.fencedOut || attempt.streamCorrupted) {
+                return;
+            }
+            eventStreamLog.appendFenced(
+                    attempt.turnId,
+                    attempt.generation,
+                    attempt.incarnation,
+                    new AgUiEvent.Custom(customName, value, System.currentTimeMillis(), Map.of()),
+                    attempt.mapper.openSpansSnapshot());
+        } catch (RuntimeException ex) {
+            // Hint loss is explicitly tolerated (RFC-033 §6.2): never mark stream corrupted or revoke flush proof.
+            log.debug("Dropping best-effort AG-UI hint '{}' for turn '{}': {}",
+                    customName, turnId, ex.getMessage());
+        } finally {
+            attempt.lock.unlock();
+        }
+    }
+
+    @Override
     public void onTurnSuspendedUnknownEffect(TurnRecord turn, DurableOwnership ownership) {
         pauseAttemptWithoutTerminal(turn, ownership);
     }

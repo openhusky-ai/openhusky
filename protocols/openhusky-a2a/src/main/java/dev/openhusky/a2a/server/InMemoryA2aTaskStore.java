@@ -22,7 +22,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
 
     public static final int DEFAULT_MAX_TASKS = 10_000;
 
-    private record TaskEntry(A2aTask task, Principal owner) {}
+    private record TaskEntry(A2aTask task, Principal owner, String durableIncarnation) {}
 
     private final int maxTasks;
     private final ReentrantLock lock = new ReentrantLock();
@@ -69,8 +69,12 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
         lock.lock();
         try {
             TaskEntry existing = tasks.get(task.id());
+            if (existing != null && existing.durableIncarnation() != null) {
+                throw new IllegalStateException(
+                        "Cannot overwrite durable-bound A2A task '" + task.id() + "' via Direct save()");
+            }
             Principal preservedOwner = existing != null ? existing.owner() : effectiveOwner;
-            tasks.put(task.id(), new TaskEntry(task, preservedOwner));
+            tasks.put(task.id(), new TaskEntry(task, preservedOwner, null));
             latestTaskByContext.put(task.contextId(), task.id());
         } finally {
             lock.unlock();
@@ -161,7 +165,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     history,
                     current.metadata()
             );
-            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner(), existing.durableIncarnation()));
             latestTaskByContext.put(updated.contextId(), updated.id());
             return Optional.of(updated);
         } finally {
@@ -204,7 +208,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     current.history(),
                     current.metadata()
             );
-            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner(), existing.durableIncarnation()));
             return Optional.of(updated);
         } finally {
             lock.unlock();
@@ -232,7 +236,7 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                     history,
                     current.metadata()
             );
-            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner(), existing.durableIncarnation()));
             return Optional.of(updated);
         } finally {
             lock.unlock();
@@ -251,8 +255,53 @@ public final class InMemoryA2aTaskStore implements A2aTaskStore {
                 return Optional.empty();
             }
             A2aTask updated = existing.task().withMetadata(extraMetadata);
-            tasks.put(taskId, new TaskEntry(updated, existing.owner()));
+            tasks.put(taskId, new TaskEntry(updated, existing.owner(), existing.durableIncarnation()));
             return Optional.of(updated);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean supportsDurableBinding() {
+        return true;
+    }
+
+    @Override
+    public void saveDurableBinding(A2aTask task, Principal owner, String durableIncarnation) {
+        Objects.requireNonNull(task, "task");
+        Objects.requireNonNull(owner, "owner");
+        if (durableIncarnation == null || durableIncarnation.isBlank()) {
+            throw new IllegalArgumentException("durableIncarnation must not be blank");
+        }
+        lock.lock();
+        try {
+            TaskEntry existing = tasks.get(task.id());
+            if (existing != null) {
+                if (!durableIncarnation.equals(existing.durableIncarnation())
+                        || !Objects.equals(task.contextId(), existing.task().contextId())
+                        || !Objects.equals(owner.id(), existing.owner().id())
+                        || !Objects.equals(owner.tenantId(), existing.owner().tenantId())) {
+                    throw new IllegalStateException(
+                            "Conflicting A2A durable binding for taskId '" + task.id() + "'");
+                }
+            }
+            tasks.put(task.id(), new TaskEntry(task, owner, durableIncarnation));
+            latestTaskByContext.put(task.contextId(), task.id());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<String> getDurableIncarnation(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            TaskEntry entry = tasks.get(taskId);
+            return entry == null ? Optional.empty() : Optional.ofNullable(entry.durableIncarnation());
         } finally {
             lock.unlock();
         }

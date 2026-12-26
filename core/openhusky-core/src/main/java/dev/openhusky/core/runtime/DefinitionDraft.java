@@ -9,6 +9,8 @@ import dev.openhusky.core.context.ContextStrategy;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.handoff.AgentProfile;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.runtime.AgentRuntime.SessionContext;
 import dev.openhusky.core.tool.AgentTool;
@@ -171,7 +173,46 @@ final class DefinitionDraft {
 
     void tool(AgentTool tool) {
         Objects.requireNonNull(tool, "tool");
-        this.tools.put(tool.spec().name(), tool);
+        if (tool.spec() == null || tool.spec().name() == null || tool.spec().name().isBlank()) {
+            throw new IllegalArgumentException("AgentTool must declare a non-blank ToolSpec name");
+        }
+        String name = tool.spec().name();
+        if (tool instanceof InteractionTool it) {
+            validateInteractionToolDeclaration(it);
+        }
+        AgentTool existing = this.tools.get(name);
+        if (existing != null && (existing instanceof InteractionTool || tool instanceof InteractionTool)) {
+            throw new IllegalStateException("Duplicate tool registration involving InteractionTool '" + name + "'");
+        }
+        this.tools.put(name, tool);
+    }
+
+    static void validateInteractionToolDeclaration(InteractionTool tool) {
+        String name = tool.spec() != null ? tool.spec().name() : tool.getClass().getSimpleName();
+        InteractionKind kind = tool.kind();
+        if (kind == null) {
+            throw new IllegalArgumentException("InteractionTool '" + name + "' must return a non-null InteractionKind");
+        }
+        if (tool.endsTurnOnSuccess()) {
+            throw new IllegalArgumentException("InteractionTool must continue after receiving the result");
+        }
+        if (tool.executionMode() != dev.openhusky.core.tool.ToolExecutionMode.SEQUENTIAL) {
+            throw new IllegalArgumentException(
+                    "InteractionTool '" + name + "' must use SEQUENTIAL executionMode (got " + tool.executionMode() + ")");
+        }
+        if (kind == InteractionKind.EXTERNAL) {
+            if (tool.adapterId() == null || tool.adapterId().isBlank()) {
+                throw new IllegalArgumentException(
+                        "EXTERNAL InteractionTool '" + name + "' must declare a non-blank adapterId()");
+            }
+            if (tool.readOnly()) {
+                throw new IllegalArgumentException(
+                        "EXTERNAL InteractionTool '" + name + "' must not be declared readOnly");
+            }
+        } else if (tool.adapterId() != null) {
+            throw new IllegalArgumentException(
+                    "USER InteractionTool '" + name + "' must return null from adapterId()");
+        }
     }
 
     void tools(AgentTool... tools) {
@@ -291,6 +332,11 @@ final class DefinitionDraft {
                     "defaultProfileId '" + defaultProfileId + "' is not registered in AgentRuntime.profiles()");
         }
         for (AgentProfile profile : profiles.values()) {
+            for (AgentTool pTool : profile.tools().values()) {
+                if (pTool instanceof InteractionTool it) {
+                    validateInteractionToolDeclaration(it);
+                }
+            }
             if (profile.inheritRuntimeTools()) {
                 for (String toolName : profile.tools().keySet()) {
                     if (tools.containsKey(toolName)) {

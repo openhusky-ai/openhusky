@@ -135,3 +135,7 @@ try (JdbcCluster cluster = JdbcCluster.builder(ds)
     // Switch to PostgreSQL/MySQL in production with zero application code changes.
 }
 ```
+
+## RFC-033 可恢复交互
+
+生产库先按方言从 V5 升级到 `V6__openhusky_turn_interactions.sql`，再为同一队列的所有节点开启 `JdbcCluster.builder(ds).interactionsEnabled(true)` 和运行时交互配置。自定义前缀须同步修改迁移脚本。等待行与 Turn 关联，清理已完成任务时级联删除。降级前先排空等待、在途派发和待对账记录。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。

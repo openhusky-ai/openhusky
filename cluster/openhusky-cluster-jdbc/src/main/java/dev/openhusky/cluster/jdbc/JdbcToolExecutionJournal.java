@@ -7,6 +7,8 @@ import dev.openhusky.core.durable.DurableJsonCodec;
 import dev.openhusky.core.durable.DurableOwnership;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.HandoffCommitSpec;
+import dev.openhusky.core.durable.InteractionRecord;
+import dev.openhusky.core.durable.InteractionState;
 import dev.openhusky.core.durable.JournalCommitResult;
 import dev.openhusky.core.durable.JournalEntry;
 import dev.openhusky.core.durable.JournalEntryStatus;
@@ -22,6 +24,7 @@ import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.durable.TurnRecord;
 import dev.openhusky.core.durable.TurnStatus;
 import dev.openhusky.core.durable.UnknownEffectInfo;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
 import dev.openhusky.session.SessionEntry;
 import dev.openhusky.session.StaleSessionWriteException;
 import dev.openhusky.session.jdbc.JdbcDialect;
@@ -557,6 +560,14 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
                         "Journal entry " + invocationId + " is in non-reconcilable status " + entry.status());
             }
 
+            // RFC-033 §4.3: Forbid ALLOW_RETRY (409) for persisted interaction invocations when V6 is enabled
+            if (resolution.type() == ReconciliationResolutionType.ALLOW_RETRY
+                    && turnStore.supportsInteractions()
+                    && turnStore.lockAndReadInteractionByInvocation(conn, invocationId).isPresent()) {
+                throw new DurableException(InteractionErrorCodes.CONFLICT,
+                        "ALLOW_RETRY is forbidden for interaction tool invocation: " + invocationId);
+            }
+
             // 1. Append immutable audit row
             ReconciliationAuditEntry auditEntry = insertAuditRow(
                     conn, invocationId, resolution.type(), operatorPrincipalId, resolution.auditReason(), now);
@@ -745,6 +756,117 @@ public final class JdbcToolExecutionJournal implements ToolExecutionJournal {
             deleteInTable(conn, auditTable, ids);
             return deleteInTable(conn, toolExecTable, ids);
         }, "Failed to delete tool journal rows by turnIds");
+    }
+
+    @Override
+    public boolean supportsInteractions() {
+        return turnStore.supportsInteractions();
+    }
+
+    @Override
+    public JournalCommitResult completeWaitingAtomic(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            JournalEntryStatus terminalStatus,
+            JournalResultPayload resultPayload,
+            Instant nowOverride
+    ) {
+        if (!supportsInteractions()) {
+            throw new UnsupportedOperationException("JdbcToolExecutionJournal interactions are disabled");
+        }
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(invocationId, "invocationId");
+        Objects.requireNonNull(terminalStatus, "terminalStatus");
+        if (terminalStatus != JournalEntryStatus.COMPLETED && terminalStatus != JournalEntryStatus.FAILED) {
+            throw new IllegalArgumentException("Expected COMPLETED or FAILED, got: " + terminalStatus);
+        }
+        return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            // Canonical lock order: leases -> queues -> turns -> tool_executions -> turn_interactions
+            TurnRecord activeTurn = requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
+            JournalEntry existing = lockAndReadJournalEntry(conn, invocationId)
+                    .orElseThrow(() -> new DurableException(InteractionErrorCodes.STORAGE_INCONSISTENT,
+                            "Missing journal entry for interaction invocation " + invocationId));
+            if (existing.status() == JournalEntryStatus.COMPLETED || existing.status() == JournalEntryStatus.FAILED) {
+                return new JournalCommitResult(existing, null, null, List.of());
+            }
+            if (existing.status() != JournalEntryStatus.WAITING) {
+                throw new DurableException(InteractionErrorCodes.STORAGE_INCONSISTENT,
+                        "Expected WAITING journal entry for " + invocationId + ", got " + existing.status());
+            }
+            InteractionRecord interaction = turnStore.lockAndReadInteractionByInvocation(conn, invocationId)
+                    .filter(r -> activeTurn.executionIncarnation().equals(r.executionIncarnation()))
+                    .orElseThrow(() -> new DurableException(InteractionErrorCodes.STORAGE_INCONSISTENT,
+                            "Missing interaction row for WAITING invocation " + invocationId));
+            if (!interaction.state().isResolved() || interaction.state() == InteractionState.UNCERTAIN) {
+                throw new DurableException(InteractionErrorCodes.STORAGE_INCONSISTENT,
+                        "Interaction row not resolved for WAITING invocation " + invocationId);
+            }
+            String updateSql = "UPDATE " + toolExecTable
+                    + " SET status = ?, execution_generation = ?, lease_fencing_token = ?, "
+                    + "result_payload_json = ?, state_patch_applied = " + dialect.booleanTrueLiteral()
+                    + ", updated_at = ? "
+                    + "WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ? AND status = 'WAITING'";
+            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                ps.setString(1, terminalStatus.name());
+                ps.setLong(2, ownership.executionGeneration());
+                ps.setLong(3, ownership.leaseFencingToken());
+                ps.setString(4, DurableJsonCodec.encodeJournalResult(resultPayload));
+                JdbcSupport.setTimestampUtc(ps, 5, Timestamp.from(now));
+                ps.setString(6, invocationId.turnId());
+                ps.setString(7, invocationId.assistantMessageEntryId());
+                ps.setString(8, invocationId.toolCallId());
+                if (ps.executeUpdate() != 1) {
+                    throw new DurableException(InteractionErrorCodes.STORAGE_INCONSISTENT,
+                            "Conditional WAITING completion failed for " + invocationId);
+                }
+            }
+            JournalEntry finished = readJournalEntry(conn, invocationId).orElseThrow();
+            return new JournalCommitResult(finished, null, null, List.of());
+        }, "Failed to complete WAITING journal entry " + invocationId);
+    }
+
+    @Override
+    public boolean markWaitingUnknown(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            Instant nowOverride
+    ) {
+        if (!supportsInteractions()) {
+            throw new UnsupportedOperationException("JdbcToolExecutionJournal interactions are disabled");
+        }
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(invocationId, "invocationId");
+        return Boolean.TRUE.equals(JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            TurnRecord activeTurn = requireOwnedTurn(conn, sessionId, invocationId.turnId(), ownership);
+            JournalEntry existing = lockAndReadJournalEntry(conn, invocationId).orElse(null);
+            if (existing == null || existing.status() != JournalEntryStatus.WAITING) {
+                return existing != null && existing.status() == JournalEntryStatus.UNKNOWN;
+            }
+            InteractionRecord interaction = turnStore.lockAndReadInteractionByInvocation(conn, invocationId)
+                    .filter(r -> activeTurn.executionIncarnation().equals(r.executionIncarnation()))
+                    .orElse(null);
+            if (interaction == null || interaction.state() != InteractionState.UNCERTAIN) {
+                return false;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + toolExecTable
+                            + " SET status = 'UNKNOWN', execution_generation = ?, lease_fencing_token = ?, updated_at = ? "
+                            + "WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ? AND status = 'WAITING'")) {
+                ps.setLong(1, ownership.executionGeneration());
+                ps.setLong(2, ownership.leaseFencingToken());
+                JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+                ps.setString(4, invocationId.turnId());
+                ps.setString(5, invocationId.assistantMessageEntryId());
+                ps.setString(6, invocationId.toolCallId());
+                return ps.executeUpdate() == 1;
+            }
+        }, "Failed to mark WAITING journal entry unknown: " + invocationId));
     }
 
     private TurnRecord requireOwnedTurn(Connection conn, String sessionId, String turnId, DurableOwnership ownership) throws SQLException {

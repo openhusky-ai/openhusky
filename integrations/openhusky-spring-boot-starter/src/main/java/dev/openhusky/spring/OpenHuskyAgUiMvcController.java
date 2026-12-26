@@ -753,6 +753,119 @@ public class OpenHuskyAgUiMvcController {
         }
     }
 
+    @GetMapping("/turns/{turnId}/interaction")
+    public ResponseEntity<Object> getInteraction(
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) {
+        return getInteractionInternal(null, request, turnId);
+    }
+
+    @GetMapping("/{agentName}/turns/{turnId}/interaction")
+    public ResponseEntity<Object> getInteractionForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) {
+        return getInteractionInternal(agentName, request, turnId);
+    }
+
+    @PostMapping("/turns/{turnId}/interaction/answer")
+    public ResponseEntity<Object> answerInteraction(
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return answerInteractionInternal(null, request, turnId);
+    }
+
+    @PostMapping("/{agentName}/turns/{turnId}/interaction/answer")
+    public ResponseEntity<Object> answerInteractionForAgent(
+            @PathVariable("agentName") String agentName,
+            HttpServletRequest request,
+            @PathVariable("turnId") String turnId
+    ) throws IOException {
+        return answerInteractionInternal(agentName, request, turnId);
+    }
+
+    private ResponseEntity<Object> getInteractionInternal(
+            String agentName,
+            HttpServletRequest request,
+            String turnId
+    ) {
+        try {
+            Principal principal = authenticate(request);
+            if (dev.openhusky.core.interaction.InteractionCodec.isAnonymous(principal)) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Unauthorized"));
+            }
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null || targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Interaction not found"));
+            }
+            Optional<dev.openhusky.core.durable.PendingInteraction> pending =
+                    targetRunner.getPendingInteraction(turnId, principal);
+            if (pending.isEmpty()) {
+                return ResponseEntity.noContent().build();
+            }
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(AgUiHttpProtocol.buildPendingInteractionPayload(pending.get()));
+        } catch (RuntimeException ex) {
+            AgUiHttpProtocol.HttpError mapped = AgUiHttpProtocol.mapInteractionException(ex);
+            if (mapped != null) {
+                return ResponseEntity.status(mapped.statusCode())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", mapped.message()));
+            }
+            throw ex;
+        }
+    }
+
+    private ResponseEntity<Object> answerInteractionInternal(
+            String agentName,
+            HttpServletRequest request,
+            String turnId
+    ) throws IOException {
+        try {
+            Principal principal = authenticate(request);
+            if (dev.openhusky.core.interaction.InteractionCodec.isAnonymous(principal)) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Unauthorized"));
+            }
+            AgUiRunner targetRunner = resolveRunnerOrNull(agentName);
+            if (targetRunner == null || targetRunner.durableTurnRuntime() == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", "Interaction not found"));
+            }
+            int maxBytes = dev.openhusky.core.interaction.InteractionCodec.MAX_HTTP_BODY_BYTES;
+            String rawBody = SpringMvcSseBridge.readRequestBodyUtf8(request, maxBytes);
+            com.fasterxml.jackson.databind.JsonNode node = AgUiHttpProtocol.parseStrictInteractionJsonObject(rawBody);
+            AgUiHttpProtocol.AnswerInteractionRequest req = AgUiHttpProtocol.parseAnswerInteractionRequest(node);
+            dev.openhusky.core.durable.InteractionReceipt receipt = targetRunner.answerInteraction(
+                    turnId, req.interactionId(), req.requestId(), req.answer(), principal);
+            return ResponseEntity.status(HttpStatus.ACCEPTED)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(AgUiHttpProtocol.buildInteractionReceiptPayload(receipt));
+        } catch (SpringMvcSseBridge.RequestBodyTooLargeException ex) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("error", ex.getMessage()));
+        } catch (RuntimeException ex) {
+            AgUiHttpProtocol.HttpError mapped = AgUiHttpProtocol.mapInteractionException(ex);
+            if (mapped != null) {
+                return ResponseEntity.status(mapped.statusCode())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("error", mapped.message()));
+            }
+            throw ex;
+        }
+    }
+
     @PostMapping("/turns/{turnId}/reconcile")
     public ResponseEntity<Object> reconcileTurn(
             HttpServletRequest request,

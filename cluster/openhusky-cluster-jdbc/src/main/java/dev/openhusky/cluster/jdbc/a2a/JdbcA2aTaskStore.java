@@ -47,6 +47,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
     private final SqlDialect dialect;
     private final String tablePrefix;
     private final String tasksTable;
+    private final boolean durableBindingEnabled;
     private final Clock clock;
 
     private JdbcA2aTaskStore(Builder builder) {
@@ -54,10 +55,16 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         this.dialect = builder.dialect != null ? builder.dialect : SqlDialect.detect(this.dataSource);
         this.tablePrefix = SqlDialect.normalizeTablePrefix(builder.tablePrefix);
         this.tasksTable = this.tablePrefix + "a2a_tasks";
+        this.durableBindingEnabled = builder.durableBindingEnabled;
         this.clock = builder.clock != null ? builder.clock : Clock.systemUTC();
 
         if (builder.schemaAutoInit) {
             JdbcClusterSchema.initA2aTaskTable(this.dataSource, this.dialect, this.tablePrefix);
+            if (this.durableBindingEnabled) {
+                JdbcClusterSchema.ensureA2aDurableBindingColumn(this.dataSource, this.dialect, this.tablePrefix);
+            }
+        } else if (this.durableBindingEnabled) {
+            JdbcClusterSchema.verifyA2aDurableBindingColumn(this.dataSource, this.tablePrefix);
         }
     }
 
@@ -122,6 +129,10 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                             ps.executeUpdate();
                         }
                     } else {
+                        if (durableBindingEnabled && existing.durableIncarnation() != null) {
+                            throw new IllegalStateException(
+                                    "Cannot overwrite durable-bound A2A task '" + task.id() + "' via Direct save()");
+                        }
                         // Preserve existing owner principal across saves (matches InMemoryA2aTaskStore)
                         String updateSql = "UPDATE " + tasksTable
                                 + " SET context_id = ?, state = ?, task_json = ?, updated_at = ?"
@@ -337,8 +348,97 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }, errorMessage);
     }
 
+    @Override
+    public boolean supportsDurableBinding() {
+        return durableBindingEnabled;
+    }
+
+    @Override
+    public void saveDurableBinding(A2aTask task, Principal owner, String durableIncarnation) {
+        if (!durableBindingEnabled) {
+            throw new UnsupportedOperationException(
+                    "JdbcA2aTaskStore durableBindingEnabled is false; enable after applying V6");
+        }
+        Objects.requireNonNull(task, "task");
+        Objects.requireNonNull(owner, "owner");
+        if (durableIncarnation == null || durableIncarnation.isBlank()) {
+            throw new IllegalArgumentException("durableIncarnation must not be blank");
+        }
+        String ownerJson = serializePrincipal(Principal.of(owner.id(), owner.tenantId()));
+        String taskJson = serializeTask(task);
+        String state = task.status().state().wireValue();
+        Timestamp nowTs = Timestamp.from(clock.instant());
+
+        JdbcSupport.inTransaction(
+                dataSource,
+                conn -> {
+                    LockedOwner existing = lockExistingOwner(conn, task.id());
+                    if (!existing.exists()) {
+                        String insertSql = "INSERT INTO " + tasksTable
+                                + " (task_id, context_id, state, owner_principal_json, task_json, "
+                                + "durable_incarnation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+                        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+                            ps.setString(1, task.id());
+                            ps.setString(2, task.contextId());
+                            ps.setString(3, state);
+                            ps.setString(4, ownerJson);
+                            ps.setString(5, taskJson);
+                            ps.setString(6, durableIncarnation);
+                            JdbcSupport.setTimestampUtc(ps, 7, nowTs);
+                            JdbcSupport.setTimestampUtc(ps, 8, nowTs);
+                            ps.executeUpdate();
+                        }
+                    } else {
+                        Principal existingOwner = existing.ownerJson() != null && !existing.ownerJson().isBlank()
+                                ? deserializePrincipal(existing.ownerJson())
+                                : Principal.anonymous();
+                        if (!durableIncarnation.equals(existing.durableIncarnation())
+                                || !Objects.equals(task.contextId(), existing.contextId())
+                                || !Objects.equals(owner.id(), existingOwner.id())
+                                || !Objects.equals(owner.tenantId(), existingOwner.tenantId())) {
+                            throw new IllegalStateException(
+                                    "Conflicting A2A durable binding for taskId '" + task.id() + "'");
+                        }
+                        String updateSql = "UPDATE " + tasksTable
+                                + " SET state = ?, task_json = ?, updated_at = ? WHERE task_id = ?";
+                        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                            ps.setString(1, state);
+                            ps.setString(2, taskJson);
+                            JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                            ps.setString(4, task.id());
+                            ps.executeUpdate();
+                        }
+                    }
+                    return null;
+                },
+                MAX_UPSERT_RETRIES,
+                this::isDuplicateKeyException,
+                "Failed to save durable A2A binding " + task.id(),
+                () -> new IllegalStateException("Exceeded retries saving durable A2A binding " + task.id()));
+    }
+
+    @Override
+    public Optional<String> getDurableIncarnation(String taskId) {
+        if (!durableBindingEnabled || taskId == null || taskId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = "SELECT durable_incarnation FROM " + tasksTable + " WHERE task_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, taskId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.ofNullable(rs.getString(1)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JDBC error reading durable_incarnation for A2A task " + taskId, e);
+        }
+    }
+
     private LockedOwner lockExistingOwner(Connection conn, String taskId) throws SQLException {
-        StringBuilder sql = new StringBuilder("SELECT owner_principal_json FROM ")
+        String cols = durableBindingEnabled
+                ? "owner_principal_json, context_id, durable_incarnation"
+                : "owner_principal_json, context_id";
+        StringBuilder sql = new StringBuilder("SELECT ").append(cols).append(" FROM ")
                 .append(SqlDialect.formatTableWithLockHint(tasksTable, dialect))
                 .append(" WHERE task_id = ?");
         dialect.appendForUpdate(sql);
@@ -348,7 +448,8 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
                 if (!rs.next()) {
                     return LockedOwner.ABSENT;
                 }
-                return new LockedOwner(true, rs.getString(1));
+                String inc = durableBindingEnabled ? rs.getString(3) : null;
+                return new LockedOwner(true, rs.getString(1), rs.getString(2), inc);
             }
         }
     }
@@ -405,8 +506,8 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         }
     }
 
-    private record LockedOwner(boolean exists, String ownerJson) {
-        static final LockedOwner ABSENT = new LockedOwner(false, null);
+    private record LockedOwner(boolean exists, String ownerJson, String contextId, String durableIncarnation) {
+        static final LockedOwner ABSENT = new LockedOwner(false, null, null, null);
     }
 
     public static final class Builder {
@@ -414,6 +515,7 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
         private SqlDialect dialect;
         private String tablePrefix = JdbcDialect.DEFAULT_TABLE_PREFIX;
         private boolean schemaAutoInit = false;
+        private boolean durableBindingEnabled = false;
         private Clock clock = Clock.systemUTC();
 
         private Builder(DataSource dataSource) {
@@ -441,6 +543,15 @@ public final class JdbcA2aTaskStore implements A2aTaskStore {
 
         public Builder clock(Clock clock) {
             this.clock = Objects.requireNonNull(clock, "clock");
+            return this;
+        }
+
+        /**
+         * Enables RFC-033 V6 {@code durable_incarnation} column access on this store.
+         * Keep {@code false} against legacy V2 schemas.
+         */
+        public Builder durableBindingEnabled(boolean durableBindingEnabled) {
+            this.durableBindingEnabled = durableBindingEnabled;
             return this;
         }
 

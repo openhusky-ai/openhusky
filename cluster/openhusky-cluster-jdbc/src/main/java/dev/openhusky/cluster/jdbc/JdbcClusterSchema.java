@@ -21,8 +21,9 @@ import java.util.Objects;
  * {@code V1__openhusky_session.sql},
  * {@code V2__openhusky_cluster.sql},
  * {@code V3__openhusky_scheduling.sql},
- * {@code V4__openhusky_artifacts_and_memory.sql}, and
- * {@code V5__openhusky_durable_turns.sql}, and leave
+ * {@code V4__openhusky_artifacts_and_memory.sql},
+ * {@code V5__openhusky_durable_turns.sql}, and
+ * {@code V6__openhusky_turn_interactions.sql}, and leave
  * {@code schemaAutoInit(false)}.</p>
  */
 public final class JdbcClusterSchema {
@@ -710,5 +711,131 @@ public final class JdbcClusterSchema {
             throw new IllegalStateException("Failed to initialize JDBC durable turn schema", e);
         }
         initApprovalTable(dataSource, effectiveDialect, prefix);
+    }
+
+    /**
+     * Initializes the V6 {@code {prefix}turn_interactions} table with FK cascade to {@code {prefix}turns}
+     * (RFC-033 §4.2).
+     */
+    public static void initInteractionTable(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        SqlDialect effectiveDialect = dialect != null ? dialect : SqlDialect.detect(dataSource);
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String createPrefix = effectiveDialect.createTableIfNotExistsPrefix();
+        String tableSuffix = effectiveDialect.createTableSuffixSql();
+        String textType = effectiveDialect.longTextTypeSql();
+        String tsType = effectiveDialect.timestampTypeSql();
+        String turnsTable = prefix + "turns";
+        String interTable = prefix + "turn_interactions";
+
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute(createPrefix + interTable + " ("
+                    + "interaction_id VARCHAR(96) PRIMARY KEY, "
+                    + "turn_id VARCHAR(96) NOT NULL, "
+                    + "execution_incarnation VARCHAR(64) NOT NULL, "
+                    + "assistant_message_entry_id VARCHAR(128) NOT NULL, "
+                    + "tool_call_id VARCHAR(128) NOT NULL, "
+                    + "kind VARCHAR(16) NOT NULL, "
+                    + "version INT NOT NULL DEFAULT 1, "
+                    + "plan_json " + textType + " NOT NULL, "
+                    + "adapter_id VARCHAR(128), "
+                    + "policy_fingerprint VARCHAR(128), "
+                    + "active_profile_id VARCHAR(128), "
+                    + "state VARCHAR(16) NOT NULL, "
+                    + "dispatch_state VARCHAR(16) NOT NULL, "
+                    + "next_dispatch_at " + tsType + ", "
+                    + "attempts INT NOT NULL DEFAULT 0, "
+                    + "claim_token VARCHAR(96), "
+                    + "claim_until " + tsType + ", "
+                    + "actor_id VARCHAR(255), "
+                    + "request_id VARCHAR(128), "
+                    + "payload_digest VARCHAR(64), "
+                    + "result_json " + textType + ", "
+                    + "reason_code VARCHAR(64), "
+                    + "created_at " + tsType + " NOT NULL, "
+                    + "expires_at " + tsType + " NOT NULL, "
+                    + "resolved_at " + tsType + ", "
+                    + "CONSTRAINT uq_" + prefix + "ti_inv "
+                    + "UNIQUE (turn_id, execution_incarnation, assistant_message_entry_id, tool_call_id), "
+                    + "CONSTRAINT fk_" + prefix + "ti_turn "
+                    + "FOREIGN KEY (turn_id) REFERENCES " + turnsTable + " (turn_id) ON DELETE CASCADE"
+                    + ")" + tableSuffix);
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "ti_turn_state",
+                    interTable,
+                    "turn_id, execution_incarnation, state");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "ti_expires",
+                    interTable,
+                    "state, expires_at");
+            SqlDialect.createIndexIdempotent(st, effectiveDialect,
+                    "idx_" + prefix + "ti_dispatch",
+                    interTable,
+                    "state, dispatch_state, next_dispatch_at");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize JDBC turn interactions schema (V6)", e);
+        }
+    }
+
+    /**
+     * Checks whether the V6 {@code {prefix}turn_interactions} table exists with the required key columns.
+     */
+    public static void verifyInteractionTable(DataSource dataSource, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String interTable = prefix + "turn_interactions";
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.executeQuery("SELECT interaction_id, turn_id, execution_incarnation, state, dispatch_state, "
+                    + "next_dispatch_at, attempts, claim_token, claim_until, expires_at FROM "
+                    + interTable + " WHERE 1 = 0").close();
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "V6 interaction table '" + interTable + "' is missing or incomplete; apply V6 migration", e);
+        }
+    }
+
+    /**
+     * Idempotently adds {@code durable_incarnation VARCHAR(64)} to {@code {prefix}a2a_tasks}
+     * for optional A2A durable binding (RFC-033 §6.3).
+     */
+    public static void ensureA2aDurableBindingColumn(DataSource dataSource, SqlDialect dialect, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String tasksTable = prefix + "a2a_tasks";
+        if (hasColumn(dataSource, tasksTable, "durable_incarnation")) {
+            return;
+        }
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("ALTER TABLE " + tasksTable + " ADD COLUMN durable_incarnation VARCHAR(64)");
+        } catch (SQLException e) {
+            if (!hasColumn(dataSource, tasksTable, "durable_incarnation")) {
+                throw new IllegalStateException(
+                        "Failed to add durable_incarnation column to '" + tasksTable + "'", e);
+            }
+        }
+    }
+
+    /** Verifies {@code durable_incarnation} exists on {@code {prefix}a2a_tasks}. */
+    public static void verifyA2aDurableBindingColumn(DataSource dataSource, String tablePrefix) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        String prefix = SqlDialect.normalizeTablePrefix(tablePrefix);
+        String tasksTable = prefix + "a2a_tasks";
+        if (!hasColumn(dataSource, tasksTable, "durable_incarnation")) {
+            throw new IllegalStateException(
+                    "Column 'durable_incarnation' missing on '" + tasksTable + "'; apply V6 migration");
+        }
+    }
+
+    private static boolean hasColumn(DataSource dataSource, String tableName, String columnName) {
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.executeQuery("SELECT " + columnName + " FROM " + tableName + " WHERE 1 = 0").close();
+            return true;
+        } catch (SQLException ignored) {
+            return false;
+        }
     }
 }

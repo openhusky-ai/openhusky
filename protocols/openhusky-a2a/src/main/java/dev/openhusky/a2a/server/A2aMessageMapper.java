@@ -229,6 +229,9 @@ final class A2aMessageMapper {
         List<AgentSkill> skills = new ArrayList<>(configuredSkills);
         if (skills.isEmpty() && !runtime.tools().isEmpty()) {
             for (AgentTool tool : runtime.tools().values()) {
+                if (tool instanceof dev.openhusky.core.interaction.InteractionTool) {
+                    continue;
+                }
                 skills.add(AgentSkill.of(
                         tool.spec().name(),
                         tool.spec().name(),

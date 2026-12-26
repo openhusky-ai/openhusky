@@ -20,6 +20,9 @@ import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.guardrail.OutputStreamGuardrail;
 import dev.openhusky.core.handoff.AgentProfile;
+import dev.openhusky.core.interaction.InteractionConfig;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.interceptor.StepInterceptor;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.ApprovalDecision;
@@ -84,6 +87,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final LlmClient llmClient;
     private final Duration approvalTimeout;
     private final ResolvedToolCatalog staticToolCatalog;
+    private final ResolvedToolCatalog staticToolCatalogNoInteractions;
+    private final InteractionConfig interactionConfig;
     private final ApprovalDecision.Handler approvalHandler;
     private final SessionStore sessionStore;
     private final SessionAccessPolicy sessionAccessPolicy;
@@ -117,7 +122,12 @@ public final class AgentRuntime implements AutoCloseable {
     AgentRuntime(Builder builder, Supplier<ExecutorService> defaultToolExecutor) {
         this.definition = builder.draft.snapshot();
         validateProfileBindings(builder.modelBindingResolver);
+        this.interactionConfig = builder.interactionConfig != null
+                ? builder.interactionConfig
+                : InteractionConfig.disabled();
+        validateInteractionConfigBindings();
         this.staticToolCatalog = ResolvedToolCatalog.staticOnly(definition.tools);
+        this.staticToolCatalogNoInteractions = ResolvedToolCatalog.withoutInteractions(this.staticToolCatalog);
         this.instanceId = (builder.instanceId != null && !builder.instanceId.isBlank())
                 ? builder.instanceId
                 : UUID.randomUUID().toString();
@@ -173,6 +183,42 @@ public final class AgentRuntime implements AutoCloseable {
         this.wakeups = new WakeupDispatcher(this, events);
         this.ownsToolExecutor = builder.toolExecutor == null;
         this.toolExecutor = ownsToolExecutor ? defaultToolExecutor.get() : builder.toolExecutor;
+    }
+
+    private void validateInteractionConfigBindings() {
+        if (!interactionConfig.enabled()) {
+            return;
+        }
+        boolean hasExternalTool = false;
+        for (AgentTool tool : definition.tools.values()) {
+            if (tool instanceof InteractionTool it && it.kind() == InteractionKind.EXTERNAL) {
+                hasExternalTool = true;
+                validateExternalBinding(it);
+            }
+        }
+        for (AgentProfile profile : definition.profiles.values()) {
+            for (AgentTool tool : profile.tools().values()) {
+                if (tool instanceof InteractionTool it && it.kind() == InteractionKind.EXTERNAL) {
+                    hasExternalTool = true;
+                    validateExternalBinding(it);
+                }
+            }
+        }
+        if ((hasExternalTool || !interactionConfig.adapters().isEmpty())
+                && !interactionConfig.hasExplicitCallbackPolicy()) {
+            throw new IllegalStateException(
+                    "InteractionConfig enables external interaction tools/adapters without an explicit callbackPolicy");
+        }
+    }
+
+    private void validateExternalBinding(InteractionTool tool) {
+        String adapterId = tool.adapterId().trim();
+        if (interactionConfig.adapter(adapterId) == null) {
+            throw new IllegalStateException(
+                    "EXTERNAL InteractionTool '" + tool.spec().name()
+                            + "' requires adapter '" + adapterId
+                            + "' to be registered in InteractionConfig");
+        }
     }
 
     private void validateProfileBindings(ModelBindingResolver resolver) {
@@ -498,6 +544,10 @@ public final class AgentRuntime implements AutoCloseable {
     public List<ToolProvider> toolProviders() { return definition.toolProviders; }
     public List<ServerTool> serverTools() { return definition.serverTools; }
     ResolvedToolCatalog staticToolCatalog() { return staticToolCatalog; }
+    ResolvedToolCatalog staticToolCatalog(boolean allowInteractions) {
+        return allowInteractions ? staticToolCatalog : staticToolCatalogNoInteractions;
+    }
+    public InteractionConfig interactionConfig() { return interactionConfig; }
     public PermissionPolicy permissionPolicy() { return definition.permissionPolicy; }
     public ApprovalDecision.Handler approvalHandler() { return approvalHandler; }
     public SessionStore sessionStore() { return sessionStore; }
@@ -583,6 +633,7 @@ public final class AgentRuntime implements AutoCloseable {
         private final Binding<ApprovalStore> approvalStore = new Binding<>();
         private boolean eagerToolExecution = false;
         private QuotaPolicy quotaPolicy;
+        private InteractionConfig interactionConfig;
 
         public Builder() {
             this(new DefinitionDraft());
@@ -1039,6 +1090,15 @@ public final class AgentRuntime implements AutoCloseable {
         /** Configures progressive tool discovery (RFC-032). Pass {@code null} to disable. */
         public Builder toolDiscovery(ToolDiscoveryConfig toolDiscovery) {
             draft.toolDiscovery = toolDiscovery;
+            return this;
+        }
+
+        /**
+         * Configures runtime-scoped resumable interactions and external job adapters (RFC-033 §3.1).
+         * Never stored on {@link AgentDefinition} or copied by {@link AgentRuntime#toBuilder()}.
+         */
+        public Builder interactionConfig(InteractionConfig interactionConfig) {
+            this.interactionConfig = interactionConfig != null ? interactionConfig : InteractionConfig.disabled();
             return this;
         }
 

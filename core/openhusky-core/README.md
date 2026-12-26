@@ -188,3 +188,7 @@ See [RFC-032](../../docs/rfc/032-progressive-tool-discovery.md) for the recovery
 # Live end-to-end LiteLLM test (requires LITELLM_BASE_URL & LITELLM_API_KEY)
 ./mvnw -B -ntp test -Plive-tests -Dtest=LiteLLMCoreLiveTest
 ```
+
+## RFC-033 可恢复交互
+
+原有工具无需改动。在已认证的 Durable 任务中显式注册 `AskUserTool` 可等待用户回答。外部业务工具实现 `InteractionTool.prepare` 生成计划，宿主在 `InteractionConfig` 注册同名适配器和服务回调权限。等待期间释放执行租约，答案或回调到达后继续原调用。Direct、匿名及默认关闭状态均隐藏交互工具。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。

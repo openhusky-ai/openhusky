@@ -375,7 +375,7 @@ class ScheduleWakeupLiveIntegrationTest {
                 });
     }
 
-    private static DataSource driverDataSource(String url, String user, String password) {
+    static DataSource driverDataSource(String url, String user, String password) {
         return new DataSource() {
             @Override public Connection getConnection() throws SQLException {
                 return user != null

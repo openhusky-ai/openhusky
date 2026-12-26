@@ -205,4 +205,108 @@ public final class WakeupTurnStore implements TurnStore {
     public List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize) {
         return delegate.purgeTerminalTurns(cutoff, maxBatchSize);
     }
+
+    // =========================================================================
+    // RFC-033 Interaction Capabilities — Full Verbatim Forwarding
+    // =========================================================================
+
+    @Override
+    public Instant interactionNow(Instant override) {
+        return delegate.interactionNow(override);
+    }
+
+    @Override
+    public void deferInteractionDispatch(String id, Instant nowOverride) {
+        delegate.deferInteractionDispatch(id, nowOverride);
+    }
+
+    @Override
+    public boolean supportsInteractions() {
+        return delegate.supportsInteractions();
+    }
+
+    @Override
+    public TurnRecord parkInteraction(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            dev.openhusky.core.durable.InteractionParkSpec spec,
+            Instant nowOverride
+    ) {
+        return delegate.parkInteraction(turnId, ownership, checkpoint, spec, nowOverride);
+    }
+
+    @Override
+    public Optional<dev.openhusky.core.durable.InteractionRecord> getInteraction(String interactionId) {
+        return delegate.getInteraction(interactionId);
+    }
+
+    @Override
+    public Optional<dev.openhusky.core.durable.InteractionRecord> findOpenInteraction(
+            String turnId, String expectedIncarnation) {
+        return delegate.findOpenInteraction(turnId, expectedIncarnation);
+    }
+
+    @Override
+    public Optional<dev.openhusky.core.durable.InteractionRecord> findInteractionByInvocation(
+            dev.openhusky.core.durable.ToolInvocationId invocationId) {
+        return delegate.findInteractionByInvocation(invocationId);
+    }
+
+    @Override
+    public dev.openhusky.core.durable.InteractionSubmitResult submitInteractionResultAndResume(
+            String turnId,
+            String expectedIncarnation,
+            String interactionId,
+            dev.openhusky.core.interaction.InteractionKind expectedKind,
+            String actorId,
+            String requestId,
+            String payloadDigest,
+            String resultJson,
+            Instant nowOverride
+    ) {
+        return delegate.submitInteractionResultAndResume(
+                turnId, expectedIncarnation, interactionId, expectedKind,
+                actorId, requestId, payloadDigest, resultJson, nowOverride);
+    }
+
+    @Override
+    public List<dev.openhusky.core.durable.InteractionRecord> expireDueInteractions(
+            int maxBatchSize, Instant nowOverride) {
+        return delegate.expireDueInteractions(maxBatchSize, nowOverride);
+    }
+
+    @Override
+    public List<String> listDueDispatchCandidateIds(int maxBatchSize, int maxAttempts, Instant nowOverride) {
+        return delegate.listDueDispatchCandidateIds(maxBatchSize, maxAttempts, nowOverride);
+    }
+
+    @Override
+    public Optional<dev.openhusky.core.durable.InteractionDispatchClaim> claimInteractionDispatch(
+            String interactionId, int maxAttempts, Duration claimTtl, Instant nowOverride) {
+        return delegate.claimInteractionDispatch(interactionId, maxAttempts, claimTtl, nowOverride);
+    }
+
+    @Override
+    public boolean recordDispatchAccepted(String interactionId, String claimToken, Instant nowOverride) {
+        return delegate.recordDispatchAccepted(interactionId, claimToken, nowOverride);
+    }
+
+    @Override
+    public boolean recordDispatchRejected(
+            String interactionId, String claimToken, String reasonCode, String errorResultJson, Instant nowOverride) {
+        return delegate.recordDispatchRejected(interactionId, claimToken, reasonCode, errorResultJson, nowOverride);
+    }
+
+    @Override
+    public boolean recordDispatchUncertain(
+            String interactionId, String claimToken, String reasonCode, Duration retryDelay, Instant nowOverride) {
+        return delegate.recordDispatchUncertain(interactionId, claimToken, reasonCode, retryDelay, nowOverride);
+    }
+
+    @Override
+    public boolean revokeInteractionDispatch(
+            String interactionId, String reasonCode, String errorResultJson, Instant nowOverride) {
+        return delegate.revokeInteractionDispatch(interactionId, reasonCode, errorResultJson, nowOverride);
+    }
 }

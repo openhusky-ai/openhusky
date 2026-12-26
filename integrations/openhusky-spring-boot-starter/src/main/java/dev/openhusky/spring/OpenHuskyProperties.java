@@ -1438,6 +1438,12 @@ public class OpenHuskyProperties {
         private boolean allowAnonymous = false;
 
         /**
+         * Opt-in RFC-033 §6.3 durable A2A task binding. Disabled by default so legacy Direct tasks
+         * and V2 schemas remain untouched.
+         */
+        private boolean durableEnabled = false;
+
+        /**
          * Periodic SSE keepalive comment interval (zero or negative disables heartbeats).
          */
         private Duration heartbeatInterval = Duration.ofSeconds(15);
@@ -1527,6 +1533,14 @@ public class OpenHuskyProperties {
 
         public void setPublicAgentCard(boolean publicAgentCard) {
             this.publicAgentCard = publicAgentCard;
+        }
+
+        public boolean isDurableEnabled() {
+            return durableEnabled;
+        }
+
+        public void setDurableEnabled(boolean durableEnabled) {
+            this.durableEnabled = durableEnabled;
         }
 
         public boolean isAllowAnonymous() {
@@ -3205,6 +3219,28 @@ public class OpenHuskyProperties {
 
         public void setGracefulShutdownTimeout(Duration gracefulShutdownTimeout) {
             this.gracefulShutdownTimeout = gracefulShutdownTimeout;
+        }
+
+        private final Interactions interactions = new Interactions();
+
+        public Interactions getInteractions() {
+            return interactions;
+        }
+
+        public static class Interactions {
+            /**
+             * Opt-in switch enabling RFC-033 V6 resumable interactions and async external tools.
+             * Disabled by default so V5 databases never touch V6 tables.
+             */
+            private boolean enabled = false;
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
         }
     }
 }

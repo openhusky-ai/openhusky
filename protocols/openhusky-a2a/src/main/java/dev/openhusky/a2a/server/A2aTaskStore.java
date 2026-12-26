@@ -54,4 +54,29 @@ public interface A2aTaskStore {
      * Merges additional metadata entries onto {@code taskId}.
      */
     Optional<A2aTask> mergeMetadata(String taskId, Map<String, Object> extraMetadata);
+
+    /**
+     * Returns {@code true} if this store supports atomic RFC-033 server-side durable binding
+     * ({@code durable_incarnation}). Existing third-party stores default to {@code false}.
+     */
+    default boolean supportsDurableBinding() {
+        return false;
+    }
+
+    /**
+     * Atomically writes a durable task binding (task, owner, server-side {@code durableIncarnation}).
+     * Never writes {@code durableIncarnation} into {@code task.metadata()} and refuses to overwrite
+     * conflicting bindings.
+     */
+    default void saveDurableBinding(A2aTask task, Principal owner, String durableIncarnation) {
+        throw new UnsupportedOperationException("A2aTaskStore does not support RFC-033 durable bindings");
+    }
+
+    /**
+     * Returns the server-side {@code durable_incarnation} bound to {@code taskId}, or empty for
+     * legacy Direct tasks.
+     */
+    default Optional<String> getDurableIncarnation(String taskId) {
+        return Optional.empty();
+    }
 }

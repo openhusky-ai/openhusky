@@ -205,8 +205,11 @@ final class ModelStepExecutor {
                 inheritedAttributes, stepRunConfig.toolAttributes());
         ToolResolutionContext resolutionContext = new ToolResolutionContext(
                 sessionId, principal, model, projection.state(), resolutionAttrs);
+        boolean allowInteractions = disableEagerExecution
+                && runtime.interactionConfig().enabled()
+                && !dev.openhusky.core.interaction.InteractionCodec.isAnonymous(principal);
         ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
-                runtime, activeProfile, stepRunConfig, resolutionContext);
+                runtime, activeProfile, stepRunConfig, resolutionContext, allowInteractions);
         PermissionPolicy stepPolicy = AgentLoop.effectivePolicyState(runtime, stepRunConfig.policyStateSupplier()).policy();
         List<ToolSpec> visibleTools = forceNoTools ? List.of() : toolCatalog.visibleSpecs(stepPolicy);
         String catalogAppendix = forceNoTools ? "" : toolCatalog.catalogAppendix(stepPolicy);
@@ -317,7 +320,8 @@ final class ModelStepExecutor {
         Map<String, Object> resolutionAttrs = ToolInvocationRunner.buildResolutionAttributes(
                 Map.of(), runConfig.toolAttributes());
         ResolvedToolCatalog catalog = ResolvedToolCatalog.resolve(
-                runtime, runConfig, new ToolResolutionContext(sessionId, principal, model, state, resolutionAttrs));
+                runtime, null, runConfig,
+                new ToolResolutionContext(sessionId, principal, model, state, resolutionAttrs), false);
         PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
         List<ToolSpec> visibleTools = forceNoTools ? List.of() : catalog.visibleSpecs(policy);
         String catalogAppendix = forceNoTools ? "" : catalog.catalogAppendix(policy);
@@ -514,6 +518,7 @@ final class ModelStepExecutor {
                     } else if (streamEvent instanceof StreamEvent.ToolCallDelta tcd) {
                         firstOutputNanos.compareAndSet(0L, System.nanoTime());
                         String toolName = activeToolNames.getOrDefault(tcd.id(), "");
+                        if (toolCatalog.get(toolName) instanceof dev.openhusky.core.interaction.InteractionTool) return;
                         String delta = tcd.argumentsDelta() != null ? tcd.argumentsDelta() : "";
                         streamSink.accept(new AgentEvent.ToolCallDelta(
                                 sessionId, runId, tcd.id(), toolName, delta, Instant.now()));

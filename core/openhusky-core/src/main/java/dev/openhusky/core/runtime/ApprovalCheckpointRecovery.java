@@ -73,8 +73,20 @@ final class ApprovalCheckpointRecovery {
             ResolvedToolCatalog toolCatalog,
             EffectiveRunConfig effectiveRunConfig,
             String handoffTargetProfileId,
-            int handoffCount
-    ) {}
+            int handoffCount,
+            ToolInvocationRunner.InteractionSuspendRequest suspendedInteraction
+    ) {
+        ResumedPendingContext(List<ContentBlock.ToolCallBlock> allOriginalCalls,
+                              BatchResultLedger ledger,
+                              AgentSession.ModelBinding binding,
+                              ResolvedToolCatalog toolCatalog,
+                              EffectiveRunConfig effectiveRunConfig,
+                              String handoffTargetProfileId,
+                              int handoffCount) {
+            this(allOriginalCalls, ledger, binding, toolCatalog, effectiveRunConfig,
+                    handoffTargetProfileId, handoffCount, null);
+        }
+    }
 
     void handleDanglingApprovalAndCrashRecovery(RunWindowState windowState,
                                                 EffectiveRunConfig runConfig,
@@ -163,8 +175,9 @@ final class ApprovalCheckpointRecovery {
                 inheritedAttributes, effectiveRunConfig.toolAttributes());
         ToolResolutionContext resolutionContext = new ToolResolutionContext(
                 sessionId, principal, binding.model(), stepSnapshot.state(), resolutionAttrs);
+        boolean allowInteractions = effectiveDurableCtx != null && effectiveDurableCtx.interactionsAllowed();
         ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
-                runtime, activeProfile, effectiveRunConfig, resolutionContext);
+                runtime, activeProfile, effectiveRunConfig, resolutionContext, allowInteractions);
         AgentTool tool = toolCatalog.get(pending.pendingToolName());
         PermissionPolicy.Decision permDecision = ToolInvocationRunner.evaluatePermission(currentPolicy.policy(), tool);
 
@@ -215,6 +228,12 @@ final class ApprovalCheckpointRecovery {
             ToolInvocationRunner.SingleToolOutcome outcome = executeApprovedResumedTool(
                     invocation, decision, tool, parsed, currentPolicy, effectiveRunConfig, controller,
                     inheritedAttributes, activeProfileId, handoffCount);
+            if (outcome.isInteractionSuspended()) {
+                ledger.closeWithoutPersisting();
+                return new ResumedPendingContext(
+                        allOriginalCalls, ledger, binding, toolCatalog, effectiveRunConfig,
+                        null, handoffCount, outcome.interactionSuspendRequest());
+            }
             ContentBlock.ToolResultBlock resultBlock = outcome.resultBlock();
 
             if (tool instanceof HandoffTool ht && resultBlock != null && !resultBlock.isError()) {

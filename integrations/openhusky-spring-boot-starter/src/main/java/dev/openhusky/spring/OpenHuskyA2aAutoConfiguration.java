@@ -30,7 +30,7 @@ import java.util.Map;
  * Optional Spring Boot auto-configuration exposing {@link AgentCard}, {@link A2aTaskStore},
  * and {@link A2aTaskRunner} when {@code openhusky-a2a} is on the classpath.
  */
-@AutoConfiguration(after = OpenHuskyAutoConfiguration.class)
+@AutoConfiguration(after = {OpenHuskyAutoConfiguration.class, OpenHuskyDurableAutoConfiguration.class})
 @ConditionalOnClass({A2aTaskRunner.class, AgentRuntime.class})
 @Conditional(OpenHuskyA2aAutoConfiguration.A2aEnabledCondition.class)
 @EnableConfigurationProperties(OpenHuskyProperties.class)
@@ -74,12 +74,35 @@ public class OpenHuskyA2aAutoConfiguration {
     public A2aTaskRunner openHuskyA2aTaskRunner(
             AgentRuntime runtime,
             AgentCard agentCard,
-            A2aTaskStore taskStore
+            A2aTaskStore taskStore,
+            OpenHuskyProperties properties,
+            ObjectProvider<dev.openhusky.core.durable.DurableTurnRuntime> durableTurnRuntimeProvider,
+            ObjectProvider<SpringA2aPrincipalResolver> principalResolverProvider
     ) {
-        return A2aTaskRunner.builder(runtime)
+        A2aTaskRunner.Builder builder = A2aTaskRunner.builder(runtime)
                 .agentCard(agentCard)
-                .taskStore(taskStore)
-                .build();
+                .taskStore(taskStore);
+        if (properties.getA2a().isDurableEnabled()) {
+            dev.openhusky.core.durable.DurableTurnRuntime dtr = durableTurnRuntimeProvider.getIfUnique();
+            if (dtr == null) {
+                throw new IllegalStateException(
+                        "openhusky.a2a.durable-enabled=true requires a unique DurableTurnRuntime bean");
+            }
+            if (principalResolverProvider.getIfUnique() == null) {
+                throw new IllegalStateException(
+                        "openhusky.a2a.durable-enabled=true requires a trusted SpringA2aPrincipalResolver bean");
+            }
+            if (!runtime.interactionConfig().enabled() || !dtr.turnStore().supportsInteractions()) {
+                throw new IllegalStateException(
+                        "openhusky.a2a.durable-enabled=true requires TurnStore with RFC-033 interaction support");
+            }
+            if (!taskStore.supportsDurableBinding()) {
+                throw new IllegalStateException(
+                        "openhusky.a2a.durable-enabled=true requires A2aTaskStore with durable binding support");
+            }
+            builder.durableTurnRuntime(dtr);
+        }
+        return builder.build();
     }
 
     @Bean
@@ -101,6 +124,9 @@ public class OpenHuskyA2aAutoConfiguration {
             OpenHuskyProperties properties
     ) {
         OpenHuskyProperties.A2a a2a = properties.getA2a();
+        if (a2a.isDurableEnabled()) {
+            throw new IllegalStateException("Durable multi-agent A2A requires a dedicated runner registry with isolated stores");
+        }
         String baseRpcPath = normalizePath(a2a.getRpcPath());
         String defaultDesc = a2a.getAgentDescription() != null
                 ? a2a.getAgentDescription()
@@ -177,6 +203,9 @@ public class OpenHuskyA2aAutoConfiguration {
         List<AgentSkill> skills = new ArrayList<>();
         if (runtime != null && !runtime.tools().isEmpty()) {
             for (AgentTool tool : runtime.tools().values()) {
+                if (tool instanceof dev.openhusky.core.interaction.InteractionTool) {
+                    continue;
+                }
                 skills.add(AgentSkill.of(
                         tool.spec().name(),
                         tool.spec().name(),

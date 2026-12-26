@@ -11,6 +11,7 @@ import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.handoff.HandoffTool;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -146,7 +147,8 @@ final class ToolBatchExecutor {
             if (earlySteered != null) {
                 return earlySteered;
             }
-            int firstHandoffIdx = findFirstHandoffIndex(callsToRun, ctx.toolCatalog());
+            int firstHandoffIdx = findFirstBarrierIndex(callsToRun, ctx.toolCatalog(),
+                    ctx.durableCtx() != null && ctx.durableCtx().interactionsAllowed());
             if (firstHandoffIdx < 0) {
                 EagerClaimResult claimed = claimEagerTasks(ctx, eagerDispatcher, callsToRun);
                 CallPartition partition = partitionRemainingCalls(ctx, claimed.remainingCalls());
@@ -257,10 +259,12 @@ final class ToolBatchExecutor {
         }
     }
 
-    private static int findFirstHandoffIndex(List<ContentBlock.ToolCallBlock> calls,
-                                             ResolvedToolCatalog toolCatalog) {
+    private static int findFirstBarrierIndex(List<ContentBlock.ToolCallBlock> calls,
+                                               ResolvedToolCatalog toolCatalog,
+                                               boolean interactionBarrierEnabled) {
         for (int i = 0; i < calls.size(); i++) {
-            if (toolCatalog.get(calls.get(i).name()) instanceof HandoffTool) {
+            AgentTool tool = toolCatalog.get(calls.get(i).name());
+            if (tool instanceof HandoffTool || (interactionBarrierEnabled && tool instanceof InteractionTool)) {
                 return i;
             }
         }
@@ -465,6 +469,12 @@ final class ToolBatchExecutor {
                     ctx.ledger(), ctx.fencingToken(), ctx.activeProfileId(), ctx.handoffCount(), ctx.durableCtx());
             if (outcome.isSuspended()) {
                 return persistSuspendedApproval(ctx, sequential, i, outcome.suspendRequest());
+            }
+            if (outcome.isInteractionSuspended()) {
+                ctx.ledger().closeWithoutPersisting();
+                return new ToolBatchOutcome(
+                        List.of(), Map.of(), null, 0, null, null, null, ctx.handoffCount(), null,
+                        outcome.interactionSuspendRequest());
             }
             ctx.signal().throwIfAborted();
 
@@ -862,8 +872,22 @@ final class ToolBatchExecutor {
             String suspendedApprovalEntryId,
             String handoffTargetProfileId,
             int handoffCount,
-            UnknownEffectInfo suspendedUnknownEffect
+            UnknownEffectInfo suspendedUnknownEffect,
+            ToolInvocationRunner.InteractionSuspendRequest suspendedInteraction
     ) {
+        ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results,
+                         Map<String, Object> metadata,
+                         String steeringText,
+                         int skippedCount,
+                         PendingApprovalInfo suspendedApproval,
+                         String suspendedApprovalEntryId,
+                         String handoffTargetProfileId,
+                         int handoffCount,
+                         UnknownEffectInfo suspendedUnknownEffect) {
+            this(results, metadata, steeringText, skippedCount, suspendedApproval, suspendedApprovalEntryId,
+                    handoffTargetProfileId, handoffCount, suspendedUnknownEffect, null);
+        }
+
         ToolBatchOutcome(List<ContentBlock.ToolResultBlock> results,
                          Map<String, Object> metadata,
                          String steeringText,
@@ -872,7 +896,7 @@ final class ToolBatchExecutor {
                          String handoffTargetProfileId,
                          int handoffCount) {
             this(results, metadata, steeringText, skippedCount, suspendedApproval, null,
-                    handoffTargetProfileId, handoffCount, null);
+                    handoffTargetProfileId, handoffCount, null, null);
         }
     }
 

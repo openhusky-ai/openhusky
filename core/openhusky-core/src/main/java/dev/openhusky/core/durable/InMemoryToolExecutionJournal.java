@@ -471,6 +471,13 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
                         "Journal entry " + invocationId + " is already in non-reconcilable status " + entry.status());
             }
 
+            // RFC-033 §4.3: Interaction invocations MUST forbid ALLOW_RETRY (409) regardless of tool registration!
+            if (resolution.type() == ReconciliationResolutionType.ALLOW_RETRY
+                    && turnStore.getInteractionByInvocationLocked(invocationId) != null) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.CONFLICT,
+                        "ALLOW_RETRY is forbidden for interaction tool invocation: " + invocationId);
+            }
+
             ReconciliationAuditEntry auditEntry = new ReconciliationAuditEntry(
                     auditSeq.incrementAndGet(),
                     invocationId,
@@ -658,6 +665,160 @@ public final class InMemoryToolExecutionJournal implements ToolExecutionJournal 
             }
             auditLog.removeIf(a -> targets.contains(a.invocationId().turnId()));
             return removed;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean supportsInteractions() {
+        return true;
+    }
+
+    void insertWaitingLocked(
+            String sessionId,
+            DurableOwnership ownership,
+            InteractionParkSpec spec,
+            Instant now
+    ) {
+        JournalEntry existing = entries.get(spec.invocationId());
+        if (existing != null) {
+            throw new DurableSessionConflictException(sessionId,
+                    "Journal entry already exists for interaction invocation " + spec.invocationId()
+                            + " (status=" + existing.status() + ")");
+        }
+        JournalEntry row = new JournalEntry(
+                spec.invocationId(),
+                spec.stepIndex(),
+                spec.toolName(),
+                spec.approvalId(),
+                spec.effectiveArgumentsJson(),
+                spec.effectiveArgsDigest(),
+                spec.invocationId().durableIdempotencyKey(sessionId),
+                spec.recoveryPolicySnapshot(),
+                JournalEntryStatus.WAITING,
+                ownership.executionGeneration(),
+                ownership.leaseFencingToken(),
+                null,
+                true,
+                null,
+                now,
+                now
+        );
+        entries.put(spec.invocationId(), row);
+    }
+
+    @Override
+    public JournalCommitResult completeWaitingAtomic(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            JournalEntryStatus terminalStatus,
+            JournalResultPayload resultPayload,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(invocationId, "invocationId");
+        Objects.requireNonNull(terminalStatus, "terminalStatus");
+        if (terminalStatus != JournalEntryStatus.COMPLETED && terminalStatus != JournalEntryStatus.FAILED) {
+            throw new IllegalArgumentException("Expected COMPLETED or FAILED, got: " + terminalStatus);
+        }
+        Instant now = resolveNow(nowOverride);
+
+        lock.lock();
+        try {
+            TurnRecord activeTurn = requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
+            JournalEntry existing = entries.get(invocationId);
+            if (existing == null) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.STORAGE_INCONSISTENT,
+                        "Missing journal entry for interaction invocation " + invocationId);
+            }
+            if (existing.status() == JournalEntryStatus.COMPLETED || existing.status() == JournalEntryStatus.FAILED) {
+                return new JournalCommitResult(existing, null, null, List.of());
+            }
+            if (existing.status() != JournalEntryStatus.WAITING) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.STORAGE_INCONSISTENT,
+                        "Expected WAITING journal entry for " + invocationId + ", got " + existing.status());
+            }
+            InteractionRecord interaction = turnStore.getInteractionByInvocationLocked(invocationId);
+            if (interaction == null
+                    || !activeTurn.executionIncarnation().equals(interaction.executionIncarnation())
+                    || !interaction.state().isResolved()
+                    || interaction.state() == InteractionState.UNCERTAIN) {
+                throw new DurableException(dev.openhusky.core.interaction.InteractionErrorCodes.STORAGE_INCONSISTENT,
+                        "Interaction record missing or not resolved for WAITING invocation " + invocationId);
+            }
+            JournalEntry finished = new JournalEntry(
+                    existing.invocationId(),
+                    existing.stepIndex(),
+                    existing.toolName(),
+                    existing.approvalId(),
+                    existing.effectiveArgumentsJson(),
+                    existing.effectiveArgsDigest(),
+                    existing.durableIdempotencyKey(),
+                    existing.recoveryPolicySnapshot(),
+                    terminalStatus,
+                    ownership.executionGeneration(),
+                    ownership.leaseFencingToken(),
+                    null,
+                    true,
+                    resultPayload,
+                    existing.createdAt(),
+                    now
+            );
+            entries.put(invocationId, finished);
+            return new JournalCommitResult(finished, null, null, List.of());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean markWaitingUnknown(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            Instant nowOverride
+    ) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(invocationId, "invocationId");
+        Instant now = resolveNow(nowOverride);
+
+        lock.lock();
+        try {
+            TurnRecord activeTurn = requireOwnedTurn(sessionId, invocationId.turnId(), ownership);
+            JournalEntry existing = entries.get(invocationId);
+            if (existing == null || existing.status() != JournalEntryStatus.WAITING) {
+                return existing != null && existing.status() == JournalEntryStatus.UNKNOWN;
+            }
+            InteractionRecord interaction = turnStore.getInteractionByInvocationLocked(invocationId);
+            if (interaction == null
+                    || !activeTurn.executionIncarnation().equals(interaction.executionIncarnation())
+                    || interaction.state() != InteractionState.UNCERTAIN) {
+                return false;
+            }
+            JournalEntry unknown = new JournalEntry(
+                    existing.invocationId(),
+                    existing.stepIndex(),
+                    existing.toolName(),
+                    existing.approvalId(),
+                    existing.effectiveArgumentsJson(),
+                    existing.effectiveArgsDigest(),
+                    existing.durableIdempotencyKey(),
+                    existing.recoveryPolicySnapshot(),
+                    JournalEntryStatus.UNKNOWN,
+                    ownership.executionGeneration(),
+                    ownership.leaseFencingToken(),
+                    existing.statePatchEntryId(),
+                    existing.statePatchApplied(),
+                    existing.resultPayload(),
+                    existing.createdAt(),
+                    now
+            );
+            entries.put(invocationId, unknown);
+            return true;
         } finally {
             lock.unlock();
         }

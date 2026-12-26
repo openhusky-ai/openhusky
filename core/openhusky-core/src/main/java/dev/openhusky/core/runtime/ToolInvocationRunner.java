@@ -19,6 +19,11 @@ import dev.openhusky.core.durable.ToolRecoveryPolicy;
 import dev.openhusky.core.durable.UnknownEffectInfo;
 import dev.openhusky.core.event.AgentEvent;
 import dev.openhusky.core.handoff.HandoffTool;
+import dev.openhusky.core.interaction.InteractionCodec;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionPlan;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.interceptor.ToolInterceptor;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
@@ -67,17 +72,53 @@ final class ToolInvocationRunner {
             String policyFingerprint
     ) {}
 
+    record InteractionSuspendRequest(
+            ContentBlock.ToolCallBlock call,
+            InteractionTool tool,
+            InteractionPlan plan,
+            String planJson,
+            String effectiveArgsJson,
+            String effectiveArgsDigest,
+            String approvalId,
+            String policyFingerprint,
+            String activeProfileId
+    ) {}
+
+    /** Internal typed control-flow signal escaping interceptors and timeout wrappers without becoming FAILED. */
+    static final class InteractionSuspendSignal extends RuntimeException {
+        final InteractionSuspendRequest request;
+
+        InteractionSuspendSignal(InteractionSuspendRequest request) {
+            super(null, null, false, false);
+            this.request = request;
+        }
+    }
+
     record SingleToolOutcome(
             ContentBlock.ToolResultBlock resultBlock,
             SuspendRequest suspendRequest,
-            boolean handoffProfileAlreadyCommitted
+            boolean handoffProfileAlreadyCommitted,
+            InteractionSuspendRequest interactionSuspendRequest
     ) {
         SingleToolOutcome(ContentBlock.ToolResultBlock resultBlock, SuspendRequest suspendRequest) {
-            this(resultBlock, suspendRequest, false);
+            this(resultBlock, suspendRequest, false, null);
+        }
+
+        SingleToolOutcome(ContentBlock.ToolResultBlock resultBlock, SuspendRequest suspendRequest,
+                          boolean handoffProfileAlreadyCommitted) {
+            this(resultBlock, suspendRequest, handoffProfileAlreadyCommitted, null);
+        }
+
+        static SingleToolOutcome suspendedInteraction(InteractionSuspendRequest req) {
+            return new SingleToolOutcome(null, null, false, req);
         }
 
         boolean isSuspended() {
             return suspendRequest != null;
+        }
+
+        boolean isInteractionSuspended() {
+            return interactionSuspendRequest != null;
         }
     }
 
@@ -86,7 +127,8 @@ final class ToolInvocationRunner {
                 || t instanceof StaleTurnOwnershipException
                 || t instanceof StaleSessionWriteException
                 || t instanceof ToolUnknownEffectException
-                || t instanceof DurableSessionConflictException;
+                || t instanceof DurableSessionConflictException
+                || t instanceof InteractionSuspendSignal;
     }
 
     enum DispatchLifecycle {
@@ -243,15 +285,24 @@ final class ToolInvocationRunner {
         signal.throwIfAborted();
         long startNanos = System.nanoTime();
         String toolName = call.name();
-        AgentLoop.emit(emitter, new AgentEvent.ToolCallStarted(
-                sessionId, runId, call.id(), toolName, call.argumentsJson(), Instant.now()));
-        signal.throwIfAborted();
-
         AgentTool tool = toolCatalog.get(toolName);
+        AgentLoop.emit(emitter, new AgentEvent.ToolCallStarted(
+                sessionId, runId, call.id(), toolName, tool instanceof InteractionTool ? "{}" : call.argumentsJson(), Instant.now()));
+        signal.throwIfAborted();
         if (tool == null) {
             return new SingleToolOutcome(
                     commitPreDispatchError(runId, windowState, call, null,
                             ToolResult.error("Unknown tool: " + toolName),
+                            AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
+                    null);
+        }
+
+        if (tool instanceof InteractionTool && (durableCtx == null || !durableCtx.interactionsAllowed())) {
+            return new SingleToolOutcome(
+                    commitPreDispatchError(runId, windowState, call, tool,
+                            ToolResult.error(InteractionErrorCodes.UNSUPPORTED
+                                    + ": InteractionTool '" + toolName
+                                    + "' is only supported in authenticated Durable Turn mode with interactions enabled"),
                             AbortableTaskExecutor.elapsedMillis(startNanos), 0L, emitter, ledger, durableCtx),
                     null);
         }
@@ -424,9 +475,14 @@ final class ToolInvocationRunner {
             );
 
             execStartNanos = System.nanoTime();
-            ToolResult result = invokeWithOptionalTimeout(
-                    tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
-                    beforePolicy, requiresApproval, policyStateSupplier, durableCtx, dispatchState);
+            ToolResult result;
+            try {
+                result = invokeWithOptionalTimeout(
+                        tool, toolContext, effectiveArgs, effectiveTimeout, toolAbort, signal,
+                        beforePolicy, requiresApproval, policyStateSupplier, durableCtx, dispatchState);
+            } catch (InteractionSuspendSignal suspendSignal) {
+                return SingleToolOutcome.suspendedInteraction(suspendSignal.request);
+            }
             long executionMs = AbortableTaskExecutor.elapsedMillis(execStartNanos);
             if (modifiedCanonicalJson != null) {
                 result = prependModifiedArgsNote(result, modifiedCanonicalJson);
@@ -857,6 +913,51 @@ final class ToolInvocationRunner {
                     inv.tool(), initialPolicy, approvedForInitialGeneration, policyStateSupplier);
             if (blockedMsg != null) {
                 return ToolResult.error(blockedMsg);
+            }
+            // RFC-033 §4.1.1: Identify InteractionTool strictly at terminal end of interceptor chain!
+            if (inv.tool() instanceof InteractionTool it) {
+                if (durableCtx == null || !durableCtx.interactionsAllowed()) {
+                    return ToolResult.error(InteractionErrorCodes.UNSUPPORTED
+                            + ": InteractionTool '" + it.spec().name()
+                            + "' requires authenticated Durable Turn mode with interactions enabled");
+                }
+                if (inv.context().abortSignal().isAborted()) {
+                    String reason = inv.context().abortSignal().reason();
+                    throw new AbortSignal.AbortedException(
+                            reason != null ? reason : "Tool invocation aborted before prepare");
+                }
+                InteractionPlan plan = it.prepare(inv.context(), inv.arguments());
+                if (plan == null) {
+                    return ToolResult.error("InteractionTool '" + it.spec().name() + "' prepare() returned null plan");
+                }
+                if (plan.kind() != it.kind()) {
+                    return ToolResult.error("InteractionTool '" + it.spec().name()
+                            + "' plan kind (" + plan.kind() + ") does not match declared kind (" + it.kind() + ")");
+                }
+                String planJson;
+                if (plan instanceof InteractionPlan.Question q) {
+                    planJson = InteractionCodec.encodeQuestionPlan(q);
+                } else if (plan instanceof InteractionPlan.ExternalJob job) {
+                    if (it.adapterId() == null || !it.adapterId().trim().equals(job.adapterId())) {
+                        return ToolResult.error("InteractionTool '" + it.spec().name()
+                                + "' plan adapterId does not match registered binding");
+                    }
+                    if (runtime.interactionConfig().adapter(job.adapterId()) == null) {
+                        return ToolResult.error("External job adapter '" + job.adapterId() + "' is not registered");
+                    }
+                    planJson = InteractionCodec.encodeExternalJobPlan(job);
+                } else {
+                    throw new IllegalStateException("Unhandled InteractionPlan: " + plan);
+                }
+                String canonicalArgs = safeSerializeArgs(inv.arguments(), "{}");
+                String argsDigest = ToolInvocationId.sha256LowerHex(canonicalArgs);
+                String policyFp = AgentLoop.effectivePolicyState(runtime, policyStateSupplier).policy().fingerprint();
+                String approvalId = dispatchState != null ? dispatchState.approvalId : durableCtx.activeApprovalId();
+                ContentBlock.ToolCallBlock origCall = new ContentBlock.ToolCallBlock(
+                        inv.context().toolCallId(), it.spec().name(), canonicalArgs);
+                throw new InteractionSuspendSignal(new InteractionSuspendRequest(
+                        origCall, it, plan, planJson, canonicalArgs, argsDigest,
+                        approvalId, policyFp, durableCtx.activeProfileId()));
             }
             // RFC-028 §6.1 & P0-2: Innermost terminal atomic write-ahead DISPATCHED / CAS RETRY_APPROVED -> DISPATCHED
             // strictly after ToolInterceptor withArguments(...) transforms and final permission check!

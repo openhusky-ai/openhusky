@@ -25,7 +25,9 @@ record DurableToolContext(
         Set<String> retryApprovedCallIds,
         List<ContentBlock.ToolCallBlock> allOriginalCalls,
         String activeApprovalId,
-        String executionIncarnation
+        String executionIncarnation,
+        boolean interactionsAllowed,
+        String activeProfileId
 ) {
     DurableToolContext {
         turnId = Objects.requireNonNull(turnId, "turnId");
@@ -35,6 +37,22 @@ record DurableToolContext(
         journal = Objects.requireNonNull(journal, "journal");
         retryApprovedCallIds = retryApprovedCallIds == null ? Set.of() : Set.copyOf(retryApprovedCallIds);
         allOriginalCalls = allOriginalCalls == null ? List.of() : List.copyOf(allOriginalCalls);
+    }
+
+    DurableToolContext(
+            String turnId,
+            String sessionId,
+            String assistantMessageEntryId,
+            int stepIndex,
+            DurableOwnership ownership,
+            ToolExecutionJournal journal,
+            Set<String> retryApprovedCallIds,
+            List<ContentBlock.ToolCallBlock> allOriginalCalls,
+            String activeApprovalId,
+            String executionIncarnation
+    ) {
+        this(turnId, sessionId, assistantMessageEntryId, stepIndex, ownership, journal,
+                retryApprovedCallIds, allOriginalCalls, activeApprovalId, executionIncarnation, false, null);
     }
 
     ToolInvocationId invocationIdFor(String toolCallId) {
@@ -56,7 +74,9 @@ record DurableToolContext(
                 retryApprovedCallIds,
                 allOriginalCalls,
                 approvalId,
-                executionIncarnation
+                executionIncarnation,
+                interactionsAllowed,
+                activeProfileId
         );
     }
 

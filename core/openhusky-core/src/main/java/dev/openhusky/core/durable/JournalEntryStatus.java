@@ -5,6 +5,7 @@ package dev.openhusky.core.durable;
  */
 public enum JournalEntryStatus {
     DISPATCHED,
+    WAITING,
     COMPLETED,
     FAILED,
     UNKNOWN,

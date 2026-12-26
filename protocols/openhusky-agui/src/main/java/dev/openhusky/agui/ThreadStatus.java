@@ -16,7 +16,8 @@ public record ThreadStatus(
     public enum State {
         IDLE,
         RUNNING,
-        SUSPENDED_WAITING_APPROVAL
+        SUSPENDED_WAITING_APPROVAL,
+        SUSPENDED_WAITING_INTERACTION
     }
 
     public record PendingApprovalSummary(

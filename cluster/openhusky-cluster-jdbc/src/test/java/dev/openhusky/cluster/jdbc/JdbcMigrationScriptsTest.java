@@ -96,7 +96,8 @@ class JdbcMigrationScriptsTest {
             "V2__openhusky_cluster.sql",
             "V3__openhusky_scheduling.sql",
             "V4__openhusky_artifacts_and_memory.sql",
-            "V5__openhusky_durable_turns.sql"
+            "V5__openhusky_durable_turns.sql",
+            "V6__openhusky_turn_interactions.sql"
     );
 
     private static final List<String> OBSOLETE_SCRIPTS = List.of(
@@ -146,8 +147,8 @@ class JdbcMigrationScriptsTest {
                         + ": " + previous + " collides with " + fileName);
             }
 
-            assertEquals(List.of(1, 2, 3, 4, 5), new ArrayList<>(byVersion.keySet()),
-                    "Expected contiguous Flyway versions V1..V5 in " + dir);
+            assertEquals(List.of(1, 2, 3, 4, 5, 6), new ArrayList<>(byVersion.keySet()),
+                    "Expected contiguous Flyway versions V1..V6 in " + dir);
             assertEquals(EXPECTED_UNIFIED_SCRIPTS, new ArrayList<>(byVersion.values()),
                     "Unexpected Flyway script set in " + dir);
             assertEquals(EXPECTED_UNIFIED_SCRIPTS.size(), discovered.size(),
@@ -541,7 +542,7 @@ class JdbcMigrationScriptsTest {
         memoryStore.upsert(memScope, MemoryPutRequest.builder("k", "v4 memory").tag("v4").build());
         assertEquals(1, memoryStore.list(memScope, 10).size());
 
-        // V5 Durable Turn Runtime stores (with schemaAutoInit=false against V1..V5 Flyway SQL)
+        // V5 Durable Turn Runtime stores (with schemaAutoInit=false against V1..V6 Flyway SQL)
         JdbcApprovalStore approvalStore = JdbcApprovalStore.builder(ds)
                 .schemaAutoInit(false)
                 .clock(fixedClock)

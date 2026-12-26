@@ -3,6 +3,7 @@ package dev.openhusky.a2a.server;
 import dev.openhusky.a2a.codec.A2aException;
 import dev.openhusky.a2a.model.A2aArtifact;
 import dev.openhusky.a2a.model.A2aMessage;
+import dev.openhusky.a2a.model.A2aPart;
 import dev.openhusky.a2a.model.A2aSendParams;
 import dev.openhusky.a2a.model.A2aStreamEvent;
 import dev.openhusky.a2a.model.A2aTask;
@@ -16,7 +17,17 @@ import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionBusyException;
+import dev.openhusky.core.durable.DurableException;
+import dev.openhusky.core.durable.DurableTurnRuntime;
+import dev.openhusky.core.durable.PendingInteraction;
+import dev.openhusky.core.durable.TurnRecord;
+import dev.openhusky.core.durable.TurnStatus;
+import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.interaction.InteractionCodec;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionPlan;
+import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.AgentRuntime;
 import dev.openhusky.core.runtime.AgentSession;
@@ -77,15 +88,32 @@ public final class A2aTaskRunner {
             A2aApprovalParser.ResolvedApproval resolvedApproval
     ) {}
 
+    private static final String DURABLE_SOURCE = "A2A";
+    private static final java.util.Set<String> FORBIDDEN_CLIENT_METADATA_KEYS = java.util.Set.of(
+            "durableIncarnation", "durable_incarnation", "durableTurnId", "source",
+            "owner", "principalId", "tenantId");
+
     private final AgentRuntime runtime;
     private final AgentCard agentCard;
     private final A2aTaskStore taskStore;
+    private final DurableTurnRuntime durableTurnRuntime;
     private final Function<A2aSendParams, Principal> principalResolver;
     private final ConcurrentHashMap<String, ActiveTaskRun> activeTasks = new ConcurrentHashMap<>();
 
     private A2aTaskRunner(Builder builder) {
         this.runtime = Objects.requireNonNull(builder.runtime, "runtime");
         this.taskStore = builder.taskStore != null ? builder.taskStore : new InMemoryA2aTaskStore();
+        this.durableTurnRuntime = builder.durableTurnRuntime;
+        if (this.durableTurnRuntime != null) {
+            if (!this.taskStore.supportsDurableBinding()) {
+                throw new IllegalStateException(
+                        "A2A durable mode requires an A2aTaskStore with supportsDurableBinding() == true");
+            }
+            if (!runtime.interactionConfig().enabled() || !this.durableTurnRuntime.turnStore().supportsInteractions()) {
+                throw new IllegalStateException(
+                        "A2A durable mode requires a TurnStore supporting RFC-033 interactions");
+            }
+        }
         this.principalResolver = builder.principalResolver != null
                 ? builder.principalResolver
                 : ignored -> Principal.anonymous();
@@ -156,6 +184,12 @@ public final class A2aTaskRunner {
         if (taskId == null || taskId.isBlank()) {
             throw A2aException.invalidParams("Field 'id' is required");
         }
+        if (durableTurnRuntime != null) {
+            return getDurableTask(taskId, historyLength, principal);
+        }
+        if (taskStore.getDurableIncarnation(taskId).isPresent()) {
+            throw A2aException.taskNotFound(taskId);
+        }
         A2aTask task = taskStore.get(taskId)
                 .orElseThrow(() -> A2aException.taskNotFound(taskId));
         Principal effectivePrincipal = principal != null ? principal : Principal.anonymous();
@@ -171,6 +205,12 @@ public final class A2aTaskRunner {
     public A2aTask cancelTask(String taskId, Principal principal, String reason) {
         if (taskId == null || taskId.isBlank()) {
             throw A2aException.invalidParams("Field 'id' is required");
+        }
+        if (durableTurnRuntime != null) {
+            return cancelDurableTask(taskId, principal, reason);
+        }
+        if (taskStore.getDurableIncarnation(taskId).isPresent()) {
+            throw A2aException.taskNotFound(taskId);
         }
         A2aTask task = taskStore.get(taskId)
                 .orElseThrow(() -> A2aException.taskNotFound(taskId));
@@ -237,6 +277,9 @@ public final class A2aTaskRunner {
     ) {
         if (params == null || params.message() == null) {
             throw A2aException.invalidParams("Field 'message' is required");
+        }
+        if (durableTurnRuntime != null) {
+            return executeDurableTask(params, authenticatedPrincipal, listener);
         }
         RunOptions effectiveRunOptions = runOptions != null ? runOptions : RunOptions.empty();
         AbortSignal effectiveCallerSignal = callerSignal != null ? callerSignal : AbortSignal.none();
@@ -798,6 +841,296 @@ public final class A2aTaskRunner {
         }
     }
 
+    // =========================================================================
+    // RFC-033 §6.3 Optional Durable A2A Mode (Never Mixes With Direct Tasks)
+    // =========================================================================
+
+    private A2aTask executeDurableTask(
+            A2aSendParams params,
+            Principal authenticatedPrincipal,
+            Consumer<A2aStreamEvent> listener
+    ) {
+        Principal caller = resolveEffectivePrincipal(params, authenticatedPrincipal);
+        if (InteractionCodec.isAnonymous(caller)) {
+            throw new SessionAccessDeniedException("a2a", runtime.sessionAccessPolicy());
+        }
+        A2aMessage msg = params.message();
+        // Validate contextId, messageId, and reject forged metadata BEFORE defaults!
+        String contextId = msg.contextId();
+        if (contextId == null || contextId.isBlank()) {
+            throw A2aException.invalidParams("Durable A2A requires a non-blank 'contextId'");
+        }
+        String messageId = msg.messageId();
+        if (messageId == null || messageId.isBlank() || messageId.length() > InteractionCodec.MAX_REQUEST_ID_LENGTH) {
+            throw A2aException.invalidParams("Durable A2A requires a non-blank 'messageId' (max 128 chars)");
+        }
+        rejectForbiddenClientMetadata(params.metadata());
+        rejectForbiddenClientMetadata(msg.metadata());
+
+        String requestedTaskId = msg.taskId();
+        if (requestedTaskId == null || requestedTaskId.isBlank()) {
+            // New durable task: reject pre-existing Direct session (never implicitly migrate!)
+            if (runtime.sessionStore().getHeader(contextId).isPresent()
+                    && !durableTurnRuntime.turnStore().isDurableMode(contextId)) {
+                throw A2aException.invalidParams(
+                        "Session '" + contextId + "' already exists as a Direct session; implicit migration is forbidden");
+            }
+            String text = msg.plainText();
+            if (text == null || text.isBlank()) {
+                throw A2aException.invalidParams("Durable A2A initial message must contain text");
+            }
+            String proposedTurnId = UUID.randomUUID().toString();
+            TurnSubmission submission = TurnSubmission.builder(contextId, text)
+                    .turnId(proposedTurnId)
+                    .idempotencyKey(messageId)
+                    .source(DURABLE_SOURCE)
+                    .build();
+            TurnRecord turn = durableTurnRuntime.submit(caller, submission);
+            if (!contextId.equals(turn.sessionId()) || !DURABLE_SOURCE.equals(turn.source())
+                    || !caller.id().equals(turn.principalId()) || !caller.tenantId().equals(turn.tenantId())) {
+                throw A2aException.taskNotFound(messageId);
+            }
+            A2aTask snapshot = projectDurableTask(turn, caller);
+            taskStore.saveDurableBinding(snapshot, Principal.of(caller.id(), caller.tenantId()), turn.executionIncarnation());
+            emitDurableSnapshotAndEnd(listener, snapshot);
+            return snapshot;
+        }
+
+        // Existing durable task: answer USER interaction or approval via explicit DataPart ONLY
+        TurnRecord turn = verifyDurableTaskBinding(requestedTaskId, caller, contextId);
+        List<A2aPart> parts = msg.parts();
+        if (parts == null || parts.size() != 1 || !(parts.get(0) instanceof A2aPart.DataPart dataPart)) {
+            throw A2aException.invalidParams(
+                    "Durable A2A reply on existing taskId requires exactly one explicit DataPart (interaction or approval)");
+        }
+        Map<String, Object> data = dataPart.data();
+        Object typeObj = data.get("type");
+        if (typeObj == null) {
+            throw A2aException.invalidParams("DataPart requires explicit 'type' ('interaction' or 'approval')");
+        }
+        String type = String.valueOf(typeObj).trim().toLowerCase(java.util.Locale.ROOT);
+        if ("interaction".equals(type)) {
+            Object interIdObj = data.get("interactionId");
+            Object answerObj = data.get("answer");
+            if (!(interIdObj instanceof String interId) || interId.isBlank() || !(answerObj instanceof Map<?, ?>)) {
+                throw A2aException.invalidParams(
+                        "Interaction DataPart requires 'interactionId' (string) and 'answer' (object)");
+            }
+            com.fasterxml.jackson.databind.JsonNode answerNode =
+                    InteractionCodec.strictObjectMapper().valueToTree(answerObj);
+            try {
+                durableTurnRuntime.answer(caller, turn.turnId(), interId, messageId, answerNode);
+            } catch (DurableException de) {
+                throw A2aException.invalidParams(de.getMessage());
+            }
+        } else if ("approval".equals(type)) {
+            Object approvalIdObj = data.get("approvalId");
+            Object decisionObj = data.get("decision") != null ? data.get("decision") : data.get("kind");
+            if (!(approvalIdObj instanceof String approvalId) || approvalId.isBlank() || decisionObj == null) {
+                throw A2aException.invalidParams(
+                        "Approval DataPart requires 'approvalId' and 'decision'");
+            }
+            ApprovalDecision decision = parseDurableApprovalDecision(String.valueOf(decisionObj), data);
+            try {
+                durableTurnRuntime.resumeApproval(caller, turn.turnId(), approvalId, decision);
+            } catch (DurableException de) {
+                throw A2aException.invalidParams(de.getMessage());
+            }
+        } else {
+            throw A2aException.invalidParams(
+                    "Unsupported durable A2A DataPart type '" + type + "' (external results and reconciliation are forbidden)");
+        }
+        TurnRecord refreshed = durableTurnRuntime.getTurn(caller, turn.turnId())
+                .orElseThrow(() -> A2aException.taskNotFound(requestedTaskId));
+        A2aTask snapshot = projectDurableTask(refreshed, caller);
+        taskStore.saveDurableBinding(snapshot, Principal.of(caller.id(), caller.tenantId()), refreshed.executionIncarnation());
+        emitDurableSnapshotAndEnd(listener, snapshot);
+        return snapshot;
+    }
+
+    private A2aTask getDurableTask(String taskId, Integer historyLength, Principal principal) {
+        Principal caller = principal != null ? principal : Principal.anonymous();
+        if (InteractionCodec.isAnonymous(caller)) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        TurnRecord turn = verifyDurableTaskBinding(taskId, caller, null);
+        return projectDurableTask(turn, caller).withHistoryLength(historyLength);
+    }
+
+    private A2aTask cancelDurableTask(String taskId, Principal principal, String reason) {
+        Principal caller = principal != null ? principal : Principal.anonymous();
+        if (InteractionCodec.isAnonymous(caller)) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        TurnRecord turn = verifyDurableTaskBinding(taskId, caller, null);
+        TurnRecord cancelled = durableTurnRuntime.cancelTurn(caller, turn.turnId(),
+                reason != null && !reason.isBlank() ? reason : "Task canceled by client");
+        A2aTask snapshot = projectDurableTask(cancelled, caller);
+        taskStore.saveDurableBinding(snapshot, Principal.of(caller.id(), caller.tenantId()), cancelled.executionIncarnation());
+        return snapshot;
+    }
+
+    private TurnRecord verifyDurableTaskBinding(String taskId, Principal caller, String expectedContextId) {
+        Optional<String> boundIncOpt = taskStore.getDurableIncarnation(taskId);
+        if (boundIncOpt.isEmpty()) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        String boundInc = boundIncOpt.get();
+        Optional<Principal> ownerOpt = taskStore.getOwner(taskId);
+        if (ownerOpt.isEmpty()
+                || !Objects.equals(ownerOpt.get().tenantId(), caller.tenantId())
+                || !Objects.equals(ownerOpt.get().id(), caller.id())) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        TurnRecord turn;
+        try {
+            turn = durableTurnRuntime.getTurn(caller, taskId).orElse(null);
+        } catch (SessionAccessDeniedException | DurableException ignored) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        if (turn == null
+                || !boundInc.equals(turn.executionIncarnation())
+                || !DURABLE_SOURCE.equalsIgnoreCase(turn.source())
+                || !Objects.equals(turn.tenantId(), caller.tenantId())
+                || !Objects.equals(turn.principalId(), caller.id())
+                || (expectedContextId != null && !expectedContextId.equals(turn.sessionId()))) {
+            throw A2aException.taskNotFound(taskId);
+        }
+        return turn;
+    }
+
+    private A2aTask projectDurableTask(TurnRecord turn, Principal caller) {
+        A2aTaskState state;
+        A2aMessage statusMsg = null;
+        List<A2aArtifact> artifacts = List.of();
+        TurnStatus ts = turn.status();
+        if (ts == TurnStatus.COMPLETED) {
+            state = A2aTaskState.COMPLETED;
+            if (turn.finalOutputText() != null && !turn.finalOutputText().isBlank()) {
+                artifacts = List.of(A2aArtifact.text(turn.turnId() + "-output", "response", turn.finalOutputText()));
+            }
+        } else if (ts == TurnStatus.FAILED) {
+            state = A2aTaskState.FAILED;
+            statusMsg = A2aMessage.agentText(
+                    turn.errorMessage() != null ? turn.errorMessage() : "Task failed",
+                    turn.sessionId(), turn.turnId());
+        } else if (ts == TurnStatus.CANCELLED) {
+            state = A2aTaskState.CANCELED;
+            statusMsg = A2aMessage.agentText(
+                    turn.cancelReason() != null ? turn.cancelReason() : "Task canceled",
+                    turn.sessionId(), turn.turnId());
+        } else if (ts == TurnStatus.SUSPENDED_WAITING_APPROVAL) {
+            state = A2aTaskState.INPUT_REQUIRED;
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("type", "approval");
+            if (turn.checkpoint().activeApprovalId() != null) {
+                data.put("approvalId", turn.checkpoint().activeApprovalId());
+            }
+            statusMsg = new A2aMessage(UUID.randomUUID().toString(), A2aMessage.ROLE_AGENT,
+                    List.of(A2aPart.data(data)), turn.sessionId(), turn.turnId(), Map.of());
+        } else if (ts == TurnStatus.SUSPENDED_WAITING_INTERACTION) {
+            Optional<PendingInteraction> pendingOpt = Optional.empty();
+            try {
+                pendingOpt = durableTurnRuntime.pendingInteraction(caller, turn.turnId());
+            } catch (RuntimeException ignored) {
+                // Keep WORKING if not readable
+            }
+            if (pendingOpt.isPresent() && pendingOpt.get().kind() == InteractionKind.USER
+                    && pendingOpt.get().question() != null) {
+                state = A2aTaskState.INPUT_REQUIRED;
+                PendingInteraction pi = pendingOpt.get();
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("type", "interaction");
+                data.put("interactionId", pi.interactionId());
+                data.put("expiresAt", pi.expiresAt().toString());
+                data.put("question", toQuestionMap(pi.question()));
+                statusMsg = new A2aMessage(UUID.randomUUID().toString(), A2aMessage.ROLE_AGENT,
+                        List.of(A2aPart.data(data)), turn.sessionId(), turn.turnId(), Map.of());
+            } else {
+                // EXTERNAL waiting maps strictly to WORKING without leaking external payloads
+                state = A2aTaskState.WORKING;
+            }
+        } else {
+            // QUEUED, RUNNING, SUSPENDED_UNKNOWN_EFFECT -> WORKING
+            state = A2aTaskState.WORKING;
+        }
+        return new A2aTask(
+                turn.turnId(),
+                turn.sessionId(),
+                A2aTaskStatus.of(state, statusMsg),
+                artifacts,
+                List.of(),
+                Map.of()
+        );
+    }
+
+    private static Map<String, Object> toQuestionMap(InteractionPlan.Question q) {
+        Map<String, Object> qMap = new LinkedHashMap<>();
+        qMap.put("prompt", q.prompt());
+        List<Map<String, Object>> fields = new ArrayList<>(q.fields().size());
+        for (InteractionPlan.Field f : q.fields()) {
+            Map<String, Object> fm = new LinkedHashMap<>();
+            fm.put("id", f.id());
+            fm.put("type", f.type().wireValue());
+            fm.put("label", f.label());
+            fm.put("required", f.required());
+            if (!f.options().isEmpty()) {
+                List<Map<String, String>> opts = new ArrayList<>(f.options().size());
+                for (InteractionPlan.Option o : f.options()) {
+                    opts.add(Map.of("value", o.value(), "label", o.label()));
+                }
+                fm.put("options", opts);
+            }
+            fields.add(fm);
+        }
+        qMap.put("fields", fields);
+        return qMap;
+    }
+
+    private static void emitDurableSnapshotAndEnd(Consumer<A2aStreamEvent> listener, A2aTask snapshot) {
+        if (listener == null) {
+            return;
+        }
+        emit(listener, new A2aStreamEvent.TaskSnapshotEvent(snapshot));
+        emit(listener, new A2aStreamEvent.TaskStatusUpdateEvent(
+                snapshot.id(), snapshot.contextId(), snapshot.status(), true, Map.of()));
+    }
+
+    private static void rejectForbiddenClientMetadata(Map<String, Object> metadata) {
+        if (metadata == null || metadata.isEmpty()) {
+            return;
+        }
+        for (String key : metadata.keySet()) {
+            if (key == null) continue;
+            if (FORBIDDEN_CLIENT_METADATA_KEYS.contains(key) || key.startsWith("openhusky.")) {
+                throw A2aException.invalidParams(
+                        "Forbidden metadata key '" + key + "' in durable A2A request");
+            }
+        }
+    }
+
+    private static ApprovalDecision parseDurableApprovalDecision(String raw, Map<String, Object> data) {
+        String upper = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        Object modObj = data.get("modifiedArguments");
+        String modJson = modObj != null
+                ? (modObj instanceof String s ? s : InteractionCodec.encodeCompactJson(modObj))
+                : null;
+        return switch (upper) {
+            case "APPROVE_ONCE" -> modJson != null
+                    ? ApprovalDecision.approveOnceWithModifiedArgs(modJson)
+                    : ApprovalDecision.approveOnce();
+            case "APPROVE_SESSION" -> {
+                if (modJson != null) {
+                    throw A2aException.invalidParams("modifiedArguments only allowed for APPROVE_ONCE");
+                }
+                yield ApprovalDecision.approveForSession();
+            }
+            case "REJECT" -> ApprovalDecision.reject(
+                    data.get("reason") instanceof String r ? r : null);
+            default -> throw A2aException.invalidParams("Invalid approval decision: " + raw);
+        };
+    }
+
     private static void emit(Consumer<A2aStreamEvent> listener, A2aStreamEvent event) {
         if (listener != null) {
             listener.accept(event);
@@ -825,6 +1158,7 @@ public final class A2aTaskRunner {
         private AgentProvider provider;
         private final List<AgentSkill> skills = new ArrayList<>();
         private A2aTaskStore taskStore;
+        private DurableTurnRuntime durableTurnRuntime;
         private Function<A2aSendParams, Principal> principalResolver;
 
         private Builder(AgentRuntime runtime) {
@@ -888,6 +1222,16 @@ public final class A2aTaskRunner {
 
         public Builder taskStore(A2aTaskStore taskStore) {
             this.taskStore = taskStore;
+            return this;
+        }
+
+        /**
+         * Opt-in RFC-033 §6.3 durable task mode. Requires an {@link A2aTaskStore} with
+         * {@link A2aTaskStore#supportsDurableBinding()} and a {@link DurableTurnRuntime} whose
+         * store supports interactions.
+         */
+        public Builder durableTurnRuntime(DurableTurnRuntime durableTurnRuntime) {
+            this.durableTurnRuntime = durableTurnRuntime;
             return this;
         }
 

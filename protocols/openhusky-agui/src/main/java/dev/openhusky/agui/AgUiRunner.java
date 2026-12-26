@@ -735,6 +735,22 @@ public final class AgUiRunner implements AutoCloseable {
             return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, local.runId(), null);
         }
 
+        Optional<TurnRecord> activeDurable = activeDurableTurn(threadId);
+        if (activeDurable.isPresent()) {
+            TurnRecord dt = activeDurable.get();
+            if (dt.status() == dev.openhusky.core.durable.TurnStatus.SUSPENDED_WAITING_INTERACTION) {
+                if (durableTurnRuntime == null || durableTurnRuntime.pendingInteraction(principal, dt.turnId()).isEmpty()) {
+                    throw new dev.openhusky.core.durable.DurableException(
+                            dev.openhusky.core.interaction.InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+                }
+                return new ThreadStatus(threadId, ThreadStatus.State.SUSPENDED_WAITING_INTERACTION, dt.turnId(), null);
+            }
+            if (dt.status() == dev.openhusky.core.durable.TurnStatus.RUNNING
+                    || dt.status() == dev.openhusky.core.durable.TurnStatus.QUEUED) {
+                return new ThreadStatus(threadId, ThreadStatus.State.RUNNING, dt.turnId(), null);
+            }
+        }
+
         Optional<SessionHead> headOpt = runtime.sessionStore().loadHead(threadId);
         if (runtime.leaseManager().isLeased(threadId)) {
             String activeRunId = eventStreamLog.activeRunIdForThread(threadId).orElse(null);
@@ -758,6 +774,35 @@ public final class AgUiRunner implements AutoCloseable {
         }
 
         return new ThreadStatus(threadId, ThreadStatus.State.IDLE, null, null);
+    }
+
+    /**
+     * Returns the redacted pending interaction for {@code turnId} (RFC-033 §6.2).
+     */
+    public Optional<dev.openhusky.core.durable.PendingInteraction> getPendingInteraction(
+            String turnId, Principal principal) {
+        if (durableTurnRuntime == null) {
+            throw new dev.openhusky.core.durable.DurableException(
+                    dev.openhusky.core.interaction.InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        return durableTurnRuntime.pendingInteraction(principal, turnId);
+    }
+
+    /**
+     * Submits a validated answer for an open {@code USER} interaction on {@code turnId} (RFC-033 §6.2).
+     */
+    public dev.openhusky.core.durable.InteractionReceipt answerInteraction(
+            String turnId,
+            String interactionId,
+            String requestId,
+            com.fasterxml.jackson.databind.JsonNode answerNode,
+            Principal principal
+    ) {
+        if (durableTurnRuntime == null) {
+            throw new dev.openhusky.core.durable.DurableException(
+                    dev.openhusky.core.interaction.InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        return durableTurnRuntime.answer(principal, turnId, interactionId, requestId, answerNode);
     }
 
     /**

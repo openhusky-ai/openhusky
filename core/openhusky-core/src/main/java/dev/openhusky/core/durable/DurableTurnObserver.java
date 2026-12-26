@@ -72,6 +72,32 @@ public interface DurableTurnObserver {
     /** Called after a running turn suspends waiting for HITL approval. */
     default void onTurnSuspendedWaitingApproval(TurnRecord turn, DurableOwnership ownership) {}
 
+    /** Called after a running turn suspends waiting for a resumable interaction (RFC-033 §6.2). */
+    default void onTurnSuspendedWaitingInteraction(TurnRecord turn,
+                                                    DurableOwnership ownership,
+                                                    InteractionRecord interaction) {}
+
+    /** Called after a worker resumes and resolves a waiting interaction in W3 (RFC-033 §6.2). */
+    default void onInteractionResolved(TurnRecord turn,
+                                       DurableOwnership ownership,
+                                       String interactionId,
+                                       String kind,
+                                       String outcomeCode) {}
+
+    /** Called when an open interaction expires or turns uncertain (RFC-033 §6.4). */
+    default void onInteractionExpired(TurnRecord turn,
+                                      String interactionId,
+                                      String kind,
+                                      boolean uncertain) {}
+
+    /** Called after an external job dispatch attempt finishes (RFC-033 §6.4). */
+    default void onInteractionDispatchAttempt(String interactionId,
+                                              String adapterId,
+                                              String outcomeCode) {}
+
+    /** Called when an answer or external callback hits an idempotent receipt replay (RFC-033 §6.4). */
+    default void onInteractionIdempotentHit(String interactionId, String kind) {}
+
     /** Called after a running turn suspends due to an uncertain external tool effect. */
     default void onTurnSuspendedUnknownEffect(TurnRecord turn, DurableOwnership ownership) {}
 

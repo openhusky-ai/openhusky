@@ -330,4 +330,148 @@ public interface TurnStore {
 
     /** Return only identities actually deleted by this committed batch. */
     List<PurgedTurn> purgeTerminalTurns(Instant cutoff, int maxBatchSize);
+
+    // =========================================================================
+    // RFC-033 Optional Interaction Capabilities (Default Unsupported)
+    // =========================================================================
+
+    /**
+     * Returns {@code true} if this store supports atomic RFC-033 resumable interactions.
+     * Existing third-party {@link TurnStore} implementations default to {@code false}.
+     */
+    default Instant interactionNow(Instant override) {
+        return override != null ? override : Instant.now();
+    }
+
+    default void deferInteractionDispatch(String id, Instant nowOverride) {
+        throw new UnsupportedOperationException("Interaction dispatch not supported");
+    }
+
+    default boolean supportsInteractions() {
+        return false;
+    }
+
+    /**
+     * Atomically verifies active ownership and non-cancelled state, writes the interaction row,
+     * {@link JournalEntryStatus#WAITING} journal row, updated checkpoint, suspends the turn to
+     * {@link TurnStatus#SUSPENDED_WAITING_INTERACTION}, and releases the physical session lease.
+     * If cancellation has already won, queues {@link ContinuationPhase#CANCEL_CLEANUP_PENDING} instead.
+     */
+    default TurnRecord parkInteraction(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            InteractionParkSpec spec,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    default Optional<InteractionRecord> getInteraction(String interactionId) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    default Optional<InteractionRecord> findOpenInteraction(String turnId, String expectedIncarnation) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    default Optional<InteractionRecord> findInteractionByInvocation(ToolInvocationId invocationId) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Atomically records a validated user answer or external callback, checks idempotency against
+     * {@code (actorId, requestId, payloadDigest)}, checks open/non-expired/active-head status for
+     * new writes, and transitions the suspended turn back to {@link TurnStatus#QUEUED}.
+     */
+    default InteractionSubmitResult submitInteractionResultAndResume(
+            String turnId,
+            String expectedIncarnation,
+            String interactionId,
+            dev.openhusky.core.interaction.InteractionKind expectedKind,
+            String actorId,
+            String requestId,
+            String payloadDigest,
+            String resultJson,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Scans up to {@code maxBatchSize} overdue {@code OPEN} interactions (ordered by
+     * {@code expires_at ASC, interaction_id ASC}). Unclaimed/user rows become {@code EXPIRED};
+     * already-dispatched external rows become {@code UNCERTAIN}. Each transitioned turn is woken
+     * to {@link TurnStatus#QUEUED} preserving {@code active_turn_id}.
+     */
+    default List<InteractionRecord> expireDueInteractions(int maxBatchSize, Instant nowOverride) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Lists up to {@code maxBatchSize} eligible dispatch candidate interaction IDs ordered by
+     * {@code next_dispatch_at ASC, interaction_id ASC}, filtering {@code OPEN}, not expired,
+     * {@code READY}/{@code SENDING}, {@code attempts < maxAttempts}, non-null due
+     * {@code next_dispatch_at}, and no active claim lease BEFORE {@code LIMIT}.
+     */
+    default List<String> listDueDispatchCandidateIds(int maxBatchSize, int maxAttempts, Instant nowOverride) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Atomically claims a single external interaction for dispatch, incrementing {@code attempts},
+     * setting {@code dispatch_state = SENDING}, assigning a random {@code claim_token} and
+     * {@code claim_until = now + claimTtl}, and setting {@code next_dispatch_at = NULL} immediately
+     * on the final attempt ({@code attempts == maxAttempts}).
+     */
+    default Optional<InteractionDispatchClaim> claimInteractionDispatch(
+            String interactionId,
+            int maxAttempts,
+            Duration claimTtl,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Records dispatch outcome fenced by {@code (OPEN, SENDING, claimToken, claim_until > now)}.
+     * Returns {@code true} if the row was updated; {@code false} if stale or superseded by callback/cancel.
+     */
+    default boolean recordDispatchAccepted(String interactionId, String claimToken, Instant nowOverride) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    default boolean recordDispatchRejected(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    default boolean recordDispatchUncertain(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            Duration retryDelay,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
+
+    /**
+     * Revokes further dispatches when pre-dispatch permission re-verification fails (RFC-033 §4.4).
+     * Before any attempt, marks {@code FAILED} and wakes the turn; after an attempt, clears
+     * {@code next_dispatch_at} so callbacks can still arrive until expiry.
+     */
+    default boolean revokeInteractionDispatch(
+            String interactionId,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("TurnStore does not support RFC-033 interactions");
+    }
 }

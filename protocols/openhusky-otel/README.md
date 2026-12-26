@@ -86,3 +86,7 @@ When `metricsEnabled` is `true` (default), `OpenHuskyOtel` emits 13 low-cardinal
 ```bash
 ./mvnw -B -ntp test -pl protocols/openhusky-otel
 ```
+
+## RFC-033 可恢复交互
+
+通过 `openhusky.durable.turns.interactions.suspended` 观测交互等待量。计数器 `openhusky.durable.interactions.*` 分别记录解决、到期、派发尝试和幂等命中。不要把表单、业务载荷或用户标识放入指标标签。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。

@@ -10,7 +10,19 @@ import dev.openhusky.core.cluster.InMemoryRunControlPlane;
 import dev.openhusky.core.cluster.RunControlPlane;
 import dev.openhusky.core.cluster.SessionLease;
 import dev.openhusky.core.event.AgentEvent;
+import dev.openhusky.core.interaction.ExternalCallbackPolicy;
+import dev.openhusky.core.interaction.ExternalJobAdapter;
+import dev.openhusky.core.interaction.InteractionCodec;
+import dev.openhusky.core.interaction.InteractionConfig;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionPlan;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.policy.PermissionPolicy;
+import dev.openhusky.core.tool.AgentTool;
+import dev.openhusky.core.tool.ToolResolutionContext;
+import dev.openhusky.session.BranchSnapshot;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.AbortCause;
 import dev.openhusky.core.runtime.AgentRuntime;
@@ -109,11 +121,15 @@ public final class DurableTurnRuntime implements AutoCloseable {
     private final CopyOnWriteArrayList<DurableTurnObserver> observers = new CopyOnWriteArrayList<>();
 
     private final Semaphore workerPermits;
+    private final Semaphore dispatchPermits;
     private final ExecutorService workerExecutor;
+    private final ExecutorService dispatchExecutor;
     private final ExecutorService maintenanceExecutor;
     private final ScheduledThreadPoolExecutor scheduler;
     private final AtomicBoolean reaperInFlight = new AtomicBoolean(false);
     private final AtomicBoolean cleanupInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean interactionMaintInFlight = new AtomicBoolean(false);
+    private final Set<AbortSignal.Controller> activeDispatchAborts = ConcurrentHashMap.newKeySet();
     private final Set<ActiveWorkerHandle> activeWorkers = ConcurrentHashMap.newKeySet();
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
@@ -180,8 +196,28 @@ public final class DurableTurnRuntime implements AutoCloseable {
         this.eventListener = builder.eventListener;
         this.observers.addAll(builder.observers);
 
+        InteractionConfig ic = this.runtime.interactionConfig();
+        if (ic.enabled()) {
+            if (turnStore instanceof InMemoryTurnStore memory) memory.bindInteractionJournal(journal);
+            if (workerEnabled && (reaperInterval == null || reaperInterval.isZero() || reaperInterval.isNegative())) {
+                throw new IllegalArgumentException("Automatic interaction workers require a positive reaperInterval");
+            }
+            if (!this.turnStore.supportsInteractions()) {
+                throw new IllegalStateException(
+                        "InteractionConfig is enabled but TurnStore (" + this.turnStore.getClass().getName()
+                                + ") does not support RFC-033 interactions");
+            }
+            if (!this.journal.supportsInteractions()) {
+                throw new IllegalStateException(
+                        "InteractionConfig is enabled but ToolExecutionJournal (" + this.journal.getClass().getName()
+                                + ") does not support RFC-033 interactions");
+            }
+        }
+
         this.workerPermits = new Semaphore(this.maxConcurrentTurns);
+        this.dispatchPermits = new Semaphore(Math.max(1, ic.maxConcurrentDispatches()));
         this.workerExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-durable-worker-");
+        this.dispatchExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-interaction-dispatch-");
         this.maintenanceExecutor = HuskyExecutors.newVirtualOrCachedExecutor("openhusky-durable-maint-");
         this.scheduler = new ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "openhusky-durable-timer-" + this.instanceId);
@@ -514,6 +550,456 @@ public final class DurableTurnRuntime implements AutoCloseable {
         return outcome;
     }
 
+    // =========================================================================
+    // RFC-033 Resumable Interactions Public API
+    // =========================================================================
+
+    /**
+     * Returns the currently open interaction on {@code turnId} for the authenticated originating user
+     * (RFC-033 §6.1, §6.2). Throws {@code INTERACTION_UNAUTHENTICATED} for anonymous callers and
+     * {@code INTERACTION_NOT_FOUND} for missing/unauthorized/cross-user turns.
+     */
+    public Optional<PendingInteraction> pendingInteraction(Principal user, String turnId) {
+        Principal effective = requireAuthenticatedInteractionUser(user);
+        TurnRecord turn = requireInteractionOwnerTurn(effective, turnId);
+        ensureInteractionsSupported();
+        Optional<InteractionRecord> openOpt = turnStore.findOpenInteraction(turnId, turn.executionIncarnation());
+        if (openOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        InteractionRecord row = openOpt.get();
+        if (row.isExpired(turnStore.interactionNow(nowOverride()))) {
+            return Optional.empty();
+        }
+        // RFC-033 §4.4: Re-verify tool binding & permission on read; hide on deny/revoke
+        if (!isInteractionReadPermitted(turn, effective, row)) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        if (row.kind() == InteractionKind.USER) {
+            InteractionPlan.Question q = InteractionCodec.parseQuestionJson(row.planJson());
+            return Optional.of(new PendingInteraction(
+                    row.interactionId(), row.turnId(), InteractionKind.USER, q, row.expiresAt(), "WAITING_USER"));
+        }
+        return Optional.of(new PendingInteraction(
+                row.interactionId(), row.turnId(), InteractionKind.EXTERNAL, null, row.expiresAt(), "WAITING_EXTERNAL"));
+    }
+
+    /**
+     * Validates, sanitizes, and persists an authenticated user's structured answer to an open
+     * {@link InteractionKind#USER} interaction (RFC-033 §3.2, §6.1).
+     */
+    public InteractionReceipt answer(
+            Principal user,
+            String turnId,
+            String interactionId,
+            String requestId,
+            String answerJson
+    ) {
+        Principal effective = requireAuthenticatedInteractionUser(user);
+        InteractionCodec.validateRequestId(requestId);
+        Objects.requireNonNull(interactionId, "interactionId");
+        ensureInteractionsSupported();
+        com.fasterxml.jackson.databind.JsonNode node =
+                InteractionCodec.parseStrictJson(answerJson, InteractionCodec.MAX_ANSWER_BYTES, "answer");
+        return answer(effective, turnId, interactionId, requestId, node);
+    }
+
+    public InteractionReceipt answer(
+            Principal user,
+            String turnId,
+            String interactionId,
+            String requestId,
+            com.fasterxml.jackson.databind.JsonNode answerNode
+    ) {
+        Principal effective = requireAuthenticatedInteractionUser(user);
+        InteractionCodec.validateRequestId(requestId);
+        Objects.requireNonNull(interactionId, "interactionId");
+        ensureInteractionsSupported();
+        TurnRecord turn = requireInteractionOwnerTurn(effective, turnId);
+        InteractionRecord row = turnStore.getInteraction(interactionId)
+                .filter(r -> turnId.equals(r.turnId())
+                        && turn.executionIncarnation().equals(r.executionIncarnation())
+                        && r.kind() == InteractionKind.USER)
+                .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+
+        InteractionPlan.Question question = InteractionCodec.parseQuestionJson(row.planJson());
+        // Check structural validity & compute pre-sanitization canonical digest FIRST (no sanitizer on replay!)
+        java.util.Map<String, Object> rawValidated = InteractionCodec.validateAnswerStructure(question, answerNode);
+        String rawDigest = InteractionCodec.computePayloadDigest(rawValidated);
+
+        // RFC-033 §6.1: Retry with identical (actor, requestId, rawDigest) returns original receipt without re-running sanitizers!
+        if (row.state() == InteractionState.ANSWERED && row.requestId() != null) {
+            if (effective.id().equals(row.actorId())
+                    && requestId.equals(row.requestId())
+                    && rawDigest.equals(row.payloadDigest())) {
+                notifyObservers(o -> o.onInteractionIdempotentHit(row.interactionId(), row.kind().name()));
+                return row.toReceipt();
+            }
+            throw new DurableException(InteractionErrorCodes.CONFLICT,
+                    "Interaction already answered with a different request");
+        }
+        if (row.state() == InteractionState.EXPIRED || row.isExpired(turnStore.interactionNow(nowOverride()))) {
+            throw new DurableException(InteractionErrorCodes.EXPIRED, "Interaction has expired");
+        }
+        if (!row.state().isOpen()) {
+            throw new DurableException(InteractionErrorCodes.CONFLICT,
+                    "Interaction is no longer open (state=" + row.state() + ")");
+        }
+        // RFC-033 §4.4: Re-verify tool binding & permission on answer acceptance
+        if (!isInteractionReadPermitted(turn, effective, row)) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+
+        // Synchronous sanitization + input guardrails (INTERACTION_ANSWER) on text fields in form order
+        BranchSnapshot proj = runtime.sessionStore().loadHead(turn.sessionId())
+                .map(dev.openhusky.session.SessionHead::snapshot)
+                .orElse(null);
+        java.util.Map<String, java.util.Map<String, Object>> stateSnap =
+                proj != null ? proj.state() : java.util.Map.of();
+        dev.openhusky.core.durable.AdmissionInputSanitizer answerSanitizer =
+                runtime.interactionConfig().answerSanitizer();
+        InteractionCodec.ValidatedAnswer validated = InteractionCodec.validateAndSanitizeAnswer(
+                question, answerNode, effective, turn.sessionId(), turnId, turn.checkpoint().turnIndex(),
+                answerSanitizer, runtime.inputGuardrails(), stateSnap);
+
+        InteractionSubmitResult res = turnStore.submitInteractionResultAndResume(
+                turnId, turn.executionIncarnation(), interactionId, InteractionKind.USER,
+                effective.id(), requestId, validated.canonicalPayloadDigest(),
+                validated.sanitizedCompactJson(), nowOverride());
+        if (res.idempotentHit()) {
+            notifyObservers(o -> o.onInteractionIdempotentHit(interactionId, InteractionKind.USER.name()));
+        } else {
+            signalWorkAvailable();
+            publishWorkAvailableBestEffort();
+        }
+        return res.receipt();
+    }
+
+    /**
+     * Completes an external interaction job using a host-verified service identity authorized by
+     * {@link ExternalCallbackPolicy} (RFC-033 §3.1, §5.1, §6.1).
+     */
+    public InteractionReceipt completeExternal(
+            Principal service,
+            String turnId,
+            String interactionId,
+            String requestId,
+            ExternalJobResult result
+    ) {
+        if (InteractionCodec.isAnonymous(service)) {
+            throw new DurableException(InteractionErrorCodes.UNAUTHENTICATED,
+                    "Authenticated service principal is required");
+        }
+        InteractionCodec.validateRequestId(requestId);
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(result, "result");
+        ensureInteractionsSupported();
+
+        TurnRecord turn = turnStore.getTurn(turnId)
+                .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+        InteractionRecord row = turnStore.getInteraction(interactionId)
+                .filter(r -> turnId.equals(r.turnId())
+                        && turn.executionIncarnation().equals(r.executionIncarnation())
+                        && r.kind() == InteractionKind.EXTERNAL)
+                .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+
+        ExternalCallbackPolicy policy = runtime.interactionConfig().callbackPolicy();
+        ExternalCallbackPolicy.ExternalCallbackRequest req = new ExternalCallbackPolicy.ExternalCallbackRequest(
+                turn.tenantId(), row.adapterId(), turnId, interactionId, turn.executionIncarnation());
+        if (!policy.canComplete(service, req)) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+
+        String resultJson = result.toJson();
+        String digest = InteractionCodec.computePayloadDigest(
+                java.util.Map.of("isError", result.isError(), "content", result.content()));
+        InteractionSubmitResult res = turnStore.submitInteractionResultAndResume(
+                turnId, turn.executionIncarnation(), interactionId, InteractionKind.EXTERNAL,
+                service.id(), requestId, digest, resultJson, nowOverride());
+        if (res.idempotentHit()) {
+            notifyObservers(o -> o.onInteractionIdempotentHit(interactionId, InteractionKind.EXTERNAL.name()));
+        } else {
+            signalWorkAvailable();
+            publishWorkAvailableBestEffort();
+        }
+        return res.receipt();
+    }
+
+    /**
+     * Runs one deterministic interaction maintenance pass: expires overdue interactions and
+     * dispatches eligible external jobs up to available concurrency permits (RFC-033 §5.1, §5.2).
+     */
+    public InteractionMaintenanceSummary runInteractionMaintenanceOnce() {
+        if (!runtime.interactionConfig().enabled() || !turnStore.supportsInteractions()
+                || shuttingDown.get() || closed.get()) {
+            return InteractionMaintenanceSummary.EMPTY;
+        }
+        int expiredCount = 0;
+        int uncertainCount = 0;
+        List<InteractionRecord> expired = turnStore.expireDueInteractions(32, nowOverride());
+        if (!expired.isEmpty()) {
+            for (InteractionRecord rec : expired) {
+                boolean uncertain = rec.state() == InteractionState.UNCERTAIN;
+                if (uncertain) {
+                    uncertainCount++;
+                } else {
+                    expiredCount++;
+                }
+                TurnRecord t = turnStore.getTurn(rec.turnId()).orElse(null);
+                notifyObservers(o -> o.onInteractionExpired(t, rec.interactionId(), rec.kind().name(), uncertain));
+            }
+            signalWorkAvailable();
+            publishWorkAvailableBestEffort();
+        }
+        int dispatchedCount = dispatchDueInteractions(32);
+        return new InteractionMaintenanceSummary(expiredCount, uncertainCount, dispatchedCount);
+    }
+
+    private int dispatchDueInteractions(int maxBatch) {
+        int available = dispatchPermits.availablePermits();
+        if (available <= 0) {
+            return 0;
+        }
+        int maxAttempts = runtime.interactionConfig().maxDispatchAttempts();
+        List<String> candidateIds = turnStore.listDueDispatchCandidateIds(
+                Math.min(maxBatch, available), maxAttempts, nowOverride());
+        int dispatched = 0;
+        for (String interactionId : candidateIds) {
+            if (shuttingDown.get() || closed.get()) {
+                break;
+            }
+            if (!dispatchPermits.tryAcquire()) {
+                break;
+            }
+            boolean handedOff = false;
+            try {
+                handedOff = tryDispatchSingleInteraction(interactionId, maxAttempts);
+                if (handedOff) {
+                    dispatched++;
+                }
+            } finally {
+                if (!handedOff) {
+                    dispatchPermits.release();
+                }
+            }
+        }
+        return dispatched;
+    }
+
+    private boolean tryDispatchSingleInteraction(String interactionId, int maxAttempts) {
+        InteractionRecord pre = turnStore.getInteraction(interactionId).orElse(null);
+        if (pre == null || pre.state() != InteractionState.OPEN || pre.kind() != InteractionKind.EXTERNAL) {
+            return false;
+        }
+        TurnRecord turn = turnStore.getTurn(pre.turnId()).orElse(null);
+        if (turn == null || !pre.executionIncarnation().equals(turn.executionIncarnation())
+                || turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
+                || turn.cancelRequested()) {
+            return false;
+        }
+        // RFC-033 §4.4: Re-verify authorization outside the DB transaction BEFORE claiming/dispatching!
+        PermissionCheckResult permCheck = recheckInteractionDispatchPermission(turn, pre);
+        if (permCheck == PermissionCheckResult.DENIED) {
+            String errJson = ExternalJobResult.error(
+                    InteractionErrorCodes.PERMISSION_REVOKED + ": Dispatch permission revoked").toJson();
+            boolean revoked = turnStore.revokeInteractionDispatch(
+                    interactionId, InteractionErrorCodes.PERMISSION_REVOKED, errJson, nowOverride());
+            if (revoked) {
+                signalWorkAvailable();
+                publishWorkAvailableBestEffort();
+            }
+            notifyObservers(o -> o.onInteractionDispatchAttempt(interactionId, pre.adapterId(), "PERMISSION_REVOKED"));
+            return false;
+        }
+        if (permCheck == PermissionCheckResult.TRANSIENT_ERROR) {
+            turnStore.deferInteractionDispatch(interactionId, nowOverride());
+            notifyObservers(o -> o.onInteractionDispatchAttempt(interactionId, pre.adapterId(), "RESOLVER_TRANSIENT_ERROR"));
+            return false;
+        }
+
+        ExternalJobAdapter adapter = runtime.interactionConfig().adapter(pre.adapterId());
+        if (adapter == null) {
+            String errJson = ExternalJobResult.error(
+                    InteractionErrorCodes.PERMISSION_REVOKED + ": External adapter is no longer registered").toJson();
+            if (turnStore.revokeInteractionDispatch(
+                    interactionId, "ADAPTER_MISSING", errJson, nowOverride())) {
+                signalWorkAvailable();
+                publishWorkAvailableBestEffort();
+            }
+            return false;
+        }
+
+        Optional<InteractionDispatchClaim> claimOpt = turnStore.claimInteractionDispatch(
+                interactionId, maxAttempts, runtime.interactionConfig().dispatchClaimTtl(), nowOverride());
+        if (claimOpt.isEmpty()) {
+            return false;
+        }
+        InteractionDispatchClaim claim = claimOpt.get();
+        dispatchExecutor.execute(() -> {
+            AbortSignal.Controller abort = AbortSignal.create();
+            activeDispatchAborts.add(abort);
+            try {
+                executeClaimedDispatch(claim, adapter, abort);
+            } finally {
+                activeDispatchAborts.remove(abort);
+                abort.close();
+                dispatchPermits.release();
+            }
+        });
+        return true;
+    }
+
+    private void executeClaimedDispatch(InteractionDispatchClaim claim,
+                                        ExternalJobAdapter adapter,
+                                        AbortSignal.Controller abort) {
+        AbortSignal signal = abort.signal();
+        InteractionRecord row = claim.interaction();
+        TurnRecord turn = turnStore.getTurn(row.turnId()).orElse(null);
+        if (turn == null || turn.cancelRequested() || turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
+                || !row.executionIncarnation().equals(turn.executionIncarnation())) return;
+        PermissionCheckResult check = recheckInteractionDispatchPermission(turn, row);
+        if (check != PermissionCheckResult.ALLOWED) {
+            if (check == PermissionCheckResult.DENIED && claim.attemptNumber() == 1) {
+                if (turnStore.recordDispatchRejected(row.interactionId(), claim.claimToken(), "PERMISSION_REVOKED",
+                        ExternalJobResult.error("Permission revoked").toJson(), nowOverride())) {
+                    signalWorkAvailable();
+                    publishWorkAvailableBestEffort();
+                }
+            } else {
+                turnStore.recordDispatchUncertain(row.interactionId(), claim.claimToken(), check.name(),
+                        check == PermissionCheckResult.TRANSIENT_ERROR ? Duration.ofSeconds(5) : null, nowOverride());
+            }
+            return;
+        }
+        if (signal.isAborted() || turnStore.getInteraction(row.interactionId()).filter(current ->
+                current.state().isOpen() && claim.claimToken().equals(current.claimToken())).isEmpty()) return;
+        com.fasterxml.jackson.databind.JsonNode payload = InteractionCodec.parseExternalJobPayload(row.planJson());
+        ExternalJobAdapter.DispatchRequest req = new ExternalJobAdapter.DispatchRequest(
+                row.interactionId(), row.turnId(), row.executionIncarnation(),
+                claim.sessionId(), row.toolCallId(), row.adapterId(),
+                claim.durableIdempotencyKey(), row.expiresAt(),
+                claim.tenantId(), claim.principalId(), payload);
+
+        Duration effectiveTimeout = runtime.interactionConfig().dispatchTimeout();
+        Instant now = turnStore.interactionNow(nowOverride());
+        Duration remaining = Duration.between(now, row.expiresAt().isBefore(claim.claimUntil())
+                ? row.expiresAt() : claim.claimUntil());
+        if (remaining.isZero() || remaining.isNegative()) {
+            turnStore.recordDispatchUncertain(
+                    row.interactionId(), claim.claimToken(), "EXPIRED_BEFORE_DISPATCH", null, nowOverride());
+            return;
+        }
+        if (remaining.compareTo(effectiveTimeout) < 0) {
+            effectiveTimeout = remaining;
+        }
+
+        // 仅中断当前适配器调用，避免超时回调误伤线程池复用后的下一次派发。
+        var submission = new java.util.concurrent.FutureTask<>(() -> adapter.submit(req, signal));
+        ScheduledFuture<?> timeoutTask = scheduler.schedule(() -> {
+            if (submission.cancel(true)) abort.abort("Interaction dispatch timeout");
+        }, Math.max(1L, effectiveTimeout.toMillis()), TimeUnit.MILLISECONDS);
+        ExternalJobAdapter.DispatchOutcome outcome;
+        try {
+            submission.run();
+            outcome = submission.get();
+            if (outcome == null) {
+                outcome = ExternalJobAdapter.DispatchOutcome.uncertain("NULL_OUTCOME", "Adapter returned null");
+            }
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            outcome = ExternalJobAdapter.DispatchOutcome.uncertain("DISPATCH_TIMEOUT", "Dispatch timed out");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return;
+        } catch (java.util.concurrent.ExecutionException failed) {
+            outcome = ExternalJobAdapter.DispatchOutcome.uncertain("DISPATCH_EXCEPTION", "Dispatch failed");
+        } finally {
+            timeoutTask.cancel(false);
+        }
+
+        if (outcome instanceof ExternalJobAdapter.DispatchOutcome.Accepted) {
+            turnStore.recordDispatchAccepted(row.interactionId(), claim.claimToken(), nowOverride());
+            notifyObservers(o -> o.onInteractionDispatchAttempt(row.interactionId(), row.adapterId(), "ACCEPTED"));
+        } else if (outcome instanceof ExternalJobAdapter.DispatchOutcome.Rejected rej) {
+            String errJson = ExternalJobResult.error(rej.code() + ": " + rej.message()).toJson();
+            boolean recorded = turnStore.recordDispatchRejected(
+                    row.interactionId(), claim.claimToken(), rej.code(), errJson, nowOverride());
+            if (recorded) {
+                signalWorkAvailable();
+                publishWorkAvailableBestEffort();
+            }
+            notifyObservers(o -> o.onInteractionDispatchAttempt(row.interactionId(), row.adapterId(), "REJECTED"));
+        } else if (outcome instanceof ExternalJobAdapter.DispatchOutcome.Uncertain unc) {
+            Duration retryDelay = claim.attemptNumber() == 1
+                    ? Duration.ofSeconds(1)
+                    : (claim.attemptNumber() == 2 ? Duration.ofSeconds(5) : null);
+            turnStore.recordDispatchUncertain(
+                    row.interactionId(), claim.claimToken(), unc.code(), retryDelay, nowOverride());
+            notifyObservers(o -> o.onInteractionDispatchAttempt(row.interactionId(), row.adapterId(), "UNCERTAIN"));
+        }
+    }
+
+    private enum PermissionCheckResult { ALLOWED, DENIED, TRANSIENT_ERROR }
+
+    private PermissionCheckResult recheckInteractionDispatchPermission(TurnRecord turn, InteractionRecord row) {
+        Principal owner = Principal.of(turn.principalId(), turn.tenantId());
+        if (InteractionCodec.isAnonymous(owner)) {
+            return PermissionCheckResult.DENIED;
+        }
+        try {
+            JournalEntry entry = journal.get(row.invocationId()).orElse(null);
+            return entry != null && bridge.permitsInteraction(turn, owner, resolveRunOptions(turn, owner),
+                    row, entry, approvalStore) ? PermissionCheckResult.ALLOWED : PermissionCheckResult.DENIED;
+        } catch (RuntimeException ex) {
+            LOG.debug("Interaction authorization unavailable ({})", ex.getClass().getSimpleName());
+            return PermissionCheckResult.TRANSIENT_ERROR;
+        }
+    }
+
+    private boolean isInteractionReadPermitted(TurnRecord turn, Principal user, InteractionRecord row) {
+        PermissionCheckResult result = recheckInteractionDispatchPermission(turn, row);
+        if (result == PermissionCheckResult.TRANSIENT_ERROR) {
+            throw new DurableException(InteractionErrorCodes.UNAVAILABLE,
+                    "Temporary error verifying interaction authorization");
+        }
+        return result == PermissionCheckResult.ALLOWED;
+    }
+
+    private void ensureInteractionsSupported() {
+        if (!runtime.interactionConfig().enabled() || !turnStore.supportsInteractions()
+                || !journal.supportsInteractions()) {
+            throw new DurableException(InteractionErrorCodes.UNSUPPORTED,
+                    "Resumable interactions are not enabled on this runtime");
+        }
+    }
+
+    private Principal requireAuthenticatedInteractionUser(Principal user) {
+        if (InteractionCodec.isAnonymous(user)) {
+            throw new DurableException(InteractionErrorCodes.UNAUTHENTICATED,
+                    "Authenticated principal is required for interaction operations");
+        }
+        return user;
+    }
+
+    private TurnRecord requireInteractionOwnerTurn(Principal user, String turnId) {
+        if (turnId == null || turnId.isBlank()) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        TurnRecord turn = turnStore.getTurn(turnId)
+                .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+        // RFC-033 §6.1: Require BOTH session access policy AND exact tenant + originating user identity
+        if (!Objects.equals(turn.tenantId(), user.tenantId())
+                || !Objects.equals(turn.principalId(), user.id())) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        try {
+            authorizeTurnAccess(user, turn);
+        } catch (SessionAccessDeniedException denied) {
+            throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+        }
+        return turn;
+    }
+
     /**
      * Waits up to {@code timeout} until {@code turnId} reaches a terminal {@link TurnStatus}
      * ({@code COMPLETED}, {@code FAILED}, or {@code CANCELLED}).
@@ -712,6 +1198,9 @@ public final class DurableTurnRuntime implements AutoCloseable {
             }
         }
 
+        for (AbortSignal.Controller dispatchAbort : activeDispatchAborts) {
+            dispatchAbort.abort("DurableTurnRuntime closing");
+        }
         stopBackgroundLoops();
         runtime.leaseManager().releaseAllForOwner(instanceId);
         return allDrained;
@@ -731,6 +1220,7 @@ public final class DurableTurnRuntime implements AutoCloseable {
             }
         } finally {
             scheduler.shutdownNow();
+            HuskyExecutors.close(dispatchExecutor);
             HuskyExecutors.close(maintenanceExecutor);
             HuskyExecutors.close(workerExecutor);
         }
@@ -982,7 +1472,10 @@ public final class DurableTurnRuntime implements AutoCloseable {
                             }
                         }
                     },
-                    maxCleanupAttempts
+                    maxCleanupAttempts,
+                    row -> notifyObservers(o -> o.onInteractionResolved(latestTurnRecord.get(), ownership,
+                            row.interactionId(), row.kind().name(), row.state().name())),
+                    () -> resolveRunOptions(turn, turnPrincipal)
             );
 
             DurableExecutionBridge.ExecutionOutcome outcome = bridge.executeTurn(req);
@@ -1005,6 +1498,28 @@ public final class DurableTurnRuntime implements AutoCloseable {
                         outcome.checkpoint(), now);
                 ownershipHandedOffToStore = true;
                 notifyCommittedOutcome(committed, ownership, o -> o.onTurnSuspendedWaitingApproval(committed, ownership));
+                publishCommittedHint(committed);
+            } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_WAITING_INTERACTION) {
+                InteractionParkSpec spec = outcome.pendingInteraction();
+                TurnRecord committed = turnStore.parkInteraction(turnId, ownership, outcome.checkpoint(), spec, now);
+                ownershipHandedOffToStore = true;
+                if (committed.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION) {
+                    InteractionRecord parked = turnStore.getInteraction(spec.interactionId()).orElse(null);
+                    notifyObservers(o -> o.onTurnSuspendedWaitingInteraction(committed, ownership, parked));
+                    // RFC-033 §5.1: Trigger one bounded immediate local dispatch post-commit for EXTERNAL jobs
+                    if (parked != null && parked.kind() == InteractionKind.EXTERNAL) {
+                        maintenanceExecutor.execute(() -> {
+                            try {
+                                dispatchDueInteractions(4);
+                            } catch (Throwable ex) {
+                                LOG.debug("交互提交后立即派发失败", ex);
+                            }
+                        });
+                    }
+                } else {
+                    notifyCommittedOutcome(committed, ownership,
+                            o -> o.onTurnRequeuedForRetry(committed, ownership, "CANCEL_CLEANUP_PENDING"));
+                }
                 publishCommittedHint(committed);
             } else if (kind == DurableExecutionBridge.OutcomeKind.SUSPENDED_UNKNOWN_EFFECT) {
                 TurnRecord committed = turnStore.suspend(turnId, ownership, TurnStatus.SUSPENDED_UNKNOWN_EFFECT,
@@ -1251,6 +1766,26 @@ public final class DurableTurnRuntime implements AutoCloseable {
             });
         } catch (Throwable rejected) {
             reaperInFlight.set(false);
+        }
+        // RFC-033 §5.1: Reuse the reaper cadence for interaction expiry & dispatch recovery
+        if (runtime.interactionConfig().enabled()
+                && !shuttingDown.get() && !closed.get()
+                && interactionMaintInFlight.compareAndSet(false, true)) {
+            try {
+                maintenanceExecutor.execute(() -> {
+                    try {
+                        if (!shuttingDown.get() && !closed.get()) {
+                            runInteractionMaintenanceOnce();
+                        }
+                    } catch (Throwable ex) {
+                        LOG.error("交互维护失败", ex);
+                    } finally {
+                        interactionMaintInFlight.set(false);
+                    }
+                });
+            } catch (Throwable rejected) {
+                interactionMaintInFlight.set(false);
+            }
         }
     }
 

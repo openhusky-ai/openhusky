@@ -141,4 +141,47 @@ public interface ToolExecutionJournal {
     List<ReconciliationAuditEntry> listAuditByTurn(String turnId);
 
     int deleteByTurnIds(Collection<String> turnIds);
+
+    // =========================================================================
+    // RFC-033 Optional Interaction Completion Capabilities (Default Unsupported)
+    // =========================================================================
+
+    /**
+     * Returns {@code true} if this journal supports atomic completion of cross-generation
+     * {@link JournalEntryStatus#WAITING} rows (RFC-033 §4.3).
+     */
+    default boolean supportsInteractions() {
+        return false;
+    }
+
+    /**
+     * Atomically transitions a {@link JournalEntryStatus#WAITING} row to {@code COMPLETED} or
+     * {@code FAILED} under the NEW holder's active {@code ownership} (without requiring the old
+     * parking lease/generation), verifying {@code turnId}, {@code incarnation},
+     * {@code invocationId}, and a resolved non-UNCERTAIN interaction row.
+     */
+    default JournalCommitResult completeWaitingAtomic(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            JournalEntryStatus terminalStatus,
+            JournalResultPayload resultPayload,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("ToolExecutionJournal does not support RFC-033 interactions");
+    }
+
+    /**
+     * Atomically transitions a {@link JournalEntryStatus#WAITING} row to
+     * {@link JournalEntryStatus#UNKNOWN} under active {@code ownership} ONLY when the linked
+     * interaction row is {@link InteractionState#UNCERTAIN} (RFC-033 §4.3).
+     */
+    default boolean markWaitingUnknown(
+            String sessionId,
+            DurableOwnership ownership,
+            ToolInvocationId invocationId,
+            Instant nowOverride
+    ) {
+        throw new UnsupportedOperationException("ToolExecutionJournal does not support RFC-033 interactions");
+    }
 }

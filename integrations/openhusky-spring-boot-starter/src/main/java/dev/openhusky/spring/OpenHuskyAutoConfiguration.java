@@ -896,6 +896,9 @@ public class OpenHuskyAutoConfiguration {
             }
         }
 
+        if (properties.getDurable().getInteractions().isEnabled()) {
+            builder.interactionConfig(dev.openhusky.core.interaction.InteractionConfig.builder().enabled(true).build());
+        }
         customizers.orderedStream().forEach(customizer -> customizer.customize(builder));
         namedCustomizers.orderedStream().forEach(customizer -> customizer.customize(agentName, builder));
 

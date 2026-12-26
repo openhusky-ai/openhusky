@@ -14,8 +14,16 @@ import dev.openhusky.core.durable.DurableTurnRuntime;
 import dev.openhusky.core.durable.DurableSessionAdoptionGuard;
 import dev.openhusky.core.durable.DurableSessionConflictException;
 import dev.openhusky.core.durable.GuardrailDecision;
+import dev.openhusky.core.durable.InteractionDispatchClaim;
+import dev.openhusky.core.durable.InteractionDispatchState;
+import dev.openhusky.core.durable.InteractionParkSpec;
+import dev.openhusky.core.durable.InteractionRecord;
+import dev.openhusky.core.durable.InteractionState;
+import dev.openhusky.core.durable.InteractionSubmitResult;
+import dev.openhusky.core.durable.JournalEntryStatus;
 import dev.openhusky.core.durable.SessionQuarantinedException;
 import dev.openhusky.core.durable.StaleTurnOwnershipException;
+import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.TurnIdempotencyConflictException;
 import dev.openhusky.core.durable.TurnQuotas;
 import dev.openhusky.core.durable.TurnRecord;
@@ -24,6 +32,8 @@ import dev.openhusky.core.durable.TurnStore;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.TurnStoreMetrics;
 import dev.openhusky.core.durable.TurnWakeupChannel;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
+import dev.openhusky.core.interaction.InteractionKind;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.runtime.RunTerminationReason;
 import dev.openhusky.core.runtime.SessionAccessDeniedException;
@@ -94,6 +104,8 @@ public final class JdbcTurnStore implements TurnStore {
     private final String toolExecTable;
     private final String auditTable;
     private final String leasesTable;
+    private final String interactionsTable;
+    private final boolean interactionsEnabled;
     private final JdbcSessionLeaseManager leaseManager;
     private final JdbcApprovalStore approvalStore;
     private final JdbcSessionStore sessionStore;
@@ -109,6 +121,8 @@ public final class JdbcTurnStore implements TurnStore {
         this.toolExecTable = this.tablePrefix + "turn_tool_executions";
         this.auditTable = this.tablePrefix + "turn_reconciliation_audit";
         this.leasesTable = this.tablePrefix + "session_leases";
+        this.interactionsTable = this.tablePrefix + "turn_interactions";
+        this.interactionsEnabled = builder.interactionsEnabled;
         this.clock = builder.clock;
         this.wakeupChannel = builder.wakeupChannel;
 
@@ -122,6 +136,11 @@ public final class JdbcTurnStore implements TurnStore {
             JdbcClusterSchema.initLeaseTable(this.dataSource, this.dialect, this.tablePrefix);
             JdbcClusterSchema.initDurableTurnTables(this.dataSource, this.dialect, this.tablePrefix);
             JdbcClusterSchema.initEventStreamTables(this.dataSource, this.dialect, this.tablePrefix);
+            if (this.interactionsEnabled) {
+                JdbcClusterSchema.initInteractionTable(this.dataSource, this.dialect, this.tablePrefix);
+            }
+        } else if (this.interactionsEnabled) {
+            JdbcClusterSchema.verifyInteractionTable(this.dataSource, this.tablePrefix);
         }
 
         if (builder.leaseManager != null) {
@@ -346,7 +365,8 @@ public final class JdbcTurnStore implements TurnStore {
             String sql = "SELECT COUNT(CASE WHEN status = 'SUSPENDED_UNKNOWN_EFFECT' THEN 1 END), "
                     + "COUNT(CASE WHEN status = 'SUSPENDED_WAITING_APPROVAL' THEN 1 END), "
                     + "COUNT(CASE WHEN continuation_phase IN ('CANCEL_CLEANUP_PENDING','FAILURE_CLEANUP_PENDING') THEN 1 END), "
-                    + "MIN(CASE WHEN status IN ('SUSPENDED_UNKNOWN_EFFECT','SUSPENDED_WAITING_APPROVAL') THEN next_attempt_at END), "
+                    + "COUNT(CASE WHEN status = 'SUSPENDED_WAITING_INTERACTION' THEN 1 END), "
+                    + "MIN(CASE WHEN status IN ('SUSPENDED_UNKNOWN_EFFECT','SUSPENDED_WAITING_APPROVAL','SUSPENDED_WAITING_INTERACTION') THEN next_attempt_at END), "
                     + (useUtcDecode ? "UTC_TIMESTAMP(6)" : dialect.currentTimestampSql())
                     + " FROM " + turnsTable + " WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')";
             try (PreparedStatement ps = conn.prepareStatement(sql);
@@ -354,9 +374,9 @@ public final class JdbcTurnStore implements TurnStore {
                 rs.next();
                 Instant current = now != null
                         ? now
-                        : clock != null ? clock.instant() : JdbcDurableSupport.readDbCurrentTimestamp(rs, 5, useUtcDecode);
-                return TurnStoreMetrics.of(rs.getLong(1), rs.getLong(2), rs.getLong(3),
-                        JdbcSupport.getInstantUtc(rs, 4), current);
+                        : clock != null ? clock.instant() : JdbcDurableSupport.readDbCurrentTimestamp(rs, 6, useUtcDecode);
+                return TurnStoreMetrics.of(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                        JdbcSupport.getInstantUtc(rs, 5), current);
             }
         } catch (SQLException e) {
             throw new DurableInfrastructureException("Failed to query turn metrics", e);
@@ -1283,6 +1303,11 @@ public final class JdbcTurnStore implements TurnStore {
                         conn, turn.sessionId(), turn.checkpoint().activeApprovalId(), turnId, actorPrincipalId, now);
             }
 
+            // RFC-033 §5.2: Atomically close any OPEN interaction row when interactions are enabled
+            if (interactionsEnabled) {
+                cancelOpenInteractionsInTransaction(conn, turnId, turn.executionIncarnation(), actorPrincipalId, now);
+            }
+
             // 3. RUNNING -> flag cancel_requested (worker transitions to CANCEL_CLEANUP_PENDING)
             if (turn.status() == TurnStatus.RUNNING) {
                 try (PreparedStatement ps = conn.prepareStatement(
@@ -1477,6 +1502,788 @@ public final class JdbcTurnStore implements TurnStore {
             deleteByTurnIdsInTable(conn, turnsTable, turnIds);
             return purged;
         }, "Failed to purge terminal turns before " + cutoff);
+    }
+
+    // =========================================================================
+    // RFC-033 Resumable Interactions (V6 turn_interactions)
+    // =========================================================================
+
+    private static final String INTERACTION_SELECT_COLUMNS =
+            "interaction_id, turn_id, execution_incarnation, assistant_message_entry_id, tool_call_id, "
+                    + "kind, version, plan_json, adapter_id, policy_fingerprint, active_profile_id, "
+                    + "state, dispatch_state, next_dispatch_at, attempts, claim_token, claim_until, "
+                    + "actor_id, request_id, payload_digest, result_json, reason_code, "
+                    + "created_at, expires_at, resolved_at";
+
+    String interactionsTable() {
+        return interactionsTable;
+    }
+
+    @Override
+    public Instant interactionNow(Instant override) {
+        try (Connection conn = dataSource.getConnection()) {
+            return resolveNow(conn, override);
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("Failed to read interaction clock", e);
+        }
+    }
+
+    @Override
+    public void deferInteractionDispatch(String id, Instant nowOverride) {
+        ensureInteractionsEnabled();
+        JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE " + interactionsTable
+                    + " SET next_dispatch_at = ? WHERE interaction_id = ? AND state = 'OPEN'"
+                    + " AND next_dispatch_at <= ? AND (claim_until IS NULL OR claim_until <= ?)")) {
+                JdbcSupport.setTimestampUtc(ps, 1, Timestamp.from(now.plusSeconds(5)));
+                ps.setString(2, id);
+                JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+                JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(now));
+                return ps.executeUpdate();
+            }
+        }, "Failed to defer interaction dispatch");
+    }
+
+    @Override
+    public boolean supportsInteractions() {
+        return interactionsEnabled;
+    }
+
+    @Override
+    public TurnRecord parkInteraction(
+            String turnId,
+            DurableOwnership ownership,
+            ContinuationCheckpoint checkpoint,
+            InteractionParkSpec spec,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        Objects.requireNonNull(spec, "spec");
+        if (!turnId.equals(spec.invocationId().turnId())) {
+            throw new IllegalArgumentException("spec.invocationId.turnId must match turnId");
+        }
+        return JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            // Canonical lock order: leases -> queues -> turns -> tool_executions -> turn_interactions
+            TurnRecord turn = lockAndVerifyRunningOwnership(conn, turnId, ownership);
+            if (turn.cancelRequested()) {
+                long advanced = leaseManager.advanceFencingEpochInTransaction(
+                        conn, turn.sessionId(), ownership.ownerInstanceId(), ownership.leaseFencingToken(), false, now);
+                if (advanced < 0L) {
+                    throw new StaleTurnOwnershipException(turnId, ownership,
+                            "Lease ownership lost while parking cancelled turn " + turnId);
+                }
+                ContinuationCheckpoint cleanupCp = checkpoint.toBuilder()
+                        .phase(ContinuationPhase.CANCEL_CLEANUP_PENDING)
+                        .build();
+                return parkTurn(conn, turn, TurnStatus.QUEUED, cleanupCp, now);
+            }
+
+            // 1. Insert WAITING row into turn_tool_executions
+            Timestamp nowTs = Timestamp.from(now);
+            String insertJournalSql = "INSERT INTO " + toolExecTable
+                    + " (turn_id, assistant_message_entry_id, tool_call_id, step_index, tool_name, approval_id, "
+                    + "effective_arguments_json, effective_args_digest, durable_idempotency_key, "
+                    + "recovery_policy_snapshot, status, execution_generation, lease_fencing_token, "
+                    + "state_patch_entry_id, state_patch_applied, result_payload_json, created_at, updated_at) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, "
+                    + dialect.booleanTrueLiteral() + ", NULL, ?, ?)";
+            try (PreparedStatement ps = conn.prepareStatement(insertJournalSql)) {
+                ps.setString(1, spec.invocationId().turnId());
+                ps.setString(2, spec.invocationId().assistantMessageEntryId());
+                ps.setString(3, spec.invocationId().toolCallId());
+                ps.setInt(4, spec.stepIndex());
+                ps.setString(5, spec.toolName());
+                ps.setString(6, spec.approvalId());
+                ps.setString(7, spec.effectiveArgumentsJson());
+                ps.setString(8, spec.effectiveArgsDigest());
+                ps.setString(9, spec.invocationId().durableIdempotencyKey(turn.sessionId()));
+                ps.setString(10, spec.recoveryPolicySnapshot().name());
+                ps.setString(11, JournalEntryStatus.WAITING.name());
+                ps.setLong(12, ownership.executionGeneration());
+                ps.setLong(13, ownership.leaseFencingToken());
+                JdbcSupport.setTimestampUtc(ps, 14, nowTs);
+                JdbcSupport.setTimestampUtc(ps, 15, nowTs);
+                ps.executeUpdate();
+            }
+
+            // 2. Insert OPEN row into turn_interactions
+            InteractionDispatchState dispatchState = spec.kind() == InteractionKind.EXTERNAL
+                    ? InteractionDispatchState.READY
+                    : InteractionDispatchState.NONE;
+            Instant nextDispatchAt = spec.kind() == InteractionKind.EXTERNAL ? now : null;
+            String insertInterSql = "INSERT INTO " + interactionsTable
+                    + " (interaction_id, turn_id, execution_incarnation, assistant_message_entry_id, tool_call_id, "
+                    + "kind, version, plan_json, adapter_id, policy_fingerprint, active_profile_id, "
+                    + "state, dispatch_state, next_dispatch_at, attempts, created_at, expires_at) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)";
+            try (PreparedStatement ps = conn.prepareStatement(insertInterSql)) {
+                ps.setString(1, spec.interactionId());
+                ps.setString(2, turnId);
+                ps.setString(3, turn.executionIncarnation());
+                ps.setString(4, spec.invocationId().assistantMessageEntryId());
+                ps.setString(5, spec.invocationId().toolCallId());
+                ps.setString(6, spec.kind().name());
+                ps.setString(7, spec.planJson());
+                ps.setString(8, spec.adapterId());
+                ps.setString(9, spec.policyFingerprint());
+                ps.setString(10, spec.activeProfileId());
+                ps.setString(11, InteractionState.OPEN.name());
+                ps.setString(12, dispatchState.name());
+                if (nextDispatchAt != null) {
+                    JdbcSupport.setTimestampUtc(ps, 13, Timestamp.from(JdbcDurableSupport.truncateMicros(nextDispatchAt)));
+                } else {
+                    ps.setNull(13, java.sql.Types.TIMESTAMP);
+                }
+                JdbcSupport.setTimestampUtc(ps, 14, nowTs);
+                JdbcSupport.setTimestampUtc(ps, 15, Timestamp.from(JdbcDurableSupport.truncateMicros(spec.expiresAt())));
+                ps.executeUpdate();
+            }
+
+            // 3. Release physical lease advancing fencing token, suspend turn retaining active_turn_id
+            long advanced = leaseManager.advanceFencingEpochInTransaction(
+                    conn, turn.sessionId(), ownership.ownerInstanceId(), ownership.leaseFencingToken(), false, now);
+            if (advanced < 0L) {
+                throw new StaleTurnOwnershipException(turnId, ownership,
+                        "Lease ownership lost while parking interaction for turn " + turnId);
+            }
+            ContinuationCheckpoint parkedCp = checkpoint.toBuilder()
+                    .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
+                    .activeAssistantEntryId(spec.invocationId().assistantMessageEntryId())
+                    .activeApprovalId(null)
+                    .unknownToolCallId(null)
+                    .build();
+            return parkTurn(conn, turn, TurnStatus.SUSPENDED_WAITING_INTERACTION, parkedCp, now);
+        }, "Failed to park interaction for turn " + turnId);
+    }
+
+    @Override
+    public Optional<InteractionRecord> getInteraction(String interactionId) {
+        ensureInteractionsEnabled();
+        if (interactionId == null || interactionId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + INTERACTION_SELECT_COLUMNS + " FROM " + interactionsTable
+                + " WHERE interaction_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, interactionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error reading interaction " + interactionId, e);
+        }
+    }
+
+    @Override
+    public Optional<InteractionRecord> findOpenInteraction(String turnId, String expectedIncarnation) {
+        ensureInteractionsEnabled();
+        if (turnId == null || turnId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = expectedIncarnation != null
+                ? "SELECT " + INTERACTION_SELECT_COLUMNS + " FROM " + interactionsTable
+                        + " WHERE turn_id = ? AND execution_incarnation = ? AND state = 'OPEN'"
+                : "SELECT " + INTERACTION_SELECT_COLUMNS + " FROM " + interactionsTable
+                        + " WHERE turn_id = ? AND state = 'OPEN'";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, turnId);
+            if (expectedIncarnation != null) {
+                ps.setString(2, expectedIncarnation);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error finding open interaction for turn " + turnId, e);
+        }
+    }
+
+    @Override
+    public Optional<InteractionRecord> findInteractionByInvocation(ToolInvocationId invocationId) {
+        ensureInteractionsEnabled();
+        if (invocationId == null) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + INTERACTION_SELECT_COLUMNS + " FROM " + interactionsTable
+                + " WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, invocationId.turnId());
+            ps.setString(2, invocationId.assistantMessageEntryId());
+            ps.setString(3, invocationId.toolCallId());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error reading interaction by invocation " + invocationId, e);
+        }
+    }
+
+    @Override
+    public InteractionSubmitResult submitInteractionResultAndResume(
+            String turnId,
+            String expectedIncarnation,
+            String interactionId,
+            InteractionKind expectedKind,
+            String actorId,
+            String requestId,
+            String payloadDigest,
+            String resultJson,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        Objects.requireNonNull(turnId, "turnId");
+        Objects.requireNonNull(expectedIncarnation, "expectedIncarnation");
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(expectedKind, "expectedKind");
+        Objects.requireNonNull(actorId, "actorId");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(payloadDigest, "payloadDigest");
+        Objects.requireNonNull(resultJson, "resultJson");
+
+        boolean[] expiredNow = {false};
+        InteractionSubmitResult outcome = JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            Optional<TurnRecord> peek = readTurnInTransaction(conn, turnId);
+            if (peek.isEmpty()) {
+                throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+            }
+            // Canonical lock order: queues -> turns -> turn_interactions
+            QueueRow queue = lockQueueRow(conn, peek.get().sessionId());
+            TurnRecord turn = lockAndReadTurnInTransaction(conn, turnId)
+                    .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+            if (!expectedIncarnation.equals(turn.executionIncarnation())) {
+                throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+            }
+            InteractionRecord row = lockAndReadInteraction(conn, interactionId)
+                    .orElseThrow(() -> new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found"));
+            if (!turnId.equals(row.turnId())
+                    || !expectedIncarnation.equals(row.executionIncarnation())
+                    || row.kind() != expectedKind) {
+                throw new DurableException(InteractionErrorCodes.NOT_FOUND, "Interaction not found");
+            }
+
+            if (row.state() == InteractionState.ANSWERED && row.requestId() != null) {
+                if (Objects.equals(actorId, row.actorId())
+                        && Objects.equals(requestId, row.requestId())
+                        && Objects.equals(payloadDigest, row.payloadDigest())) {
+                    return new InteractionSubmitResult(row.toReceipt(), true, turn);
+                }
+                throw new DurableException(InteractionErrorCodes.CONFLICT,
+                        "Interaction already answered with a different request");
+            }
+            if (row.state() == InteractionState.EXPIRED) {
+                throw new DurableException(InteractionErrorCodes.EXPIRED, "Interaction has expired");
+            }
+            if (row.state() != InteractionState.OPEN) {
+                throw new DurableException(InteractionErrorCodes.CONFLICT,
+                        "Interaction is no longer open (state=" + row.state() + ")");
+            }
+            if (row.isExpired(now)) {
+                expireInteractionInTransaction(conn, row, turn, now);
+                expiredNow[0] = true;
+                return null;
+            }
+            if (turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
+                    || turn.cancelRequested()
+                    || queue == null
+                    || !turnId.equals(queue.activeTurnId())) {
+                throw new DurableException(InteractionErrorCodes.CONFLICT,
+                        "Turn is no longer awaiting this interaction");
+            }
+            if (row.kind() == InteractionKind.EXTERNAL && !row.dispatchState().allowsCallback()) {
+                throw new DurableException(InteractionErrorCodes.CONFLICT,
+                        "External interaction has not been dispatched yet");
+            }
+
+            Timestamp nowTs = Timestamp.from(now);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET state = ?, next_dispatch_at = NULL, claim_token = NULL, claim_until = NULL, "
+                            + "actor_id = ?, request_id = ?, payload_digest = ?, result_json = ?, "
+                            + "reason_code = 'ANSWERED', resolved_at = ? WHERE interaction_id = ?")) {
+                ps.setString(1, InteractionState.ANSWERED.name());
+                ps.setString(2, actorId);
+                ps.setString(3, requestId);
+                ps.setString(4, payloadDigest);
+                ps.setString(5, resultJson);
+                JdbcSupport.setTimestampUtc(ps, 6, nowTs);
+                ps.setString(7, interactionId);
+                ps.executeUpdate();
+            }
+            wakeTurnForInteractionInTransaction(conn, turnId, now);
+            TurnRecord resumed = readTurnInTransaction(conn, turnId).orElseThrow();
+            InteractionRecord answered = readInteractionInTransaction(conn, interactionId).orElseThrow();
+            return new InteractionSubmitResult(answered.toReceipt(), false, resumed);
+        }, "Failed to submit interaction result for " + interactionId);
+        if (expiredNow[0]) {
+            throw new DurableException(InteractionErrorCodes.EXPIRED, "Interaction has expired");
+        }
+        return outcome;
+    }
+
+    @Override
+    public List<InteractionRecord> expireDueInteractions(int maxBatchSize, Instant nowOverride) {
+        ensureInteractionsEnabled();
+        int limit = maxBatchSize <= 0 ? 32 : maxBatchSize;
+        List<String> candidateIds = new ArrayList<>();
+        try (Connection conn = dataSource.getConnection()) {
+            Instant now = resolveNow(conn, nowOverride);
+            StringBuilder sql = new StringBuilder("SELECT interaction_id FROM ").append(interactionsTable)
+                    .append(" WHERE state = 'OPEN' AND expires_at <= ?")
+                    .append(" ORDER BY expires_at ASC, interaction_id ASC");
+            dialect.appendLimitOffset(sql, false);
+            try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                JdbcSupport.setTimestampUtc(ps, 1, Timestamp.from(now));
+                ps.setInt(2, limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        candidateIds.add(rs.getString(1));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error scanning overdue interactions", e);
+        }
+        if (candidateIds.isEmpty()) {
+            return List.of();
+        }
+        List<InteractionRecord> expired = new ArrayList<>(candidateIds.size());
+        for (String id : candidateIds) {
+            InteractionRecord rec = JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+                Instant now = resolveNow(conn, nowOverride);
+                Optional<InteractionRecord> peek = readInteractionInTransaction(conn, id);
+                if (peek.isEmpty() || peek.get().state() != InteractionState.OPEN) {
+                    return null;
+                }
+                Optional<TurnRecord> tPeek = readTurnInTransaction(conn, peek.get().turnId());
+                if (tPeek.isEmpty()) {
+                    return null;
+                }
+                lockQueueRow(conn, tPeek.get().sessionId());
+                TurnRecord turn = lockAndReadTurnInTransaction(conn, tPeek.get().turnId()).orElse(null);
+                InteractionRecord row = lockAndReadInteraction(conn, id).orElse(null);
+                if (turn == null || row == null
+                        || !row.executionIncarnation().equals(turn.executionIncarnation())
+                        || row.state() != InteractionState.OPEN
+                        || !row.isExpired(now)) {
+                    return null;
+                }
+                return expireInteractionInTransaction(conn, row, turn, now);
+            }, "Failed to expire interaction " + id);
+            if (rec != null) {
+                expired.add(rec);
+            }
+        }
+        return List.copyOf(expired);
+    }
+
+    @Override
+    public List<String> listDueDispatchCandidateIds(int maxBatchSize, int maxAttempts, Instant nowOverride) {
+        ensureInteractionsEnabled();
+        int limit = maxBatchSize <= 0 ? 32 : maxBatchSize;
+        try (Connection conn = dataSource.getConnection()) {
+            Instant now = resolveNow(conn, nowOverride);
+            Timestamp nowTs = Timestamp.from(now);
+            StringBuilder sql = new StringBuilder("SELECT interaction_id FROM ").append(interactionsTable)
+                    .append(" WHERE kind = 'EXTERNAL' AND state = 'OPEN'")
+                    .append(" AND expires_at > ?")
+                    .append(" AND dispatch_state IN ('READY', 'SENDING')")
+                    .append(" AND attempts < ?")
+                    .append(" AND next_dispatch_at IS NOT NULL AND next_dispatch_at <= ?")
+                    .append(" AND (claim_until IS NULL OR claim_until <= ?)")
+                    .append(" ORDER BY next_dispatch_at ASC, interaction_id ASC");
+            dialect.appendLimitOffset(sql, false);
+            try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                JdbcSupport.setTimestampUtc(ps, 1, nowTs);
+                ps.setInt(2, maxAttempts);
+                JdbcSupport.setTimestampUtc(ps, 3, nowTs);
+                JdbcSupport.setTimestampUtc(ps, 4, nowTs);
+                ps.setInt(5, limit);
+                List<String> ids = new ArrayList<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ids.add(rs.getString(1));
+                    }
+                }
+                return List.copyOf(ids);
+            }
+        } catch (SQLException e) {
+            throw new DurableInfrastructureException("JDBC error listing due dispatch candidates", e);
+        }
+    }
+
+    @Override
+    public Optional<InteractionDispatchClaim> claimInteractionDispatch(
+            String interactionId,
+            int maxAttempts,
+            Duration claimTtl,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        Objects.requireNonNull(interactionId, "interactionId");
+        Objects.requireNonNull(claimTtl, "claimTtl");
+        InteractionDispatchClaim claim = JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            Optional<InteractionRecord> peek = readInteractionInTransaction(conn, interactionId);
+            if (peek.isEmpty()) {
+                return null;
+            }
+            Optional<TurnRecord> tPeek = readTurnInTransaction(conn, peek.get().turnId());
+            if (tPeek.isEmpty()) {
+                return null;
+            }
+            lockQueueRow(conn, tPeek.get().sessionId());
+            TurnRecord turn = lockAndReadTurnInTransaction(conn, tPeek.get().turnId()).orElse(null);
+            InteractionRecord row = lockAndReadInteraction(conn, interactionId).orElse(null);
+            if (turn == null || row == null
+                    || !row.executionIncarnation().equals(turn.executionIncarnation())
+                    || turn.cancelRequested()
+                    || turn.status() != TurnStatus.SUSPENDED_WAITING_INTERACTION
+                    || row.kind() != InteractionKind.EXTERNAL
+                    || row.state() != InteractionState.OPEN
+                    || row.isExpired(now)
+                    || (row.dispatchState() != InteractionDispatchState.READY
+                            && row.dispatchState() != InteractionDispatchState.SENDING)
+                    || row.attempts() >= maxAttempts
+                    || row.nextDispatchAt() == null
+                    || row.nextDispatchAt().isAfter(now)
+                    || (row.claimUntil() != null && row.claimUntil().isAfter(now))) {
+                return null;
+            }
+            int nextAttempts = row.attempts() + 1;
+            boolean finalAttempt = nextAttempts >= maxAttempts;
+            String claimToken = UUID.randomUUID().toString();
+            Instant claimUntil = JdbcDurableSupport.truncateMicros(now.plus(claimTtl));
+            Instant nextDispatchAt = finalAttempt ? null : claimUntil;
+
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET dispatch_state = 'SENDING', attempts = ?, claim_token = ?, "
+                            + "claim_until = ?, next_dispatch_at = ? WHERE interaction_id = ?")) {
+                ps.setInt(1, nextAttempts);
+                ps.setString(2, claimToken);
+                JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(claimUntil));
+                if (nextDispatchAt != null) {
+                    JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(nextDispatchAt));
+                } else {
+                    ps.setNull(4, java.sql.Types.TIMESTAMP);
+                }
+                ps.setString(5, interactionId);
+                ps.executeUpdate();
+            }
+            InteractionRecord updated = readInteractionInTransaction(conn, interactionId).orElseThrow();
+            String idemKey = updated.invocationId().durableIdempotencyKey(turn.sessionId());
+            return new InteractionDispatchClaim(
+                    updated, turn.sessionId(), turn.tenantId(), turn.principalId(),
+                    idemKey, claimToken, claimUntil, nextAttempts, finalAttempt);
+        }, "Failed to claim interaction dispatch for " + interactionId);
+        return Optional.ofNullable(claim);
+    }
+
+    @Override
+    public boolean recordDispatchAccepted(String interactionId, String claimToken, Instant nowOverride) {
+        ensureInteractionsEnabled();
+        return Boolean.TRUE.equals(JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET dispatch_state = 'ACCEPTED', next_dispatch_at = NULL, "
+                            + "claim_token = NULL, claim_until = NULL "
+                            + "WHERE interaction_id = ? AND state = 'OPEN' AND dispatch_state = 'SENDING' "
+                            + "AND claim_token = ? AND claim_until > ? AND expires_at > ?")) {
+                ps.setString(1, interactionId);
+                ps.setString(2, claimToken);
+                JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+                JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(now));
+                return ps.executeUpdate() == 1;
+            }
+        }, "Failed to record dispatch accepted for " + interactionId));
+    }
+
+    @Override
+    public boolean recordDispatchRejected(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        return Boolean.TRUE.equals(JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            Optional<InteractionRecord> peek = readInteractionInTransaction(conn, interactionId);
+            if (peek.isEmpty()) {
+                return false;
+            }
+            Optional<TurnRecord> tPeek = readTurnInTransaction(conn, peek.get().turnId());
+            if (tPeek.isEmpty()) {
+                return false;
+            }
+            lockQueueRow(conn, tPeek.get().sessionId());
+            TurnRecord turn = lockAndReadTurnInTransaction(conn, tPeek.get().turnId()).orElse(null);
+            InteractionRecord row = lockAndReadInteraction(conn, interactionId).orElse(null);
+            if (turn == null || row == null
+                    || row.state() != InteractionState.OPEN
+                    || row.dispatchState() != InteractionDispatchState.SENDING
+                    || !claimToken.equals(row.claimToken())
+                    || row.isExpired(now) || row.claimUntil() == null
+                    || !row.claimUntil().isAfter(now)) {
+                return false;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET state = 'FAILED', next_dispatch_at = NULL, claim_token = NULL, "
+                            + "claim_until = NULL, result_json = ?, reason_code = ?, resolved_at = ? "
+                            + "WHERE interaction_id = ?")) {
+                ps.setString(1, errorResultJson);
+                ps.setString(2, reasonCode);
+                JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+                ps.setString(4, interactionId);
+                ps.executeUpdate();
+            }
+            if (turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION && !turn.cancelRequested()) {
+                wakeTurnForInteractionInTransaction(conn, turn.turnId(), now);
+            }
+            return true;
+        }, "Failed to record dispatch rejected for " + interactionId));
+    }
+
+    @Override
+    public boolean recordDispatchUncertain(
+            String interactionId,
+            String claimToken,
+            String reasonCode,
+            Duration retryDelay,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        return Boolean.TRUE.equals(JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            InteractionRecord row = lockAndReadInteraction(conn, interactionId).orElse(null);
+            if (row == null
+                    || row.state() != InteractionState.OPEN
+                    || row.dispatchState() != InteractionDispatchState.SENDING
+                    || !claimToken.equals(row.claimToken())
+                    || row.isExpired(now) || row.claimUntil() == null
+                    || !row.claimUntil().isAfter(now)) {
+                return false;
+            }
+            Instant nextDispatchAt = (row.nextDispatchAt() != null && retryDelay != null)
+                    ? JdbcDurableSupport.truncateMicros(now.plus(retryDelay))
+                    : null;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET next_dispatch_at = ?, claim_token = NULL, claim_until = NULL, reason_code = ? "
+                            + "WHERE interaction_id = ?")) {
+                if (nextDispatchAt != null) {
+                    JdbcSupport.setTimestampUtc(ps, 1, Timestamp.from(nextDispatchAt));
+                } else {
+                    ps.setNull(1, java.sql.Types.TIMESTAMP);
+                }
+                ps.setString(2, reasonCode);
+                ps.setString(3, interactionId);
+                ps.executeUpdate();
+            }
+            return true;
+        }, "Failed to record dispatch uncertain for " + interactionId));
+    }
+
+    @Override
+    public boolean revokeInteractionDispatch(
+            String interactionId,
+            String reasonCode,
+            String errorResultJson,
+            Instant nowOverride
+    ) {
+        ensureInteractionsEnabled();
+        return Boolean.TRUE.equals(JdbcDurableSupport.inRetryableTransaction(dataSource, conn -> {
+            Instant now = resolveNow(conn, nowOverride);
+            Optional<InteractionRecord> peek = readInteractionInTransaction(conn, interactionId);
+            if (peek.isEmpty()) {
+                return false;
+            }
+            Optional<TurnRecord> tPeek = readTurnInTransaction(conn, peek.get().turnId());
+            if (tPeek.isEmpty()) {
+                return false;
+            }
+            lockQueueRow(conn, tPeek.get().sessionId());
+            TurnRecord turn = lockAndReadTurnInTransaction(conn, tPeek.get().turnId()).orElse(null);
+            InteractionRecord row = lockAndReadInteraction(conn, interactionId).orElse(null);
+            if (turn == null || row == null || row.state() != InteractionState.OPEN) {
+                return false;
+            }
+            if (!row.hasAttemptedDispatch()) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE " + interactionsTable
+                                + " SET state = 'FAILED', next_dispatch_at = NULL, claim_token = NULL, "
+                                + "claim_until = NULL, result_json = ?, reason_code = ?, resolved_at = ? "
+                                + "WHERE interaction_id = ?")) {
+                    ps.setString(1, errorResultJson);
+                    ps.setString(2, reasonCode);
+                    JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+                    ps.setString(4, interactionId);
+                    ps.executeUpdate();
+                }
+                if (turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION && !turn.cancelRequested()) {
+                    wakeTurnForInteractionInTransaction(conn, turn.turnId(), now);
+                }
+                return true;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE " + interactionsTable
+                            + " SET next_dispatch_at = NULL, reason_code = ? WHERE interaction_id = ?")) {
+                ps.setString(1, reasonCode);
+                ps.setString(2, interactionId);
+                ps.executeUpdate();
+            }
+            return true;
+        }, "Failed to revoke interaction dispatch for " + interactionId));
+    }
+
+    Optional<InteractionRecord> lockAndReadInteraction(Connection conn, String interactionId) throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT ").append(INTERACTION_SELECT_COLUMNS)
+                .append(" FROM ").append(SqlDialect.formatTableWithLockHint(interactionsTable, dialect))
+                .append(" WHERE interaction_id = ?");
+        dialect.appendForUpdate(sql);
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            ps.setString(1, interactionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    Optional<InteractionRecord> lockAndReadInteractionByInvocation(Connection conn, ToolInvocationId inv)
+            throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT ").append(INTERACTION_SELECT_COLUMNS)
+                .append(" FROM ").append(SqlDialect.formatTableWithLockHint(interactionsTable, dialect))
+                .append(" WHERE turn_id = ? AND assistant_message_entry_id = ? AND tool_call_id = ?");
+        dialect.appendForUpdate(sql);
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            ps.setString(1, inv.turnId());
+            ps.setString(2, inv.assistantMessageEntryId());
+            ps.setString(3, inv.toolCallId());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    private Optional<InteractionRecord> readInteractionInTransaction(Connection conn, String interactionId)
+            throws SQLException {
+        String sql = "SELECT " + INTERACTION_SELECT_COLUMNS + " FROM " + interactionsTable
+                + " WHERE interaction_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, interactionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapInteractionRow(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    private InteractionRecord expireInteractionInTransaction(
+            Connection conn,
+            InteractionRecord row,
+            TurnRecord turn,
+            Instant now
+    ) throws SQLException {
+        boolean uncertain = row.kind() == InteractionKind.EXTERNAL && row.hasAttemptedDispatch();
+        InteractionState nextState = uncertain ? InteractionState.UNCERTAIN : InteractionState.EXPIRED;
+        String reasonCode = uncertain ? "DISPATCH_EXPIRED_UNCERTAIN" : InteractionErrorCodes.TIMEOUT;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE " + interactionsTable
+                        + " SET state = ?, next_dispatch_at = NULL, claim_token = NULL, claim_until = NULL, "
+                        + "reason_code = ?, resolved_at = ? WHERE interaction_id = ?")) {
+            ps.setString(1, nextState.name());
+            ps.setString(2, reasonCode);
+            JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+            ps.setString(4, row.interactionId());
+            ps.executeUpdate();
+        }
+        if (turn.status() == TurnStatus.SUSPENDED_WAITING_INTERACTION && !turn.cancelRequested()) {
+            wakeTurnForInteractionInTransaction(conn, turn.turnId(), now);
+        }
+        return readInteractionInTransaction(conn, row.interactionId()).orElseThrow();
+    }
+
+    private void wakeTurnForInteractionInTransaction(Connection conn, String turnId, Instant now)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE " + turnsTable + " SET status = ?, continuation_phase = ?, next_attempt_at = ?, "
+                        + "owner_instance_id = NULL, lease_fencing_token = 0, lease_heartbeat_at = NULL, "
+                        + "updated_at = ? WHERE turn_id = ?")) {
+            ps.setString(1, TurnStatus.QUEUED.name());
+            ps.setString(2, ContinuationPhase.EXECUTE_TOOLS_PENDING.name());
+            JdbcSupport.setTimestampUtc(ps, 3, Timestamp.from(now));
+            JdbcSupport.setTimestampUtc(ps, 4, Timestamp.from(now));
+            ps.setString(5, turnId);
+            ps.executeUpdate();
+        }
+    }
+
+    private void cancelOpenInteractionsInTransaction(
+            Connection conn,
+            String turnId,
+            String incarnation,
+            String actorId,
+            Instant now
+    ) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE " + interactionsTable
+                        + " SET state = 'CANCELLED', next_dispatch_at = NULL, claim_token = NULL, "
+                        + "claim_until = NULL, actor_id = ?, reason_code = 'CANCELLED', resolved_at = ? "
+                        + "WHERE turn_id = ? AND execution_incarnation = ? AND state = 'OPEN'")) {
+            ps.setString(1, actorId);
+            JdbcSupport.setTimestampUtc(ps, 2, Timestamp.from(now));
+            ps.setString(3, turnId);
+            ps.setString(4, incarnation);
+            ps.executeUpdate();
+        }
+    }
+
+    private void ensureInteractionsEnabled() {
+        if (!interactionsEnabled) {
+            throw new UnsupportedOperationException(
+                    "JdbcTurnStore interactions are disabled; enable .interactionsEnabled(true) after applying V6");
+        }
+    }
+
+    private static InteractionRecord mapInteractionRow(ResultSet rs) throws SQLException {
+        return new InteractionRecord(
+                rs.getString(1),
+                rs.getString(2),
+                rs.getString(3),
+                rs.getString(4),
+                rs.getString(5),
+                InteractionKind.valueOf(rs.getString(6)),
+                rs.getInt(7),
+                rs.getString(8),
+                rs.getString(9),
+                rs.getString(10),
+                rs.getString(11),
+                InteractionState.valueOf(rs.getString(12)),
+                InteractionDispatchState.valueOf(rs.getString(13)),
+                JdbcSupport.getInstantUtc(rs, 14),
+                rs.getInt(15),
+                rs.getString(16),
+                JdbcSupport.getInstantUtc(rs, 17),
+                rs.getString(18),
+                rs.getString(19),
+                rs.getString(20),
+                rs.getString(21),
+                rs.getString(22),
+                JdbcSupport.getInstantUtc(rs, 23),
+                JdbcSupport.getInstantUtc(rs, 24),
+                JdbcSupport.getInstantUtc(rs, 25)
+        );
     }
 
     // --- Package-private helpers shared with JdbcToolExecutionJournal ---
@@ -2028,6 +2835,7 @@ public final class JdbcTurnStore implements TurnStore {
         private JdbcSessionStore sessionStore;
         private TurnWakeupChannel wakeupChannel;
         private Clock clock;
+        private boolean interactionsEnabled = false;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -2074,6 +2882,15 @@ public final class JdbcTurnStore implements TurnStore {
 
         public Builder clock(Clock clock) {
             this.clock = Objects.requireNonNull(clock, "clock");
+            return this;
+        }
+
+        /**
+         * Enables RFC-033 V6 interaction table access on this store. Must stay {@code false} when
+         * running against a V5 database during rolling upgrades or rollback.
+         */
+        public Builder interactionsEnabled(boolean interactionsEnabled) {
+            this.interactionsEnabled = interactionsEnabled;
             return this;
         }
 

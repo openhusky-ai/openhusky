@@ -1050,14 +1050,14 @@ public final class AgentSession {
                         Map.of(), compactConfig.toolAttributes());
                 ToolResolutionContext resolutionContext = new ToolResolutionContext(
                         sessionId, principal, compactBinding.model(), projection.state(), resolutionAttrs);
-                catalog = ResolvedToolCatalog.resolve(runtime, activeProfile, compactConfig, resolutionContext);
+                catalog = ResolvedToolCatalog.resolve(runtime, activeProfile, compactConfig, resolutionContext, false);
             } catch (RuntimeException ex) {
                 if (runtime.toolDiscovery() != null) {
                     throw ex;
                 }
                 LOG.warn("ToolProvider resolution failed during manual compactNow for session '{}'; "
                         + "falling back to static tools: {}", sessionId, ex.getMessage(), ex);
-                catalog = runtime.staticToolCatalog();
+                catalog = runtime.staticToolCatalog(false);
             }
             List<ToolSpec> visibleTools = catalog.visibleSpecs(policy);
             String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(

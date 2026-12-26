@@ -7,7 +7,9 @@ import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableException;
 import dev.openhusky.core.durable.DurableSessionConflictException;
+import dev.openhusky.core.durable.InteractionReceipt;
 import dev.openhusky.core.durable.JournalResultPayload;
+import dev.openhusky.core.durable.PendingInteraction;
 import dev.openhusky.core.durable.ReconciliationDeniedException;
 import dev.openhusky.core.durable.ReconciliationOutcome;
 import dev.openhusky.core.durable.ReconciliationResolution;
@@ -18,6 +20,10 @@ import dev.openhusky.core.durable.ToolInvocationId;
 import dev.openhusky.core.durable.TurnIdempotencyConflictException;
 import dev.openhusky.core.durable.TurnSubmission;
 import dev.openhusky.core.durable.TurnView;
+import dev.openhusky.core.interaction.InteractionCodec;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionPlan;
 import dev.openhusky.core.policy.ApprovalDecision;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.runtime.ConcurrentRunPolicy;
@@ -69,6 +75,132 @@ public final class AgUiHttpProtocol {
     public record CancelTurnRequest(String reason) {}
 
     public record ReconcileTurnRequest(ToolInvocationId invocationId, ReconciliationResolution resolution) {}
+
+    public record AnswerInteractionRequest(String interactionId, String requestId, JsonNode answer) {}
+
+    private static final Set<String> ANSWER_REQUEST_KEYS = Set.of("interactionId", "requestId", "answer");
+
+    /**
+     * Strictly parses an interaction HTTP JSON body rejecting duplicate keys and trailing tokens
+     * using {@link InteractionCodec#strictObjectMapper()} (RFC-033 §6.2).
+     */
+    public static JsonNode parseStrictInteractionJsonObject(String rawBody) {
+        JsonNode node = InteractionCodec.parseStrictJson(
+                rawBody, InteractionCodec.MAX_HTTP_BODY_BYTES, "interaction request body");
+        if (node == null || !node.isObject()) {
+            throw new DurableException(InteractionErrorCodes.INVALID, "Request body must be a JSON object");
+        }
+        return node;
+    }
+
+    public static AnswerInteractionRequest parseAnswerInteractionRequest(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            throw new DurableException(InteractionErrorCodes.INVALID, "Request body must be a JSON object");
+        }
+        var it = node.fieldNames();
+        while (it.hasNext()) {
+            String key = it.next();
+            if (!ANSWER_REQUEST_KEYS.contains(key)) {
+                throw new DurableException(InteractionErrorCodes.INVALID, "Unknown field: " + key);
+            }
+        }
+        JsonNode interIdNode = node.get("interactionId");
+        JsonNode reqIdNode = node.get("requestId");
+        JsonNode answerNode = node.get("answer");
+        if (interIdNode == null || !interIdNode.isTextual() || interIdNode.asText().isBlank()) {
+            throw new DurableException(InteractionErrorCodes.INVALID, "Field 'interactionId' is required");
+        }
+        if (reqIdNode == null || !reqIdNode.isTextual() || reqIdNode.asText().isBlank()) {
+            throw new DurableException(InteractionErrorCodes.INVALID, "Field 'requestId' is required");
+        }
+        if (answerNode == null || !answerNode.isObject()) {
+            throw new DurableException(InteractionErrorCodes.INVALID, "Field 'answer' must be a JSON object");
+        }
+        InteractionCodec.validateRequestId(reqIdNode.asText());
+        return new AnswerInteractionRequest(interIdNode.asText(), reqIdNode.asText(), answerNode);
+    }
+
+    public static Map<String, Object> buildPendingInteractionPayload(PendingInteraction pending) {
+        Objects.requireNonNull(pending, "pending");
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("interactionId", pending.interactionId());
+        payload.put("turnId", pending.turnId());
+        payload.put("kind", pending.kind().name());
+        payload.put("status", pending.status());
+        payload.put("expiresAt", pending.expiresAt().toString());
+        if (pending.kind() == InteractionKind.USER && pending.question() != null) {
+            InteractionPlan.Question q = pending.question();
+            Map<String, Object> qMap = new LinkedHashMap<>();
+            qMap.put("prompt", q.prompt());
+            List<Map<String, Object>> fieldList = new java.util.ArrayList<>(q.fields().size());
+            for (InteractionPlan.Field f : q.fields()) {
+                Map<String, Object> fm = new LinkedHashMap<>();
+                fm.put("id", f.id());
+                fm.put("type", f.type().wireValue());
+                fm.put("label", f.label());
+                fm.put("required", f.required());
+                if (!f.options().isEmpty()) {
+                    List<Map<String, String>> optList = new java.util.ArrayList<>(f.options().size());
+                    for (InteractionPlan.Option o : f.options()) {
+                        Map<String, String> om = new LinkedHashMap<>();
+                        om.put("value", o.value());
+                        om.put("label", o.label());
+                        optList.add(om);
+                    }
+                    fm.put("options", optList);
+                }
+                fieldList.add(fm);
+            }
+            qMap.put("fields", fieldList);
+            payload.put("question", qMap);
+        }
+        return payload;
+    }
+
+    public static Map<String, Object> buildInteractionReceiptPayload(InteractionReceipt receipt) {
+        Objects.requireNonNull(receipt, "receipt");
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("requestId", receipt.requestId());
+        payload.put("interactionId", receipt.interactionId());
+        payload.put("acceptedAt", receipt.acceptedAt().toString());
+        return payload;
+    }
+
+    /**
+     * Maps exceptions on interaction endpoints, folding {@link SessionAccessDeniedException} and
+     * missing interactions/turns into the exact same {@code 404} response without altering the
+     * {@code 403} behavior of other AG-UI endpoints (RFC-033 §6.2).
+     */
+    public static HttpError mapInteractionException(Throwable ex) {
+        if (ex instanceof SessionAccessDeniedException) {
+            return new HttpError(404, "Interaction not found");
+        }
+        if (ex instanceof DurableException de) {
+            String code = de.errorCode();
+            if (InteractionErrorCodes.NOT_FOUND.equals(code) || "TURN_NOT_FOUND".equals(code)) {
+                return new HttpError(404, "Interaction not found");
+            }
+            if (InteractionErrorCodes.UNAUTHENTICATED.equals(code)) {
+                return new HttpError(401, "Unauthorized");
+            }
+            if (InteractionErrorCodes.EXPIRED.equals(code)) {
+                return new HttpError(410, messageOrDefault(de, "Interaction expired"));
+            }
+            if (InteractionErrorCodes.PAYLOAD_TOO_LARGE.equals(code)) {
+                return new HttpError(413, messageOrDefault(de, "Payload too large"));
+            }
+            if (InteractionErrorCodes.CONFLICT.equals(code)) {
+                return new HttpError(409, messageOrDefault(de, "Interaction conflict"));
+            }
+            if (InteractionErrorCodes.UNAVAILABLE.equals(code)) {
+                return new HttpError(503, messageOrDefault(de, "Service unavailable"));
+            }
+            if (InteractionErrorCodes.INVALID.equals(code) || InteractionErrorCodes.UNSUPPORTED.equals(code)) {
+                return new HttpError(400, messageOrDefault(de, "Bad Request"));
+            }
+        }
+        return mapException(ex);
+    }
 
     public record HttpError(int statusCode, String message, Map<String, String> headers) {
         public HttpError {
@@ -571,14 +703,28 @@ public final class AgUiHttpProtocol {
         if (ex instanceof DurableException durableEx) {
             String code = durableEx.errorCode();
             if ("TURN_NOT_FOUND".equals(code) || "RUN_NOT_FOUND".equals(code)
-                    || "JOURNAL_ENTRY_NOT_FOUND".equals(code)) {
+                    || "JOURNAL_ENTRY_NOT_FOUND".equals(code)
+                    || InteractionErrorCodes.NOT_FOUND.equals(code)) {
                 return new HttpError(404, messageOrDefault(durableEx, "Not Found"));
+            }
+            if (InteractionErrorCodes.UNAUTHENTICATED.equals(code)) {
+                return new HttpError(401, messageOrDefault(durableEx, "Unauthorized"));
+            }
+            if (InteractionErrorCodes.EXPIRED.equals(code)) {
+                return new HttpError(410, messageOrDefault(durableEx, "Gone"));
+            }
+            if (InteractionErrorCodes.PAYLOAD_TOO_LARGE.equals(code)) {
+                return new HttpError(413, messageOrDefault(durableEx, "Payload Too Large"));
+            }
+            if (InteractionErrorCodes.UNAVAILABLE.equals(code)) {
+                return new HttpError(503, messageOrDefault(durableEx, "Service Unavailable"));
             }
             if ("TURN_QUOTA_EXCEEDED".equals(code) || "SESSION_QUEUE_QUOTA_EXCEEDED".equals(code)
                     || "TENANT_QUEUE_QUOTA_EXCEEDED".equals(code)) {
                 return new HttpError(429, messageOrDefault(durableEx, "Too Many Requests"));
             }
-            if ("APPROVAL_CONFLICT".equals(code) || "INVALID_TURN_STATE".equals(code)) {
+            if ("APPROVAL_CONFLICT".equals(code) || "INVALID_TURN_STATE".equals(code)
+                    || InteractionErrorCodes.CONFLICT.equals(code)) {
                 return new HttpError(409, messageOrDefault(durableEx, "Conflict"));
             }
             return new HttpError(400, messageOrDefault(durableEx, "Bad Request"));

@@ -4,6 +4,9 @@ import dev.openhusky.ai.provider.AbortSignal;
 import dev.openhusky.core.durable.ApprovalStore;
 import dev.openhusky.core.durable.ContinuationCheckpoint;
 import dev.openhusky.core.durable.DurableOwnership;
+import dev.openhusky.core.durable.InteractionParkSpec;
+import dev.openhusky.core.durable.InteractionRecord;
+import dev.openhusky.core.durable.JournalEntry;
 import dev.openhusky.core.durable.StaleTurnOwnershipException;
 import dev.openhusky.core.durable.ToolExecutionJournal;
 import dev.openhusky.core.durable.TurnRecord;
@@ -51,6 +54,11 @@ public final class DurableExecutionBridge {
         return new DurableTurnHost(runtime).execute(request);
     }
 
+    public boolean permitsInteraction(TurnRecord turn, Principal owner, RunOptions options,
+                                      InteractionRecord row, JournalEntry entry, ApprovalStore approvals) {
+        return new DurableTurnHost(runtime).permitsInteraction(turn, owner, options, row, entry, approvals);
+    }
+
     /**
      * Per-claim execution parameters for {@link #executeTurn(ExecutionRequest)}.
      */
@@ -68,7 +76,9 @@ public final class DurableExecutionBridge {
             Supplier<Instant> nowSupplier,
             Consumer<AgentEvent> eventListener,
             Consumer<TurnRecord> onCheckpointUpdated,
-            int maxCleanupAttempts
+            int maxCleanupAttempts,
+            Consumer<InteractionRecord> onInteractionResolved,
+            Supplier<RunOptions> cleanupOptions
     ) {
         public static final int DEFAULT_MAX_CLEANUP_ATTEMPTS = 3;
 
@@ -90,6 +100,17 @@ public final class DurableExecutionBridge {
             if (maxCleanupAttempts <= 0) {
                 maxCleanupAttempts = DEFAULT_MAX_CLEANUP_ATTEMPTS;
             }
+        }
+
+        public ExecutionRequest(TurnRecord turn, DurableOwnership ownership, Principal principal,
+                                RunOptions runOptions, TurnStore turnStore, ToolExecutionJournal journal,
+                                ApprovalStore approvalStore, AbortSignal abortSignal, Supplier<AbortCause> abortCauseSupplier,
+                                BooleanSupplier yieldRequested, Supplier<Instant> nowSupplier,
+                                Consumer<AgentEvent> eventListener, Consumer<TurnRecord> onCheckpointUpdated,
+                                int maxCleanupAttempts) {
+            this(turn, ownership, principal, runOptions, turnStore, journal, approvalStore,
+                    abortSignal, abortCauseSupplier, yieldRequested, nowSupplier,
+                    eventListener, onCheckpointUpdated, maxCleanupAttempts, null, null);
         }
 
         public ExecutionRequest(
@@ -116,6 +137,7 @@ public final class DurableExecutionBridge {
     public enum OutcomeKind {
         COMPLETED,
         SUSPENDED_WAITING_APPROVAL,
+        SUSPENDED_WAITING_INTERACTION,
         SUSPENDED_UNKNOWN_EFFECT,
         YIELDED,
         CANCELLED,
@@ -140,10 +162,27 @@ public final class DurableExecutionBridge {
             String errorCode,
             String errorMessage,
             Duration retryAfter,
-            String quarantineReason
+            String quarantineReason,
+            InteractionParkSpec pendingInteraction
     ) {
         public ExecutionOutcome {
             kind = Objects.requireNonNull(kind, "kind");
+        }
+
+        public ExecutionOutcome(
+                OutcomeKind kind,
+                ContinuationCheckpoint checkpoint,
+                RunTerminationReason terminationReason,
+                String finalOutputText,
+                PendingApprovalInfo pendingApproval,
+                UnknownEffectInfo unknownEffect,
+                String errorCode,
+                String errorMessage,
+                Duration retryAfter,
+                String quarantineReason
+        ) {
+            this(kind, checkpoint, terminationReason, finalOutputText, pendingApproval,
+                    unknownEffect, errorCode, errorMessage, retryAfter, quarantineReason, null);
         }
 
         public static ExecutionOutcome completed(
@@ -153,7 +192,7 @@ public final class DurableExecutionBridge {
         ) {
             return new ExecutionOutcome(
                     OutcomeKind.COMPLETED, checkpoint, terminationReason, finalOutputText,
-                    null, null, null, null, null, null);
+                    null, null, null, null, null, null, null);
         }
 
         public static ExecutionOutcome suspendedApproval(
@@ -163,7 +202,17 @@ public final class DurableExecutionBridge {
             return new ExecutionOutcome(
                     OutcomeKind.SUSPENDED_WAITING_APPROVAL, checkpoint,
                     RunTerminationReason.SUSPENDED_WAITING_APPROVAL, null,
-                    pendingApproval, null, null, null, null, null);
+                    pendingApproval, null, null, null, null, null, null);
+        }
+
+        public static ExecutionOutcome suspendedInteraction(
+                ContinuationCheckpoint checkpoint,
+                InteractionParkSpec pendingInteraction
+        ) {
+            return new ExecutionOutcome(
+                    OutcomeKind.SUSPENDED_WAITING_INTERACTION, checkpoint,
+                    RunTerminationReason.SUSPENDED_WAITING_APPROVAL, null,
+                    null, null, null, null, null, null, pendingInteraction);
         }
 
         public static ExecutionOutcome suspendedUnknownEffect(
@@ -172,7 +221,7 @@ public final class DurableExecutionBridge {
         ) {
             return new ExecutionOutcome(
                     OutcomeKind.SUSPENDED_UNKNOWN_EFFECT, checkpoint, null, null,
-                    null, unknownEffect, null, null, null, null);
+                    null, unknownEffect, null, null, null, null, null);
         }
 
         public static ExecutionOutcome yielded(ContinuationCheckpoint checkpoint) {

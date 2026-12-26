@@ -7,6 +7,7 @@ public enum TurnStatus {
     QUEUED,
     RUNNING,
     SUSPENDED_WAITING_APPROVAL,
+    SUSPENDED_WAITING_INTERACTION,
     SUSPENDED_UNKNOWN_EFFECT,
     COMPLETED,
     FAILED,
@@ -17,7 +18,9 @@ public enum TurnStatus {
     }
 
     public boolean isSuspended() {
-        return this == SUSPENDED_WAITING_APPROVAL || this == SUSPENDED_UNKNOWN_EFFECT;
+        return this == SUSPENDED_WAITING_APPROVAL
+                || this == SUSPENDED_WAITING_INTERACTION
+                || this == SUSPENDED_UNKNOWN_EFFECT;
     }
 
     public boolean isActive() {

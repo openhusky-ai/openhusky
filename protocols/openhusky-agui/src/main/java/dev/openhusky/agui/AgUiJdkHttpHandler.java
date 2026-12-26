@@ -153,6 +153,24 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
                 handleReconcileTurn(exchange, reconcileTurnId);
                 return;
             }
+            String interactionAnswerTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/interaction/answer");
+            if (interactionAnswerTurnId != null) {
+                if (!"POST".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "POST, OPTIONS");
+                    return;
+                }
+                handleAnswerInteraction(exchange, interactionAnswerTurnId);
+                return;
+            }
+            String interactionGetTurnId = AgUiJdkHttpSupport.matchSegmentRoute(relPath, "/turns/", "/interaction");
+            if (interactionGetTurnId != null) {
+                if (!"GET".equals(method)) {
+                    httpSupport.sendMethodNotAllowed(exchange, method, "GET, OPTIONS");
+                    return;
+                }
+                handleGetInteraction(exchange, interactionGetTurnId);
+                return;
+            }
             String getTurnId = AgUiJdkHttpSupport.matchSingleSegmentPrefix(relPath, "/turns/");
             if (getTurnId != null) {
                 if (!"GET".equals(method)) {
@@ -215,6 +233,71 @@ public final class AgUiJdkHttpHandler implements HttpHandler {
             exchange.getResponseHeaders().set("Connection", "close");
             httpSupport.sendError(exchange, AgUiHttpProtocol.mapException(ex));
             return new AuthOutcome(false, null);
+        }
+    }
+
+    private void handleGetInteraction(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        if (dev.openhusky.core.interaction.InteractionCodec.isAnonymous(auth.principal())) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            httpSupport.sendJson(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        try {
+            Optional<dev.openhusky.core.durable.PendingInteraction> pending =
+                    runner.getPendingInteraction(turnId, auth.principal());
+            if (pending.isEmpty()) {
+                httpSupport.applyCorsHeaders(exchange.getResponseHeaders());
+                exchange.sendResponseHeaders(204, -1);
+                exchange.close();
+                return;
+            }
+            httpSupport.sendJson(exchange, 200, AgUiHttpProtocol.buildPendingInteractionPayload(pending.get()));
+        } catch (RuntimeException ex) {
+            AgUiHttpProtocol.HttpError mapped = AgUiHttpProtocol.mapInteractionException(ex);
+            if (mapped != null) {
+                httpSupport.sendError(exchange, mapped);
+                return;
+            }
+            throw ex;
+        }
+    }
+
+    private void handleAnswerInteraction(HttpExchange exchange, String turnId) throws IOException {
+        AuthOutcome auth = authenticate(exchange);
+        if (!auth.authenticated()) {
+            return;
+        }
+        if (dev.openhusky.core.interaction.InteractionCodec.isAnonymous(auth.principal())) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            httpSupport.sendJson(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        int maxBytes = dev.openhusky.core.interaction.InteractionCodec.MAX_HTTP_BODY_BYTES;
+        byte[] raw = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        if (raw.length > maxBytes) {
+            exchange.getResponseHeaders().set("Connection", "close");
+            httpSupport.sendJson(exchange, 413, Map.of(
+                    "error", "Interaction request body exceeds " + maxBytes + " bytes"));
+            return;
+        }
+        try {
+            String body = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            JsonNode node = AgUiHttpProtocol.parseStrictInteractionJsonObject(body);
+            AgUiHttpProtocol.AnswerInteractionRequest req = AgUiHttpProtocol.parseAnswerInteractionRequest(node);
+            dev.openhusky.core.durable.InteractionReceipt receipt = runner.answerInteraction(
+                    turnId, req.interactionId(), req.requestId(), req.answer(), auth.principal());
+            httpSupport.sendJson(exchange, 202, AgUiHttpProtocol.buildInteractionReceiptPayload(receipt));
+        } catch (RuntimeException ex) {
+            AgUiHttpProtocol.HttpError mapped = AgUiHttpProtocol.mapInteractionException(ex);
+            if (mapped != null) {
+                httpSupport.sendError(exchange, mapped);
+                return;
+            }
+            throw ex;
         }
     }
 

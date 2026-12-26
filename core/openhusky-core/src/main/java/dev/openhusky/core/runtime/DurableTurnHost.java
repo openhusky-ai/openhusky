@@ -23,7 +23,11 @@ import dev.openhusky.core.durable.DurableErrorSanitizer;
 import dev.openhusky.core.durable.DurableInfrastructureException;
 import dev.openhusky.core.durable.DurableJsonCodec;
 import dev.openhusky.core.durable.DurableOwnership;
+import dev.openhusky.core.durable.ExternalJobResult;
 import dev.openhusky.core.durable.GuardrailDecision;
+import dev.openhusky.core.durable.InteractionParkSpec;
+import dev.openhusky.core.durable.InteractionRecord;
+import dev.openhusky.core.durable.InteractionState;
 import dev.openhusky.core.durable.JournalEntry;
 import dev.openhusky.core.durable.JournalEntryStatus;
 import dev.openhusky.core.durable.JournalResultPayload;
@@ -39,7 +43,13 @@ import dev.openhusky.core.event.EventContext;
 import dev.openhusky.core.guardrail.InputGuardrail;
 import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.handoff.HandoffTool;
+import dev.openhusky.core.interaction.InteractionCodec;
+import dev.openhusky.core.interaction.InteractionErrorCodes;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionTool;
+import dev.openhusky.core.interaction.InteractionResultDisclosurePolicy;
 import dev.openhusky.core.policy.ApprovalDecision;
+import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.quota.QuotaExceededException;
 import dev.openhusky.core.quota.QuotaPolicy;
 import dev.openhusky.core.runtime.DurableExecutionBridge.ExecutionOutcome;
@@ -240,6 +250,7 @@ final class DurableTurnHost implements TurnExecutionHost {
                     .filter(current -> current.executionIncarnation().equals(incarnation))
                     .map(TurnRecord::checkpoint).orElse(latestCp);
             latestCp = curCp;
+            if (isInconsistentInteraction(ex)) return quarantineInteraction(curCp);
             if (curCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING
                     || curCp.phase() == ContinuationPhase.FAILURE_CLEANUP_PENDING) {
                 return handleCleanupFailure(curCp, ex, curCp.phase() == ContinuationPhase.CANCEL_CLEANUP_PENDING);
@@ -716,8 +727,9 @@ final class DurableTurnHost implements TurnExecutionHost {
                 Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, turn.source()), batchRunConfig.toolAttributes());
         ToolResolutionContext resolutionContext = new ToolResolutionContext(
                 sessionId, req.principal(), binding.model(), projection.state(), resolutionAttrs);
+        boolean interactionsAllowed = interactionsAllowed();
         ResolvedToolCatalog toolCatalog = ResolvedToolCatalog.resolve(
-                runtime, activeProfile, batchRunConfig, resolutionContext);
+                runtime, activeProfile, batchRunConfig, resolutionContext, interactionsAllowed);
 
         BatchResultLedger ledger = loop.toolBatchExecutor.newLedger(windowState, fencingToken, projection.state());
         List<ContentBlock.ToolCallBlock> callsToExecute = new ArrayList<>();
@@ -739,6 +751,14 @@ final class DurableTurnHost implements TurnExecutionHost {
                         : (st == JournalEntryStatus.FAILED
                                 ? JournalResultPayload.errorText("Tool failed")
                                 : JournalResultPayload.okText(""));
+                if (interactionsAllowed && req.turnStore().supportsInteractions()) {
+                    Optional<InteractionRecord> maybeInteraction =
+                            req.turnStore().findInteractionByInvocation(entry.invocationId());
+                    if (maybeInteraction.isPresent()) {
+                        payload = applyDisclosureAndApprovalNote(
+                                maybeInteraction.get(), entry, payload, toolCatalog, batchRunConfig);
+                    }
+                }
                 ledger.seedMemoizedResult(call, payload);
                 if (st == JournalEntryStatus.COMPLETED && !payload.isError()) {
                     AgentTool tool = toolCatalog.get(call.name());
@@ -752,6 +772,41 @@ final class DurableTurnHost implements TurnExecutionHost {
                         }
                     }
                 }
+            } else if (st == JournalEntryStatus.WAITING) {
+                if (!req.turnStore().supportsInteractions() || !journal.supportsInteractions()) {
+                    throw new dev.openhusky.core.durable.DurableException(
+                            InteractionErrorCodes.STORAGE_INCONSISTENT,
+                            "Store/journal cannot complete WAITING invocation " + entry.invocationId());
+                }
+                InteractionRecord interaction = req.turnStore()
+                        .findInteractionByInvocation(entry.invocationId())
+                        .filter(r -> incarnation.equals(r.executionIncarnation()))
+                        .orElseThrow(() -> new dev.openhusky.core.durable.DurableException(
+                                InteractionErrorCodes.STORAGE_INCONSISTENT,
+                                "Missing interaction row for WAITING invocation " + entry.invocationId()));
+                if (interaction.state() == InteractionState.UNCERTAIN) {
+                    journal.markWaitingUnknown(sessionId, ownership, entry.invocationId(), req.nowSupplier().get());
+                    if (firstBlockingUnknown == null) {
+                        JournalEntry refreshed = journal.get(entry.invocationId()).orElse(entry);
+                        firstBlockingUnknown = UnknownEffectInfo.fromJournalEntry(sessionId, refreshed);
+                    }
+                    continue;
+                }
+                if (!interaction.state().isResolved()) {
+                    throw new dev.openhusky.core.durable.DurableException(
+                            InteractionErrorCodes.STORAGE_INCONSISTENT,
+                            "Interaction row is still OPEN for resumed WAITING invocation " + entry.invocationId());
+                }
+                JournalResultPayload payload = buildAndGuardWaitingResultPayload(
+                        interaction, entry, toolCatalog, batchRunConfig);
+                JournalEntryStatus termStatus = payload.isError()
+                        ? JournalEntryStatus.FAILED : JournalEntryStatus.COMPLETED;
+                journal.completeWaitingAtomic(
+                        sessionId, ownership, entry.invocationId(), termStatus, payload, req.nowSupplier().get());
+                AgentLoop.emit(emitter, new AgentEvent.ToolCallFinished(sessionId, turnId, call.id(), call.name(),
+                        "", payload.isError(), 0L, Map.of(), 0L, 0L, false, Instant.now()));
+                if (req.onInteractionResolved() != null) req.onInteractionResolved().accept(interaction);
+                ledger.seedMemoizedResult(call, payload);
             } else if (st == JournalEntryStatus.RETRY_APPROVED) {
                 callsToExecute.add(call);
                 retryApprovedCallIds.add(call.id());
@@ -785,6 +840,16 @@ final class DurableTurnHost implements TurnExecutionHost {
 
         if (firstBlockingUnknown != null) return suspendUnknown(firstBlockingUnknown);
 
+        // RFC-033 §5.2: Re-check absolute deadline AFTER recovering WAITING/reconciled rows and BEFORE scheduling remaining calls!
+        boolean deadlineExhausted = cp.deadlineAt() != null && !effectiveInstant().isBefore(cp.deadlineAt());
+        if (deadlineExhausted && !callsToExecute.isEmpty()) {
+            for (ContentBlock.ToolCallBlock rem : callsToExecute) {
+                ledger.seedMemoizedResult(rem, JournalResultPayload.skipped(
+                        "Skipped because run deadline budget was exhausted"));
+            }
+            callsToExecute.clear();
+        }
+
         ToolBatchExecutor.ToolBatchOutcome batchOutcome;
         if (callsToExecute.isEmpty()) {
             batchOutcome = new ToolBatchExecutor.ToolBatchOutcome(
@@ -800,7 +865,8 @@ final class DurableTurnHost implements TurnExecutionHost {
         } else {
             DurableToolContext durableCtx = new DurableToolContext(
                     turnId, sessionId, activeAsstId, cp.totalSteps(), ownership,
-                    journal, retryApprovedCallIds, allCalls, null, incarnation);
+                    journal, retryApprovedCallIds, allCalls, null, incarnation,
+                    interactionsAllowed, cp.activeProfileId());
             Supplier<String> twoPhaseSteerDrainer = () -> {
                 frame.steering = claim(InputGuardrail.Source.STEERING, frame);
                 return frame.steering == null ? null : frame.steering.message().plainText();
@@ -833,6 +899,9 @@ final class DurableTurnHost implements TurnExecutionHost {
         if (batchOutcome.suspendedApproval() != null) {
             return new Waiting(batchOutcome.suspendedApproval(), batchOutcome.suspendedApprovalEntryId());
         }
+        if (batchOutcome.suspendedInteraction() != null) {
+            return suspendInteraction(activeAsstId, batchOutcome.suspendedInteraction());
+        }
         if (batchOutcome.suspendedUnknownEffect() != null) return suspendUnknown(batchOutcome.suspendedUnknownEffect());
 
         Map<String, Object> toolMsgMeta = new LinkedHashMap<>(batchOutcome.metadata());
@@ -854,7 +923,191 @@ final class DurableTurnHost implements TurnExecutionHost {
         cp = next.build();
         frame.batch = new BatchFacts(allCalls, message, batchOutcome.skippedCount(),
                 frame.steering != null, cp.activeHandoffTargetProfileId());
+        if (deadlineExhausted) {
+            return new End(RunTerminationReason.DURATION_BUDGET_EXHAUSTED, StopReason.MAX_TOKENS);
+        }
         return null;
+    }
+
+    private AttemptExit suspendInteraction(String activeAsstId,
+                                           ToolInvocationRunner.InteractionSuspendRequest sr) {
+        quotaTerminationReason = RunTerminationReason.SUSPENDED_WAITING_APPROVAL;
+        Instant now = req.turnStore().interactionNow(req.nowSupplier().get());
+        Duration ttl = runtime.interactionConfig().clampTtl(sr.plan().ttl());
+        Instant expiresAt = now.plus(ttl);
+        if (cp.deadlineAt() != null && cp.deadlineAt().isBefore(expiresAt)) {
+            expiresAt = cp.deadlineAt();
+        }
+        String interactionId = UUID.randomUUID().toString();
+        ToolInvocationId invId = new ToolInvocationId(turnId, activeAsstId, sr.call().id());
+        String adapterId = sr.tool().kind() == InteractionKind.EXTERNAL ? sr.tool().adapterId().trim() : null;
+        InteractionParkSpec spec = new InteractionParkSpec(
+                interactionId,
+                invId,
+                cp.totalSteps(),
+                sr.call().name(),
+                sr.approvalId(),
+                sr.effectiveArgsJson(),
+                sr.effectiveArgsDigest(),
+                sr.tool().kind() == InteractionKind.EXTERNAL ? ToolRecoveryPolicy.SUSPEND_FOR_RECONCILIATION : sr.tool().recoveryPolicy(),
+                sr.tool().kind(),
+                sr.planJson(),
+                adapterId,
+                sr.policyFingerprint(),
+                sr.activeProfileId() != null ? sr.activeProfileId() : cp.activeProfileId(),
+                expiresAt
+        );
+        ContinuationCheckpoint parked = cp.toBuilder()
+                .activeAssistantEntryId(activeAsstId)
+                .activeApprovalId(null)
+                .unknownToolCallId(null)
+                .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
+                .build();
+        return new AttemptExit(ExecutionOutcome.suspendedInteraction(parked, spec));
+    }
+
+    private boolean interactionsAllowed() {
+        return runtime.interactionConfig().enabled()
+                && !InteractionCodec.isAnonymous(req.principal())
+                && req.turnStore().supportsInteractions()
+                && journal.supportsInteractions();
+    }
+
+    private JournalResultPayload guardedCleanupPayload(InteractionRecord row, JournalEntry entry,
+                                                       JournalResultPayload prior) {
+        try {
+            return prior == null ? buildAndGuardWaitingResultPayload(row, entry, null, null)
+                    : applyDisclosureAndApprovalNote(row, entry, prior, null, null);
+        } catch (RuntimeException unavailable) {
+            // 清理时无法重建权限，仍须闭合原调用且不能披露内容。
+            return JournalResultPayload.errorText(InteractionErrorCodes.DISCLOSURE_DENIED);
+        }
+    }
+
+    private JournalResultPayload buildAndGuardWaitingResultPayload(
+            InteractionRecord interaction,
+            JournalEntry entry,
+            ResolvedToolCatalog toolCatalog,
+            EffectiveRunConfig batchRunConfig
+    ) {
+        ToolResult raw;
+        if (interaction.state() == InteractionState.ANSWERED) {
+            if (interaction.kind() == InteractionKind.USER) {
+                raw = ToolResult.ok(interaction.resultJson() != null ? interaction.resultJson() : "{}");
+            } else {
+                InteractionCodec.DecodedExternalResult decoded =
+                        InteractionCodec.decodeExternalResult(interaction.resultJson());
+                raw = decoded.isError() ? ToolResult.error(decoded.content()) : ToolResult.ok(decoded.content());
+            }
+        } else if (interaction.state() == InteractionState.EXPIRED) {
+            raw = ToolResult.error(InteractionErrorCodes.TIMEOUT
+                    + ": Interaction expired before a response was received");
+        } else if (interaction.state() == InteractionState.FAILED) {
+            if (interaction.resultJson() != null && !interaction.resultJson().isBlank()) {
+                try {
+                    InteractionCodec.DecodedExternalResult decoded =
+                            InteractionCodec.decodeExternalResult(interaction.resultJson());
+                    raw = ToolResult.error(decoded.content());
+                } catch (Exception ignored) {
+                    raw = ToolResult.error(nonBlank(interaction.reasonCode(), "Interaction failed"));
+                }
+            } else {
+                raw = ToolResult.error(nonBlank(interaction.reasonCode(), "Interaction failed"));
+            }
+        } else {
+            raw = ToolResult.error("Interaction cancelled");
+        }
+        JournalResultPayload payload = JournalResultPayload.fromToolResult(raw, null);
+        return applyDisclosureAndApprovalNote(interaction, entry, payload, toolCatalog, batchRunConfig);
+    }
+
+    boolean permitsInteraction(TurnRecord record, Principal owner, RunOptions options,
+                               InteractionRecord row, JournalEntry entry, ApprovalStore approvals) {
+        String id = record.sessionId();
+        if (row.activeProfileId() != null && runtime.profile(row.activeProfileId()).isEmpty()) return false;
+        RunWindowState window = RunWindowState.load(runtime.sessionStore(), id, () -> 0L);
+        EffectiveRunConfig config = buildEffectiveRunConfig(id, owner, record, record.checkpoint(), options, window);
+        AgentProfile profile = ProfileResolver.resolveActiveProfile(runtime, row.activeProfileId());
+        if (profile != null) config = config.withOverrides(config.modelBindingSupplier(),
+                ProfileResolver.resolvePolicyStateSupplier(profile, config));
+        var binding = profile == null ? config.modelBindingSupplier().get()
+                : ProfileResolver.resolveModelBinding(runtime, profile, config, owner, config.sessionModelBindingSupplier().get());
+        var attrs = ToolInvocationRunner.buildResolutionAttributes(
+                Map.of(ToolContext.ATTR_INTERNAL_TRIGGER_SOURCE, record.source()), config.toolAttributes());
+        var context = new ToolResolutionContext(id, owner, binding.model(), window.projection().state(), attrs);
+        return permitted(record, owner, row, entry, approvals,
+                ResolvedToolCatalog.resolve(runtime, profile, config, context, true), config);
+    }
+
+    private boolean permitted(TurnRecord record, Principal owner, InteractionRecord row, JournalEntry entry,
+                              ApprovalStore approvals, ResolvedToolCatalog catalog, EffectiveRunConfig config) {
+        String id = record.sessionId();
+        if (!runtime.sessionStore().getHeader(id).map(h -> runtime.sessionAccessPolicy().permits(h, owner)).orElse(false)
+                || !row.executionIncarnation().equals(record.executionIncarnation())
+                || !(catalog.get(entry.toolName()) instanceof InteractionTool it)
+                || it.kind() != row.kind() || !Objects.equals(row.adapterId(), it.adapterId() == null ? null : it.adapterId().trim())) {
+            return false;
+        }
+        PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, config.policyStateSupplier()).policy();
+        var decision = ToolInvocationRunner.evaluatePermission(policy, it);
+        if (decision != PermissionPolicy.Decision.REQUIRE_APPROVAL) return decision == PermissionPolicy.Decision.ALLOW;
+        String fingerprint = policy.fingerprint();
+        if (entry.approvalId() != null && fingerprint.equals(row.policyFingerprint())
+                && approvals.getDecision(id, entry.approvalId()).filter(a ->
+                a.decisionKind() == ApprovalDecisionKind.APPROVED && a.appliedEntryId() != null
+                        && record.turnId().equals(a.turnId())).isPresent()) return true;
+        return runtime.sessionStore().loadHead(id).map(h -> h.snapshot().approvedToolsByPolicy().get(fingerprint))
+                .map(g -> g.contains(entry.toolName()) || g.contains("*")).orElse(false);
+    }
+
+    private JournalResultPayload applyDisclosureAndApprovalNote(
+            InteractionRecord interaction,
+            JournalEntry entry,
+            JournalResultPayload basePayload,
+            ResolvedToolCatalog toolCatalog,
+            EffectiveRunConfig batchRunConfig
+    ) {
+        JournalResultPayload effective = basePayload;
+        boolean allowed = toolCatalog == null
+                ? permitsInteraction(turn, req.principal(), req.cleanupOptions() == null ? req.runOptions() : req.cleanupOptions().get(),
+                        interaction, entry, approvalStore)
+                : permitted(turn, req.principal(), interaction, entry, approvalStore, toolCatalog, batchRunConfig);
+        if (!allowed) return JournalResultPayload.errorText(InteractionErrorCodes.DISCLOSURE_DENIED);
+        var decision = runtime.interactionConfig().resultDisclosurePolicy().evaluate(req.principal(),
+                new InteractionResultDisclosurePolicy.DisclosureContext(sessionId, turnId, interaction.interactionId(),
+                        interaction.kind(), entry.toolName(), interaction.adapterId(), effective.isError()));
+        if (decision == null || !decision.allowed()) {
+            return JournalResultPayload.errorText(InteractionErrorCodes.DISCLOSURE_DENIED);
+        }
+        // RFC-033 §3.2: Enforce 64 KiB compact text bound before W3 (no auto offload)
+        int totalBytes = 0;
+        for (ContentBlock block : effective.content()) {
+            if (block instanceof ContentBlock.TextBlock tb && tb.text() != null) {
+                totalBytes += tb.text().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            }
+        }
+        if (totalBytes > InteractionCodec.MAX_ANSWER_BYTES) {
+            effective = JournalResultPayload.errorText(
+                    InteractionErrorCodes.PAYLOAD_TOO_LARGE + ": Interaction result exceeded 64 KiB limit");
+        }
+        // RFC-033 §4.3: Restore approval modifiedArgumentsJson note & approvalModification from ApprovalStore!
+        String modNote = effective.approvalModification();
+        if (modNote == null && entry.approvalId() != null) {
+            Optional<DurableApprovalRecord> ar = approvalStore.getDecision(sessionId, entry.approvalId());
+            if (ar.isPresent() && ar.get().modifiedArgumentsJson() != null
+                    && !ar.get().modifiedArgumentsJson().isBlank()) {
+                modNote = ar.get().modifiedArgumentsJson();
+            }
+        }
+        if (modNote != null && effective.approvalModification() == null) {
+            List<ContentBlock> updatedBlocks = new ArrayList<>(effective.content().size() + 1);
+            updatedBlocks.add(new ContentBlock.TextBlock("[Approved with user-modified arguments: " + modNote + "]"));
+            updatedBlocks.addAll(effective.content());
+            effective = new JournalResultPayload(
+                    effective.version(), updatedBlocks, effective.isError(), effective.stateNamespace(),
+                    effective.stateDelta(), effective.details(), modNote, effective.skippedReason());
+        }
+        return effective;
     }
 
     private AttemptExit suspendUnknown(UnknownEffectInfo info) {
@@ -943,7 +1196,8 @@ final class DurableTurnHost implements TurnExecutionHost {
         return ResolvedToolCatalog.resolve(
                 runtime, activeProfile, runConfig,
                 new ToolResolutionContext(sessionId, principal,
-                        binding != null ? binding.model() : null, projection.state(), attrs));
+                        binding != null ? binding.model() : null, projection.state(), attrs),
+                interactionsAllowed());
     }
 
     private Exit recoverApproval(TurnFrame frame) {
@@ -1017,6 +1271,7 @@ final class DurableTurnHost implements TurnExecutionHost {
 
         boolean isRetryApproved = existing != null && existing.status() == JournalEntryStatus.RETRY_APPROVED;
         List<ContentBlock.ToolCallBlock> allOriginalCalls = ApprovalCheckpointRecovery.resolveOriginalToolCalls(branch, pending);
+        boolean interactionsAllowed = interactionsAllowed();
         DurableToolContext durableCtx = new DurableToolContext(
                 turnId,
                 sessionId,
@@ -1027,7 +1282,9 @@ final class DurableTurnHost implements TurnExecutionHost {
                 isRetryApproved ? Set.of(pending.pendingToolCallId()) : Set.of(),
                 allOriginalCalls,
                 pending.approvalId(),
-                incarnation
+                incarnation,
+                interactionsAllowed,
+                cp.activeProfileId()
         );
 
         long policyGen = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).generation();
@@ -1053,6 +1310,16 @@ final class DurableTurnHost implements TurnExecutionHost {
             );
             var updated = windowState.snapshotBranchAndProjection().branch();
             String latestLeaf = updated.isEmpty() ? cp.lastCommittedEntryId() : updated.get(updated.size() - 1).id();
+
+            if (resumed.suspendedInteraction() != null) {
+                cp = cp.toBuilder()
+                        .activeApprovalId(null)
+                        .activeAssistantEntryId(asstEntryId)
+                        .lastCommittedEntryId(latestLeaf)
+                        .phase(ContinuationPhase.EXECUTE_TOOLS_PENDING)
+                        .build();
+                return suspendInteraction(asstEntryId, resumed.suspendedInteraction());
+            }
 
             ContinuationCheckpoint.Builder nextCp = cp.toBuilder()
                     .activeApprovalId(null)
@@ -1218,7 +1485,18 @@ final class DurableTurnHost implements TurnExecutionHost {
         }
     }
 
+    private static boolean isInconsistentInteraction(Throwable failure) {
+        return failure instanceof dev.openhusky.core.durable.DurableException e
+                && InteractionErrorCodes.STORAGE_INCONSISTENT.equals(e.errorCode());
+    }
+
+    private static ExecutionOutcome quarantineInteraction(ContinuationCheckpoint cp) {
+        String reason = "WAITING invocation has no matching resolved interaction";
+        return ExecutionOutcome.sessionQuarantined(cp, reason, InteractionErrorCodes.STORAGE_INCONSISTENT, reason);
+    }
+
     private ExecutionOutcome handleCleanupFailure(ContinuationCheckpoint cp, Throwable cleanupEx, boolean isCancel) {
+        if (isInconsistentInteraction(cleanupEx)) return quarantineInteraction(cp);
         DurableErrorSanitizer.SanitizedError sanitized = DurableErrorSanitizer.sanitize(cleanupEx);
         ContinuationPhase cleanupPhase = isCancel
                 ? ContinuationPhase.CANCEL_CLEANUP_PENDING
@@ -1342,6 +1620,10 @@ final class DurableTurnHost implements TurnExecutionHost {
                             : (st == JournalEntryStatus.FAILED
                                     ? JournalResultPayload.errorText("Tool failed")
                                     : JournalResultPayload.okText(""));
+                    if (interactionsAllowed()) {
+                        var row = req.turnStore().findInteractionByInvocation(entry.invocationId());
+                        if (row.isPresent()) payload = guardedCleanupPayload(row.get(), entry, payload);
+                    }
                     orderedResults.add(new ContentBlock.ToolResultBlock(
                             call.id(), call.name(), payload.content(), payload.isError()));
                     if (!payload.details().isEmpty()) {
@@ -1350,6 +1632,61 @@ final class DurableTurnHost implements TurnExecutionHost {
                     if (payload.approvalModification() != null) {
                         approvalModsByCallId.put(call.id(), payload.approvalModification());
                     }
+                } else if (st == JournalEntryStatus.WAITING) {
+                    if (req.turnStore().supportsInteractions() && journal.supportsInteractions()) {
+                        Optional<InteractionRecord> interOpt =
+                                req.turnStore().findInteractionByInvocation(entry.invocationId());
+                        if (interOpt.isPresent() && incarnation.equals(interOpt.get().executionIncarnation())) {
+                            InteractionRecord inter = interOpt.get();
+                            if (inter.state() == InteractionState.UNCERTAIN) {
+                                journal.markWaitingUnknown(sessionId, ownership, entry.invocationId(), req.nowSupplier().get());
+                                Map<String, Object> det = new LinkedHashMap<>();
+                                det.put("openhusky.uncertainEffect", Boolean.TRUE);
+                                det.put("durableIdempotencyKey", entry.durableIdempotencyKey());
+                                detailsByCallId.put(call.id(), Collections.unmodifiableMap(det));
+                                orderedResults.add(ContentBlock.ToolResultBlock.text(
+                                        call.id(), call.name(),
+                                        "External interaction expired with uncertain side effect before turn was "
+                                                + cleanupLabel + " (idempotencyKey=" + entry.durableIdempotencyKey() + ").",
+                                        true));
+                                continue;
+                            }
+                            if (inter.state() == InteractionState.ANSWERED || inter.state() == InteractionState.FAILED) {
+                                JournalResultPayload payload = guardedCleanupPayload(inter, entry, null);
+                                JournalEntryStatus termSt = payload.isError()
+                                        ? JournalEntryStatus.FAILED : JournalEntryStatus.COMPLETED;
+                                journal.completeWaitingAtomic(sessionId, ownership, entry.invocationId(),
+                                        termSt, payload, req.nowSupplier().get());
+                                orderedResults.add(new ContentBlock.ToolResultBlock(
+                                        call.id(), call.name(), payload.content(), payload.isError()));
+                                if (!payload.details().isEmpty()) {
+                                    detailsByCallId.put(call.id(), payload.details());
+                                }
+                                continue;
+                            }
+                            boolean mayContinue = inter.kind() == InteractionKind.EXTERNAL && inter.hasAttemptedDispatch();
+                            String msg = mayContinue
+                                    ? "Turn " + cleanupLabel + " while external job was in flight; external action may continue (idempotencyKey="
+                                            + entry.durableIdempotencyKey() + ")."
+                                    : "Turn " + cleanupLabel + " while waiting for interaction response.";
+                            Map<String, Object> det = new LinkedHashMap<>();
+                            if (mayContinue) {
+                                det.put("openhusky.externalMayContinue", Boolean.TRUE);
+                                det.put("durableIdempotencyKey", entry.durableIdempotencyKey());
+                                detailsByCallId.put(call.id(), Collections.unmodifiableMap(det));
+                            }
+                            JournalResultPayload errPayload = JournalResultPayload.fromToolResult(
+                                    ToolResult.error(msg, det), null);
+                            if (inter.state().isResolved()) {
+                                journal.completeWaitingAtomic(sessionId, ownership, entry.invocationId(),
+                                        JournalEntryStatus.FAILED, errPayload, req.nowSupplier().get());
+                            }
+                            orderedResults.add(ContentBlock.ToolResultBlock.text(call.id(), call.name(), msg, true));
+                            continue;
+                        }
+                    }
+                    throw new dev.openhusky.core.durable.DurableException(
+                            InteractionErrorCodes.STORAGE_INCONSISTENT, "Missing interaction during cleanup");
                 } else if (st == JournalEntryStatus.DISPATCHED || st == JournalEntryStatus.UNKNOWN) {
                     if (st == JournalEntryStatus.DISPATCHED) {
                         journal.markUnknown(sessionId, ownership, entry.invocationId(), req.nowSupplier().get());

@@ -82,3 +82,7 @@ To run the scheduled-wakeup integration tests, use isolated databases and Redis.
   -Dtest=ScheduleWakeupLiveIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false \
   -Dmaven.test.additionalClasspath="$PG_JAR,$MYSQL_JAR" test
 ```
+
+## RFC-033 可恢复交互
+
+Redis 复用任务唤醒通道，待办、回调收据和派发状态由 JDBC 持久化。请先启用 JDBC V6 和运行时交互配置，再用 `RedisClusterOverlay` 包装基础设施。通知断线后仍可通过 JDBC 恢复，客户端重连后查询当前待办。详见[接入、验证与回滚指南](../../docs/guides/rfc-033-interactions-verification.md)。

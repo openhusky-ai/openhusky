@@ -5,6 +5,9 @@ import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.handoff.HandoffTool;
+import dev.openhusky.core.interaction.InteractionConfig;
+import dev.openhusky.core.interaction.InteractionKind;
+import dev.openhusky.core.interaction.InteractionTool;
 import dev.openhusky.core.policy.PermissionPolicy;
 import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.ToolDiscoveryConfig;
@@ -59,25 +62,57 @@ final class ResolvedToolCatalog {
         return new ResolvedToolCatalog(immutableMap, List.copyOf(immutableMap.values()));
     }
 
+    static ResolvedToolCatalog withoutInteractions(ResolvedToolCatalog source) {
+        if (source == null || source.orderedTools.isEmpty()) {
+            return EMPTY;
+        }
+        boolean hasInteraction = false;
+        for (int i = 0, n = source.orderedTools.size(); i < n; i++) {
+            if (source.orderedTools.get(i) instanceof InteractionTool) {
+                hasInteraction = true;
+                break;
+            }
+        }
+        if (!hasInteraction) {
+            return source;
+        }
+        Map<String, AgentTool> filtered = new LinkedHashMap<>();
+        for (AgentTool tool : source.orderedTools) {
+            if (!(tool instanceof InteractionTool)) {
+                filtered.put(tool.spec().name(), tool);
+            }
+        }
+        return staticOnly(filtered);
+    }
+
     static ResolvedToolCatalog resolve(AgentRuntime runtime,
                                        EffectiveRunConfig runConfig,
                                        ToolResolutionContext context) {
-        return resolve(runtime, null, runConfig, context);
+        return resolve(runtime, null, runConfig, context, false);
     }
 
     static ResolvedToolCatalog resolve(AgentRuntime runtime,
                                        AgentProfile activeProfile,
                                        EffectiveRunConfig runConfig,
                                        ToolResolutionContext context) {
+        return resolve(runtime, activeProfile, runConfig, context, false);
+    }
+
+    static ResolvedToolCatalog resolve(AgentRuntime runtime,
+                                       AgentProfile activeProfile,
+                                       EffectiveRunConfig runConfig,
+                                       ToolResolutionContext context,
+                                       boolean allowInteractions) {
         if (activeProfile == null) {
-            return resolveRoot(runtime, runConfig, context);
+            return resolveRoot(runtime, runConfig, context, allowInteractions);
         }
-        return resolveForProfile(runtime, activeProfile, runConfig, context);
+        return resolveForProfile(runtime, activeProfile, runConfig, context, allowInteractions);
     }
 
     private static ResolvedToolCatalog resolveRoot(AgentRuntime runtime,
                                                    EffectiveRunConfig runConfig,
-                                                   ToolResolutionContext context) {
+                                                   ToolResolutionContext context,
+                                                   boolean allowInteractions) {
         List<ToolProvider> runtimeProviders = runtime.toolProviders();
         List<ToolProvider> runProviders = runConfig != null ? runConfig.toolProviders() : List.of();
         List<AgentTool> extraTools = runConfig != null ? runConfig.extraTools() : List.of();
@@ -86,29 +121,33 @@ final class ResolvedToolCatalog {
 
         // Zero-allocation fast path when no dynamic sources, filters, or discovery are active.
         if (runtimeProviders.isEmpty() && runProviders.isEmpty() && extraTools.isEmpty() && filter == null) {
-            ResolvedToolCatalog base = runtime.staticToolCatalog();
+            ResolvedToolCatalog base = runtime.staticToolCatalog(allowInteractions);
             return reserveSearchTool ? decorateForDiscovery(runtime, null, runConfig, context, base, null) : base;
         }
 
         Map<String, AgentTool> staticTools = runtime.tools();
         Map<String, AgentTool> dynamicByName = new LinkedHashMap<>();
+        InteractionConfig interactionConfig = allowInteractions ? runtime.interactionConfig() : null;
 
         for (int i = 0, n = runtimeProviders.size(); i < n; i++) {
-            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
+            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName,
+                    reserveSearchTool, allowInteractions, interactionConfig);
         }
         for (int i = 0, n = runProviders.size(); i < n; i++) {
-            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
+            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName,
+                    reserveSearchTool, allowInteractions, interactionConfig);
         }
-        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool);
+        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool, allowInteractions, interactionConfig);
 
-        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter);
+        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter, allowInteractions);
         return reserveSearchTool ? decorateForDiscovery(runtime, null, runConfig, context, base, filter) : base;
     }
 
     private static ResolvedToolCatalog resolveForProfile(AgentRuntime runtime,
                                                          AgentProfile profile,
                                                          EffectiveRunConfig runConfig,
-                                                         ToolResolutionContext context) {
+                                                         ToolResolutionContext context,
+                                                         boolean allowInteractions) {
         Map<String, AgentTool> staticTools = new LinkedHashMap<>();
         if (profile.inheritRuntimeTools()) {
             staticTools.putAll(runtime.tools());
@@ -133,23 +172,29 @@ final class ResolvedToolCatalog {
                 && runProviders.isEmpty()
                 && extraTools.isEmpty()
                 && filter == null) {
-            ResolvedToolCatalog base = staticOnly(staticTools);
+            ResolvedToolCatalog base = allowInteractions
+                    ? staticOnly(staticTools)
+                    : withoutInteractions(staticOnly(staticTools));
             return reserveSearchTool ? decorateForDiscovery(runtime, profile, runConfig, context, base, null) : base;
         }
 
         Map<String, AgentTool> dynamicByName = new LinkedHashMap<>();
+        InteractionConfig interactionConfig = allowInteractions ? runtime.interactionConfig() : null;
         for (int i = 0, n = profileProviders.size(); i < n; i++) {
-            collectDynamic(profileProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
+            collectDynamic(profileProviders.get(i).resolve(context), staticTools, dynamicByName,
+                    reserveSearchTool, allowInteractions, interactionConfig);
         }
         for (int i = 0, n = runtimeProviders.size(); i < n; i++) {
-            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
+            collectDynamic(runtimeProviders.get(i).resolve(context), staticTools, dynamicByName,
+                    reserveSearchTool, allowInteractions, interactionConfig);
         }
         for (int i = 0, n = runProviders.size(); i < n; i++) {
-            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName, reserveSearchTool);
+            collectDynamic(runProviders.get(i).resolve(context), staticTools, dynamicByName,
+                    reserveSearchTool, allowInteractions, interactionConfig);
         }
-        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool);
+        collectDynamic(extraTools, staticTools, dynamicByName, reserveSearchTool, allowInteractions, interactionConfig);
 
-        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter);
+        ResolvedToolCatalog base = freezeCatalog(staticTools, dynamicByName, filter, allowInteractions);
         return reserveSearchTool ? decorateForDiscovery(runtime, profile, runConfig, context, base, filter) : base;
     }
 
@@ -221,7 +266,8 @@ final class ResolvedToolCatalog {
 
     private static ResolvedToolCatalog freezeCatalog(Map<String, AgentTool> staticTools,
                                                      Map<String, AgentTool> dynamicByName,
-                                                     Predicate<AgentTool> filter) {
+                                                     Predicate<AgentTool> filter,
+                                                     boolean allowInteractions) {
         List<AgentTool> sortedDynamic = dynamicByName.isEmpty()
                 ? List.of()
                 : new ArrayList<>(dynamicByName.values());
@@ -231,11 +277,17 @@ final class ResolvedToolCatalog {
 
         Map<String, AgentTool> combined = new LinkedHashMap<>(staticTools.size() + sortedDynamic.size());
         for (AgentTool tool : staticTools.values()) {
+            if (!allowInteractions && tool instanceof InteractionTool) {
+                continue;
+            }
             if (filter == null || filter.test(tool)) {
                 combined.put(tool.spec().name(), tool);
             }
         }
         for (AgentTool tool : sortedDynamic) {
+            if (!allowInteractions && tool instanceof InteractionTool) {
+                continue;
+            }
             if (filter == null || filter.test(tool)) {
                 combined.put(tool.spec().name(), tool);
             }
@@ -252,7 +304,9 @@ final class ResolvedToolCatalog {
     private static void collectDynamic(List<AgentTool> candidates,
                                        Map<String, AgentTool> staticTools,
                                        Map<String, AgentTool> dynamicByName,
-                                       boolean reserveSearchTool) {
+                                       boolean reserveSearchTool,
+                                       boolean allowInteractions,
+                                       InteractionConfig interactionConfig) {
         if (candidates == null || candidates.isEmpty()) {
             return;
         }
@@ -265,6 +319,25 @@ final class ResolvedToolCatalog {
             if (spec == null || spec.name() == null || spec.name().isBlank()) {
                 throw new IllegalArgumentException(
                         "Dynamic AgentTool must provide a non-null, non-blank ToolSpec name: " + candidate);
+            }
+            if (candidate instanceof InteractionTool it) {
+                DefinitionDraft.validateInteractionToolDeclaration(it);
+                if (!allowInteractions) {
+                    continue;
+                }
+                if (it.kind() == InteractionKind.EXTERNAL) {
+                    if (interactionConfig == null || interactionConfig.adapter(it.adapterId().trim()) == null) {
+                        throw new IllegalStateException(
+                                "Dynamic EXTERNAL InteractionTool '" + spec.name()
+                                        + "' requires adapter '" + it.adapterId()
+                                        + "' to be registered in InteractionConfig");
+                    }
+                    if (!interactionConfig.hasExplicitCallbackPolicy()) {
+                        throw new IllegalStateException(
+                                "Dynamic EXTERNAL InteractionTool '" + spec.name()
+                                        + "' requires an explicit callbackPolicy in InteractionConfig");
+                    }
+                }
             }
             String name = spec.name();
             if (reserveSearchTool && ToolDiscoveryConfig.SEARCH_TOOL_NAME.equals(name)) {
