@@ -6,6 +6,7 @@ import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.StopReason;
@@ -209,6 +210,7 @@ final class ModelStepExecutor {
         PermissionPolicy stepPolicy = AgentLoop.effectivePolicyState(runtime, stepRunConfig.policyStateSupplier()).policy();
         List<ToolSpec> visibleTools = forceNoTools ? List.of() : toolCatalog.visibleSpecs(stepPolicy);
         String catalogAppendix = forceNoTools ? "" : toolCatalog.catalogAppendix(stepPolicy);
+        NativeToolDiscovery nativeDiscovery = forceNoTools ? null : toolCatalog.nativeToolDiscovery(model, stepPolicy);
         String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(
                 ProfileResolver.resolveSystemPrompt(
                         runtime, activeProfile, stepRunConfig,
@@ -232,7 +234,7 @@ final class ModelStepExecutor {
                 activeProfile, ToolPairSanitizer.sanitize(prepared.messages()));
         List<Message> safeMessages = appendStagedMessageIfPresent(sanitized, parallelGate);
         ChatRequest request = assembleChatRequest(
-                model, effort, stepRunConfig, systemPrompt, visibleTools, forceNoTools, safeMessages, responseFormat);
+                model, effort, stepRunConfig, systemPrompt, visibleTools, nativeDiscovery, forceNoTools, safeMessages, responseFormat);
         try {
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, request,
@@ -296,7 +298,7 @@ final class ModelStepExecutor {
             }
             recordCompactionIfApplied(runId, windowState, emergencyBranch, emergency, signal, emitter, fencingToken);
             ChatRequest retriedRequest = assembleChatRequest(
-                    model, effort, stepRunConfig, retrySystemPrompt, visibleTools, forceNoTools, emergencySafeMessages, responseFormat);
+                    model, effort, stepRunConfig, retrySystemPrompt, visibleTools, nativeDiscovery, forceNoTools, emergencySafeMessages, responseFormat);
             return invokeStepChain(
                     runId, turnIndex, stepIndex, windowState, fencingToken, llmClient, model, retriedRequest,
                     stepRunConfig, stepBinding, forceNoTools, disableEagerExecution, signal, steeringPending,
@@ -319,9 +321,10 @@ final class ModelStepExecutor {
         PermissionPolicy policy = AgentLoop.effectivePolicyState(runtime, runConfig.policyStateSupplier()).policy();
         List<ToolSpec> visibleTools = forceNoTools ? List.of() : catalog.visibleSpecs(policy);
         String catalogAppendix = forceNoTools ? "" : catalog.catalogAppendix(policy);
+        NativeToolDiscovery nativeDiscovery = forceNoTools ? null : catalog.nativeToolDiscovery(model, policy);
         String systemPrompt = ResolvedToolCatalog.appendCatalogAppendix(
                 resolveSystemPrompt(model, runConfig, state), catalogAppendix);
-        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, forceNoTools, messages, responseFormat);
+        return assembleChatRequest(model, effort, runConfig, systemPrompt, visibleTools, nativeDiscovery, forceNoTools, messages, responseFormat);
     }
 
     private String resolveSystemPrompt(ModelSpec model,
@@ -337,6 +340,7 @@ final class ModelStepExecutor {
                                             EffectiveRunConfig runConfig,
                                             String systemPrompt,
                                             List<ToolSpec> visibleTools,
+                                            NativeToolDiscovery nativeDiscovery,
                                             boolean forceNoTools,
                                             List<Message> messages,
                                             ResponseFormat responseFormat) {
@@ -344,6 +348,7 @@ final class ModelStepExecutor {
                 .systemPrompt(systemPrompt)
                 .messages(messages)
                 .tools(visibleTools)
+                .nativeToolDiscovery(nativeDiscovery)
                 .serverTools(forceNoTools ? List.of() : runConfig.serverTools())
                 .temperature(runConfig.temperature())
                 .maxOutputTokens(runConfig.maxOutputTokens())

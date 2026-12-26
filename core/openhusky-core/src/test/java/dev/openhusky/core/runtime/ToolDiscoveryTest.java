@@ -29,6 +29,7 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolSearchRequest;
 import dev.openhusky.core.tool.ToolDiscoveryConfig.Exposure;
 import dev.openhusky.core.tool.ToolExecutionMode;
 import dev.openhusky.core.tool.ToolResult;
@@ -617,21 +618,26 @@ class ToolDiscoveryTest {
                 new ToolDiscoveryIndex.Candidate(roTool("common_b", "Shared group keyword"), Exposure.deferred("shared"), 6)
         );
 
+        var bm25 = ToolDiscoveryConfig.defaults().searchStrategy();
+        var candidates = ToolDiscoveryIndex.toSearchCandidates(corpus, Map.of());
+        java.util.function.Function<String, List<String>> search = query ->
+                bm25.search(new ToolSearchRequest(query, 8, candidates, ALICE, "test", null));
+
         // Exact name placed first
-        assertEquals("order_lookup", ToolDiscoveryIndex.search(corpus, "order_lookup", 8).get(0));
+        assertEquals("order_lookup", search.apply("order_lookup").get(0));
         // camelCase / acronym splitting
-        assertEquals(List.of("getHTTPResponse"), ToolDiscoveryIndex.search(corpus, "http response", 8));
+        assertEquals(List.of("getHTTPResponse"), search.apply("http response"));
         // snake_case splitting + name tf counted 2x ranks create_order ahead of order_lookup for "create order"
-        assertEquals("create_order", ToolDiscoveryIndex.search(corpus, "create order", 8).get(0));
+        assertEquals("create_order", search.apply("create order").get(0));
         // Chinese bigram query
-        assertEquals("查询订单详情", ToolDiscoveryIndex.search(corpus, "查询订单", 8).get(0));
+        assertEquals("查询订单详情", search.apply("查询订单").get(0));
         // Chinese single-char query
-        assertEquals("取消订单", ToolDiscoveryIndex.search(corpus, "取", 8).get(0));
+        assertEquals("取消订单", search.apply("取").get(0));
         // Term present in ALL documents still has positive IDF (all recalled, ties broken by tool name)
-        List<String> shared = ToolDiscoveryIndex.search(corpus, "shared", 8);
+        List<String> shared = search.apply("shared");
         assertEquals(List.of("common_a", "common_b"), shared);
         // Zero-score query returns empty
-        assertTrue(ToolDiscoveryIndex.search(corpus, "nonexistenttermxyz", 8).isEmpty());
+        assertTrue(search.apply("nonexistenttermxyz").isEmpty());
     }
 
     // ---- Budget, lazy serialization, eviction, priority refresh & metrics ----
@@ -762,15 +768,15 @@ class ToolDiscoveryTest {
         Map<String, Map<String, Object>> badVersion = Map.of(
                 ToolDiscoveryConfig.STATE_NAMESPACE,
                 Map.of("slot", Map.of("version", 99, "scopeFingerprint", noProf, "names", List.of("a"))));
-        assertTrue(ToolDiscoveryState.readActiveNames(badVersion, noProf).isEmpty());
+        assertTrue(ToolDiscoveryState.readSlotState(badVersion, noProf).names().isEmpty());
         Map<String, Map<String, Object>> wrongFp = Map.of(
                 ToolDiscoveryConfig.STATE_NAMESPACE,
                 Map.of("slot", Map.of("version", 1, "scopeFingerprint", namedRoot, "names", List.of("a"))));
-        assertTrue(ToolDiscoveryState.readActiveNames(wrongFp, noProf).isEmpty());
+        assertTrue(ToolDiscoveryState.readSlotState(wrongFp, noProf).names().isEmpty());
         Map<String, Map<String, Object>> floatVer = Map.of(
                 ToolDiscoveryConfig.STATE_NAMESPACE,
                 Map.of("slot", Map.of("version", 1.0, "scopeFingerprint", noProf, "names", List.of("a"))));
-        assertTrue(ToolDiscoveryState.readActiveNames(floatVer, noProf).isEmpty());
+        assertTrue(ToolDiscoveryState.readSlotState(floatVer, noProf).names().isEmpty());
     }
 
     @Test

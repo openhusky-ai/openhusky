@@ -1,5 +1,7 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.core.handoff.AgentProfile;
 import dev.openhusky.core.handoff.HandoffTool;
@@ -201,7 +203,7 @@ final class ResolvedToolCatalog {
         Map<String, AgentTool> catalogMap = base.toolsByName;
         if (!initialAllowedCandidates.isEmpty()) {
             ToolSearchTool candidateSearch = new ToolSearchTool(
-                    config, initialAllowedCandidates, scopeFingerprint, effectivePolicySupplier);
+                    runtime, config, initialAllowedCandidates, scopeFingerprint, effectivePolicySupplier);
             if (filter == null || filter.test(candidateSearch)) {
                 searchTool = candidateSearch;
                 Map<String, AgentTool> copy = new LinkedHashMap<>(base.toolsByName.size() + 1);
@@ -312,6 +314,10 @@ final class ResolvedToolCatalog {
 
     String catalogAppendix(PermissionPolicy policy) {
         return discoveryView != null ? discoveryView.catalogAppendix(policy) : "";
+    }
+
+    NativeToolDiscovery nativeToolDiscovery(ModelSpec model, PermissionPolicy policy) {
+        return discoveryView != null ? discoveryView.nativeToolDiscovery(model, policy) : null;
     }
 
     static String appendCatalogAppendix(String baseSystemPrompt, String appendix) {

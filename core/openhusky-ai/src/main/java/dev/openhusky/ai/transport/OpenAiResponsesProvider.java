@@ -8,6 +8,8 @@ import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ChatResponse;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.StopReason;
 import dev.openhusky.ai.model.StreamEvent;
 import dev.openhusky.ai.model.TokenUsage;
@@ -22,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 /**
@@ -34,6 +37,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
             "web_search_call",
             "code_interpreter_call",
             "file_search_call",
+            "tool_search_output",
             "mcp_call",
             "image_generation_call"
     );
@@ -58,7 +62,11 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         String endpointUrl = TransportSupport.resolveEndpointUrl(config, DEFAULT_PATH);
         Map<String, String> protocolHeaders = TransportSupport.bearerAuthHeaders(config);
 
-        StreamState state = new StreamState(request.model().id());
+        NativeToolDiscovery nativeMeta = request.nativeToolDiscovery();
+        boolean nativeClientDiscovery = nativeMeta != null
+                && nativeMeta.appliesTo(request.model(), ModelSpec.Protocol.OPENAI_RESPONSES);
+        String searchToolName = nativeClientDiscovery ? nativeMeta.searchTool().name() : null;
+        StreamState state = new StreamState(request.model().id(), nativeClientDiscovery, searchToolName, config.providerId());
 
         TransportSupport.executeSse(config, endpointUrl, protocolHeaders, request.extraHeaders(),
                 () -> OpenAiResponsesRequestEncoder.buildPayload(request, config, true), effectiveSignal,
@@ -122,6 +130,11 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 ? parseUsage(root.get("usage"))
                 : TokenUsage.ZERO;
 
+        NativeToolDiscovery nativeMeta = request.nativeToolDiscovery();
+        boolean nativeClientDiscovery = nativeMeta != null
+                && nativeMeta.appliesTo(request.model(), ModelSpec.Protocol.OPENAI_RESPONSES);
+        String searchToolName = nativeClientDiscovery ? nativeMeta.searchTool().name() : null;
+
         List<ContentBlock> blocks = new ArrayList<>();
         Set<Map<String, Object>> citations = new LinkedHashSet<>();
         List<Map<String, Object>> serverToolResults = new ArrayList<>();
@@ -146,6 +159,34 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                         String name = item.path("name").asText("");
                         String args = item.path("arguments").asText("{}");
                         blocks.add(new ContentBlock.ToolCallBlock(id, name, args));
+                    }
+                    case "tool_search_call" -> {
+                        String execution = item.path("execution").asText("");
+                        if ("client".equals(execution)) {
+                            if (!nativeClientDiscovery) {
+                                throw new InvalidRequestException(
+                                        "Received unexpected client tool_search_call when native discovery is disabled",
+                                        config.providerId(), 400, null, null);
+                            }
+                            String callId = item.path("call_id").asText("");
+                            if (callId == null || callId.isBlank()) {
+                                throw new InvalidRequestException(
+                                        "Client tool_search_call is missing non-blank call_id",
+                                        config.providerId(), 400, null, null);
+                            }
+                            JsonNode argsNode = item.get("arguments");
+                            if (argsNode == null || !argsNode.isObject()) {
+                                throw new InvalidRequestException(
+                                        "Client tool_search_call arguments must be a JSON object",
+                                        config.providerId(), 400, null, null);
+                            }
+                            blocks.add(new ContentBlock.ToolCallBlock(callId, searchToolName, argsNode.toString()));
+                        } else {
+                            Map<String, Object> record = TransportSupport.jsonObjectToImmutableMap(item);
+                            if (!record.isEmpty()) {
+                                serverToolResults.add(record);
+                            }
+                        }
                     }
                     default -> {
                         if (SERVER_TOOL_ITEM_TYPES.contains(type)) {
@@ -248,6 +289,10 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                     state.recordServerToolResult(item);
                     return;
                 }
+                if ("tool_search_call".equals(itemType)) {
+                    state.handleToolSearchItemDone(outputIndex, item, sink);
+                    return;
+                }
                 Slot slot = state.slots.get(outputIndex);
                 if (slot == null) {
                     slot = state.createSlot(outputIndex, item, sink);
@@ -297,7 +342,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 }
                 // Backfill encrypted reasoning signatures, annotations, and server tool results from terminal output.
                 if (resp.has("output") && resp.get("output").isArray()) {
-                    state.backfillFromOutput(resp.get("output"));
+                    state.backfillFromOutput(resp.get("output"), sink);
                 }
             }
             case "response.failed" -> {
@@ -471,9 +516,12 @@ public final class OpenAiResponsesProvider implements LlmProvider {
     }
 
     private static final class StreamState {
-        final Map<Integer, Slot> slots = new LinkedHashMap<>();
+        final Map<Integer, Slot> slots = new TreeMap<>();
         final Set<Map<String, Object>> citations = new LinkedHashSet<>();
         final Map<String, Map<String, Object>> serverToolResultsByKey = new LinkedHashMap<>();
+        final boolean nativeClientDiscovery;
+        final String searchToolName;
+        final String providerId;
         int anonServerToolSeq = 0;
         String modelId;
         TokenUsage usage;
@@ -482,8 +530,11 @@ public final class OpenAiResponsesProvider implements LlmProvider {
         boolean sawTerminalEvent = false;
         int nextIdx = 0;
 
-        StreamState(String defaultModelId) {
+        StreamState(String defaultModelId, boolean nativeClientDiscovery, String searchToolName, String providerId) {
             this.modelId = defaultModelId;
+            this.nativeClientDiscovery = nativeClientDiscovery;
+            this.searchToolName = searchToolName;
+            this.providerId = providerId;
         }
 
         void recordServerToolResult(JsonNode item) {
@@ -527,6 +578,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 String combinedId = combineToolCallId(callId, itemId);
                 String name = item.path("name").asText("");
                 Slot slot = new Slot("function_call", combinedId, name);
+                slot.toolStarted = true;
                 slots.put(index, slot);
                 sink.accept(new StreamEvent.ToolCallStart(index, combinedId, name));
                 String initArgs = item.path("arguments").asText("");
@@ -536,15 +588,120 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                 }
                 return slot;
             }
+            if ("tool_search_call".equals(itemType)) {
+                String execution = item.path("execution").asText("");
+                if ("client".equals(execution) && !nativeClientDiscovery) {
+                    throw new InvalidRequestException(
+                            "Received unexpected client tool_search_call when native discovery is disabled",
+                            providerId, 400, null, null);
+                }
+                if (!execution.isEmpty() && !"client".equals(execution)) {
+                    // Hosted/server search; record on done/completed, never convert to local ToolCallBlock.
+                    return null;
+                }
+                String callId = item.path("call_id").asText("");
+                String itemId = item.path("id").asText(null);
+                Slot slot = new Slot("tool_search_call", callId.isBlank() ? null : callId, searchToolName);
+                slot.itemId = (itemId != null && !itemId.isBlank()) ? itemId : null;
+                slot.execution = execution;
+                slot.rawItem = item;
+                if (item.has("arguments")) {
+                    slot.rawArgsNode = item.get("arguments");
+                }
+                slots.put(index, slot);
+                if ("client".equals(execution) && slot.toolCallId != null && !slot.toolStarted) {
+                    slot.toolStarted = true;
+                    sink.accept(new StreamEvent.ToolCallStart(index, slot.toolCallId, searchToolName));
+                }
+                return slot;
+            }
             return null;
+        }
+
+        void handleToolSearchItemDone(int outputIndex, JsonNode item, Consumer<StreamEvent> sink) {
+            Slot slot = slots.get(outputIndex);
+            String exec = item.path("execution").asText(slot != null && slot.execution != null ? slot.execution : "");
+            if ("client".equals(exec)) {
+                if (!nativeClientDiscovery) {
+                    throw new InvalidRequestException(
+                            "Received unexpected client tool_search_call when native discovery is disabled",
+                            providerId, 400, null, null);
+                }
+                if (slot == null) {
+                    slot = new Slot("tool_search_call", null, searchToolName);
+                    slots.put(outputIndex, slot);
+                }
+                mergeToolSearchItem(slot, item);
+                if (slot.toolCallId != null && !slot.toolCallId.isBlank()
+                        && slot.rawArgsNode != null && slot.rawArgsNode.isObject()) {
+                    if (!slot.toolStarted) {
+                        slot.toolStarted = true;
+                        sink.accept(new StreamEvent.ToolCallStart(outputIndex, slot.toolCallId, searchToolName));
+                    }
+                    if (!slot.toolEnded) {
+                        ContentBlock.ToolCallBlock block = new ContentBlock.ToolCallBlock(
+                                slot.toolCallId, searchToolName, slot.rawArgsNode.toString());
+                        slot.finalizedToolCall = block;
+                        slot.toolEnded = true;
+                        sink.accept(new StreamEvent.ToolCallEnd(outputIndex, block));
+                    }
+                }
+            } else if (!exec.isEmpty()) {
+                if (slot != null && "tool_search_call".equals(slot.kind) && !slot.toolStarted) {
+                    slots.remove(outputIndex);
+                }
+                recordServerToolResult(item);
+            } else {
+                if (slot == null) {
+                    slot = new Slot("tool_search_call", null, searchToolName);
+                    slots.put(outputIndex, slot);
+                }
+                mergeToolSearchItem(slot, item);
+            }
+        }
+
+        private void mergeToolSearchItem(Slot slot, JsonNode item) {
+            slot.rawItem = item;
+            String exec = item.path("execution").asText("");
+            if (!exec.isEmpty()) {
+                slot.execution = exec;
+            }
+            String itemId = item.path("id").asText("");
+            if (!itemId.isBlank()) {
+                slot.itemId = itemId;
+            }
+            String callId = item.path("call_id").asText("");
+            if (!callId.isBlank()) {
+                slot.toolCallId = callId;
+            }
+            if (item.has("arguments")) {
+                slot.rawArgsNode = item.get("arguments");
+            }
         }
 
         Slot ensureSlot(int index, String kind) {
             return slots.computeIfAbsent(index, k -> new Slot(kind, null, null));
         }
 
-        void backfillFromOutput(JsonNode outputArray) {
-            for (JsonNode item : outputArray) {
+        private Integer findMatchingToolSearchSlotIndex(String itemId, String callId) {
+            for (Map.Entry<Integer, Slot> entry : slots.entrySet()) {
+                Slot s = entry.getValue();
+                if (!"tool_search_call".equals(s.kind)) {
+                    continue;
+                }
+                if (itemId != null && !itemId.isBlank() && itemId.equals(s.itemId)) {
+                    return entry.getKey();
+                }
+                if (callId != null && !callId.isBlank() && callId.equals(s.toolCallId)) {
+                    return entry.getKey();
+                }
+            }
+            return null;
+        }
+
+        void backfillFromOutput(JsonNode outputArray, Consumer<StreamEvent> sink) {
+            for (int i = 0; i < outputArray.size(); i++) {
+                JsonNode item = outputArray.get(i);
                 String type = item.path("type").asText("");
                 if ("reasoning".equals(type)) {
                     String itemId = item.path("id").asText(null);
@@ -558,6 +715,71 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                     }
                 } else if ("message".equals(type)) {
                     extractMessageAnnotations(item, citations);
+                    Slot message = ensureSlot(i, "message");
+                    if ("message".equals(message.kind) && message.buffer.isEmpty()) {
+                        String text = extractMessageText(item);
+                        if (!text.isEmpty()) {
+                            message.buffer.append(text);
+                            sink.accept(new StreamEvent.TextDelta(text));
+                        }
+                    }
+                } else if ("tool_search_call".equals(type)) {
+                    String exec = item.path("execution").asText("");
+                    String itemId = item.path("id").asText("");
+                    String callId = item.path("call_id").asText("");
+                    Integer matchedIdx = findMatchingToolSearchSlotIndex(itemId, callId);
+                    if ("client".equals(exec)) {
+                        if (!nativeClientDiscovery) {
+                            throw new InvalidRequestException(
+                                    "Received unexpected client tool_search_call when native discovery is disabled",
+                                    providerId, 400, null, null);
+                        }
+                        Slot slot;
+                        if (matchedIdx != null) {
+                            slot = slots.get(matchedIdx);
+                        } else {
+                            int targetIdx = !slots.containsKey(i) ? i : nextSlotIndex();
+                            slot = new Slot("tool_search_call", null, searchToolName);
+                            slots.put(targetIdx, slot);
+                        }
+                        mergeToolSearchItem(slot, item);
+                    } else {
+                        if (matchedIdx != null) {
+                            Slot existing = slots.get(matchedIdx);
+                            if (existing != null && !existing.toolStarted) {
+                                slots.remove(matchedIdx);
+                            }
+                        }
+                        if (itemId.isBlank() || !serverToolResultsByKey.containsKey(itemId)) {
+                            recordServerToolResult(item);
+                        }
+                    }
+                } else if ("function_call".equals(type)) {
+                    String itemId = item.path("id").asText("");
+                    String callId = item.path("call_id").asText("");
+                    String combinedId = combineToolCallId(callId, itemId);
+                    Slot matched = null;
+                    for (Slot s : slots.values()) {
+                        // 网关可能到终包才补充 item ID，按稳定的 call_id 避免重复派发。
+                        if (!"function_call".equals(s.kind)) {
+                            continue;
+                        }
+                        if (combinedId.equals(s.toolCallId) || (!callId.isBlank()
+                                && (callId.equals(s.toolCallId) || s.toolCallId.startsWith(callId + "|")))) {
+                            matched = s;
+                            break;
+                        }
+                    }
+                    if (matched == null) {
+                        int targetIdx = !slots.containsKey(i) ? i : nextSlotIndex();
+                        matched = new Slot("function_call", combinedId, item.path("name").asText(""));
+                        matched.itemId = itemId.isBlank() ? null : itemId;
+                        slots.put(targetIdx, matched);
+                    }
+                    if (item.hasNonNull("arguments") && !item.get("arguments").asText().isEmpty()) {
+                        matched.buffer.setLength(0);
+                        matched.buffer.append(item.get("arguments").asText());
+                    }
                 } else if (SERVER_TOOL_ITEM_TYPES.contains(type)) {
                     String id = item.path("id").asText("");
                     if (id.isBlank() || !serverToolResultsByKey.containsKey(id)) {
@@ -587,10 +809,58 @@ public final class OpenAiResponsesProvider implements LlmProvider {
                         if (slot.finalizedToolCall != null) {
                             blocks.add(slot.finalizedToolCall);
                         } else {
+                            if (!slot.toolStarted) {
+                                slot.toolStarted = true;
+                                sink.accept(new StreamEvent.ToolCallStart(idx, slot.toolCallId, slot.toolName));
+                            }
                             ContentBlock.ToolCallBlock block = new ContentBlock.ToolCallBlock(
                                     slot.toolCallId, slot.toolName, slot.buffer.isEmpty() ? "{}" : slot.buffer.toString());
-                            sink.accept(new StreamEvent.ToolCallEnd(idx, block));
+                            slot.finalizedToolCall = block;
+                            if (!slot.toolEnded) {
+                                slot.toolEnded = true;
+                                sink.accept(new StreamEvent.ToolCallEnd(idx, block));
+                            }
                             blocks.add(block);
+                        }
+                    }
+                    case "tool_search_call" -> {
+                        if ("client".equals(slot.execution)) {
+                            if (!nativeClientDiscovery) {
+                                throw new InvalidRequestException(
+                                        "Received unexpected client tool_search_call when native discovery is disabled",
+                                        providerId, 400, null, null);
+                            }
+                            if (slot.finalizedToolCall != null) {
+                                blocks.add(slot.finalizedToolCall);
+                            } else {
+                                if (slot.toolCallId == null || slot.toolCallId.isBlank()) {
+                                    throw new InvalidRequestException(
+                                            "Client tool_search_call is missing non-blank call_id",
+                                            providerId, 400, null, null);
+                                }
+                                if (slot.rawArgsNode == null || !slot.rawArgsNode.isObject()) {
+                                    throw new InvalidRequestException(
+                                            "Client tool_search_call arguments must be a JSON object",
+                                            providerId, 400, null, null);
+                                }
+                                if (!slot.toolStarted) {
+                                    slot.toolStarted = true;
+                                    sink.accept(new StreamEvent.ToolCallStart(idx, slot.toolCallId, searchToolName));
+                                }
+                                ContentBlock.ToolCallBlock block = new ContentBlock.ToolCallBlock(
+                                        slot.toolCallId, searchToolName, slot.rawArgsNode.toString());
+                                slot.finalizedToolCall = block;
+                                if (!slot.toolEnded) {
+                                    slot.toolEnded = true;
+                                    sink.accept(new StreamEvent.ToolCallEnd(idx, block));
+                                }
+                                blocks.add(block);
+                            }
+                        } else if (slot.rawItem != null) {
+                            String itemId = slot.itemId != null ? slot.itemId : "";
+                            if (itemId.isBlank() || !serverToolResultsByKey.containsKey(itemId)) {
+                                recordServerToolResult(slot.rawItem);
+                            }
                         }
                     }
                     default -> {
@@ -603,11 +873,15 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 
     private static final class Slot {
         final String kind;
-        final String toolCallId;
+        String toolCallId;
         final String toolName;
         final StringBuilder buffer = new StringBuilder();
         String itemId;
+        String execution;
         String signature;
+        JsonNode rawItem;
+        JsonNode rawArgsNode;
+        boolean toolStarted;
         boolean toolEnded;
         ContentBlock.ToolCallBlock finalizedToolCall;
 

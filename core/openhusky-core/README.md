@@ -115,13 +115,14 @@ ToolDiscoveryConfig discovery = ToolDiscoveryConfig.builder()
                 return Exposure.summary("orders");     // First line (<=160 code points) in catalog
             }
             if (name.startsWith("mcp__github__")) {
-                return Exposure.deferred("github");    // Only group name shown once until loaded
+                return Exposure.deferred("github");    // One catalog entry per visible group
             }
             return Exposure.direct();                  // null also normalizes to DIRECT
         })
         .maxCatalogBytes(4096)   // Must be >= 256 (UTF-8 bytes, includes header & truncation notice)
         .maxActiveTools(16)      // Positive limit on concurrently activated tools
         .maxActiveBytes(65_536)  // Compact JSON UTF-8 byte budget for activated ToolSpecs (not token count)
+        .groupDescription("github", "Issues, pull requests, and repository operations")
         .build();
 
 AgentDefinition definition = AgentDefinition.builder("support")
@@ -132,13 +133,49 @@ AgentDefinition definition = AgentDefinition.builder("support")
         .build();
 ```
 
-The model can call `search_tools({"query":"order status"})` or request exact names with `search_tools({"names":["order_get"]})`. Keyword search uses BM25 over names, groups and descriptions. It returns up to eight hits by default. Only keyword queries support `limit` (1–32 by default). The next model request contains the admitted tools with their current schemas. The model then calls them normally.
+Each `search_tools` call takes one operation. Changes apply to the next model request.
 
-- **Permissions.** Enabling discovery reserves `search_tools`. The runtime includes the search tool and catalog only if eligible candidates exist and the tool filter permits search. Explicit deny and approval rules both disable the search entry. Otherwise search runs without approval. A business tool always goes through its own authorization and approval checks, even when the model guesses an undisclosed name.
-- **State.** The session stores one ordered list under `openhusky.toolDiscovery.slot`, scoped by a fingerprint of the tenant, principal and profile. Switching scope hides the list. A successful search in another scope replaces it. Returning to the original profile may require another search. Session history and state exports can include tool names. Reducing permissions does not erase previous messages.
+| Arguments | Behavior |
+|---|---|
+| `{"query":"order status","limit":4}` | Rank eligible tools. Only this operation accepts `limit` (default 8, maximum 32). |
+| `{"names":["order_get"]}` | Load exact names or refresh their retention priority. |
+| `{"unload":["order_get"]}` | Remove selected tools from the active list. They remain discoverable. |
+| `{"reset":true}` | Clear the current scope's active list. Direct tools stay visible. |
+
+The default BM25 strategy weights names twice and groups, group descriptions and tool descriptions once. Repeating a query searches the remaining inactive candidates. Use `.includeActiveInSearch(true)` to restore the original behavior, which also refreshes active matches.
+
+To customize ranking, pass a thread-safe `ToolSearchStrategy` to the builder. This example maps a business term to a tool name and uses BM25 for other queries.
+
+```java
+import dev.openhusky.core.tool.Bm25ToolSearchStrategy;
+import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolSearchStrategy;
+
+var bm25 = new Bm25ToolSearchStrategy();
+ToolSearchStrategy ranking = request -> {
+    if ("where is my parcel".equalsIgnoreCase(request.query())) {
+        return request.candidates().stream()
+                .map(candidate -> candidate.name())
+                .filter("logistics_track_shipment"::equals)
+                .toList();
+    }
+    return bm25.search(request);
+};
+var config = ToolDiscoveryConfig.builder()
+        .classifier(tool -> ToolDiscoveryConfig.Exposure.deferred("shipping"))
+        .groupDescription("shipping", "Find parcels and delivery receipts")
+        .searchStrategy(ranking)
+        .build();
+```
+
+A remote strategy should send only approved fields, apply a timeout, honor `request.signal()`, and tolerate retries. The runtime filters returned names against the authorized candidates, removes duplicates, enforces the limit and applies the activation budget. See the [live embedding test](src/test/java/dev/openhusky/core/runtime/ToolDiscoveryEmbeddingLiveTest.java) for a vector search example.
+
+- **Native loading.** Function calling is the default. Opt in for a verified model with `.nativeLoadingWhen(verifiedModel::equals)`. OpenAI Responses uses client-executed tool search. Its search output carries definitions only, so detailed errors and unload confirmation stay local. Anthropic Messages sends all eligible schemas to the provider and uses deferred loading and tool references to limit model context. `ChatRequest.tools()` retains the generic view for budgeting and fallback. Changing the routed model clears native metadata.
+- **Permissions.** Enabling discovery reserves `search_tools`. The runtime includes the search tool and catalog only if eligible candidates exist and the tool filter permits search. Explicit deny and approval rules both disable the search entry (including `unload`/`reset`). Otherwise search runs without approval. Custom strategies are re-checked against live policy before and after execution; strategy errors return a fixed sanitized message without leaking exception text or falling back to BM25. A business tool always goes through its own authorization and approval checks, even when the model guesses an undisclosed name.
+- **State.** The session stores one ordered list under `openhusky.toolDiscovery.slot` (`{version:1, scopeFingerprint, names, origins?}`), scoped by a fingerprint of the tenant, principal and profile. Switching scope hides the list. A successful search in another scope replaces it. `origins` maps active names to the `toolCallId` that loaded them and is independently fault-tolerant (corrupt entries are ignored while valid `names` remain intact). Returning to the original profile may require another search. Session history and state exports can include tool names. Reducing permissions does not erase previous messages.
 - **Budgets.** New hits take priority over older selections. An oversized item is skipped and the next candidate is tried. The byte limit covers compact UTF-8 JSON for active tool definitions only. Direct tools, search, the catalog and provider wrappers cost extra. A first search usually adds one model call and may reduce prompt cache reuse.
-- **Metrics.** `ToolCallFinished.details` reports `matchedCount` after limiting, `activatedCount` for new additions, `evictedCount` and `activeBytes`. The search query and identities stay out of metric labels.
-- **Rollout.** Upgrade all workers before enabling discovery with matching configuration. To roll back, stop new searches and drain affected batches and approvals before disabling discovery. Disabled runtimes ignore the slot. No schema migration or deletion is required.
+- **Metrics.** `ToolCallFinished.details` reports `matchedCount` after limiting, `activatedCount` for new additions, `evictedCount` (including items removed by `unload`/`reset`) and `activeBytes`. The search query and identities stay out of metric labels.
+- **Rollout.** Upgrade all workers before enabling discovery with matching configuration. To roll back, switch back to generic mode, stop new searches and drain affected batches and approvals before disabling discovery. Disabled runtimes ignore the slot. No schema migration or deletion is required.
 
 See [RFC-032](../../docs/rfc/032-progressive-tool-discovery.md) for the recovery contract and measurements.
 

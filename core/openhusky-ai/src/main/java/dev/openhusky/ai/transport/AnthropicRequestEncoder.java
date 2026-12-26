@@ -10,6 +10,7 @@ import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.ServerTool;
@@ -21,9 +22,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Package-private stateless request payload encoder for the Anthropic Messages API.
@@ -45,18 +48,30 @@ final class AnthropicRequestEncoder {
         ObjectNode cacheControl = buildCacheControl(request.cacheRetention(), model.capabilities().promptCaching());
         MessageTransformer.Target target = new MessageTransformer.Target(
                 model.protocol(), config.providerId(), model.id());
-        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
+        MessageTransformer.TransformResult trResult = MessageTransformer.transformWithIdMap(request.messages(), target);
+        List<Message> transformed = trResult.messages();
+
+        NativeToolDiscovery nativeMeta = request.nativeToolDiscovery();
+        boolean nativeActive = nativeMeta != null
+                && nativeMeta.appliesTo(model, ModelSpec.Protocol.ANTHROPIC_MESSAGES);
+        if (nativeActive) {
+            validateNoConflictingServerToolSearch(request.serverTools(), config.providerId());
+        }
+        NativeToolDiscoveryHelper.ResolvedPairs pairs = nativeActive
+                ? NativeToolDiscoveryHelper.resolvePairs(transformed, trResult.toolCallIdMap(), nativeMeta)
+                : null;
+
         ObjectNode outputConfig = applySystemAndOutputConfig(
                 root, request, config, model, transformed, cacheControl, mapper);
 
         ArrayNode messagesArray = root.putArray("messages");
-        appendConvertedMessages(messagesArray, transformed, model, config.providerId());
+        appendConvertedMessages(messagesArray, transformed, model, config.providerId(), pairs);
         if (cacheControl != null && !messagesArray.isEmpty()) {
             int targetIdx = messagesArray.size() >= 2 ? messagesArray.size() - 2 : 0;
             applyCacheControlToMessage(messagesArray, targetIdx, cacheControl);
         }
 
-        appendTools(root, request.tools(), request.serverTools(), cacheControl, config.providerId());
+        appendTools(root, request.tools(), request.serverTools(), cacheControl, config.providerId(), nativeMeta, pairs);
         if (outputConfig != null) {
             root.set("output_config", outputConfig);
         }
@@ -138,25 +153,86 @@ final class AnthropicRequestEncoder {
         return outputConfig;
     }
 
+    private static void validateNoConflictingServerToolSearch(List<ServerTool> serverTools, String providerId) {
+        if (serverTools == null || serverTools.isEmpty()) {
+            return;
+        }
+        for (ServerTool serverTool : serverTools) {
+            if (serverTool instanceof ServerTool.Raw raw
+                    && raw.spec().path("type").asText("").startsWith("tool_search_tool_")) {
+                throw new InvalidRequestException(
+                        "Cannot combine native custom tool_search discovery with explicit ServerTool.Raw type="
+                                + raw.spec().path("type").asText(""),
+                        providerId, 400, null, null);
+            }
+        }
+    }
+
     private static void appendTools(
             ObjectNode root,
             List<ToolSpec> tools,
             List<ServerTool> serverTools,
             ObjectNode cacheControl,
-            String providerId
+            String providerId,
+            NativeToolDiscovery nativeMeta,
+            NativeToolDiscoveryHelper.ResolvedPairs pairs
     ) {
-        if (tools.isEmpty() && serverTools.isEmpty()) {
+        if (tools.isEmpty() && serverTools.isEmpty() && (pairs == null || pairs.deferredByName().isEmpty())) {
             return;
         }
         ArrayNode toolsArray = root.putArray("tools");
-        for (int i = 0; i < tools.size(); i++) {
-            ToolSpec tool = tools.get(i);
-            ObjectNode toolObj = toolsArray.addObject();
-            toolObj.put("name", tool.name());
-            toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
-            toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
-            if (cacheControl != null && i == tools.size() - 1) {
-                toolObj.set("cache_control", cacheControl.deepCopy());
+        if (pairs == null) {
+            for (int i = 0; i < tools.size(); i++) {
+                ToolSpec tool = tools.get(i);
+                ObjectNode toolObj = toolsArray.addObject();
+                toolObj.put("name", tool.name());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
+                if (cacheControl != null && i == tools.size() - 1) {
+                    toolObj.set("cache_control", cacheControl.deepCopy());
+                }
+            }
+        } else {
+            // Non-deferred tools first: DIRECT, search_tools, and fallback active tools (not referenced in history).
+            // Referenced active tools and unactivated discoverable tools go in deferred section with defer_loading=true
+            // and NEVER receive cache_control.
+            List<ToolSpec> nonDeferred = new ArrayList<>();
+            Set<String> nonDeferredNames = new LinkedHashSet<>();
+            for (ToolSpec tool : tools) {
+                if (pairs.isReferencedActive(tool.name())) {
+                    continue;
+                }
+                nonDeferred.add(tool);
+                nonDeferredNames.add(tool.name());
+            }
+            for (String activeName : pairs.activeSet()) {
+                if (!pairs.isReferencedActive(activeName) && !nonDeferredNames.contains(activeName)) {
+                    ToolSpec spec = pairs.deferredByName().get(activeName);
+                    if (spec != null) {
+                        nonDeferred.add(spec);
+                        nonDeferredNames.add(activeName);
+                    }
+                }
+            }
+            for (int i = 0; i < nonDeferred.size(); i++) {
+                ToolSpec tool = nonDeferred.get(i);
+                ObjectNode toolObj = toolsArray.addObject();
+                toolObj.put("name", tool.name());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                toolObj.set("input_schema", ensureObjectSchema(tool.inputSchema()));
+                if (cacheControl != null && i == nonDeferred.size() - 1) {
+                    toolObj.set("cache_control", cacheControl.deepCopy());
+                }
+            }
+            for (ToolSpec deferred : nativeMeta.deferredTools()) {
+                if (nonDeferredNames.contains(deferred.name())) {
+                    continue;
+                }
+                ObjectNode toolObj = toolsArray.addObject();
+                toolObj.put("name", deferred.name());
+                toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(deferred.description()));
+                toolObj.set("input_schema", ensureObjectSchema(deferred.inputSchema()));
+                toolObj.put("defer_loading", true);
             }
         }
         for (ServerTool serverTool : serverTools) {
@@ -237,7 +313,8 @@ final class AnthropicRequestEncoder {
             ArrayNode out,
             List<Message> messages,
             ModelSpec model,
-            String providerId
+            String providerId,
+            NativeToolDiscoveryHelper.ResolvedPairs pairs
     ) {
         ObjectMapper mapper = TransportSupport.mapper();
         for (int i = 0; i < messages.size(); i++) {
@@ -249,7 +326,7 @@ final class AnthropicRequestEncoder {
             } else if (msg instanceof Message.AssistantMessage am) {
                 appendAssistantMessage(out, am, mapper);
             } else if (msg instanceof Message.ToolMessage) {
-                i = appendToolMessageRun(out, messages, i, model, providerId, mapper);
+                i = appendToolMessageRun(out, messages, i, model, providerId, mapper, pairs);
             } else {
                 throw new IllegalStateException("Unhandled Message: " + msg);
             }
@@ -319,14 +396,15 @@ final class AnthropicRequestEncoder {
             int startIndex,
             ModelSpec model,
             String providerId,
-            ObjectMapper mapper
+            ObjectMapper mapper,
+            NativeToolDiscoveryHelper.ResolvedPairs pairs
     ) {
         ArrayNode content = mapper.createArrayNode();
         List<ObjectNode> errorAttachments = new ArrayList<>();
         int j = startIndex;
         while (j < messages.size() && messages.get(j) instanceof Message.ToolMessage nextTm) {
             for (ContentBlock.ToolResultBlock tr : nextTm.toolResults()) {
-                appendToolResultBlock(content, errorAttachments, tr, model.capabilities().vision(), providerId, mapper);
+                appendToolResultBlock(content, errorAttachments, tr, model.capabilities().vision(), providerId, mapper, pairs);
             }
             j++;
         }
@@ -347,13 +425,26 @@ final class AnthropicRequestEncoder {
             ContentBlock.ToolResultBlock tr,
             boolean visionSupported,
             String providerId,
-            ObjectMapper mapper
+            ObjectMapper mapper,
+            NativeToolDiscoveryHelper.ResolvedPairs pairs
     ) {
         ObjectNode resultBlock = content.addObject();
         resultBlock.put("type", "tool_result");
         resultBlock.put("tool_use_id", tr.toolCallId());
         if (tr.isError()) {
             resultBlock.put("is_error", true);
+        }
+        if (pairs != null && !tr.isError()) {
+            List<ToolSpec> loaded = pairs.loadedTools(tr);
+            if (!loaded.isEmpty()) {
+                ArrayNode refContent = resultBlock.putArray("content");
+                for (ToolSpec spec : loaded) {
+                    ObjectNode ref = refContent.addObject();
+                    ref.put("type", "tool_reference");
+                    ref.put("tool_name", spec.name());
+                }
+                return;
+            }
         }
 
         boolean includeImages = visionSupported

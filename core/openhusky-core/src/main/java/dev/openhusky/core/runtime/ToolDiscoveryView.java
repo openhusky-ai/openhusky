@@ -1,5 +1,7 @@
 package dev.openhusky.core.runtime;
 
+import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ToolSpec;
 import dev.openhusky.ai.util.UnicodeSanitizer;
 import dev.openhusky.core.handoff.HandoffTool;
@@ -9,6 +11,7 @@ import dev.openhusky.core.tool.ToolDiscoveryConfig;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -18,7 +21,7 @@ import java.util.Set;
 
 /**
  * Step-scoped discovery metadata and model-view renderer attached to a private {@link ResolvedToolCatalog}
- * when {@link ToolDiscoveryConfig} is enabled (RFC-032 §2).
+ * when {@link ToolDiscoveryConfig} is enabled (RFC-032 §2, §3.2, §4.1).
  */
 final class ToolDiscoveryView {
 
@@ -86,28 +89,92 @@ final class ToolDiscoveryView {
         }
 
         // 4. Activated tools (validated against scope fingerprint, policy, and lazy budget; original catalog order)
-        List<String> storedNames = ToolDiscoveryState.readActiveNames(projectedState, scopeFingerprint);
-        if (!storedNames.isEmpty()) {
-            Map<String, AgentTool> allowedByName = new LinkedHashMap<>(allowedDiscoverable.size());
-            Map<String, Integer> orderByName = new HashMap<>(allowedDiscoverable.size());
-            for (int i = 0, n = allowedDiscoverable.size(); i < n; i++) {
-                ToolDiscoveryIndex.Candidate c = allowedDiscoverable.get(i);
-                allowedByName.put(c.name(), c.tool());
-                orderByName.put(c.name(), c.originalOrder());
-            }
-            Map<String, Integer> specBytesCache = new HashMap<>();
-            ToolSearchTool.AdmissionResult admitted = ToolSearchTool.admitWithinBudget(
-                    storedNames, allowedByName, config, specBytesCache);
-            if (!admitted.admittedNames().isEmpty()) {
-                List<String> orderedActive = new ArrayList<>(admitted.admittedNames());
-                orderedActive.sort((a, b) -> Integer.compare(orderByName.get(a), orderByName.get(b)));
-                for (int i = 0, n = orderedActive.size(); i < n; i++) {
-                    result.add(allowedByName.get(orderedActive.get(i)).spec());
-                }
-            }
+        ActiveSelection selection = resolveActiveSelection(allowedDiscoverable);
+        for (int i = 0, n = selection.orderedActiveSpecs.size(); i < n; i++) {
+            result.add(selection.orderedActiveSpecs.get(i));
         }
 
         return result.isEmpty() ? List.of() : List.copyOf(result);
+    }
+
+    /**
+     * Builds optional native client-executed discovery metadata for {@link dev.openhusky.ai.model.ChatRequest}.
+     * Returns {@code null} unless search is active, candidates exist, protocol is Responses/Anthropic,
+     * and {@link ToolDiscoveryConfig#nativeLoadingWhen()} matches {@code model}.
+     */
+    NativeToolDiscovery nativeToolDiscovery(ModelSpec model, PermissionPolicy policy) {
+        if (model == null || searchTool == null || !isAllowed(policy, searchTool)) {
+            return null;
+        }
+        ModelSpec.Protocol protocol = model.protocol();
+        if (protocol != ModelSpec.Protocol.OPENAI_RESPONSES
+                && protocol != ModelSpec.Protocol.ANTHROPIC_MESSAGES) {
+            return null;
+        }
+        if (!config.nativeLoadingWhen().test(model)) {
+            return null;
+        }
+        List<ToolDiscoveryIndex.Candidate> allowedDiscoverable = filterAllowedDiscoverable(policy);
+        if (allowedDiscoverable.isEmpty()) {
+            return null;
+        }
+        List<ToolSpec> deferredSpecs = new ArrayList<>(allowedDiscoverable.size());
+        for (int i = 0, n = allowedDiscoverable.size(); i < n; i++) {
+            deferredSpecs.add(allowedDiscoverable.get(i).tool().spec());
+        }
+        ActiveSelection selection = resolveActiveSelection(allowedDiscoverable);
+        return new NativeToolDiscovery(
+                model,
+                searchTool.spec(),
+                deferredSpecs,
+                selection.orderedActiveNames,
+                selection.activeOrigins
+        );
+    }
+
+    private record ActiveSelection(
+            List<String> orderedActiveNames,
+            List<ToolSpec> orderedActiveSpecs,
+            Map<String, String> activeOrigins
+    ) {
+        static final ActiveSelection EMPTY = new ActiveSelection(List.of(), List.of(), Map.of());
+    }
+
+    private ActiveSelection resolveActiveSelection(List<ToolDiscoveryIndex.Candidate> allowedDiscoverable) {
+        ToolDiscoveryState.SlotState slot = ToolDiscoveryState.readSlotState(projectedState, scopeFingerprint);
+        if (slot.names().isEmpty()) {
+            return ActiveSelection.EMPTY;
+        }
+        Map<String, AgentTool> allowedByName = new LinkedHashMap<>(allowedDiscoverable.size());
+        Map<String, Integer> orderByName = new HashMap<>(allowedDiscoverable.size());
+        for (int i = 0, n = allowedDiscoverable.size(); i < n; i++) {
+            ToolDiscoveryIndex.Candidate c = allowedDiscoverable.get(i);
+            allowedByName.put(c.name(), c.tool());
+            orderByName.put(c.name(), c.originalOrder());
+        }
+        Map<String, Integer> specBytesCache = new HashMap<>();
+        ToolSearchTool.AdmissionResult admitted = ToolSearchTool.admitWithinBudget(
+                slot.names(), allowedByName, config, specBytesCache);
+        if (admitted.admittedNames().isEmpty()) {
+            return ActiveSelection.EMPTY;
+        }
+        List<String> orderedActive = new ArrayList<>(admitted.admittedNames());
+        orderedActive.sort((a, b) -> Integer.compare(orderByName.get(a), orderByName.get(b)));
+        List<ToolSpec> orderedSpecs = new ArrayList<>(orderedActive.size());
+        Map<String, String> filteredOrigins = new LinkedHashMap<>();
+        for (int i = 0, n = orderedActive.size(); i < n; i++) {
+            String name = orderedActive.get(i);
+            orderedSpecs.add(allowedByName.get(name).spec());
+            String origin = slot.origins().get(name);
+            if (origin != null && !origin.isBlank()) {
+                filteredOrigins.put(name, origin);
+            }
+        }
+        return new ActiveSelection(
+                List.copyOf(orderedActive),
+                List.copyOf(orderedSpecs),
+                filteredOrigins.isEmpty() ? Map.of() : Collections.unmodifiableMap(filteredOrigins)
+        );
     }
 
     /**
@@ -142,9 +209,15 @@ final class ToolDiscoveryView {
             }
         }
 
+        Map<String, String> groupDescriptions = config.groupDescriptions();
         List<String> lines = new ArrayList<>(deferredGroups.size() + summaryCandidates.size() + 1);
         for (String group : deferredGroups) {
-            lines.add("- group: " + escapeData(group) + "\n");
+            String desc = formatSummaryFirstLine(groupDescriptions.get(group));
+            if (desc.isEmpty()) {
+                lines.add("- group: " + escapeData(group) + "\n");
+            } else {
+                lines.add("- group: " + escapeData(group) + " \u2014 " + desc + "\n");
+            }
         }
         if (hasUngroupedDeferred) {
             lines.add(UNGROUPED_DEFERRED_LINE);

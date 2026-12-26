@@ -232,6 +232,7 @@ class ToolDiscoverySpringConfig {
                     }
                     return Exposure.direct();
                 })
+                .groupDescription("github", "Issues, pull requests, and repository operations")
                 .maxCatalogBytes(4096)
                 .maxActiveTools(16)
                 .maxActiveBytes(65_536)

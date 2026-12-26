@@ -37,14 +37,26 @@ public final class MessageTransformer {
 
     private MessageTransformer() {}
 
+    /** Transformed message list alongside the raw-to-normalized {@code toolCallId} mapping. */
+    public record TransformResult(List<Message> messages, Map<String, String> toolCallIdMap) {
+        public TransformResult {
+            messages = messages == null ? List.of() : List.copyOf(messages);
+            toolCallIdMap = toolCallIdMap == null ? Map.of() : Map.copyOf(toolCallIdMap);
+        }
+    }
+
     public static List<Message> transform(List<Message> messages, ModelSpec targetModel) {
         return transform(messages, Target.from(targetModel));
     }
 
     public static List<Message> transform(List<Message> messages, Target target) {
+        return transformWithIdMap(messages, target).messages();
+    }
+
+    public static TransformResult transformWithIdMap(List<Message> messages, Target target) {
         Objects.requireNonNull(target, "target");
         if (messages == null || messages.isEmpty()) {
-            return List.of();
+            return new TransformResult(List.of(), Map.of());
         }
 
         // Pass 1: thinking-block filtering, cross-provider toolCallId normalization, and toolResult ID remapping.
@@ -108,7 +120,7 @@ public final class MessageTransformer {
         }
         closePendingToolCalls(result, pendingToolCalls, existingToolResultIds, heldSystemMessages);
 
-        return List.copyOf(result);
+        return new TransformResult(result, toolCallIdMap);
     }
 
     private static Message.AssistantMessage transformAssistant(

@@ -41,4 +41,34 @@ class ToolDiscoveryAgUiStateDeltaTest {
         assertEquals("/openhusky.toolDiscovery/slot", op.path());
         assertEquals(slotValue, op.value());
     }
+
+    @Test
+    void mapsOriginsAndEmptyNamesResetSlotToNonNullAddOperation() {
+        AgUiEventMapper mapper = new AgUiEventMapper("thread-1", "run-1");
+
+        Map<String, Object> withOrigins = Map.of(
+                "version", 1,
+                "scopeFingerprint", "abcdef0123456789",
+                "names", List.of("gh_create_pr"),
+                "origins", Map.of("gh_create_pr", "call_ts_1")
+        );
+        List<AgUiEvent> mappedOrigins = mapper.map(new AgentEvent.StateDelta(
+                "s-1", "run-1", "openhusky.toolDiscovery", Map.of("slot", withOrigins), Instant.now()));
+        JsonPatchOp originsOp = assertInstanceOf(AgUiEvent.StateDelta.class, mappedOrigins.get(0)).delta().get(0);
+        assertEquals("add", originsOp.op());
+        assertEquals("/openhusky.toolDiscovery/slot", originsOp.path());
+        assertEquals(withOrigins, originsOp.value());
+
+        Map<String, Object> emptyNamesReset = Map.of(
+                "version", 1,
+                "scopeFingerprint", "abcdef0123456789",
+                "names", List.of()
+        );
+        List<AgUiEvent> mappedReset = mapper.map(new AgentEvent.StateDelta(
+                "s-1", "run-1", "openhusky.toolDiscovery", Map.of("slot", emptyNamesReset), Instant.now()));
+        JsonPatchOp resetOp = assertInstanceOf(AgUiEvent.StateDelta.class, mappedReset.get(0)).delta().get(0);
+        assertEquals("add", resetOp.op());
+        assertEquals("/openhusky.toolDiscovery/slot", resetOp.path());
+        assertEquals(emptyNamesReset, resetOp.value());
+    }
 }

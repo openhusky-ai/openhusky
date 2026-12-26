@@ -9,6 +9,7 @@ import dev.openhusky.ai.model.ChatRequest;
 import dev.openhusky.ai.model.ContentBlock;
 import dev.openhusky.ai.model.Message;
 import dev.openhusky.ai.model.ModelSpec;
+import dev.openhusky.ai.model.NativeToolDiscovery;
 import dev.openhusky.ai.model.ReasoningEffort;
 import dev.openhusky.ai.model.ResponseFormat;
 import dev.openhusky.ai.model.ServerTool;
@@ -17,8 +18,10 @@ import dev.openhusky.ai.transform.MessageTransformer;
 import dev.openhusky.ai.util.UnicodeSanitizer;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Package-private stateless request payload encoder for the OpenAI Responses API.
@@ -65,17 +68,61 @@ final class OpenAiResponsesRequestEncoder {
         ArrayNode inputArray = root.putArray("input");
         MessageTransformer.Target target = new MessageTransformer.Target(
                 model.protocol(), config.providerId(), model.id());
-        List<Message> transformed = MessageTransformer.transform(request.messages(), target);
-        appendConvertedInput(inputArray, transformed, model);
+        MessageTransformer.TransformResult trResult = MessageTransformer.transformWithIdMap(request.messages(), target);
+        List<Message> transformed = trResult.messages();
+
+        NativeToolDiscovery nativeMeta = request.nativeToolDiscovery();
+        boolean nativeActive = nativeMeta != null
+                && nativeMeta.appliesTo(model, ModelSpec.Protocol.OPENAI_RESPONSES);
+        if (nativeActive) {
+            validateNoConflictingServerToolSearch(request.serverTools(), config.providerId());
+        }
+        NativeToolDiscoveryHelper.ResolvedPairs pairs = nativeActive
+                ? NativeToolDiscoveryHelper.resolvePairs(transformed, trResult.toolCallIdMap(), nativeMeta)
+                : null;
+
+        appendConvertedInput(inputArray, transformed, model, pairs);
 
         if (!request.tools().isEmpty() || !request.serverTools().isEmpty()) {
             ArrayNode toolsArray = root.putArray("tools");
+            String searchToolName = nativeActive ? nativeMeta.searchTool().name() : null;
             for (ToolSpec tool : request.tools()) {
+                if (nativeActive && searchToolName.equals(tool.name())) {
+                    ObjectNode tsObj = toolsArray.addObject();
+                    tsObj.put("type", "tool_search");
+                    tsObj.put("execution", "client");
+                    tsObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
+                    tsObj.set("parameters", tool.inputSchema());
+                    continue;
+                }
+                if (pairs != null && pairs.isReferencedActive(tool.name())) {
+                    continue;
+                }
                 ObjectNode toolObj = toolsArray.addObject();
                 toolObj.put("type", "function");
                 toolObj.put("name", tool.name());
                 toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(tool.description()));
                 toolObj.set("parameters", tool.inputSchema());
+            }
+            if (nativeActive) {
+                // Guarantee any active tool missing from request.tools() is still declared once as fallback.
+                Set<String> emittedNames = new LinkedHashSet<>();
+                for (ToolSpec tool : request.tools()) {
+                    emittedNames.add(tool.name());
+                }
+                for (String activeName : pairs.activeSet()) {
+                    if (!pairs.isReferencedActive(activeName) && !emittedNames.contains(activeName)) {
+                        ToolSpec spec = pairs.deferredByName().get(activeName);
+                        if (spec != null) {
+                            ObjectNode toolObj = toolsArray.addObject();
+                            toolObj.put("type", "function");
+                            toolObj.put("name", spec.name());
+                            toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(spec.description()));
+                            toolObj.set("parameters", spec.inputSchema());
+                            emittedNames.add(activeName);
+                        }
+                    }
+                }
             }
             for (ServerTool serverTool : request.serverTools()) {
                 if (serverTool instanceof ServerTool.WebSearch) {
@@ -123,7 +170,26 @@ final class OpenAiResponsesRequestEncoder {
         }
     }
 
-    private static void appendConvertedInput(ArrayNode out, List<Message> messages, ModelSpec model) {
+    private static void validateNoConflictingServerToolSearch(List<ServerTool> serverTools, String providerId) {
+        if (serverTools == null || serverTools.isEmpty()) {
+            return;
+        }
+        for (ServerTool serverTool : serverTools) {
+            if (serverTool instanceof ServerTool.Raw raw
+                    && "tool_search".equals(raw.spec().path("type").asText(""))) {
+                throw new InvalidRequestException(
+                        "Cannot combine native client tool_search discovery with explicit ServerTool.Raw type=tool_search",
+                        providerId, 400, null, null);
+            }
+        }
+    }
+
+    private static void appendConvertedInput(
+            ArrayNode out,
+            List<Message> messages,
+            ModelSpec model,
+            NativeToolDiscoveryHelper.ResolvedPairs pairs
+    ) {
         ObjectMapper mapper = TransportSupport.mapper();
         String instructionRole = model.capabilities().thinking() ? "developer" : "system";
         int msgCounter = 0;
@@ -178,20 +244,46 @@ final class OpenAiResponsesRequestEncoder {
                         textPart.putArray("annotations");
                     } else if (block instanceof ContentBlock.ToolCallBlock tc) {
                         String[] parts = splitToolCallId(tc.id());
-                        ObjectNode fnCall = out.addObject();
-                        fnCall.put("type", "function_call");
-                        fnCall.put("call_id", parts[0]);
-                        if (parts[1] != null && parts[1].startsWith("fc_")) {
-                            fnCall.put("id", parts[1]);
+                        if (pairs != null && pairs.isSearchCall(tc)) {
+                            ObjectNode tsCall = out.addObject();
+                            tsCall.put("type", "tool_search_call");
+                            tsCall.put("call_id", parts[0]);
+                            tsCall.put("execution", "client");
+                            tsCall.put("status", "completed");
+                            tsCall.set("arguments", pairs.searchCallArgs().get(tc).deepCopy());
+                        } else {
+                            ObjectNode fnCall = out.addObject();
+                            fnCall.put("type", "function_call");
+                            fnCall.put("call_id", parts[0]);
+                            if (parts[1] != null && parts[1].startsWith("fc_")) {
+                                fnCall.put("id", parts[1]);
+                            }
+                            fnCall.put("name", tc.name());
+                            fnCall.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
+                            fnCall.put("status", "completed");
                         }
-                        fnCall.put("name", tc.name());
-                        fnCall.put("arguments", UnicodeSanitizer.sanitizeSurrogates(tc.argumentsJson()));
-                        fnCall.put("status", "completed");
                     }
                 }
             } else if (msg instanceof Message.ToolMessage tm) {
                 for (ContentBlock.ToolResultBlock tr : tm.toolResults()) {
                     String callId = splitToolCallId(tr.toolCallId())[0];
+                    if (pairs != null && pairs.isSearchResult(tr)) {
+                        ObjectNode outItem = out.addObject();
+                        outItem.put("type", "tool_search_output");
+                        outItem.put("call_id", callId);
+                        outItem.put("execution", "client");
+                        outItem.put("status", "completed");
+                        ArrayNode toolsArr = outItem.putArray("tools");
+                        for (ToolSpec loaded : pairs.loadedTools(tr)) {
+                            ObjectNode toolObj = toolsArr.addObject();
+                            toolObj.put("type", "function");
+                            toolObj.put("name", loaded.name());
+                            toolObj.put("description", UnicodeSanitizer.sanitizeSurrogates(loaded.description()));
+                            toolObj.set("parameters", loaded.inputSchema());
+                            toolObj.put("defer_loading", true);
+                        }
+                        continue;
+                    }
                     ObjectNode outItem = out.addObject();
                     outItem.put("type", "function_call_output");
                     outItem.put("call_id", callId);

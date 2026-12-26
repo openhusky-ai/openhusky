@@ -7,8 +7,8 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -23,6 +23,15 @@ final class ToolDiscoveryState {
     static final String FIELD_VERSION = "version";
     static final String FIELD_SCOPE_FINGERPRINT = "scopeFingerprint";
     static final String FIELD_NAMES = "names";
+    static final String FIELD_ORIGINS = "origins";
+
+    /**
+     * Validated slot snapshot. {@code hasMatchingScope} is {@code true} only when a well-formed v1
+     * slot exists whose {@code scopeFingerprint} matches the current scope (even when {@code names} is empty).
+     */
+    record SlotState(boolean hasMatchingScope, List<String> names, Map<String, String> origins) {
+        static final SlotState EMPTY = new SlotState(false, List.of(), Map.of());
+    }
 
     private ToolDiscoveryState() {
     }
@@ -58,41 +67,63 @@ final class ToolDiscoveryState {
     }
 
     /**
-     * Reads and validates the active tool name list from projected session state.
-     * Returns an empty list on missing slot, mismatched scope fingerprint, unknown version,
-     * or malformed structure (state is strictly an advisory selection hint).
+     * Reads and validates {@code openhusky.toolDiscovery.slot} from projected session state.
+     * {@code origins} is fault-tolerant independently: corrupt entries are dropped while valid {@code names}
+     * remain intact (RFC-032 §3.3).
      */
-    static List<String> readActiveNames(Map<String, Map<String, Object>> state, String expectedScopeFingerprint) {
+    static SlotState readSlotState(Map<String, Map<String, Object>> state, String expectedScopeFingerprint) {
         if (state == null || state.isEmpty() || expectedScopeFingerprint == null) {
-            return List.of();
+            return SlotState.EMPTY;
         }
         Map<String, Object> ns = state.get(ToolDiscoveryConfig.STATE_NAMESPACE);
         if (ns == null || ns.isEmpty()) {
-            return List.of();
+            return SlotState.EMPTY;
         }
         Object rawSlot = ns.get(ToolDiscoveryConfig.STATE_KEY_SLOT);
         if (!(rawSlot instanceof Map<?, ?> slot)) {
-            return List.of();
+            return SlotState.EMPTY;
         }
         if (!isSupportedVersion(slot.get(FIELD_VERSION))) {
-            return List.of();
+            return SlotState.EMPTY;
         }
         Object rawFp = slot.get(FIELD_SCOPE_FINGERPRINT);
         if (!(rawFp instanceof String fp) || !expectedScopeFingerprint.equals(fp)) {
-            return List.of();
+            return SlotState.EMPTY;
         }
         Object rawNames = slot.get(FIELD_NAMES);
-        if (!(rawNames instanceof List<?> list) || list.isEmpty()) {
-            return List.of();
+        if (!(rawNames instanceof List<?> list)) {
+            return SlotState.EMPTY;
+        }
+        if (list.isEmpty()) {
+            return new SlotState(true, List.of(), Map.of());
         }
         Set<String> deduped = new LinkedHashSet<>(list.size());
         for (Object item : list) {
             if (!(item instanceof String name) || name.isBlank()) {
-                return List.of();
+                return SlotState.EMPTY;
             }
             deduped.add(name);
         }
-        return List.copyOf(deduped);
+        List<String> validNames = List.copyOf(deduped);
+        Map<String, String> validOrigins = readOriginsFaultTolerant(slot.get(FIELD_ORIGINS), deduped);
+        return new SlotState(true, validNames, validOrigins);
+    }
+
+    private static Map<String, String> readOriginsFaultTolerant(Object rawOrigins, Set<String> validNames) {
+        if (!(rawOrigins instanceof Map<?, ?> map) || map.isEmpty() || validNames.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> filtered = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            Object k = entry.getKey();
+            Object v = entry.getValue();
+            if (k instanceof String name && !name.isBlank()
+                    && validNames.contains(name)
+                    && v instanceof String callId && !callId.isBlank()) {
+                filtered.put(name, callId);
+            }
+        }
+        return filtered.isEmpty() ? Map.of() : Collections.unmodifiableMap(filtered);
     }
 
     private static boolean isSupportedVersion(Object rawVersion) {
@@ -116,13 +147,30 @@ final class ToolDiscoveryState {
 
     /**
      * Builds the immutable replacement state patch map for {@code openhusky.toolDiscovery.slot}.
-     * Contains no {@code null} values.
+     * Contains no {@code null} values and omits {@code origins} when empty.
      */
-    static Map<String, Object> buildSlotPatch(String scopeFingerprint, List<String> names) {
-        Map<String, Object> slotValue = new LinkedHashMap<>(3);
+    static Map<String, Object> buildSlotPatch(String scopeFingerprint,
+                                              List<String> names,
+                                              Map<String, String> origins) {
+        List<String> safeNames = names == null ? List.of() : List.copyOf(names);
+        Map<String, Object> slotValue = new LinkedHashMap<>(4);
         slotValue.put(FIELD_VERSION, ToolDiscoveryConfig.STATE_VERSION);
         slotValue.put(FIELD_SCOPE_FINGERPRINT, scopeFingerprint);
-        slotValue.put(FIELD_NAMES, List.copyOf(names));
+        slotValue.put(FIELD_NAMES, safeNames);
+        if (origins != null && !origins.isEmpty() && !safeNames.isEmpty()) {
+            Set<String> allowedKeys = new LinkedHashSet<>(safeNames);
+            Map<String, String> filteredOrigins = new LinkedHashMap<>();
+            for (Map.Entry<String, String> entry : origins.entrySet()) {
+                String k = entry.getKey();
+                String v = entry.getValue();
+                if (k != null && !k.isBlank() && allowedKeys.contains(k) && v != null && !v.isBlank()) {
+                    filteredOrigins.put(k, v);
+                }
+            }
+            if (!filteredOrigins.isEmpty()) {
+                slotValue.put(FIELD_ORIGINS, Collections.unmodifiableMap(filteredOrigins));
+            }
+        }
         Map<String, Object> patch = new LinkedHashMap<>(1);
         patch.put(ToolDiscoveryConfig.STATE_KEY_SLOT, Collections.unmodifiableMap(slotValue));
         return Collections.unmodifiableMap(patch);

@@ -54,15 +54,19 @@ class ToolDiscoverySchemaEncodingTest {
         }
     }
 
-    private static void assertThreeFlatProperties(JsonNode schema) {
+    private static void assertFiveFlatProperties(JsonNode schema) {
         assertTrue(schema.isObject(), "Schema must be an object node");
         assertFalse(schema.has("oneOf"), "Must not use oneOf");
         assertFalse(schema.has("anyOf"), "Must not use anyOf");
         JsonNode props = schema.path("properties");
+        assertEquals(5, props.size(), "search_tools must expose exactly 5 flat properties");
         assertEquals("string", props.path("query").path("type").asText());
         assertEquals("array", props.path("names").path("type").asText());
         assertEquals("string", props.path("names").path("items").path("type").asText());
         assertEquals("integer", props.path("limit").path("type").asText());
+        assertEquals("array", props.path("unload").path("type").asText());
+        assertEquals("string", props.path("unload").path("items").path("type").asText());
+        assertEquals("boolean", props.path("reset").path("type").asText());
     }
 
     @Test
@@ -71,7 +75,7 @@ class ToolDiscoverySchemaEncodingTest {
         ObjectNode payload = OpenAiChatRequestEncoder.buildPayload(request(), cfg, false);
         JsonNode fn = payload.path("tools").get(0).path("function");
         assertEquals("search_tools", fn.path("name").asText());
-        assertThreeFlatProperties(fn.path("parameters"));
+        assertFiveFlatProperties(fn.path("parameters"));
     }
 
     @Test
@@ -80,7 +84,7 @@ class ToolDiscoverySchemaEncodingTest {
         ObjectNode payload = OpenAiResponsesRequestEncoder.buildPayload(request(), cfg, false);
         JsonNode tool = payload.path("tools").get(0);
         assertEquals("search_tools", tool.path("name").asText());
-        assertThreeFlatProperties(tool.path("parameters"));
+        assertFiveFlatProperties(tool.path("parameters"));
     }
 
     @Test
@@ -89,7 +93,7 @@ class ToolDiscoverySchemaEncodingTest {
         ObjectNode payload = AnthropicRequestEncoder.buildPayload(request(), cfg, false);
         JsonNode tool = payload.path("tools").get(0);
         assertEquals("search_tools", tool.path("name").asText());
-        assertThreeFlatProperties(tool.path("input_schema"));
+        assertFiveFlatProperties(tool.path("input_schema"));
     }
 
     @Test
@@ -103,8 +107,11 @@ class ToolDiscoverySchemaEncodingTest {
         assertFalse(params.has("anyOf"));
         assertFalse(params.has("additionalProperties"), "Gemini encoder strips disallowed schema fields");
         JsonNode props = params.path("properties");
+        assertEquals(5, props.size(), "Gemini must preserve all 5 flat properties");
         assertEquals("STRING", props.path("query").path("type").asText().toUpperCase());
         assertEquals("ARRAY", props.path("names").path("type").asText().toUpperCase());
         assertEquals("INTEGER", props.path("limit").path("type").asText().toUpperCase());
+        assertEquals("ARRAY", props.path("unload").path("type").asText().toUpperCase());
+        assertEquals("BOOLEAN", props.path("reset").path("type").asText().toUpperCase());
     }
 }

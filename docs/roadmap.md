@@ -44,7 +44,7 @@
 | **P0** | **RFC-029** | **统一 Direct 与 Durable 主循环（`TurnExecutionHost`）** | `openhusky-core` | ✅ **已实现**（[RFC-029](rfc/029-unified-agent-loop-and-execution-host.md)）：Direct 与 Durable 共享同一套 4 阶段 `AgentLoop.runTurn` 推理内核（`PROCESS_INPUT → CALL_MODEL → EXECUTE_TOOLS → ROUTE_AFTER_TOOLS`），退场重复的 `DurableTurnExecutor`，零 Direct 额外开销 |
 | **P1** | **RFC-030** | **Durable 跨 Pod 唤醒接缝与纯 JDBC 高频轮询降压** | `openhusky-core`, `openhusky-cluster-jdbc`, `openhusky-agui`, `openhusky-spring-boot-starter` | ✅ **已实现**（[RFC-030](rfc/030-durable-wakeup-seam-and-jdbc-polling-optimization.md)）：微内核新增极简跨 Pod 唤醒接缝 `TurnWakeupChannel` 与 Worker 空载指数退避；`ScheduleDispatcher` 按 `nextDueAt` 动态睡眠；`JdbcEventStreamPoller` 批量 `IN (...)` 拉取 + `DurableAgUiStreamBridge` 高频 token 微批合并；PG `LISTEN/NOTIFY` 健康态自动降频兜底并统一唤醒 Durable Worker；补齐本机 H2 文件模式一键开发实践 |
 | **P1** | **RFC-031** | **PG/MySQL + Redis 混合集群加速** | `cluster/openhusky-cluster-redis`, `openhusky-agui`, `openhusky-spring-boot-starter`, `openhusky-bom` | 🧪 [已实现，待发布](rfc/031-redis-hybrid-cluster-overlay.md)。JDBC 负责业务持久化，Redis 加速事件回放、控制通知、任务唤醒和跨 Pod 租户配额。 |
-| **P1** | **RFC-032** | **渐进式工具发现与按需加载** | `core/openhusky-core` | [已实现并通过本机验收，待发布](rfc/032-progressive-tool-discovery.md)。按权限生成精简目录，搜索后加载完整 Schema，支持会话恢复。 |
+| **P1** | **RFC-032** | **渐进式工具发现与按需加载** | `core/openhusky-core`、`core/openhusky-ai` | [扩展修订已通过本机验收，待发布](rfc/032-progressive-tool-discovery.md)。支持按权限发现、激活预算与会话恢复，可自定义检索和按模型启用原生加载。 |
 | **P2** | **RFC-033+** | **多云 / 多模态 / 生态外环扩展池（按需触发）** | `providers/openhusky-ai-bedrock`, `extensions/*`, `protocols/openhusky-agui`, `cluster/openhusky-cluster-sqlite` | AWS Bedrock Converse 外环模块（`aws-sdk-auth` + 纯 JDK `HttpClient` + `AwsEventStreamDecoder`）；`AudioBlock`/`VideoBlock`；单机 `cluster/openhusky-cluster-sqlite`；Vercel AI SDK v5/v6 UI Stream & OpenAI Compat 可选适配；S3 Artifact / Mem0 Memory / `EmbeddingModel` SPI / 商业与国产 DB 方言包 |
 
 ---
@@ -203,7 +203,7 @@
 
 #### RFC-032 · [渐进式工具发现](rfc/032-progressive-tool-discovery.md)
 
-高频工具保持常驻，低频工具按名称、摘要或分组发现。模型使用 `search_tools` 选择工具，下一轮按原生协议调用。限制激活数量和字节数，恢复时重新校验当前工具及权限。
+高频工具常驻，低频工具可按名称、摘要或分组发现。BM25 是可替换的默认策略，关键词搜索默认只查未激活项，支持按名称刷新、卸载与重置。运行时负责权限、激活预算和会话恢复。通用 Function Calling 保持默认，OpenAI Responses 和 Anthropic Messages 的原生加载需按模型显式开启。
 
 ---
 

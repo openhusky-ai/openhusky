@@ -91,6 +91,7 @@ ToolDiscoveryConfig discovery = ToolDiscoveryConfig.builder()
                 && "github".equals(adapter.client().serverName())
                 ? Exposure.deferred("github")
                 : Exposure.direct())
+        .groupDescription("github", "Issues, pull requests, and repository operations")
         .build();
 
 AgentRuntime runtime = AgentRuntime.builder()

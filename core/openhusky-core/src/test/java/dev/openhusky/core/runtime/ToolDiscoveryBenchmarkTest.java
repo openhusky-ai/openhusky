@@ -16,6 +16,7 @@ import dev.openhusky.core.tool.AgentTool;
 import dev.openhusky.core.tool.Principal;
 import dev.openhusky.core.tool.ToolContext;
 import dev.openhusky.core.tool.ToolDiscoveryConfig;
+import dev.openhusky.core.tool.ToolSearchRequest;
 import dev.openhusky.core.tool.ToolDiscoveryConfig.Exposure;
 import dev.openhusky.core.tool.ToolResult;
 import org.junit.jupiter.api.Test;
@@ -87,9 +88,11 @@ class ToolDiscoveryBenchmarkTest {
             candidates.add(new ToolDiscoveryIndex.Candidate(t, Exposure.deferred(group), i));
         }
 
+        var bm25 = ToolDiscoveryConfig.defaults().searchStrategy();
+        var projected = ToolDiscoveryIndex.toSearchCandidates(candidates, Map.of());
         int hits = 0;
         for (QueryCase qc : queries) {
-            List<String> top8 = ToolDiscoveryIndex.search(candidates, qc.query(), 8);
+            List<String> top8 = bm25.search(new ToolSearchRequest(qc.query(), 8, projected, USER, "bench", null));
             if (top8.contains(qc.expectedTool())) {
                 hits++;
             }
@@ -224,7 +227,7 @@ class ToolDiscoveryBenchmarkTest {
         return result;
     }
 
-    private static AgentTool richTool(String name, String description) {
+    static AgentTool richTool(String name, String description) {
         ObjectNode schema = MAPPER.createObjectNode();
         schema.put("type", "object");
         ObjectNode props = schema.putObject("properties");
@@ -255,7 +258,7 @@ class ToolDiscoveryBenchmarkTest {
         };
     }
 
-    private static List<AgentTool> wrapCounter(List<AgentTool> tools, String targetName, AtomicInteger counter) {
+    static List<AgentTool> wrapCounter(List<AgentTool> tools, String targetName, AtomicInteger counter) {
         List<AgentTool> out = new ArrayList<>(tools.size());
         for (AgentTool t : tools) {
             if (targetName.equals(t.spec().name())) {
@@ -283,7 +286,7 @@ class ToolDiscoveryBenchmarkTest {
         return out;
     }
 
-    private static ChatResponse toolCall(String id, String name, String argsJson) {
+    static ChatResponse toolCall(String id, String name, String argsJson) {
         return new ChatResponse(
                 new Message.AssistantMessage(
                         List.of(new ContentBlock.ToolCallBlock(id, name, argsJson)),
@@ -291,7 +294,7 @@ class ToolDiscoveryBenchmarkTest {
                 StopReason.TOOL_USE, TokenUsage.ZERO, MODEL.id());
     }
 
-    private static ChatResponse text(String text) {
+    static ChatResponse text(String text) {
         return new ChatResponse(
                 new Message.AssistantMessage(
                         List.of(new ContentBlock.TextBlock(text)),
